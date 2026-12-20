@@ -7,6 +7,8 @@ use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Padding, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
+use super::theme::ACCENT;
+
 /// 文字区最少显示几行；随内容自动长高时最多长到几行（再多就滚动）。
 /// 用鼠标拖上边框可以拉得比 AUTO_MAX_LINES 更高
 const MIN_LINES: u16 = 3;
@@ -200,10 +202,20 @@ impl Widget for &mut InputBox {
         // &TextArea 本身就实现了 Widget，直接转交
         self.textarea.render(area, buf);
 
-        // 悬停或拖动时把上边框那一行染成青色。set_style 只改颜色，不动已经画好的字符
-        if self.top_hover || self.resizing {
-            let top = Rect::new(area.x, area.y, area.width, 1);
-            buf.set_style(top, Style::new().cyan());
+        // 悬停或拖动时，把上边框那一行换成粗线并染成强调色。
+        // 两个角用 ┍ ┑（竖线细、横线粗），才能和下面的细竖边框接上
+        if (self.top_hover || self.resizing) && area.width >= 2 {
+            let y = area.y;
+            for x in area.left()..area.right() {
+                let symbol = if x == area.left() {
+                    "┍"
+                } else if x == area.right() - 1 {
+                    "┑"
+                } else {
+                    "━"
+                };
+                buf[(x, y)].set_symbol(symbol).set_fg(ACCENT);
+            }
         }
     }
 }

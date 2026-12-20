@@ -1,6 +1,7 @@
 mod input;
 mod messages;
 mod pointer;
+mod theme;
 
 use std::io;
 

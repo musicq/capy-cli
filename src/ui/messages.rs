@@ -7,6 +7,8 @@ use ratatui::widgets::{
     Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget, Wrap,
 };
 
+use super::theme::ACCENT;
+
 /// 一条消息是谁说的
 pub enum Role {
     User,
@@ -170,10 +172,11 @@ impl Widget for &mut MessageList {
             .end_symbol(None)
             .track_symbol(Some("│"))
             .track_style(Style::new().dark_gray())
-            .thumb_symbol("┃")
-            // 悬停或拖动时滑块高亮
+            // 滑块用整格的方块，比细线粗，也更好点中
+            .thumb_symbol("█")
+            // 悬停或拖动时滑块用强调色
             .thumb_style(if self.hover || self.dragging {
-                Style::new().cyan()
+                Style::new().fg(ACCENT)
             } else {
                 Style::new().gray()
             });
@@ -186,7 +189,7 @@ impl Widget for &mut MessageList {
 fn message_lines(msg: &Message) -> Vec<Line<'_>> {
     let marker = match msg.role {
         Role::User => "› ".cyan(),
-        Role::Assistant => "● ".green(),
+        Role::Assistant => "● ".fg(ACCENT),
     };
 
     let mut lines = Vec::new();
