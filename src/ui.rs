@@ -6,7 +6,6 @@ mod theme;
 mod toast;
 
 use std::io;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -20,7 +19,7 @@ use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::llm::{self, ChatMessage};
+use crate::llm::{self, AssistantMessage, Context, Message, Model, StopReason, UserContent};
 use clipboard::Clipboard;
 use input::InputBox;
 use messages::{MessageList, MouseResult, Role};
@@ -63,7 +62,7 @@ pub fn run() -> io::Result<()> {
 }
 
 /// 后台请求的结果：模型的回复，或者出错的原因
-type Reply = anyhow::Result<String>;
+type Reply = anyhow::Result<AssistantMessage>;
 
 struct App {
     messages: MessageList,
@@ -77,9 +76,9 @@ struct App {
 
     /// 发给模型的对话历史。和 messages（屏幕上显示的）分开存：
     /// 屏幕上可能有错误提示、/md 样例这些不该发给模型的东西
-    history: Vec<ChatMessage>,
-    /// DeepSeek 客户端。没设置 key 时是错误原因，发消息时显示出来
-    llm: Result<Arc<llm::Client>, String>,
+    history: Vec<Message>,
+    /// 当前用的模型。换模型只要换这一项，其他代码都不用动
+    model: &'static Model,
     /// tokio 运行时：网络请求是 async 的，要在它上面跑。
     /// UI 循环本身还是同步的，只是把请求交给它在后台线程执行
     runtime: tokio::runtime::Runtime,
@@ -101,10 +100,7 @@ impl App {
             toast: Toast::default(),
             exit: false,
             history: Vec::new(),
-            // {:#} 会把 anyhow 错误的整条原因链打印出来
-            llm: llm::Client::from_env()
-                .map(Arc::new)
-                .map_err(|e| format!("{e:#}")),
+            model: llm::find(llm::DEFAULT_MODEL).expect("默认模型应该在模型表里"),
             runtime: tokio::runtime::Runtime::new()?,
             reply_tx,
             reply_rx,
@@ -216,7 +212,7 @@ impl App {
         }
     }
 
-    /// 发送一条用户消息。现在用 echo 假装回复，以后换成真正调用 agent
+    /// 发送一条用户消息：记进历史，在后台请求模型
     fn send(&mut self, text: String) {
         // 上一条还没回来就先不发：把文字放回输入框，免得丢掉
         if self.waiting {
@@ -233,23 +229,24 @@ impl App {
         }
 
         self.messages.push(Role::User, text.clone());
-        let llm = match &self.llm {
-            Ok(llm) => Arc::clone(llm),
-            Err(reason) => {
-                self.messages.push(Role::Assistant, format!("⚠ {reason}"));
-                return;
-            }
-        };
-        self.history.push(ChatMessage::user(text));
+        self.history
+            .push(Message::User(vec![UserContent::Text(text)]));
         // 先放一条占位的回复，回复到了再替换掉
         self.messages.push(Role::Assistant, "思考中…".to_string());
         self.waiting = true;
 
-        // 后台任务要拿走自己的一份数据（'static）：历史复制一份，Sender 也复制一份
-        let history = self.history.clone();
+        // 后台任务要拿走自己的一份数据（'static）：历史复制一份，Sender 也复制一份。
+        // model 是 &'static，provider 也是 &'static，直接带进去就行
+        let ctx = Context {
+            system: String::new(),
+            messages: self.history.clone(),
+        };
+        let model = self.model;
+        let provider = llm::provider_for(&model.api);
         let reply_tx = self.reply_tx.clone();
         self.runtime.spawn(async move {
-            let reply = llm.chat(&history).await;
+            // 现在还不显示过程，只要最后的完整回复
+            let reply = provider.stream(model, &ctx).finish().await;
             // UI 已经退出时接收端没了，send 会失败，忽略就好
             let _ = reply_tx.send(reply);
         });
@@ -260,9 +257,14 @@ impl App {
         while let Ok(reply) = self.reply_rx.try_recv() {
             self.waiting = false;
             match reply {
-                Ok(text) => {
-                    self.history.push(ChatMessage::assistant(text.clone()));
+                Ok(reply) => {
+                    let mut text = reply.text();
+                    if let Some(notice) = stop_notice(&reply.stop) {
+                        text.push_str(&format!("\n\n⚠ {notice}"));
+                    }
                     self.messages.replace_last(text);
+                    // 历史里存完整的回复（包括思考），下次请求要原样传回去
+                    self.history.push(Message::Assistant(reply));
                 }
                 Err(e) => self.messages.replace_last(format!("⚠ 请求失败：{e:#}")),
             }
@@ -288,6 +290,16 @@ impl App {
         if let Some(pos) = self.input.cursor_position(input_area) {
             frame.set_cursor_position(pos);
         }
+    }
+}
+
+/// 不是正常说完的话，在回复后面提示一下原因
+fn stop_notice(stop: &StopReason) -> Option<String> {
+    match stop {
+        StopReason::EndTurn | StopReason::ToolUse => None,
+        StopReason::MaxTokens => Some("回复太长，被截断了".to_string()),
+        StopReason::Refusal => Some("模型拒绝回答".to_string()),
+        StopReason::Other(reason) => Some(format!("回复异常结束：{reason}")),
     }
 }
 

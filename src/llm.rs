@@ -1,150 +1,34 @@
-//! 调用 DeepSeek 的聊天接口。
+//! 和大模型说话的统一层。
 //!
-//! DeepSeek 用的是 OpenAI 兼容格式：POST https://api.deepseek.com/chat/completions，
-//! 请求体里带上模型名和整段对话历史，返回模型的下一条回复。
-//! 模型本身不记得之前说过什么，“多轮对话”就是每次都把完整历史重新发一遍。
-//!
-//! 这是最简单的版本：一次请求，等完整回复回来（不是流式的）
+//! 上层（App，以后是 agent）只认识这里的类型：Message、Context、StreamEvent……
+//! 每家模型的 JSON 格式差异都关在各自的适配器里。适配器按“协议”分，不按“公司”分：
+//! DeepSeek、Kimi、Ollama 说的都是 OpenAI Chat Completions 协议，
+//! 区别只是模型表里的一份配置（地址、密钥、小怪癖）。
 
-use anyhow::{Context, bail};
-use serde::{Deserialize, Serialize};
+mod model;
+mod openai;
+mod stream;
+mod types;
 
-const URL: &str = "https://api.deepseek.com/chat/completions";
-const MODEL: &str = "deepseek-flash";
+pub use model::{Api, DEFAULT_MODEL, Model, find};
+pub use stream::EventStream;
+pub use types::*;
 
-/// 对话里的一条消息。role 是 "system" / "user" / "assistant"
-#[derive(Clone, Serialize)]
-pub struct ChatMessage {
-    pub role: &'static str,
-    pub content: String,
+/// 一个协议的适配器：把统一类型转成这家的请求，把响应转回统一事件。
+///
+/// stream 是普通 fn 而不是 async fn：trait 里的 async fn 没法做成 `dyn Provider`
+/// （编译器不知道返回的 Future 有多大），而我们要按模型配置在运行时挑适配器。
+/// 返回一个具体类型 EventStream 就没有这个问题
+pub trait Provider: Send + Sync {
+    /// 同步部分把 ctx 转成请求 JSON（所以可以借用 ctx），
+    /// 真正的网络请求在后台任务里跑，结果从 EventStream 出来。
+    /// 要在 tokio 运行时里调用
+    fn stream(&self, model: &'static Model, ctx: &Context) -> EventStream;
 }
 
-impl ChatMessage {
-    pub fn user(content: impl Into<String>) -> Self {
-        ChatMessage {
-            role: "user",
-            content: content.into(),
-        }
-    }
-
-    pub fn assistant(content: impl Into<String>) -> Self {
-        ChatMessage {
-            role: "assistant",
-            content: content.into(),
-        }
-    }
-}
-
-/// 请求体。Serialize 会把它转成 JSON：{"model": "...", "messages": [...]}
-#[derive(Serialize)]
-struct ChatRequest<'a> {
-    model: &'a str,
-    messages: &'a [ChatMessage],
-}
-
-/// 响应体里我们只关心 choices[0].message.content，其他字段不写就会被忽略
-#[derive(Deserialize)]
-struct ChatResponse {
-    choices: Vec<Choice>,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    message: ResponseMessage,
-}
-
-#[derive(Deserialize)]
-struct ResponseMessage {
-    /// 可能是 null（比如只调用工具、不说话的时候），所以是 Option
-    content: Option<String>,
-}
-
-pub struct Client {
-    /// reqwest::Client 内部有连接池，建一个反复用，不要每次请求都新建
-    http: reqwest::Client,
-    api_key: String,
-}
-
-impl Client {
-    /// 从环境变量 DEEPSEEK_API_KEY 读 key
-    pub fn from_env() -> anyhow::Result<Self> {
-        let api_key =
-            std::env::var("DEEPSEEK_API_KEY").context("没有设置环境变量 DEEPSEEK_API_KEY")?;
-        Ok(Client {
-            http: reqwest::Client::new(),
-            api_key,
-        })
-    }
-
-    /// 把整段对话发过去，返回模型的回复
-    pub async fn chat(&self, messages: &[ChatMessage]) -> anyhow::Result<String> {
-        let response = self
-            .http
-            .post(URL)
-            .bearer_auth(&self.api_key)
-            .json(&ChatRequest {
-                model: MODEL,
-                messages,
-            })
-            .send()
-            .await
-            .context("请求发不出去")?;
-
-        // 出错时（key 不对、余额不足……）服务器会在响应体里说明原因，读出来一起报
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            bail!("DeepSeek 返回 {status}: {body}");
-        }
-
-        let body: ChatResponse = response.json().await.context("看不懂返回的 JSON")?;
-        let content = body
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|choice| choice.message.content)
-            .unwrap_or_default();
-        Ok(content)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_json() {
-        let messages = [ChatMessage::user("你好")];
-        let json = serde_json::to_value(ChatRequest {
-            model: MODEL,
-            messages: &messages,
-        })
-        .unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "model": "deepseek-flash",
-                "messages": [{"role": "user", "content": "你好"}],
-            })
-        );
-    }
-
-    #[test]
-    fn response_json() {
-        // 文档里的响应格式，多出来的字段会被忽略
-        let body = r#"{
-            "id": "x", "object": "chat.completion", "created": 1, "model": "deepseek-flash",
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": "你好！", "reasoning_content": "..."},
-                "finish_reason": "stop"
-            }],
-            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
-        }"#;
-        let response: ChatResponse = serde_json::from_str(body).unwrap();
-        assert_eq!(
-            response.choices[0].message.content.as_deref(),
-            Some("你好！")
-        );
+/// 模型配置里写了用哪种协议，这里找到对应的适配器
+pub fn provider_for(api: &Api) -> &'static dyn Provider {
+    match api {
+        Api::OpenAiCompletions => &*openai::PROVIDER,
     }
 }
