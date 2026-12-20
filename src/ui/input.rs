@@ -1,9 +1,15 @@
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
-use ratatui::widgets::{Block, BorderType, Widget};
-use ratatui_textarea::{TextArea, WrapMode};
+use ratatui::widgets::{Block, BorderType, Padding, Widget};
+use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+
+/// 文字区最少显示几行、最多长到几行（再多就滚动）
+const MIN_LINES: u16 = 3;
+const MAX_LINES: u16 = 6;
+/// 上下边框各占 1 行
+const BORDER_ROWS: u16 = 2;
 
 /// 底部输入框：编辑、折行、滚动都交给 ratatui-textarea，我们只做配置和真光标
 pub struct InputBox {
@@ -13,31 +19,87 @@ pub struct InputBox {
 
 impl Default for InputBox {
     fn default() -> Self {
-        let mut textarea = TextArea::default();
-        textarea.set_block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .title(" 输入 "),
-        );
-        // 优先按单词折行，单词比一行还长时再按字符切
-        textarea.set_wrap_mode(WrapMode::WordOrGlyph);
-        // 它默认画一个反色方块当光标，我们改用终端真光标，所以把样式清空
-        textarea.set_cursor_style(Style::default());
-        // 它默认给光标所在行加下划线，输入框不需要
-        textarea.set_cursor_line_style(Style::default());
-        Self { textarea }
+        Self {
+            textarea: new_textarea(),
+        }
     }
 }
 
+/// 创建一个配置好的空 TextArea。初始化和发送后清空都用它
+fn new_textarea() -> TextArea<'static> {
+    let mut textarea = TextArea::default();
+    textarea.set_block(
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            // 左右各留 1 格，文字不贴着边框
+            .padding(Padding::horizontal(1)),
+    );
+    // 优先按单词折行，单词比一行还长时再按字符切
+    textarea.set_wrap_mode(WrapMode::WordOrGlyph);
+    // 它默认画一个反色方块当光标，我们改用终端真光标，所以把样式清空
+    textarea.set_cursor_style(Style::default());
+    // 它默认给光标所在行加下划线，输入框不需要
+    textarea.set_cursor_line_style(Style::default());
+    textarea
+}
+
 impl InputBox {
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        // 按键直接交给 TextArea：打字、删除、方向键、Ctrl+A/E 等都由它处理
-        self.textarea.input(key);
+    /// 处理按键。按 Enter 发送时返回输入的文字，其他情况返回 None
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<String> {
+        match key.code {
+            // Shift+Enter 换行。Alt+Enter 是给分不出 Shift+Enter 的终端留的后备
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.textarea.insert_newline();
+                None
+            }
+            KeyCode::Enter => self.submit(),
+            // 其他按键交给 TextArea：打字、删除、方向键、Ctrl+A/E 等都由它处理
+            _ => {
+                self.textarea.input(key);
+                None
+            }
+        }
+    }
+
+    /// 取出全部文字并清空输入框。空白内容不发送
+    fn submit(&mut self) -> Option<String> {
+        if self
+            .textarea
+            .lines()
+            .iter()
+            .all(|line| line.trim().is_empty())
+        {
+            return None;
+        }
+        // mem::replace：换上一个新的空 TextArea，把旧的整个拿出来（拿到所有权）
+        let old = std::mem::replace(&mut self.textarea, new_textarea());
+        Some(old.into_lines().join("\n"))
+    }
+
+    /// 输入框在给定宽度下需要的总高度（含边框）：文字 3 到 6 行，超过 6 行就滚动
+    pub fn height(&self, width: u16) -> u16 {
+        self.visual_lines(width).clamp(MIN_LINES, MAX_LINES) + BORDER_ROWS
+    }
+
+    /// 文字按这个宽度折行后一共几行。
+    /// TextArea 没有直接提供这个数，所以借一个副本：把光标移到最后，
+    /// 在草稿 Buffer 上画一次（让它按这个宽度算折行），光标所在行号 + 1 就是总行数
+    fn visual_lines(&self, width: u16) -> u16 {
+        let mut probe = self.textarea.clone();
+        probe.move_cursor(CursorMove::Bottom);
+        probe.move_cursor(CursorMove::End);
+        let area = Rect::new(0, 0, width, BORDER_ROWS + 1);
+        (&probe).render(area, &mut Buffer::empty(area));
+        probe.screen_cursor().row as u16 + 1
     }
 
     /// 真光标在屏幕上的位置。要在 render 之后调用，因为滚动位置是 render 时算出来的
     pub fn cursor_position(&self, area: Rect) -> Option<Position> {
-        // 文字画在边框里面
+        // 文字画在边框（和内边距）里面
         let inner = self.textarea.block().map_or(area, |b| b.inner(area));
         // screen_cursor：光标在“折行后的全文”里的第几行第几列
         let cursor = self.textarea.screen_cursor();
