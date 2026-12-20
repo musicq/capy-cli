@@ -31,6 +31,8 @@ fn new_textarea() -> TextArea<'static> {
     textarea.set_block(
         Block::bordered()
             .border_type(BorderType::Rounded)
+            // 边框用暗灰色，和正文的默认前景色区分开
+            .border_style(Style::new().dark_gray())
             // 左右各留 1 格，文字不贴着边框
             .padding(Padding::horizontal(1)),
     );
