@@ -12,15 +12,25 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{Message, Role};
-use crate::ui::theme::ACCENT;
+use crate::ui::theme::{ACCENT, SELECTION_BG};
 
 /// 角色标记和续行缩进都占 2 格
 const PREFIX_WIDTH: usize = 2;
+
+/// 原文里的一个位置：第几条消息，消息文字里的第几个字节（总是落在字符边界上）。
+/// 字段顺序决定了 derive 出来的比较规则：先比消息，再比字节，正好就是阅读顺序
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct TextPos {
+    pub msg: usize,
+    pub offset: usize,
+}
 
 /// 屏幕行上样式相同的一段文字
 pub struct Piece {
     pub text: String,
     pub style: Style,
+    /// 这段文字在原文里从第几个字节开始。None = 装饰（角色标记、缩进），不能被选中
+    pub source: Option<usize>,
 }
 
 /// 折行之后的一个屏幕行
@@ -31,20 +41,60 @@ pub struct VisualLine {
 }
 
 impl VisualLine {
-    /// 转成 ratatui 的 Line，借用 pieces 里的字符串，不复制
-    pub fn to_line(&self) -> Line<'_> {
-        Line::from(
-            self.pieces
-                .iter()
-                .map(|p| Span::styled(p.text.as_str(), p.style))
-                .collect::<Vec<_>>(),
-        )
+    /// 转成 ratatui 的 Line，借用 pieces 里的字符串，不复制。
+    /// selected = 这条消息里被选中的字节范围，落在其中的正文加上选中背景色，装饰不受影响
+    pub fn to_line(&self, selected: Option<Range<usize>>) -> Line<'_> {
+        let mut spans = Vec::new();
+        for piece in &self.pieces {
+            let (Some(src), Some(sel)) = (piece.source, &selected) else {
+                spans.push(Span::styled(piece.text.as_str(), piece.style));
+                continue;
+            };
+            // 选区和这段文字的交集，换算成这段文字内部的下标。
+            // 选区的端点都落在字符边界上，所以可以直接按字节切
+            let end = src + piece.text.len();
+            let lo = sel.start.clamp(src, end) - src;
+            let hi = sel.end.clamp(src, end) - src;
+            let highlight = piece.style.bg(SELECTION_BG);
+            // 切成 选区前 / 选区内 / 选区后 三段，空的段跳过
+            for (range, style) in [
+                (0..lo, piece.style),
+                (lo..hi, highlight),
+                (hi..piece.text.len(), piece.style),
+            ] {
+                if !range.is_empty() {
+                    spans.push(Span::styled(&piece.text[range], style));
+                }
+            }
+        }
+        Line::from(spans)
+    }
+
+    /// 这一行第一段正文的起点。没有正文（消息之间的空行）时是 None
+    pub fn text_start(&self) -> Option<TextPos> {
+        let src = self.pieces.iter().find_map(|p| p.source)?;
+        Some(TextPos {
+            msg: self.msg,
+            offset: src,
+        })
+    }
+
+    /// 这一行最后一段正文的终点
+    pub fn text_end(&self) -> Option<TextPos> {
+        let piece = self.pieces.iter().rev().find(|p| p.source.is_some())?;
+        Some(TextPos {
+            msg: self.msg,
+            offset: piece.source? + piece.text.len(),
+        })
     }
 }
 
 /// 排好版的整个消息区
 #[derive(Default)]
 pub struct Document {
+    /// 每条消息可以被选中、复制的文字。现在就是原文；以后 markdown 时是去掉标记、
+    /// 真正显示出来的那些字。TextPos.offset 指的就是这里面的字节
+    pub texts: Vec<String>,
     pub lines: Vec<VisualLine>,
 }
 
@@ -56,6 +106,7 @@ impl Document {
         let text_width = usize::from(width).saturating_sub(PREFIX_WIDTH);
         for (msg_index, msg) in messages.iter().enumerate() {
             push_message(&mut doc.lines, msg_index, msg, text_width);
+            doc.texts.push(msg.text.clone());
         }
         doc
     }
@@ -69,7 +120,8 @@ fn push_message(lines: &mut Vec<VisualLine>, msg_index: usize, msg: &Message, te
         Role::Assistant => ("● ", Style::new().fg(ACCENT)),
     };
 
-    // 按 '\n' 拆成原文里的一行行
+    // 按 '\n' 拆成原文里的一行行，同时记下每行在原文里的起点
+    let mut line_start = 0;
     for hard_line in msg.text.split('\n') {
         for row in wrap(hard_line, text_width) {
             let prefix = if lines.last().is_none_or(|l| l.msg != msg_index) {
@@ -83,14 +135,18 @@ fn push_message(lines: &mut Vec<VisualLine>, msg_index: usize, msg: &Message, te
                     Piece {
                         text: prefix.0.to_string(),
                         style: prefix.1,
+                        source: None,
                     },
                     Piece {
-                        text: hard_line[row].to_string(),
+                        text: hard_line[row.clone()].to_string(),
                         style: Style::new(),
+                        source: Some(line_start + row.start),
                     },
                 ],
             });
         }
+        // +1 跳过 '\n' 本身
+        line_start += hard_line.len() + 1;
     }
 
     lines.push(VisualLine {

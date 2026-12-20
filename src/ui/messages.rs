@@ -1,16 +1,18 @@
 //! 消息区：保存所有消息，负责滚动和把排好版的行画出来。
-//! 排版在 layout，滚动条在 scrollbar
+//! 排版在 layout，滚动条在 scrollbar，选中文字在 selection
 
 mod layout;
 mod scrollbar;
+mod selection;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::MouseEvent;
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::widgets::Widget;
 
 use layout::Document;
 use scrollbar::{MessageScrollbar, ScrollbarAction};
+use selection::{Hit, Selection};
 
 /// 一条消息是谁说的
 pub enum Role {
@@ -36,7 +38,13 @@ pub struct MessageList {
     page_height: u16,
     /// 上一次画的时候排版后一共几行，拖动滚动条时用来换算位置
     total_lines: u16,
+    /// 上一次画的时候文字区在屏幕上的位置，鼠标坐标要靠它换算成第几行第几列
+    text_area: Rect,
     scrollbar: MessageScrollbar,
+    /// 当前选中的文字。松开鼠标后还保留着，直到下一次点击
+    selection: Option<Selection>,
+    /// 正按着鼠标在选文字
+    selecting: bool,
 }
 
 impl MessageList {
@@ -72,17 +80,64 @@ impl MessageList {
 
     /// 处理鼠标事件。返回 true 表示这个事件被消息区用掉了
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        // 滚动条优先，它不要的事件再看是不是在选文字
         match self
             .scrollbar
             .handle_mouse(mouse, self.total_lines, self.page_height)
         {
-            ScrollbarAction::Ignored => false,
+            ScrollbarAction::Ignored => self.handle_selection_mouse(mouse),
             ScrollbarAction::Consumed => true,
             ScrollbarAction::JumpTo(top) => {
                 self.scroll_up = self.max_scroll() - top;
                 true
             }
         }
+    }
+
+    /// 按下开始选，拖动扩大选区，松开结束
+    fn handle_selection_mouse(&mut self, mouse: MouseEvent) -> bool {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let pos = Position::new(mouse.column, mouse.row);
+                // 不管点在哪，旧的选区都取消；点在文字区里才开始新的一次
+                self.selection = None;
+                if !self.text_area.contains(pos) {
+                    return false;
+                }
+                self.selection = self.hit(mouse.column, mouse.row).map(Selection::start);
+                self.selecting = self.selection.is_some();
+                self.selecting
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.selecting => {
+                if let Some(hit) = self.hit(mouse.column, mouse.row)
+                    && let Some(selection) = &mut self.selection
+                {
+                    selection.extend(hit);
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.selecting => {
+                self.selecting = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 屏幕坐标 → 原文位置。拖出文字区时夹回边上：拖到上面算第一行，拖到左边算行首
+    fn hit(&self, column: u16, row: u16) -> Option<Hit> {
+        let (_, doc) = self.layout.as_ref()?;
+        let area = self.text_area;
+        if area.is_empty() {
+            return None;
+        }
+        let row = row.clamp(area.y, area.bottom() - 1) - area.y;
+        let col = column.saturating_sub(area.x);
+        selection::hit_test(
+            doc,
+            usize::from(self.top()) + usize::from(row),
+            usize::from(col),
+        )
     }
 
     /// 鼠标在不在滚动条上
@@ -113,6 +168,7 @@ impl Widget for &mut MessageList {
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
         // 左右各留 1 格，和输入框里的文字大致对齐
         let area = text_area.inner(Margin::new(1, 0));
+        self.text_area = area;
 
         // 宽度变了（或者还没排过版）就重新排版
         if self.layout.as_ref().is_none_or(|(w, _)| *w != area.width) {
@@ -128,9 +184,11 @@ impl Widget for &mut MessageList {
         self.scroll_up = self.scroll_up.min(self.max_scroll());
         let top = self.top();
 
-        // 从第 top 行开始，一行行画到屏幕上；set_line 会把超出宽度的部分裁掉
+        // 从第 top 行开始，一行行画到屏幕上；set_line 会把超出宽度的部分裁掉。
+        // 选中的部分在 to_line 里加上高亮背景
         for (y, line) in (area.y..area.bottom()).zip(doc.lines.iter().skip(usize::from(top))) {
-            buf.set_line(area.x, y, &line.to_line(), area.width);
+            let selected = self.selection.as_ref().and_then(|s| s.range_in(line.msg));
+            buf.set_line(area.x, y, &line.to_line(selected), area.width);
         }
 
         self.scrollbar
