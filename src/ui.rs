@@ -1,5 +1,6 @@
 mod input;
 mod messages;
+mod pointer;
 
 use std::io;
 
@@ -10,11 +11,12 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::{DefaultTerminal, Frame};
 
 use input::InputBox;
 use messages::{MessageList, Role};
+use pointer::Pointer;
 
 /// ui 模块对外只暴露这一个函数
 pub fn run() -> io::Result<()> {
@@ -36,6 +38,8 @@ pub fn run() -> io::Result<()> {
 
         let result = app.run(terminal);
 
+        // 指针形状也要交还给终端
+        Pointer::Reset.apply()?;
         execute!(io::stdout(), DisableMouseCapture)?;
         if enhanced {
             execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
@@ -48,6 +52,8 @@ pub fn run() -> io::Result<()> {
 struct App {
     messages: MessageList,
     input: InputBox,
+    /// 当前请求终端显示的鼠标指针，只在变化时才重新发送
+    pointer: Pointer,
     exit: bool,
 }
 
@@ -59,7 +65,7 @@ impl App {
             // 现在有键盘和鼠标两种事件，用 match 分开处理
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
-                Event::Mouse(mouse) => self.on_mouse(mouse),
+                Event::Mouse(mouse) => self.on_mouse(mouse)?,
                 _ => {}
             }
         }
@@ -81,18 +87,39 @@ impl App {
         }
     }
 
-    fn on_mouse(&mut self, mouse: MouseEvent) {
-        // 先给滚动条处理（点击、拖动），它没用掉的才当滚轮看
-        if self.messages.handle_mouse(mouse) {
-            return;
+    fn on_mouse(&mut self, mouse: MouseEvent) -> io::Result<()> {
+        // 两个组件都要看到每个鼠标事件（各自更新悬停状态），所以分开调用，
+        // 不写成 a || b —— 那样 a 返回 true 时 b 就不会被调用了
+        let used_by_input = self.input.handle_mouse(mouse);
+        let used_by_messages = self.messages.handle_mouse(mouse);
+
+        if !used_by_input && !used_by_messages {
+            // 滚轮一格滚 3 行。不管鼠标在哪个区域都滚消息区，输入框有自己的光标滚动
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.messages.scroll_up_by(3),
+                MouseEventKind::ScrollDown => self.messages.scroll_down_by(3),
+                _ => {}
+            }
         }
-        // 滚轮一格滚 3 行。不管鼠标在哪个区域都滚消息区，输入框有自己的光标滚动
-        match mouse.kind {
-            MouseEventKind::ScrollUp => self.messages.scroll_up_by(3),
-            MouseEventKind::ScrollDown => self.messages.scroll_down_by(3),
-            // 点击、移动等先不管
-            _ => {}
+
+        self.update_pointer(Position::new(mouse.column, mouse.row))
+    }
+
+    /// 根据鼠标位置和拖动状态决定指针形状。拖动中优先，鼠标移出区域也保持
+    fn update_pointer(&mut self, pos: Position) -> io::Result<()> {
+        let wanted = if self.input.is_resizing() || self.input.on_top_border(pos) {
+            Pointer::ResizeVertical
+        } else if self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
+            Pointer::Arrow
+        } else {
+            Pointer::Text
+        };
+        // 鼠标每动一下都会来一个事件，只有形状变了才发转义序列
+        if wanted != self.pointer {
+            wanted.apply()?;
+            self.pointer = wanted;
         }
+        Ok(())
     }
 
     /// 发送一条用户消息。现在用 echo 假装回复，以后换成真正调用 agent
@@ -105,14 +132,17 @@ impl App {
 
     // &mut self：消息区画的时候要修正自己的滚动位置
     fn render(&mut self, frame: &mut Frame) {
-        // 输入框高度随内容变化：文字 3 到 6 行，再加上下边框
-        let input_height = self.input.height(frame.area().width);
+        // 输入框高度随内容变化（或被用户拖高），但至少给消息区留 3 行
+        let screen = frame.area();
+        let input_height = self
+            .input
+            .height(screen.width, screen.height.saturating_sub(3));
         let [messages_area, input_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(input_height)])
                 .areas(frame.area());
 
         frame.render_widget(&mut self.messages, messages_area);
-        frame.render_widget(&self.input, input_area);
+        frame.render_widget(&mut self.input, input_area);
         // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
         if let Some(pos) = self.input.cursor_position(input_area) {
             frame.set_cursor_position(pos);

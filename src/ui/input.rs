@@ -1,13 +1,16 @@
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Padding, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
-/// 文字区最少显示几行、最多长到几行（再多就滚动）
+/// 文字区最少显示几行；随内容自动长高时最多长到几行（再多就滚动）。
+/// 用鼠标拖上边框可以拉得比 AUTO_MAX_LINES 更高
 const MIN_LINES: u16 = 3;
-const MAX_LINES: u16 = 6;
+const AUTO_MAX_LINES: u16 = 6;
 /// 上下边框各占 1 行
 const BORDER_ROWS: u16 = 2;
 
@@ -15,12 +18,24 @@ const BORDER_ROWS: u16 = 2;
 pub struct InputBox {
     // 'static：TextArea 里的 Block 标题等只用字符串字面量，不借用别的数据
     textarea: TextArea<'static>,
+    /// 用户拖上边框设定的文字行数。None = 没拖过，完全按内容自动长高
+    manual_lines: Option<u16>,
+    /// 上一次画在屏幕上的区域，鼠标事件要用它判断点没点中上边框
+    area: Rect,
+    /// 鼠标正悬停在上边框上
+    top_hover: bool,
+    /// 正按着上边框拖动调整高度
+    resizing: bool,
 }
 
 impl Default for InputBox {
     fn default() -> Self {
         Self {
             textarea: new_textarea(),
+            manual_lines: None,
+            area: Rect::default(),
+            top_hover: false,
+            resizing: false,
         }
     }
 }
@@ -101,9 +116,47 @@ impl InputBox {
         Some(old.into_lines().join("\n"))
     }
 
-    /// 输入框在给定宽度下需要的总高度（含边框）：文字 3 到 6 行，超过 6 行就滚动
-    pub fn height(&self, width: u16) -> u16 {
-        self.visual_lines(width).clamp(MIN_LINES, MAX_LINES) + BORDER_ROWS
+    /// 输入框需要的总高度（含边框），不超过 max_height。
+    /// 按内容自动长高（3 到 6 行），用户拖高过的话取两者中较大的
+    pub fn height(&self, width: u16, max_height: u16) -> u16 {
+        let auto = self.visual_lines(width).clamp(MIN_LINES, AUTO_MAX_LINES);
+        let lines = auto.max(self.manual_lines.unwrap_or(0));
+        (lines + BORDER_ROWS).min(max_height)
+    }
+
+    /// 鼠标在不在上边框那一行上
+    pub fn on_top_border(&self, pos: Position) -> bool {
+        pos.y == self.area.y && pos.x >= self.area.x && pos.x < self.area.right()
+    }
+
+    pub fn is_resizing(&self) -> bool {
+        self.resizing
+    }
+
+    /// 处理鼠标：悬停高亮上边框、按住上边框拖动调整高度。返回 true 表示事件被用掉了
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let pos = Position::new(mouse.column, mouse.row);
+        // 不管什么事件，先更新悬停状态
+        self.top_hover = self.on_top_border(pos);
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if self.top_hover => {
+                self.resizing = true;
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.resizing => {
+                // 输入框底边不动，上边框跟着鼠标走：新的总高度 = 底边 - 鼠标所在行
+                let height = self.area.bottom().saturating_sub(mouse.row);
+                let lines = height.saturating_sub(BORDER_ROWS).max(MIN_LINES);
+                self.manual_lines = Some(lines);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.resizing => {
+                self.resizing = false;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 文字按这个宽度折行后一共几行。
@@ -140,9 +193,17 @@ impl InputBox {
     }
 }
 
-impl Widget for &InputBox {
+/// 给 &mut 实现：render 时要记下自己画在哪，鼠标事件才能判断位置
+impl Widget for &mut InputBox {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.area = area;
         // &TextArea 本身就实现了 Widget，直接转交
         self.textarea.render(area, buf);
+
+        // 悬停或拖动时把上边框那一行染成青色。set_style 只改颜色，不动已经画好的字符
+        if self.top_hover || self.resizing {
+            let top = Rect::new(area.x, area.y, area.width, 1);
+            buf.set_style(top, Style::new().cyan());
+        }
     }
 }

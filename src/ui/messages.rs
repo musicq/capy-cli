@@ -32,6 +32,8 @@ pub struct MessageList {
     scrollbar_area: Rect,
     /// 是否正按着鼠标在拖滚动条
     dragging: bool,
+    /// 鼠标正悬停在滚动条上
+    hover: bool,
 }
 
 impl MessageList {
@@ -66,6 +68,8 @@ impl MessageList {
     /// 处理鼠标在滚动条上的按下、拖动、松开。返回 true 表示这个事件被滚动条用掉了
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
         let pos = Position::new(mouse.column, mouse.row);
+        // 不管什么事件，先更新悬停状态
+        self.hover = self.on_scrollbar(pos);
         match mouse.kind {
             // 在滚动条上按下左键：开始拖动，并立刻跳到这个位置
             MouseEventKind::Down(MouseButton::Left) if self.scrollbar_area.contains(pos) => {
@@ -84,6 +88,15 @@ impl MessageList {
             }
             _ => false,
         }
+    }
+
+    /// 鼠标在不在滚动条上。没有滚动条时 scrollbar_area 是空的，永远是 false
+    pub fn on_scrollbar(&self, pos: Position) -> bool {
+        self.scrollbar_area.contains(pos)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
     }
 
     /// 让滑块的中心对准屏幕上第 row 行
@@ -158,7 +171,12 @@ impl Widget for &mut MessageList {
             .track_symbol(Some("│"))
             .track_style(Style::new().dark_gray())
             .thumb_symbol("┃")
-            .thumb_style(Style::new().gray());
+            // 悬停或拖动时滑块高亮
+            .thumb_style(if self.hover || self.dragging {
+                Style::new().cyan()
+            } else {
+                Style::new().gray()
+            });
         // Scrollbar 是 StatefulWidget：画的时候要带上 state
         scrollbar.render(scrollbar_area, buf, &mut state);
     }
