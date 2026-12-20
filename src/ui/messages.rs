@@ -56,7 +56,7 @@ pub struct MessageList {
     /// 上一次画的时候文字区在屏幕上的位置，鼠标坐标要靠它换算成第几行第几列
     text_area: Rect,
     scrollbar: MessageScrollbar,
-    /// 当前选中的文字。松开鼠标后还保留着，直到下一次点击
+    /// 正在拖选的文字。松开鼠标复制完就清掉
     selection: Option<Selection>,
     /// 正按着鼠标在选文字
     selecting: bool,
@@ -148,11 +148,14 @@ impl MessageList {
             MouseEventKind::Up(MouseButton::Left) if self.selecting => {
                 self.selecting = false;
                 self.next_autoscroll = None;
-                // 松开就复制（和很多终端的“选中即复制”一样）。只是点了一下没拖动时没有文字
-                if let Some(text) = self.selected_text() {
-                    return MouseResult::Copy(text);
+                // 松开就复制（和很多终端的“选中即复制”一样），然后马上取消选中，
+                // 高亮消失，恢复原样。只是点了一下没拖动时没有文字，什么都不做
+                let text = self.selected_text();
+                self.selection = None;
+                match text {
+                    Some(text) => return MouseResult::Copy(text),
+                    None => true,
                 }
-                true
             }
             _ => false,
         };
