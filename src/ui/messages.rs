@@ -13,7 +13,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::widgets::Widget;
 
-use layout::Document;
+use layout::{Document, VisualLine};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
 use selection::{ClickCounter, Hit, Selection};
 
@@ -37,6 +37,8 @@ pub struct Message {
     pub detail: Option<String>,
     /// 现在是不是展开的
     pub expanded: bool,
+    /// 展开的内容超过最大高度时，往下滚了几行
+    pub detail_scroll: usize,
 }
 
 impl Message {
@@ -46,6 +48,7 @@ impl Message {
             text: text.into(),
             detail: None,
             expanded: false,
+            detail_scroll: 0,
         }
     }
 }
@@ -130,15 +133,40 @@ impl MessageList {
         }
     }
 
-    /// 屏幕上这个位置是不是一条可以展开/收起的标题行，是的话返回消息的位置
-    fn toggle_at(&self, pos: Position) -> Option<usize> {
+    /// 屏幕上这个位置是哪一个排好版的行
+    fn line_at(&self, pos: Position) -> Option<&VisualLine> {
         let (_, doc) = self.layout.as_ref()?;
         if !self.text_area.contains(pos) {
             return None;
         }
         let row = usize::from(self.top()) + usize::from(pos.y - self.text_area.y);
-        let line = doc.lines.get(row)?;
+        doc.lines.get(row)
+    }
+
+    /// 屏幕上这个位置是不是一条可以展开/收起的标题行，是的话返回消息的位置
+    fn toggle_at(&self, pos: Position) -> Option<usize> {
+        let line = self.line_at(pos)?;
         line.toggle.then_some(line.msg)
+    }
+
+    /// 滚轮在展开的工具内容上：滚内容自己。返回 false 表示不是在能滚的内容上，
+    /// 或者已经滚到头了，交给外面滚整个消息区（这样一路滚下去不会卡在里面）
+    pub fn scroll_detail(&mut self, pos: Position, delta: isize) -> bool {
+        let Some(line) = self.line_at(pos) else {
+            return false;
+        };
+        let (Some(max), index) = (line.scroll_max, line.msg) else {
+            return false;
+        };
+        let msg = &mut self.messages[index];
+        let current = msg.detail_scroll.min(max);
+        let next = current.saturating_add_signed(delta).min(max);
+        if next == current {
+            return false;
+        }
+        msg.detail_scroll = next;
+        self.layout = None;
+        true
     }
 
     /// 鼠标在不在可以点开的标题上（换成手形指针）

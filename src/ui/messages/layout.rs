@@ -41,6 +41,8 @@ pub struct VisualLine {
     pub pieces: Vec<Piece>,
     /// 点这一行会展开/收起这条消息（工具调用的标题行）
     pub toggle: bool,
+    /// 这一行是展开的工具内容，内容自己能滚动：最多能滚到第几行。None = 不能滚
+    pub scroll_max: Option<usize>,
 }
 
 impl VisualLine {
@@ -125,6 +127,7 @@ impl Document {
                 msg: msg_index,
                 pieces: Vec::new(),
                 toggle: false,
+                scroll_max: None,
             });
         }
         doc
@@ -139,8 +142,8 @@ fn render_plain(builder: &mut MessageBuilder, text: &str) {
     }
 }
 
-/// 展开后最多显示多少行详细内容，再多就省略
-const MAX_DETAIL_LINES: usize = 200;
+/// 展开的内容最多占几行，再多就在这个高度里滚动
+const DETAIL_HEIGHT: usize = 10;
 
 /// 工具调用。text 第一行是调用了什么，后面是状态（执行中、读了 N 行……），合成一行显示。
 /// 有详细内容的话标记换成 ▸ / ▾，点标题展开，内容缩进显示在下面
@@ -163,22 +166,61 @@ fn render_tool(builder: &mut MessageBuilder, msg: &Message) {
         }
     }
 
-    let Some(detail) = msg.detail.as_ref().filter(|_| msg.expanded) else {
-        return;
-    };
-    // 内容的第一行前面有个拐角，表示它属于上面那次调用。拐角和缩进是装饰，不会被复制
-    let corner = [Part::Decor("└ ".to_string(), muted)];
-    let indent = [Part::Decor("  ".to_string(), muted)];
-    let lines: Vec<&str> = detail.trim_end().lines().collect();
-    for (i, line) in lines.iter().take(MAX_DETAIL_LINES).enumerate() {
-        let first: &[Part] = if i == 0 { &corner } else { &indent };
+    if let Some(detail) = msg.detail.as_ref().filter(|_| msg.expanded) {
+        render_detail(builder, detail, msg.detail_scroll);
+    }
+}
+
+/// 展开的内容：先全部折好行，再只取从 scroll 开始的 DETAIL_HEIGHT 行显示。
+/// 超出高度时右边画一条小滚动条，滚轮在内容上滚的是它自己
+fn render_detail(builder: &mut MessageBuilder, detail: &str, scroll: usize) {
+    let muted = Style::new().fg(MUTED);
+    // 左边缩进 2 格；右边留 2 格（空一格 + 滚动条），有没有滚动条都留，免得折行跟着变
+    let width = builder.width.saturating_sub(4);
+    // 每个屏幕行：文字，以及它是不是原文里新的一行（折下来的续行复制时不加换行）
+    let mut rows: Vec<(String, bool)> = Vec::new();
+    for line in detail.trim_end().lines() {
         // 制表符在终端里宽度不定（read_file 的行号后面就是一个），换成空格
         let line = line.replace('\t', "  ");
-        builder.paragraph(&[(line, muted)], first, &indent);
+        for (i, range) in wrap(&line, width).into_iter().enumerate() {
+            rows.push((line[range].to_string(), i == 0));
+        }
     }
-    if lines.len() > MAX_DETAIL_LINES {
-        let more = format!("… 还有 {} 行", lines.len() - MAX_DETAIL_LINES);
-        builder.paragraph(&[(more, muted)], &indent, &indent);
+
+    let max_scroll = rows.len().saturating_sub(DETAIL_HEIGHT);
+    let scroll = scroll.min(max_scroll);
+    let visible = &rows[scroll..rows.len().min(scroll + DETAIL_HEIGHT)];
+    // 滚动条的滑块：长度按可见比例，位置按滚动比例
+    let thumb = (max_scroll > 0).then(|| {
+        let len = (DETAIL_HEIGHT * DETAIL_HEIGHT / rows.len()).max(1);
+        let start = scroll * (DETAIL_HEIGHT - len) / max_scroll;
+        start..start + len
+    });
+
+    for (i, (row, new_line)) in visible.iter().enumerate() {
+        // 第一行前面有个拐角，表示它属于上面那次调用。拐角、缩进、滚动条都是装饰，不会被复制
+        let lead = if i == 0 { "└ " } else { "  " };
+        let mut parts = vec![
+            Part::Decor(lead.to_string(), muted),
+            Part::Text(row.clone(), muted),
+        ];
+        if let Some(thumb) = &thumb {
+            let pad = width.saturating_sub(row.width()) + 1;
+            let (bar, style) = if thumb.contains(&i) {
+                ("┃", Style::new().fg(TOOL))
+            } else {
+                ("│", muted)
+            };
+            parts.push(Part::Decor(" ".repeat(pad), muted));
+            parts.push(Part::Decor(bar.to_string(), style));
+        }
+        // 第一行一定算新的一行：前面是标题
+        builder.push_line(parts, *new_line || i == 0);
+        if max_scroll > 0
+            && let Some(line) = builder.lines.last_mut()
+        {
+            line.scroll_max = Some(max_scroll);
+        }
     }
 }
 
@@ -304,6 +346,7 @@ impl MessageBuilder {
             msg: self.msg,
             pieces,
             toggle: false,
+            scroll_max: None,
         });
     }
 
@@ -466,5 +509,38 @@ mod tests {
         let doc = Document::build(std::slice::from_ref(&msg), 40);
         assert_eq!(text(&doc), ["▾ bash  ls  输出 2 行", "  └ a", "    b", ""]);
         assert!(!doc.lines[1].toggle);
+        // 没超过最大高度：不能滚，没有滚动条
+        assert_eq!(doc.lines[1].scroll_max, None);
+    }
+
+    #[test]
+    fn long_detail_scrolls() {
+        let text = |doc: &Document| -> Vec<String> {
+            doc.lines
+                .iter()
+                .map(|l| l.pieces.iter().map(|p| p.text.as_str()).collect())
+                .collect()
+        };
+        let mut msg = Message::new(Role::Tool, "seq 20");
+        msg.detail = Some(
+            (1..=20)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        msg.expanded = true;
+        // 正文宽 10：内容 6 格 + 空格 + 滚动条
+        let doc = Document::build(std::slice::from_ref(&msg), 12);
+        // 标题 + 10 行内容 + 空行
+        assert_eq!(doc.lines.len(), 12);
+        assert_eq!(text(&doc)[1], "  └ 1      ┃");
+        assert_eq!(doc.lines[1].scroll_max, Some(10));
+        // 滚到底：显示 11..20，滑块在最下面
+        msg.detail_scroll = 99;
+        let doc = Document::build(std::slice::from_ref(&msg), 12);
+        assert_eq!(text(&doc)[1], "  └ 11     │");
+        assert_eq!(text(&doc)[10], "    20     ┃");
+        // 复制出来的只有看得见的那几行
+        assert!(doc.texts[0].ends_with("19\n20"));
     }
 }

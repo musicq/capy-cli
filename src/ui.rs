@@ -251,10 +251,16 @@ impl App {
         };
 
         if !used_by_input && !used_by_messages {
-            // 滚轮一格滚 3 行。输入框上的滚轮已经被输入框自己用掉了，剩下的都滚消息区
+            // 滚轮一格滚 3 行。输入框上的滚轮已经被输入框自己用掉了；
+            // 停在展开的工具内容上先滚内容，滚到头了再滚整个消息区
+            let pos = Position::new(mouse.column, mouse.row);
             match mouse.kind {
-                MouseEventKind::ScrollUp => self.messages.scroll_up_by(3),
-                MouseEventKind::ScrollDown => self.messages.scroll_down_by(3),
+                MouseEventKind::ScrollUp if !self.messages.scroll_detail(pos, -3) => {
+                    self.messages.scroll_up_by(3)
+                }
+                MouseEventKind::ScrollDown if !self.messages.scroll_detail(pos, 3) => {
+                    self.messages.scroll_down_by(3)
+                }
                 _ => {}
             }
         }
