@@ -25,12 +25,13 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::agent::{self, AgentEvent};
+use crate::attachment::{self, Attachment};
 use crate::llm::{self, Message, Model, ToolResult, UserContent};
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
-use input::InputBox;
+use input::{InputBox, Submission};
 use messages::{MessageList, MouseResult, Role};
-use permission::PermissionMode;
+use permission::{PermissionBadge, PermissionMode};
 use pointer::Pointer;
 use toast::{Toast, ToastKind};
 use turn::TurnView;
@@ -87,6 +88,8 @@ struct App {
     model: &'static Model,
     /// 改文件、跑命令前问不问用户
     permission: PermissionMode,
+    /// 输入框下边框上的权限标签：点它切换模式，鼠标停上去显示快捷键提示
+    permission_badge: PermissionBadge,
     /// tokio 运行时：网络请求是 async 的，要在它上面跑。
     /// UI 循环本身还是同步的，只是把请求交给它在后台线程执行
     runtime: tokio::runtime::Runtime,
@@ -129,6 +132,7 @@ impl App {
             history: Vec::new(),
             model: llm::find(llm::DEFAULT_MODEL).expect("默认模型应该在模型表里"),
             permission: PermissionMode::default(),
+            permission_badge: PermissionBadge::default(),
             runtime: tokio::runtime::Runtime::new()?,
             running: None,
             turn: TurnView::default(),
@@ -155,7 +159,7 @@ impl App {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
                 Event::Mouse(mouse) => self.on_mouse(mouse)?,
-                Event::Paste(text) => self.input.paste(&text),
+                Event::Paste(text) => self.on_paste(text),
                 _ => {}
             }
         }
@@ -186,6 +190,11 @@ impl App {
                     self.answer(choice);
                 }
             }
+            // Ctrl+V 贴图。终端自己处理的 ⌘V 只会把剪贴板里的文字送过来，
+            // 剪贴板里是图片时终端什么都不发，只能自己问系统剪贴板
+            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.paste_clipboard()
+            }
             // 回合进行中按 Esc：取消
             KeyCode::Esc if self.running.is_some() => self.cancel(),
             // 消息区翻页。TextArea 默认也用 PageUp/PageDown 滚它自己，这里先截下来
@@ -193,14 +202,19 @@ impl App {
             KeyCode::PageDown => self.messages.page_down(),
             // 其他按键都交给输入框自己处理
             _ => {
-                if let Some(text) = self.input.handle_key(key) {
-                    self.send(text);
+                if let Some(submission) = self.input.handle_key(key) {
+                    self.send(submission);
                 }
             }
         }
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) -> io::Result<()> {
+        // 权限标签就在输入框下边框上：点一下切换模式，移上去会显示快捷键提示。
+        // 弹出确认面板时标签没显示，区域是空的，收不到点击
+        if self.permission_badge.handle_mouse(mouse) {
+            self.set_permission(self.permission.toggle());
+        }
         // 两个组件都要看到每个鼠标事件（各自更新悬停状态），所以分开调用，
         // 不写成 a || b —— 那样 a 返回 true 时 b 就不会被调用了
         // 确认面板盖在输入框的位置上，这时鼠标归面板，输入框不处理
@@ -256,7 +270,7 @@ impl App {
             Pointer::ResizeVertical
         } else if self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
             Pointer::Arrow
-        } else if self.messages.on_toggle(pos) {
+        } else if self.messages.on_toggle(pos) || self.permission_badge.contains(pos) {
             Pointer::Hand
         } else {
             Pointer::Text
@@ -277,33 +291,94 @@ impl App {
         }
     }
 
-    /// 发送一条用户消息：记进历史，在后台请求模型
-    fn send(&mut self, text: String) {
-        // 上一条还没回来就先不发：把文字放回输入框，免得丢掉
-        if self.running.is_some() {
+    /// 粘贴进来的文字。要是整段就是几个图片文件的路径（把文件拖进终端、
+    /// 从访达复制文件），就读成图片附件；不然照普通文字贴进输入框
+    fn on_paste(&mut self, text: String) {
+        let paths = attachment::image_paths(&text);
+        if paths.is_empty() {
             self.input.paste(&text);
+            return;
+        }
+        for path in paths {
+            match attachment::from_file(&path) {
+                Ok(image) => self.attach(image),
+                Err(e) => self.toast.show(ToastKind::Error, format!("{e:#}")),
+            }
+        }
+    }
+
+    /// Ctrl+V：先看剪贴板里有没有图片，有就挂到输入框上；没有就当文字贴。
+    /// 剪贴板是系统资源，拿不到（比如通过 SSH 跑）就当里面没东西
+    fn paste_clipboard(&mut self) {
+        let Ok(image) = self.clipboard.image() else {
+            if let Some(text) = self.clipboard.text() {
+                self.on_paste(text);
+            }
+            return;
+        };
+        // arboard 给的是 RGBA 原始像素，模型要 PNG / JPEG，编码在 attachment 里做
+        match attachment::from_rgba(image.width as u32, image.height as u32, &image.bytes) {
+            Ok(image) => self.attach(image),
+            Err(e) => self.toast.show(ToastKind::Error, format!("{e:#}")),
+        }
+    }
+
+    /// 把一张图挂到输入框上，顺便说一声加上了第几张、多大
+    fn attach(&mut self, image: Attachment) {
+        let size = format!("{}×{}", image.width, image.height);
+        let number = self.input.attach(image);
+        self.toast
+            .show(ToastKind::Success, format!("已添加图片 {number}（{size}）"));
+    }
+
+    /// 发送一条用户消息：记进历史，在后台请求模型
+    fn send(&mut self, submission: Submission) {
+        // 上一条还没回来就先不发：把文字和图片放回输入框，免得丢掉
+        if self.running.is_some() {
+            self.input.restore(submission);
             self.toast.show(ToastKind::Error, "等这条回复完再发");
             return;
         }
-        // /model：查看或切换模型。本地命令，不发给模型
-        let mut words = text.split_whitespace();
-        if words.next() == Some("/model") {
-            let name = words.next().unwrap_or("");
-            self.messages.push(Role::User, text.clone());
-            self.switch_model(name);
+        // 模型看不懂图片：在本地就拦下来，别等 API 报一个看不懂的错
+        if !submission.images.is_empty() && !self.model.vision {
+            self.input.restore(submission);
+            self.toast.show(
+                ToastKind::Error,
+                format!("{} 不看图片，用 /model 换一个支持视觉的模型", self.model.id),
+            );
             return;
         }
-        // /md 是本地命令，显示 markdown 样例，不发给模型
-        if text.trim() == "/md" {
-            self.messages.push(Role::User, text);
-            self.messages
-                .push(Role::Assistant, MARKDOWN_DEMO.to_string());
-            return;
+        let Submission { text, images } = submission;
+        // /model、/md：查看或切换模型、显示 markdown 样例。本地命令，不发给模型
+        if images.is_empty() {
+            let mut words = text.split_whitespace();
+            if words.next() == Some("/model") {
+                let name = words.next().unwrap_or("");
+                self.messages.push(Role::User, text.clone());
+                self.switch_model(name);
+                return;
+            }
+            if text.trim() == "/md" {
+                self.messages.push(Role::User, text);
+                self.messages
+                    .push(Role::Assistant, MARKDOWN_DEMO.to_string());
+                return;
+            }
         }
 
-        self.messages.push(Role::User, text.clone());
-        self.history
-            .push(Message::User(vec![UserContent::Text(text)]));
+        // 屏幕上显示的文字：图片用一行说明代替，真正的图存在历史里发给模型
+        self.messages.push(Role::User, shown_text(&text, &images));
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(UserContent::Text(text));
+        }
+        for image in &images {
+            content.push(UserContent::Image {
+                mime: image.mime.to_string(),
+                data: image.data.clone(),
+            });
+        }
+        self.history.push(Message::User(content));
         // 后台任务要拿走自己的一份数据（'static）：历史复制一份，Sender 给它。
         // model 是 &'static，直接带进去就行
         let (events_tx, events) = mpsc::channel();
@@ -328,7 +403,9 @@ impl App {
                 } else {
                     ""
                 };
-                list.push_str(&format!("\n- `{full}`{current}"));
+                // 贴图之前得知道哪个模型看图
+                let vision = if model.vision { "（能看图）" } else { "" };
+                list.push_str(&format!("\n- `{full}`{current}{vision}"));
             }
             list
         } else if let Some(model) = llm::find(name) {
@@ -458,6 +535,10 @@ impl App {
                 .areas(screen);
 
         frame.render_widget(&mut self.messages, messages_area);
+        // 确认面板出现时权限标签不在屏幕上，顺手清掉它的区域，免得看不见的标签还能悬停和点击
+        if self.is_asking() {
+            self.permission_badge.hide();
+        }
         if let Some(approval) = self.approval_mut() {
             // 确认时不显示光标：这时打字不会进输入框
             frame.render_widget(&mut approval.prompt, bottom_area);
@@ -470,7 +551,11 @@ impl App {
                 bottom_area.width.saturating_sub(4),
                 1,
             );
-            frame.render_widget(self.permission, border);
+            self.permission_badge
+                .render(self.permission, border, frame.buffer_mut());
+            // 鼠标停在标签上时在输入框上面弹提示（写着快捷键），盖在消息区上面
+            self.permission_badge
+                .render_tooltip(screen, bottom_area.y, frame.buffer_mut());
             // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
             if let Some(pos) = self.input.cursor_position(bottom_area) {
                 frame.set_cursor_position(pos);
@@ -483,3 +568,15 @@ impl App {
 
 /// markdown 渲染效果的样例，发 /md 就显示这一份
 const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
+
+/// 用户消息在屏幕上显示的文字：原来的文字后面跟上每张图的说明
+fn shown_text(text: &str, images: &[Attachment]) -> String {
+    let mut shown = text.to_string();
+    for image in images {
+        if !shown.is_empty() {
+            shown.push(' ');
+        }
+        shown.push_str(&image.label());
+    }
+    shown
+}

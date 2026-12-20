@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -6,8 +8,10 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Padding, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use regex::Regex;
 
 use super::theme::ACCENT;
+use crate::attachment::Attachment;
 
 /// 文字区最少显示几行；随内容自动长高时最多长到几行（再多就滚动）。
 /// 用鼠标拖上边框可以拉得比 AUTO_MAX_LINES 更高
@@ -30,6 +34,14 @@ pub struct InputBox {
     top_hover: bool,
     /// 正按着上边框拖动调整高度
     resizing: bool,
+    /// 挂在输入框上的图片。文字里的 [图片 N] 占位符里的 N 就是这里的第 N 张（从 1 数）
+    images: Vec<Attachment>,
+}
+
+/// 按 Enter 发出去的一条消息：去掉占位符的文字，加上它引用的图片
+pub struct Submission {
+    pub text: String,
+    pub images: Vec<Attachment>,
 }
 
 impl Default for InputBox {
@@ -40,6 +52,7 @@ impl Default for InputBox {
             area: Rect::default(),
             top_hover: false,
             resizing: false,
+            images: Vec::new(),
         }
     }
 }
@@ -72,8 +85,30 @@ impl InputBox {
         self.textarea.insert_str(text);
     }
 
-    /// 处理按键。按 Enter 发送时返回输入的文字，其他情况返回 None
-    pub fn handle_key(&mut self, key: KeyEvent) -> Option<String> {
+    /// 把一张图片挂到输入框上：在光标处插一个 [图片 N] 占位符，
+    /// 和别的文字一样能编辑——把它删掉就是不要这张图了。返回占位符里的 N
+    pub fn attach(&mut self, image: Attachment) -> usize {
+        self.images.push(image);
+        let number = self.images.len();
+        self.textarea.insert_str(format!("[图片 {number}]"));
+        number
+    }
+
+    /// 发送没成功（比如模型不看图）：把文字和图片放回输入框，别让用户重打。
+    /// 占位符统一挪到文字后面，按 1..n 重新编号
+    pub fn restore(&mut self, submission: Submission) {
+        let tokens = placeholders(submission.images.len());
+        let text = match (submission.text.is_empty(), tokens.is_empty()) {
+            (_, true) => submission.text,
+            (true, false) => tokens,
+            (false, false) => format!("{} {tokens}", submission.text),
+        };
+        self.images = submission.images;
+        self.paste(&text);
+    }
+
+    /// 处理按键。按 Enter 发送时返回要发出去的内容，其他情况返回 None
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Submission> {
         match key.code {
             // Shift+Enter 换行。Alt+Enter 是给分不出 Shift+Enter 的终端留的后备
             KeyCode::Enter
@@ -112,8 +147,8 @@ impl InputBox {
         }
     }
 
-    /// 取出全部文字并清空输入框。空白内容不发送
-    fn submit(&mut self) -> Option<String> {
+    /// 取出全部文字并清空输入框（图片也一起交出去）。空白内容不发送
+    fn submit(&mut self) -> Option<Submission> {
         if self
             .textarea
             .lines()
@@ -124,7 +159,8 @@ impl InputBox {
         }
         // mem::replace：换上一个新的空 TextArea，把旧的整个拿出来（拿到所有权）
         let old = std::mem::replace(&mut self.textarea, new_textarea());
-        Some(old.into_lines().join("\n"))
+        let raw = old.into_lines().join("\n");
+        Some(parse_submission(raw, std::mem::take(&mut self.images)))
     }
 
     /// 输入框需要的总高度（含边框），不超过 max_height。
@@ -214,6 +250,34 @@ impl InputBox {
     }
 }
 
+/// 文字里的图片占位符，比如 [图片 1]
+static PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[图片 (\d+)\]").expect("占位符正则写错了"));
+
+/// 按 1..=count 拼出占位符，中间用空格隔开
+fn placeholders(count: usize) -> String {
+    (1..=count)
+        .map(|n| format!("[图片 {n}]"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 把文字里的占位符换成真正的图片：占位符的位置决定图片的顺序，
+/// 删掉占位符就是不要那张图（图片还存在，只是没人引用，跟着这次发送一起丢掉）
+fn parse_submission(raw: String, images: Vec<Attachment>) -> Submission {
+    let mut attached = Vec::new();
+    for captures in PLACEHOLDER.captures_iter(&raw) {
+        let number: usize = captures[1].parse().unwrap_or(0);
+        if let Some(image) = number.checked_sub(1).and_then(|i| images.get(i)) {
+            attached.push(image.clone());
+        }
+    }
+    Submission {
+        text: PLACEHOLDER.replace_all(&raw, "").trim().to_string(),
+        images: attached,
+    }
+}
+
 /// 给 &mut 实现：render 时要记下自己画在哪，鼠标事件才能判断位置
 impl Widget for &mut InputBox {
     fn render(self, area: Rect, buf: &mut Buffer) {
@@ -236,5 +300,85 @@ impl Widget for &mut InputBox {
                 buf[(x, y)].set_symbol(symbol).set_fg(ACCENT);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn image(width: u32) -> Attachment {
+        Attachment {
+            mime: "image/png",
+            data: format!("image-{width}"),
+            width,
+            height: 10,
+        }
+    }
+
+    #[test]
+    fn attach_then_submit() {
+        let mut input = InputBox::default();
+        input.paste("看看这个");
+        // 占位符插在光标处，编号从 1 开始
+        assert_eq!(input.attach(image(100)), 1);
+        let submission = input.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(submission.text, "看看这个");
+        assert_eq!(submission.images.len(), 1);
+        assert_eq!(submission.images[0].width, 100);
+        // 发完就清空了
+        assert!(input.handle_key(key(KeyCode::Enter)).is_none());
+    }
+
+    #[test]
+    fn only_images_can_be_sent() {
+        let mut input = InputBox::default();
+        input.attach(image(100));
+        let submission = input.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(submission.text, "");
+        assert_eq!(submission.images.len(), 1);
+    }
+
+    #[test]
+    fn placeholders_decide_images_and_order() {
+        // 先引用的图排在前面；被删掉的占位符、瞎写的编号都不算
+        let submission = parse_submission(
+            "看 [图片 2] 和 [图片 1]，还有 [图片 9]".to_string(),
+            vec![image(100), image(200)],
+        );
+        assert_eq!(submission.text, "看  和 ，还有");
+        let widths: Vec<_> = submission.images.iter().map(|i| i.width).collect();
+        assert_eq!(widths, vec![200, 100]);
+
+        // 同一张图可以引用两次
+        let twice = parse_submission("[图片 1] [图片 1]".to_string(), vec![image(100)]);
+        assert_eq!(twice.images.len(), 2);
+        assert_eq!(twice.text, "");
+
+        // 占位符删掉了：图跟着这次发送一起丢掉
+        let dropped = parse_submission("算了".to_string(), vec![image(100)]);
+        assert!(dropped.images.is_empty());
+        assert_eq!(dropped.text, "算了");
+    }
+
+    #[test]
+    fn restore_puts_everything_back() {
+        let mut input = InputBox::default();
+        input.paste("看下");
+        input.attach(image(100));
+        input.attach(image(200));
+        let submission = input.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(submission.images.len(), 2);
+
+        // 发送失败（比如当前模型不看图）：放回输入框，再发一次还是原来的东西
+        input.restore(submission);
+        let again = input.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(again.text, "看下");
+        let widths: Vec<_> = again.images.iter().map(|i| i.width).collect();
+        assert_eq!(widths, vec![100, 200]);
     }
 }

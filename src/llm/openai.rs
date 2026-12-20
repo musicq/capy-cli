@@ -88,7 +88,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     for message in &ctx.messages {
         match message {
             Message::User(content) => {
-                messages.push(json!({"role": "user", "content": user_text(content)}));
+                messages.push(json!({"role": "user", "content": user_content(content)}));
             }
             Message::Assistant(reply) => {
                 // 空的回复（出错时可能出现）有的 API 会拒绝，直接跳过
@@ -126,14 +126,34 @@ fn tool_json(tool: &ToolSpec) -> Value {
     })
 }
 
-fn user_text(content: &[UserContent]) -> String {
-    content
-        .iter()
-        .map(|block| match block {
-            UserContent::Text(text) => text.as_str(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// 只有文字的时候 content 直接是字符串（各家兼容接口都认，也最省事）。
+/// 有图片时改成块数组：图片是 data URL 形式的 image_url
+fn user_content(content: &[UserContent]) -> Value {
+    let mut text = String::new();
+    let mut images = Vec::new();
+    for block in content {
+        match block {
+            UserContent::Text(t) => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(t);
+            }
+            UserContent::Image { mime, data } => images.push(json!({
+                "type": "image_url",
+                "image_url": {"url": format!("data:{mime};base64,{data}")},
+            })),
+        }
+    }
+    if images.is_empty() {
+        return Value::String(text);
+    }
+    let mut parts = Vec::new();
+    if !text.is_empty() {
+        parts.push(json!({"type": "text", "text": text}));
+    }
+    parts.extend(images);
+    Value::Array(parts)
 }
 
 fn assistant_json(model: &Model, reply: &AssistantMessage) -> Value {
@@ -413,6 +433,43 @@ mod tests {
                 {"role": "assistant", "content": "你好！", "reasoning_content": "想一想"},
                 {"role": "user", "content": "再见"},
             ])
+        );
+    }
+
+    #[test]
+    fn image_content_becomes_parts() {
+        let ctx = Context {
+            messages: vec![Message::User(vec![
+                UserContent::Text("这个按钮为什么歪了".to_string()),
+                UserContent::Image {
+                    mime: "image/png".to_string(),
+                    data: "iVBOR".to_string(),
+                },
+            ])],
+            ..Context::default()
+        };
+        assert_eq!(
+            request_body(deepseek(), &ctx)["messages"],
+            json!([{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "这个按钮为什么歪了"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}},
+                ],
+            }])
+        );
+
+        // 只发图片、没写字：没有文字块，只有一个图片块
+        let only_image = Context {
+            messages: vec![Message::User(vec![UserContent::Image {
+                mime: "image/jpeg".to_string(),
+                data: "AA".to_string(),
+            }])],
+            ..Context::default()
+        };
+        assert_eq!(
+            request_body(deepseek(), &only_image)["messages"][0]["content"],
+            json!([{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA"}}])
         );
     }
 

@@ -25,12 +25,25 @@ impl Clipboard {
         copy_osc52(text)
     }
 
+    /// 剪贴板里的图片，原始像素是 RGBA。剪贴板里没有图（是文字或者空的）会返回 Err
+    pub fn image(&mut self) -> Result<arboard::ImageData<'static>, arboard::Error> {
+        self.native()?.get_image()
+    }
+
+    /// 剪贴板里的文字。没有文字（比如是图片）返回 None
+    pub fn text(&mut self) -> Option<String> {
+        self.native().ok()?.get_text().ok()
+    }
+
     fn copy_native(&mut self, text: &str) -> Result<(), arboard::Error> {
-        let clipboard = match &mut self.native {
-            Some(clipboard) => clipboard,
-            None => self.native.insert(arboard::Clipboard::new()?),
-        };
-        clipboard.set_text(text)
+        self.native()?.set_text(text)
+    }
+
+    fn native(&mut self) -> Result<&mut arboard::Clipboard, arboard::Error> {
+        if self.native.is_none() {
+            self.native = Some(arboard::Clipboard::new()?);
+        }
+        Ok(self.native.as_mut().expect("上面刚创建过"))
     }
 }
 

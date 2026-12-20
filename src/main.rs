@@ -1,4 +1,5 @@
 mod agent;
+mod attachment;
 mod llm;
 mod tools;
 mod ui;

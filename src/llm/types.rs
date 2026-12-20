@@ -19,7 +19,11 @@ pub enum Message {
 #[derive(Debug, Clone)]
 pub enum UserContent {
     Text(String),
-    // 以后：Image { mime, data }
+    /// 一张图片。mime 是 image/png 或 image/jpeg，data 是 base64 编码的图片
+    Image {
+        mime: String,
+        data: String,
+    },
 }
 
 /// 模型的一条回复

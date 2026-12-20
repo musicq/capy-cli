@@ -36,6 +36,8 @@ pub struct Model {
     pub max_tokens: Option<u32>,
     /// 思考强度。None = 不发，用服务器默认值
     pub effort: Option<&'static str>,
+    /// 能不能看懂图片。不能的话发图前就拦下来，别等 API 报个看不懂的错
+    pub vision: bool,
     pub compat: Compat,
 }
 
@@ -55,6 +57,7 @@ pub static MODELS: &[Model] = &[
         max_tokens: None,
         // DeepSeek 默认开思考、强度 high
         effort: None,
+        vision: false,
         compat: DEEPSEEK_COMPAT,
     },
     Model {
@@ -66,6 +69,7 @@ pub static MODELS: &[Model] = &[
         max_tokens: None,
         // DeepSeek 默认开思考、强度 high
         effort: None,
+        vision: false,
         compat: DEEPSEEK_COMPAT,
     },
     Model {
@@ -78,6 +82,7 @@ pub static MODELS: &[Model] = &[
         max_tokens: Some(64_000),
         // 这个模型默认是 medium，写代码用 high 更稳
         effort: Some("high"),
+        vision: true,
         compat: Compat {
             reasoning_field: None,
             refusal_fallbacks: true,

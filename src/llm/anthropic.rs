@@ -113,8 +113,14 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
             Message::User(content) => {
                 let blocks = content
                     .iter()
-                    .map(|block| match block {
-                        UserContent::Text(text) => json!({"type": "text", "text": text}),
+                    .filter_map(|block| match block {
+                        // 空的文字块 API 会拒绝（只发了图片、没写字的时候）
+                        UserContent::Text(text) if text.is_empty() => None,
+                        UserContent::Text(text) => Some(json!({"type": "text", "text": text})),
+                        UserContent::Image { mime, data } => Some(json!({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": mime, "data": data},
+                        })),
                     })
                     .collect();
                 push_message(&mut messages, "user", blocks);
@@ -554,6 +560,35 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
         assert_eq!(
             assistant_blocks(&reply),
             vec![json!({"type": "tool_use", "id": "call_1", "name": "read_file", "input": {}})]
+        );
+    }
+
+    #[test]
+    fn image_block() {
+        let ctx = Context {
+            messages: vec![
+                Message::User(vec![
+                    UserContent::Text("看这张图".to_string()),
+                    UserContent::Image {
+                        mime: "image/png".to_string(),
+                        data: "iVBOR".to_string(),
+                    },
+                ]),
+                // 只有图、没有文字：不塞空的文字块（API 会拒绝）
+                Message::User(vec![UserContent::Image {
+                    mime: "image/jpeg".to_string(),
+                    data: "AA".to_string(),
+                }]),
+            ],
+            ..Context::default()
+        };
+        assert_eq!(
+            request_body(claude(), &ctx)["messages"],
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": "看这张图"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR"}},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AA"}},
+            ]}])
         );
     }
 

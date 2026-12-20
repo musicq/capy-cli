@@ -5,9 +5,11 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
-arboard = { version = "3.7.0", default-features = false }
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 base64 = "0.22.1"
 ignore = "0.4.35"
+# 只需要 PNG 和 JPEG：剪贴板里的图编码成 PNG，照片编成 JPEG
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = "0.30.2"
 ratatui-textarea = "0.9.5"
