@@ -18,7 +18,9 @@ use ratatui::crossterm::event::{
     MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::supports_keyboard_enhancement;
+use ratatui::crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement,
+};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::oneshot;
@@ -140,20 +142,30 @@ impl App {
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        // 这一轮要不要重画。等回复时每 50ms 醒来一次，什么都没收到就不画：
+        // 每画一次 ratatui 都会重新显示、移动一次光标，画得太勤光标就一直闪
+        let mut redraw = true;
         while !self.exit {
             // 拖选到边上时的自动滚动是按时间走的：每一轮先看看到点没有。
             // 放在这里而不是只在“等事件超时”时做，是因为鼠标一直在动的话事件不断，永远等不到超时
             self.messages.on_tick();
-            self.receive_events();
-            terminal.draw(|frame| self.render(frame))?;
+            if self.receive_events() {
+                redraw = true;
+            }
+            if redraw {
+                draw(terminal, |frame| self.render(frame))?;
+            }
 
             // 有定时要做的事（提示到点要消失、自动滚动），就最多等到那个时候：
             // 等不到事件就回到循环开头。没有的话就一直等下一个事件
             if let Some(timeout) = self.next_wakeup()
                 && !event::poll(timeout)?
             {
+                // 超时醒来：通知在动、正在自动滚动的话要画下一帧；只是来看看 agent 的话先不画
+                redraw = self.toast.next_frame().is_some() || self.messages.next_tick().is_some();
                 continue;
             }
+            redraw = true;
 
             // 现在有键盘和鼠标两种事件，用 match 分开处理
             match event::read()? {
@@ -418,14 +430,16 @@ impl App {
     }
 
     /// 看看 agent 有没有新消息。try_recv 不会阻塞：没有就马上返回。
-    /// 显示交给 TurnView，这里只管把回复和工具结果存进历史
-    fn receive_events(&mut self) {
+    /// 显示交给 TurnView，这里只管把回复和工具结果存进历史。收到了东西返回 true
+    fn receive_events(&mut self) -> bool {
         let Some(running) = &mut self.running else {
-            return;
+            return false;
         };
+        let mut received = false;
         let mut done = false;
         let full_access = self.permission == PermissionMode::FullAccess;
         while let Ok(event) = running.events.try_recv() {
+            received = true;
             let messages = &mut self.messages;
             match event {
                 AgentEvent::RequestStart => self.turn.request_start(messages),
@@ -460,6 +474,7 @@ impl App {
             self.turn.done();
             self.running = None;
         }
+        received
     }
 
     /// agent 在等用户确认
@@ -564,6 +579,17 @@ impl App {
         // 通知最后画，盖在所有东西上面
         frame.render_widget(&self.toast, screen);
     }
+}
+
+/// 画一帧，前后包上“同步更新”（ESC [ ? 2026 h / l）。
+/// 终端收到开始标记后先不刷新屏幕，等结束标记来了再一次性显示整帧。
+/// 不包的话，终端可能在半帧的时候就刷新：光标正停在消息区写字的位置，看起来就是光标乱跳、闪。
+/// 不支持的终端会忽略这两个序列
+fn draw(terminal: &mut DefaultTerminal, render: impl FnOnce(&mut Frame)) -> io::Result<()> {
+    execute!(io::stdout(), BeginSynchronizedUpdate)?;
+    let result = terminal.draw(render).map(|_| ());
+    execute!(io::stdout(), EndSynchronizedUpdate)?;
+    result
 }
 
 /// markdown 渲染效果的样例，发 /md 就显示这一份
