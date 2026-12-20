@@ -26,6 +26,8 @@ pub enum Role {
     Assistant,
     /// 一次工具调用：调用了什么，结果怎样
     Tool,
+    /// 模型的思考过程，暗色显示，想完折叠成一行
+    Thinking,
 }
 
 pub struct Message {

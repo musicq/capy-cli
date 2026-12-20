@@ -4,8 +4,8 @@ mod messages;
 mod pointer;
 mod theme;
 mod toast;
+mod turn;
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -21,13 +21,13 @@ use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent::{self, AgentEvent};
-use crate::llm::{self, AssistantMessage, Message, Model, StopReason, ToolCall, UserContent};
-use crate::tools;
+use crate::llm::{self, Message, Model, UserContent};
 use clipboard::Clipboard;
 use input::InputBox;
 use messages::{MessageList, MouseResult, Role};
 use pointer::Pointer;
 use toast::{Toast, ToastKind};
+use turn::TurnView;
 
 /// ui 模块对外只暴露这一个函数
 pub fn run() -> io::Result<()> {
@@ -87,10 +87,8 @@ struct App {
     events_rx: Receiver<AgentEvent>,
     /// agent 正在跑一个回合
     waiting: bool,
-    /// 最后一条消息是“思考中…”占位，回复到了要换掉
-    placeholder: bool,
-    /// 还没出结果的工具调用：调用 id → (这次调用在消息区的位置, 调用本身)
-    running_tools: HashMap<String, (usize, ToolCall)>,
+    /// 正在进行的回合怎么显示
+    turn: TurnView,
 }
 
 impl App {
@@ -109,8 +107,7 @@ impl App {
             events_tx,
             events_rx,
             waiting: false,
-            placeholder: false,
-            running_tools: HashMap::new(),
+            turn: TurnView::default(),
         })
     }
 
@@ -248,65 +245,29 @@ impl App {
         ));
     }
 
-    /// 看看 agent 有没有新消息。try_recv 不会阻塞：没有就马上返回
+    /// 看看 agent 有没有新消息。try_recv 不会阻塞：没有就马上返回。
+    /// 显示交给 TurnView，这里只管把回复和工具结果存进历史
     fn receive_events(&mut self) {
         while let Ok(event) = self.events_rx.try_recv() {
+            let messages = &mut self.messages;
             match event {
-                AgentEvent::RequestStart => {
-                    // 先放一条占位的回复，回复到了再替换掉
-                    self.messages.push(Role::Assistant, "思考中…".to_string());
-                    self.placeholder = true;
+                AgentEvent::RequestStart => self.turn.request_start(messages),
+                AgentEvent::Stream(event) => self.turn.stream(messages, event),
+                AgentEvent::Reply(reply) => {
+                    self.turn.reply(messages, &reply);
+                    // 历史里存完整的回复（包括思考），下次请求要原样传回去
+                    self.history.push(Message::Assistant(reply));
                 }
-                AgentEvent::Reply(reply) => self.show_reply(reply),
                 AgentEvent::ToolResult(result) => {
-                    if let Some((index, call)) = self.running_tools.remove(&result.call_id) {
-                        let summary = tools::summarize(&call, &result);
-                        self.messages
-                            .set_text(index, format!("{}\n{summary}", tools::describe(&call)));
-                    }
+                    self.turn.tool_result(messages, &result);
                     self.history.push(Message::ToolResult(result));
                 }
-                AgentEvent::Error(e) => self.show_assistant(format!("⚠ 请求失败：{e}")),
+                AgentEvent::Error(e) => self.turn.error(messages, &e),
                 AgentEvent::Done => {
+                    self.turn.done();
                     self.waiting = false;
-                    self.running_tools.clear();
                 }
             }
-        }
-    }
-
-    /// 模型的一条回复：文字换掉占位，每个工具调用单独一条
-    fn show_reply(&mut self, reply: AssistantMessage) {
-        let mut text = reply.text();
-        if let Some(notice) = stop_notice(&reply.stop) {
-            text.push_str(&format!("\n\n⚠ {notice}"));
-        }
-        if text.is_empty() {
-            // 只调用工具、不说话：占位直接去掉
-            if self.placeholder {
-                self.messages.pop();
-                self.placeholder = false;
-            }
-        } else {
-            self.show_assistant(text);
-        }
-
-        for call in reply.tool_calls() {
-            let index = self.messages.push(Role::Tool, tools::describe(call));
-            self.running_tools
-                .insert(call.id.clone(), (index, call.clone()));
-        }
-        // 历史里存完整的回复（包括思考），下次请求要原样传回去
-        self.history.push(Message::Assistant(reply));
-    }
-
-    /// 显示一条助手的话：有占位就换掉占位，没有就新加一条
-    fn show_assistant(&mut self, text: String) {
-        if self.placeholder {
-            self.messages.replace_last(text);
-            self.placeholder = false;
-        } else {
-            self.messages.push(Role::Assistant, text);
         }
     }
 
@@ -329,16 +290,6 @@ impl App {
         if let Some(pos) = self.input.cursor_position(input_area) {
             frame.set_cursor_position(pos);
         }
-    }
-}
-
-/// 不是正常说完的话，在回复后面提示一下原因
-fn stop_notice(stop: &StopReason) -> Option<String> {
-    match stop {
-        StopReason::EndTurn | StopReason::ToolUse => None,
-        StopReason::MaxTokens => Some("回复太长，被截断了".to_string()),
-        StopReason::Refusal => Some("模型拒绝回答".to_string()),
-        StopReason::Other(reason) => Some(format!("回复异常结束：{reason}")),
     }
 }
 

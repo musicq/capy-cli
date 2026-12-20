@@ -5,13 +5,15 @@
 //! DeepSeek、Kimi、Ollama 说的都是 OpenAI Chat Completions 协议，
 //! 区别只是模型表里的一份配置（地址、密钥、小怪癖）。
 
+mod http;
 mod model;
 mod openai;
+mod sse;
 mod stream;
 mod types;
 
 pub use model::{Api, DEFAULT_MODEL, Model, find};
-pub use stream::EventStream;
+pub use stream::{EventStream, StreamEvent};
 pub use types::*;
 
 /// 一个协议的适配器：把统一类型转成这家的请求，把响应转回统一事件。

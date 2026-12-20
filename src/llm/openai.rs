@@ -1,18 +1,18 @@
 //! OpenAI Chat Completions 协议的适配器。DeepSeek 用的就是它。
 //!
-//! 只做两件事：把统一类型转成请求 JSON，把响应 JSON 转回统一类型。
-//! 现在是非流式：一次请求等完整回复回来，只发一个 Done 事件。第 3 步换成 SSE 流式，
-//! 上层不用改
+//! 只做两件事：把统一类型转成请求 JSON，把 SSE 流里的一段段 JSON 转回统一事件。
 
 use std::sync::LazyLock;
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::Provider;
+use super::http;
 use super::model::Model;
-use super::stream::{EventStream, StreamEvent};
+use super::sse::SseParser;
+use super::stream::{EventSender, EventStream, StreamEvent};
 use super::types::{
     AssistantContent, AssistantMessage, Context, Message, StopReason, ToolCall, ToolResult,
     ToolSpec, UserContent,
@@ -37,38 +37,44 @@ impl Provider for OpenAiCompletions {
         let http = self.http.clone();
         let (tx, stream) = EventStream::channel();
         tokio::spawn(async move {
-            let result = send(&http, model, &body).await.map(StreamEvent::Done);
-            // 上层已经不要了（EventStream 被 drop）的话 send 会失败，忽略就好
-            let _ = tx.send(result).await;
+            if let Err(e) = run(&http, model, &body, &tx).await {
+                tx.error(e).await;
+            }
         });
         stream
     }
 }
 
-async fn send(
+/// 发请求，一边读 SSE 一边把增量事件发出去，最后发 Done
+async fn run(
     http: &reqwest::Client,
     model: &Model,
     body: &Value,
-) -> anyhow::Result<AssistantMessage> {
-    let api_key = std::env::var(model.api_key_env)
-        .with_context(|| format!("没有设置环境变量 {}", model.api_key_env))?;
-    let response = http
+    tx: &EventSender,
+) -> anyhow::Result<()> {
+    let request = http
         .post(format!("{}/chat/completions", model.base_url))
-        .bearer_auth(api_key)
-        .json(body)
-        .send()
-        .await
-        .context("请求发不出去")?;
+        .bearer_auth(http::api_key(model)?)
+        .json(body);
+    let mut response = http::send(request, model).await?;
 
-    // 出错时（key 不对、余额不足……）服务器会在响应体里说明原因，读出来一起报
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!("{} 返回 {status}: {body}", model.provider);
+    let mut sse = SseParser::default();
+    let mut partial = Partial::default();
+    // chunk() 每次给一块收到的字节，可能是半个事件，也可能是好几个事件，交给 SseParser 切分
+    while let Some(bytes) = response.chunk().await.context("读回复时连接断了")? {
+        for data in sse.push(&bytes) {
+            // 流的最后一个事件，后面没东西了
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Chunk =
+                serde_json::from_str(&data).with_context(|| format!("看不懂这段回复：{data}"))?;
+            for event in partial.apply(model, chunk) {
+                tx.send(event).await?;
+            }
+        }
     }
-
-    let response: Response = response.json().await.context("看不懂返回的 JSON")?;
-    parse_response(model, response)
+    tx.send(StreamEvent::Done(partial.finish())).await
 }
 
 // ---- 统一类型 → 请求 JSON ----
@@ -94,7 +100,8 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
         }
     }
 
-    let mut body = json!({"model": model.id, "messages": messages});
+    // stream: true → 服务器用 SSE 一段一段地发回复
+    let mut body = json!({"model": model.id, "messages": messages, "stream": true});
     if !ctx.tools.is_empty() {
         body["tools"] = ctx.tools.iter().map(tool_json).collect();
     }
@@ -177,40 +184,131 @@ fn tool_result_json(result: &ToolResult) -> Value {
     json!({"role": "tool", "tool_call_id": result.call_id, "content": content})
 }
 
-// ---- 响应 JSON → 统一类型 ----
+// ---- SSE 里的 JSON → 统一事件 ----
 
-/// 只写我们关心的字段，其他字段 serde 会忽略
+/// 流里每个事件是这样一段 JSON。只写我们关心的字段，其他字段 serde 会忽略
 #[derive(Deserialize)]
-struct Response {
-    choices: Vec<Choice>,
+struct Chunk {
+    /// 有的服务最后会发一个 choices 为空、只带用量的事件
+    #[serde(default)]
+    choices: Vec<ChunkChoice>,
 }
 
 #[derive(Deserialize)]
-struct Choice {
-    message: ResponseMessage,
+struct ChunkChoice {
+    delta: Delta,
     finish_reason: Option<String>,
 }
 
+/// 这一小段新增的内容
 #[derive(Deserialize)]
-struct ResponseMessage {
-    /// 只调用工具、不说话的时候是 null
+struct Delta {
     content: Option<String>,
-    tool_calls: Option<Vec<ResponseToolCall>>,
+    tool_calls: Option<Vec<DeltaToolCall>>,
     /// 其他字段都收在这里。思考内容的字段名各家不一样（看 Compat），没法写死成 struct 字段
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
 
+/// 工具调用也是一段段来的：第一段带 id 和名字，后面每段带一截参数字符串，
+/// 靠 index 知道是第几个工具调用
 #[derive(Deserialize)]
-struct ResponseToolCall {
-    id: String,
-    function: ResponseFunction,
+struct DeltaToolCall {
+    index: usize,
+    id: Option<String>,
+    function: Option<DeltaFunction>,
 }
 
 #[derive(Deserialize)]
-struct ResponseFunction {
+struct DeltaFunction {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+/// 拼到一半的回复
+#[derive(Default)]
+struct Partial {
+    thinking: String,
+    text: String,
+    tools: Vec<PartialTool>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Default)]
+struct PartialTool {
+    id: String,
     name: String,
+    /// 参数字符串的片段拼起来，等流结束才能当 JSON 解析
     arguments: String,
+}
+
+impl Partial {
+    /// 把一段增量拼进来，返回要发给上层的事件
+    fn apply(&mut self, model: &Model, chunk: Chunk) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        for choice in chunk.choices {
+            let mut delta = choice.delta;
+            if let Some(field) = model.compat.reasoning_field
+                && let Some(Value::String(thinking)) = delta.rest.remove(field)
+                && !thinking.is_empty()
+            {
+                self.thinking.push_str(&thinking);
+                events.push(StreamEvent::ThinkingDelta(thinking));
+            }
+            if let Some(text) = delta.content
+                && !text.is_empty()
+            {
+                self.text.push_str(&text);
+                events.push(StreamEvent::TextDelta(text));
+            }
+            for call in delta.tool_calls.unwrap_or_default() {
+                if self.tools.len() <= call.index {
+                    self.tools.resize_with(call.index + 1, PartialTool::default);
+                }
+                let tool = &mut self.tools[call.index];
+                if let Some(id) = call.id {
+                    tool.id = id;
+                }
+                if let Some(function) = call.function {
+                    if let Some(name) = function.name
+                        && tool.name.is_empty()
+                    {
+                        tool.name = name.clone();
+                        events.push(StreamEvent::ToolCallStart { name });
+                    }
+                    if let Some(arguments) = function.arguments {
+                        tool.arguments.push_str(&arguments);
+                    }
+                }
+            }
+            if choice.finish_reason.is_some() {
+                self.finish_reason = choice.finish_reason;
+            }
+        }
+        events
+    }
+
+    /// 流结束了，拼成完整的回复
+    fn finish(self) -> AssistantMessage {
+        let mut content = Vec::new();
+        if !self.thinking.is_empty() {
+            content.push(AssistantContent::Thinking(self.thinking));
+        }
+        if !self.text.is_empty() {
+            content.push(AssistantContent::Text(self.text));
+        }
+        for tool in self.tools {
+            content.push(AssistantContent::ToolCall(ToolCall {
+                id: tool.id,
+                name: tool.name,
+                arguments: parse_arguments(tool.arguments),
+            }));
+        }
+        AssistantMessage {
+            content,
+            stop: stop_reason(self.finish_reason.as_deref()),
+        }
+    }
 }
 
 /// 把 JSON 字符串形式的参数解析成对象。模型偶尔会写出坏 JSON：这时不报错中断，
@@ -221,40 +319,6 @@ fn parse_arguments(raw: String) -> Value {
         return json!({});
     }
     serde_json::from_str(&raw).unwrap_or(Value::String(raw))
-}
-
-fn parse_response(model: &Model, response: Response) -> anyhow::Result<AssistantMessage> {
-    let choice = response
-        .choices
-        .into_iter()
-        .next()
-        .context("返回里没有 choices")?;
-    let mut message = choice.message;
-
-    let mut content = Vec::new();
-    if let Some(field) = model.compat.reasoning_field
-        && let Some(Value::String(thinking)) = message.rest.remove(field)
-        && !thinking.is_empty()
-    {
-        content.push(AssistantContent::Thinking(thinking));
-    }
-    if let Some(text) = message.content
-        && !text.is_empty()
-    {
-        content.push(AssistantContent::Text(text));
-    }
-    for call in message.tool_calls.unwrap_or_default() {
-        content.push(AssistantContent::ToolCall(ToolCall {
-            id: call.id,
-            name: call.function.name,
-            arguments: parse_arguments(call.function.arguments),
-        }));
-    }
-
-    Ok(AssistantMessage {
-        content,
-        stop: stop_reason(choice.finish_reason.as_deref()),
-    })
 }
 
 fn stop_reason(finish_reason: Option<&str>) -> StopReason {
@@ -281,6 +345,21 @@ mod tests {
         Message::User(vec![UserContent::Text(text.to_string())])
     }
 
+    /// 把一段 SSE 文字喂进去，故意切成 7 字节一块，模拟网络上随便断开的样子
+    fn replay(sse_text: &str) -> (Vec<StreamEvent>, AssistantMessage) {
+        let mut parser = SseParser::default();
+        let mut partial = Partial::default();
+        let mut events = Vec::new();
+        for bytes in sse_text.as_bytes().chunks(7) {
+            for data in parser.push(bytes) {
+                if data != "[DONE]" {
+                    events.extend(partial.apply(deepseek(), serde_json::from_str(&data).unwrap()));
+                }
+            }
+        }
+        (events, partial.finish())
+    }
+
     #[test]
     fn request_json() {
         let ctx = Context {
@@ -292,6 +371,7 @@ mod tests {
             json!({
                 "model": "deepseek-flash",
                 "messages": [{"role": "user", "content": "你好"}],
+                "stream": true,
             })
         );
     }
@@ -322,18 +402,20 @@ mod tests {
     }
 
     #[test]
-    fn response_json() {
-        // 文档里的响应格式，多出来的字段会被忽略
-        let body = r#"{
-            "id": "x", "object": "chat.completion", "created": 1, "model": "deepseek-flash",
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": "你好！", "reasoning_content": "想一想"},
-                "finish_reason": "stop"
-            }],
-            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
-        }"#;
-        let reply = parse_response(deepseek(), serde_json::from_str(body).unwrap()).unwrap();
+    fn stream_text_and_thinking() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"想\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":null,\"reasoning_content\":\"一想\"}}]}\n\n",
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"！\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (events, reply) = replay(sse);
+        assert!(matches!(&events[0], StreamEvent::ThinkingDelta(t) if t == "想"));
+        assert!(matches!(&events[2], StreamEvent::TextDelta(t) if t == "你好"));
+        assert_eq!(events.len(), 4);
         assert_eq!(reply.text(), "你好！");
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert!(matches!(
@@ -344,22 +426,21 @@ mod tests {
 
     #[test]
     fn tool_round_trip() {
-        // 模型要求调用工具
-        let body = r#"{"choices": [{
-            "message": {
-                "content": null,
-                "tool_calls": [
-                    {"id": "call_1", "type": "function",
-                     "function": {"name": "read_file", "arguments": "{\"path\": \"a.rs\"}"}},
-                    {"id": "call_2", "type": "function",
-                     "function": {"name": "read_file", "arguments": "{oops"}}
-                ]
-            },
-            "finish_reason": "tool_calls"
-        }]}"#;
-        let reply = parse_response(deepseek(), serde_json::from_str(body).unwrap()).unwrap();
+        // 模型要求调用两个工具，参数一截一截地来；第二个的参数是坏 JSON
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\": \"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{oops\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (events, reply) = replay(sse);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[1], StreamEvent::ToolCallStart { name } if name == "read_file"));
         assert_eq!(reply.stop, StopReason::ToolUse);
         let calls: Vec<_> = reply.tool_calls().collect();
+        assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].arguments, json!({"path": "a.rs"}));
         // 坏 JSON 原样留着
         assert_eq!(calls[1].arguments, json!("{oops"));
@@ -385,6 +466,7 @@ mod tests {
             request_body(deepseek(), &ctx),
             json!({
                 "model": "deepseek-flash",
+                "stream": true,
                 "messages": [
                     {"role": "assistant", "content": null, "tool_calls": [
                         {"id": "call_1", "type": "function",
@@ -403,9 +485,8 @@ mod tests {
 
     #[test]
     fn truncated_response() {
-        let body =
-            r#"{"choices": [{"message": {"content": "写到一半"}, "finish_reason": "length"}]}"#;
-        let reply = parse_response(deepseek(), serde_json::from_str(body).unwrap()).unwrap();
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"写到一半\"},\"finish_reason\":\"length\"}]}\n\n";
+        let (_, reply) = replay(sse);
         assert_eq!(reply.stop, StopReason::MaxTokens);
         assert_eq!(reply.content.len(), 1);
     }

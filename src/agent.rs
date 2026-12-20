@@ -10,13 +10,17 @@ use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, bail};
 
-use crate::llm::{self, AssistantMessage, Context, Message, Model, StopReason, ToolResult};
+use crate::llm::{
+    self, AssistantMessage, Context, Message, Model, StopReason, StreamEvent, ToolResult,
+};
 use crate::tools;
 
 /// agent 告诉界面的事
 pub enum AgentEvent {
     /// 开始一次模型请求（界面可以显示“思考中…”）
     RequestStart,
+    /// 模型回复的增量：一段文字、一段思考、开始写某个工具调用。只是给界面实时显示用的
+    Stream(StreamEvent),
     /// 模型回复了一条消息。界面要把它存进自己的历史，下一回合要用
     Reply(AssistantMessage),
     /// 一个工具执行完了。同样要存进历史
@@ -50,7 +54,16 @@ async fn turn(
 
     loop {
         emit(events, AgentEvent::RequestStart)?;
-        let reply = provider.stream(model, &ctx).finish().await?;
+        // 一边收一边把增量转给界面，收到 Done 就是完整的回复
+        let mut stream = provider.stream(model, &ctx);
+        let reply = loop {
+            match stream.next().await {
+                Some(Ok(StreamEvent::Done(reply))) => break reply,
+                Some(Ok(event)) => emit(events, AgentEvent::Stream(event))?,
+                Some(Err(e)) => return Err(e),
+                None => bail!("回复还没完成，连接就断了"),
+            }
+        };
         ctx.messages.push(Message::Assistant(reply.clone()));
         emit(events, AgentEvent::Reply(reply.clone()))?;
 
@@ -111,6 +124,7 @@ mod tests {
         for event in rx.try_iter() {
             match event {
                 AgentEvent::RequestStart => println!("→ 请求模型"),
+                AgentEvent::Stream(_) => {}
                 AgentEvent::Reply(reply) => {
                     for call in reply.tool_calls() {
                         println!("  调用 {}", tools::describe(call));
