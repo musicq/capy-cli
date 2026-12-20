@@ -57,11 +57,14 @@ pub static MODELS: &[Model] = &[
         max_tokens: None,
         // DeepSeek 默认开思考、强度 high
         effort: None,
-        vision: false,
+        // Flash 能看图（api-docs.deepseek.com/guides/vision）：用户消息里放 image_url 块，
+        // url 是 data:image/png;base64,... 这种 data URL，和 openai.rs 里拼的一样
+        vision: true,
         compat: DEEPSEEK_COMPAT,
     },
     Model {
         provider: "deepseek",
+        // 文档里只写了 Flash 支持图片，Pro 先当作不支持
         id: "deepseek-v4-pro",
         api: Api::OpenAiCompletions,
         base_url: "https://api.deepseek.com",
