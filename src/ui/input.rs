@@ -64,7 +64,19 @@ impl InputBox {
                 None
             }
             KeyCode::Enter => self.submit(),
-            // 其他按键交给 TextArea：打字、删除、方向键、Ctrl+A/E 等都由它处理
+            // 下面两个覆盖 TextArea 的默认映射（它的 Ctrl+U 是撤销），对齐 shell / macOS 习惯。
+            // Ctrl+U 删到行首。Zed 终端里 Cmd+Backspace 发的就是 Ctrl+U
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.textarea.delete_line_by_head();
+                None
+            }
+            // 撤销挪到 Ctrl+Z（raw mode 下 Ctrl+Z 不会挂起程序，会当普通按键送进来）
+            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.textarea.undo();
+                None
+            }
+            // 其他按键交给 TextArea 的默认映射：打字、删除、方向键，以及
+            // Ctrl+A/E 行首行尾、Ctrl+K 删到行尾、Ctrl+W / Alt+Backspace 删一个词、Ctrl+R 重做等
             _ => {
                 self.textarea.input(key);
                 None
