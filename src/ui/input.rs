@@ -56,6 +56,13 @@ impl InputBox {
                 self.textarea.insert_newline();
                 None
             }
+            // Ctrl+J 换行：Ctrl+J 发的是 \n，和 Enter 的 \r 是不同的字节，所以任何终端都分得出来。
+            // crossterm 在 raw mode 下把它报成 Char('j') + CONTROL。
+            // TextArea 默认把 Ctrl+J 当成“删到行首”，这里先截下来
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.textarea.insert_newline();
+                None
+            }
             KeyCode::Enter => self.submit(),
             // 其他按键交给 TextArea：打字、删除、方向键、Ctrl+A/E 等都由它处理
             _ => {
