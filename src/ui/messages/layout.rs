@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::markdown;
 use super::{Message, Role};
-use crate::ui::theme::ACCENT;
+use crate::ui::theme::{ACCENT, USER_TEXT};
 
 /// 角色标记和续行缩进都占 2 格
 const PREFIX_WIDTH: usize = 2;
@@ -126,10 +126,11 @@ impl Document {
     }
 }
 
-/// 纯文本：按 '\n' 分行，每行自动折行
+/// 用户消息：纯文本，按 '\n' 分行，每行自动折行。文字用暗一点的颜色，和回复的正文区分开
 fn render_plain(builder: &mut MessageBuilder, text: &str) {
+    let style = Style::new().fg(USER_TEXT);
     for line in text.split('\n') {
-        builder.paragraph(&[(line.to_string(), Style::new())], &[], &[]);
+        builder.paragraph(&[(line.to_string(), style)], &[], &[]);
     }
 }
 

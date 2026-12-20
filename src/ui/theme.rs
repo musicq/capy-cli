@@ -5,6 +5,9 @@ use ratatui::style::Color;
 /// 强调色（tint color）：悬停、拖动等高亮都用它
 pub const ACCENT: Color = Color::Rgb(78, 189, 98);
 
+/// 用户消息的文字：比正文暗一些的灰
+pub const USER_TEXT: Color = Color::Rgb(150, 156, 168);
+
 /// 不重要的东西：边框、引用竖线、代码块语言标签
 pub const MUTED: Color = Color::DarkGray;
 
