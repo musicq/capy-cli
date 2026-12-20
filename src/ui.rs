@@ -69,10 +69,13 @@ struct App {
 impl App {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.exit {
+            // 拖选到边上时的自动滚动是按时间走的：每一轮先看看到点没有。
+            // 放在这里而不是只在“等事件超时”时做，是因为鼠标一直在动的话事件不断，永远等不到超时
+            self.messages.on_tick();
             terminal.draw(|frame| self.render(frame))?;
 
-            // 有定时要做的事（比如提示到点要消失），就最多等到那个时候：
-            // 等不到事件就回到循环开头重画一次。没有的话就一直等下一个事件
+            // 有定时要做的事（提示到点要消失、自动滚动），就最多等到那个时候：
+            // 等不到事件就回到循环开头。没有的话就一直等下一个事件
             if let Some(timeout) = self.next_wakeup()
                 && !event::poll(timeout)?
             {
@@ -91,7 +94,11 @@ impl App {
 
     /// 最多再等多久就要醒来重画。None = 没有定时的事，一直等事件
     fn next_wakeup(&self) -> Option<Duration> {
-        self.toast.remaining()
+        // 两个里面取更早的那个；Option 的 min 会把 None 当成最小，所以要分开处理
+        match (self.toast.remaining(), self.messages.next_tick()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn on_key(&mut self, key: KeyEvent) {

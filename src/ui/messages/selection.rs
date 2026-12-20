@@ -4,6 +4,7 @@
 //! 来了新消息，选区都还停在原来那几个字上
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -28,6 +29,35 @@ impl Hit {
     }
 }
 
+/// 两次点击间隔多久以内算连击（双击、三击）
+const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 除了字母数字以外，这些字符也算词的一部分，所以双击能整个选中路径、文件名、
+/// 版本号。和 iTerm2 默认的设置一样（pi 也是照搬的这一套）
+const WORD_JOINERS: &[char] = &['/', '-', '+', '\\', '~', '_', '.'];
+
+/// 数连击：同一个位置附近、间隔够短的点击算第 2、3 下，第 4 下又从 1 开始
+#[derive(Default)]
+pub struct ClickCounter {
+    /// 上一次点击的时间和屏幕位置
+    last: Option<(Instant, u16, u16)>,
+    count: u8,
+}
+
+impl ClickCounter {
+    /// 记一次点击，返回这是连续的第几下（1、2、3）
+    pub fn click(&mut self, column: u16, row: u16) -> u8 {
+        let now = Instant::now();
+        // 手会抖，左右差一格也算同一个位置
+        let repeat = self.last.is_some_and(|(time, c, r)| {
+            now.duration_since(time) < MULTI_CLICK_INTERVAL && r == row && c.abs_diff(column) <= 1
+        });
+        self.count = if repeat { self.count % 3 + 1 } else { 1 };
+        self.last = Some((now, column, row));
+        self.count
+    }
+}
+
 /// 一次选中：从按下的位置（anchor）拖到当前位置（focus）
 pub struct Selection {
     anchor: Hit,
@@ -43,6 +73,23 @@ impl Selection {
             anchor: hit,
             focus: hit,
             moved: false,
+        }
+    }
+
+    /// 双击 / 三击：直接选中整个词 / 整段，之后还可以接着拖动扩大。
+    ///
+    /// 小技巧：把整个词当成一个“大字”，anchor 的 before / after 就是词的两头。
+    /// range() 的规则不用改：往后拖从词头选起，往前拖选到词尾，这个词始终在选区里
+    pub fn start_unit(doc: &Document, hit: Hit, clicks: u8) -> Self {
+        let unit = match clicks {
+            2 => word_at(doc, hit),
+            3 => paragraph_at(doc, hit),
+            _ => return Self::start(hit),
+        };
+        Selection {
+            anchor: unit,
+            focus: unit,
+            moved: true,
         }
     }
 
@@ -119,6 +166,67 @@ pub fn hit_test(doc: &Document, row: usize, col: usize) -> Option<Hit> {
         .find_map(VisualLine::text_end)
         .or_else(|| doc.lines[row + 1..].iter().find_map(VisualLine::text_start))
         .map(Hit::at)
+}
+
+/// 双击选词：找到点中的那个字所在的一串“词字符”。
+/// 点在空格、标点上时只选那一个；点在空白处（吸附过来的位置）不选
+fn word_at(doc: &Document, hit: Hit) -> Hit {
+    let Some(text) = doc.texts.get(hit.before.msg) else {
+        return hit;
+    };
+    if hit.before == hit.after {
+        return hit;
+    }
+    let is_word = |s: &str| {
+        s.chars()
+            .all(|c| c.is_alphanumeric() || WORD_JOINERS.contains(&c))
+    };
+    // 按 Unicode 的规则切成词、空白、标点几种片段，找到点中的那一片
+    let segments: Vec<(usize, &str)> = text.split_word_bound_indices().collect();
+    let Some(i) = segments
+        .iter()
+        .position(|(start, seg)| (*start..start + seg.len()).contains(&hit.before.offset))
+    else {
+        return hit;
+    };
+    if !is_word(segments[i].1) {
+        return hit;
+    }
+    // 往左、往右把相邻的词片段都并进来：路径 a/b.rs、连着写的中文都能整串选中
+    let mut lo = i;
+    while lo > 0 && is_word(segments[lo - 1].1) {
+        lo -= 1;
+    }
+    let mut hi = i;
+    while hi + 1 < segments.len() && is_word(segments[hi + 1].1) {
+        hi += 1;
+    }
+    let pos = |offset| TextPos {
+        msg: hit.before.msg,
+        offset,
+    };
+    Hit {
+        before: pos(segments[lo].0),
+        after: pos(segments[hi].0 + segments[hi].1.len()),
+    }
+}
+
+/// 三击选段：原文里两个换行符之间的那一整段（屏幕上可能折成了好几行）
+fn paragraph_at(doc: &Document, hit: Hit) -> Hit {
+    let Some(text) = doc.texts.get(hit.before.msg) else {
+        return hit;
+    };
+    let offset = hit.before.offset;
+    let lo = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let hi = text[offset..].find('\n').map_or(text.len(), |i| offset + i);
+    let pos = |offset| TextPos {
+        msg: hit.before.msg,
+        offset,
+    };
+    Hit {
+        before: pos(lo),
+        after: pos(hi),
+    }
 }
 
 /// 在一行里找第 col 列。这一行没有正文时返回 None
@@ -224,6 +332,45 @@ mod tests {
         // 高亮范围：第 0 条从 w 到末尾，第 1 条从开头到“你”后面
         assert_eq!(sel.range_in(0), Some(6..usize::MAX));
         assert_eq!(sel.range_in(1), Some(0..3));
+    }
+
+    #[test]
+    fn double_and_triple_click() {
+        let messages = vec![Message {
+            role: Role::User,
+            text: "open src/ui/messages.rs now, 然后看看\nnext line".into(),
+        }];
+        let doc = Document::build(&messages, 80);
+        // 双击路径中间的 "ui"：整条路径都选上
+        let sel = Selection::start_unit(&doc, hit_test(&doc, 0, 11).unwrap(), 2);
+        assert_eq!(sel.text(&doc).as_deref(), Some("src/ui/messages.rs"));
+        // 双击中文：选到标点/空格为止
+        let sel = Selection::start_unit(&doc, hit_test(&doc, 0, 32).unwrap(), 2);
+        assert_eq!(sel.text(&doc).as_deref(), Some("然后看看"));
+        // 双击逗号：只选逗号
+        let sel = Selection::start_unit(&doc, hit_test(&doc, 0, 29).unwrap(), 2);
+        assert_eq!(sel.text(&doc).as_deref(), Some(","));
+        // 三击：整段，不含换行符
+        let sel = Selection::start_unit(&doc, hit_test(&doc, 0, 5).unwrap(), 3);
+        assert_eq!(
+            sel.text(&doc).as_deref(),
+            Some("open src/ui/messages.rs now, 然后看看")
+        );
+        // 双击后往前拖：词尾保持在选区里
+        let mut sel = Selection::start_unit(&doc, hit_test(&doc, 0, 11).unwrap(), 2);
+        sel.extend(hit_test(&doc, 0, 2).unwrap());
+        assert_eq!(sel.text(&doc).as_deref(), Some("open src/ui/messages.rs"));
+    }
+
+    #[test]
+    fn click_counter() {
+        let mut clicks = ClickCounter::default();
+        assert_eq!(clicks.click(5, 1), 1);
+        assert_eq!(clicks.click(6, 1), 2);
+        assert_eq!(clicks.click(6, 1), 3);
+        assert_eq!(clicks.click(6, 1), 1);
+        // 换了一行：重新数
+        assert_eq!(clicks.click(6, 2), 1);
     }
 
     #[test]

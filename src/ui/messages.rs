@@ -5,6 +5,8 @@ mod layout;
 mod scrollbar;
 mod selection;
 
+use std::time::{Duration, Instant};
+
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
@@ -12,7 +14,10 @@ use ratatui::widgets::Widget;
 
 use layout::Document;
 use scrollbar::{MessageScrollbar, ScrollbarAction};
-use selection::{Hit, Selection};
+use selection::{ClickCounter, Hit, Selection};
+
+/// 拖选到文字区外面时，每隔多久自动滚一次
+const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// 一条消息是谁说的
 pub enum Role {
@@ -55,6 +60,12 @@ pub struct MessageList {
     selection: Option<Selection>,
     /// 正按着鼠标在选文字
     selecting: bool,
+    /// 数双击、三击
+    clicks: ClickCounter,
+    /// 拖选时鼠标最后的位置。鼠标停在文字区外面不动时也要靠它继续自动滚动
+    drag_pos: Position,
+    /// 下一次自动滚动的时间。None = 现在不需要自动滚动
+    next_autoscroll: Option<Instant>,
 }
 
 impl MessageList {
@@ -114,20 +125,29 @@ impl MessageList {
                 if !self.text_area.contains(pos) {
                     return MouseResult::Ignored;
                 }
-                self.selection = self.hit(mouse.column, mouse.row).map(Selection::start);
+                let clicks = self.clicks.click(mouse.column, mouse.row);
+                self.selection = match (&self.layout, self.hit(mouse.column, mouse.row)) {
+                    (Some((_, doc)), Some(hit)) => Some(Selection::start_unit(doc, hit, clicks)),
+                    _ => None,
+                };
                 self.selecting = self.selection.is_some();
+                self.drag_pos = pos;
                 self.selecting
             }
             MouseEventKind::Drag(MouseButton::Left) if self.selecting => {
-                if let Some(hit) = self.hit(mouse.column, mouse.row)
-                    && let Some(selection) = &mut self.selection
-                {
-                    selection.extend(hit);
-                }
+                self.drag_pos = Position::new(mouse.column, mouse.row);
+                self.extend_selection();
+                // 拖出了文字区的上下边：开始定时自动滚动；拖回来就停
+                self.next_autoscroll = match (self.autoscroll_speed(), self.next_autoscroll) {
+                    (0, _) => None,
+                    (_, Some(next)) => Some(next),
+                    (_, None) => Some(Instant::now() + AUTOSCROLL_INTERVAL),
+                };
                 true
             }
             MouseEventKind::Up(MouseButton::Left) if self.selecting => {
                 self.selecting = false;
+                self.next_autoscroll = None;
                 // 松开就复制（和很多终端的“选中即复制”一样）。只是点了一下没拖动时没有文字
                 if let Some(text) = self.selected_text() {
                     return MouseResult::Copy(text);
@@ -141,6 +161,57 @@ impl MessageList {
         } else {
             MouseResult::Ignored
         }
+    }
+
+    /// 选区的另一头跟到鼠标现在的位置
+    fn extend_selection(&mut self) {
+        if let Some(hit) = self.hit(self.drag_pos.x, self.drag_pos.y)
+            && let Some(selection) = &mut self.selection
+        {
+            selection.extend(hit);
+        }
+    }
+
+    /// 拖选时鼠标在文字区外面多远：负数 = 在上面，正数 = 在下面，0 = 在里面。
+    /// 离得越远滚得越快，最快一次 5 行
+    fn autoscroll_speed(&self) -> i32 {
+        let area = self.text_area;
+        let row = i32::from(self.drag_pos.y);
+        let distance = if row < i32::from(area.top()) {
+            row - i32::from(area.top())
+        } else if row >= i32::from(area.bottom()) {
+            row - i32::from(area.bottom()) + 1
+        } else {
+            0
+        };
+        distance.clamp(-5, 5)
+    }
+
+    /// 离下一次自动滚动还有多久。事件循环靠它知道要在什么时候醒来
+    pub fn next_tick(&self) -> Option<Duration> {
+        let next = self.next_autoscroll?;
+        Some(next.saturating_duration_since(Instant::now()))
+    }
+
+    /// 到点了就自动滚动一次，并让选区跟上。每一轮事件循环都会调用，没到点什么都不做
+    pub fn on_tick(&mut self) {
+        let Some(next) = self.next_autoscroll else {
+            return;
+        };
+        if Instant::now() < next {
+            return;
+        }
+        let speed = self.autoscroll_speed();
+        let lines = speed.unsigned_abs() as u16;
+        if speed < 0 {
+            // 往上滚，但不能超过顶。这里先夹好，因为马上就要用新位置算选区
+            self.scroll_up = self.scroll_up.saturating_add(lines).min(self.max_scroll());
+        } else {
+            self.scroll_down_by(lines);
+        }
+        // 内容滚动了，鼠标底下换成了别的字
+        self.extend_selection();
+        self.next_autoscroll = Some(Instant::now() + AUTOSCROLL_INTERVAL);
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -180,7 +251,8 @@ impl MessageList {
 
     /// 可见区域第一行是第几行（从顶部数）
     fn top(&self) -> u16 {
-        self.max_scroll() - self.scroll_up
+        // scroll_up 只在 render 时才夹到上限，渲染之前就算位置的话可能超过，所以用 saturating
+        self.max_scroll().saturating_sub(self.scroll_up)
     }
 }
 
