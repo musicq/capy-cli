@@ -4,7 +4,8 @@ mod messages;
 use std::io;
 
 use ratatui::crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyboardEnhancementFlags, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
@@ -29,7 +30,13 @@ pub fn run() -> io::Result<()> {
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
         }
+        // 让终端把鼠标事件（包括滚轮）发给我们，而不是自己处理。
+        // 副作用：终端原生的拖动选中被接管，Zed 里按住 Shift 拖动才能选中文字
+        execute!(io::stdout(), EnableMouseCapture)?;
+
         let result = app.run(terminal);
+
+        execute!(io::stdout(), DisableMouseCapture)?;
         if enhanced {
             execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
         }
@@ -49,24 +56,39 @@ impl App {
         while !self.exit {
             terminal.draw(|frame| self.render(frame))?;
 
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                match key.code {
-                    KeyCode::Esc => self.exit = true,
-                    // 消息区翻页。TextArea 默认也用 PageUp/PageDown 滚它自己，这里先截下来
-                    KeyCode::PageUp => self.messages.page_up(),
-                    KeyCode::PageDown => self.messages.page_down(),
-                    // 其他按键都交给输入框自己处理
-                    _ => {
-                        if let Some(text) = self.input.handle_key(key) {
-                            self.send(text);
-                        }
-                    }
-                }
+            // 现在有键盘和鼠标两种事件，用 match 分开处理
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
+                Event::Mouse(mouse) => self.on_mouse(mouse),
+                _ => {}
             }
         }
         Ok(())
+    }
+
+    fn on_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.exit = true,
+            // 消息区翻页。TextArea 默认也用 PageUp/PageDown 滚它自己，这里先截下来
+            KeyCode::PageUp => self.messages.page_up(),
+            KeyCode::PageDown => self.messages.page_down(),
+            // 其他按键都交给输入框自己处理
+            _ => {
+                if let Some(text) = self.input.handle_key(key) {
+                    self.send(text);
+                }
+            }
+        }
+    }
+
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        // 滚轮一格滚 3 行。不管鼠标在哪个区域都滚消息区，输入框有自己的光标滚动
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.messages.scroll_up_by(3),
+            MouseEventKind::ScrollDown => self.messages.scroll_down_by(3),
+            // 点击、移动等先不管
+            _ => {}
+        }
     }
 
     /// 发送一条用户消息。现在用 echo 假装回复，以后换成真正调用 agent

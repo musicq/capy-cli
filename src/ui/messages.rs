@@ -32,13 +32,22 @@ impl MessageList {
         self.scroll_up = 0;
     }
 
+    /// 往上滚 n 行。这里不管上限，render 时才知道最多能滚多少
+    pub fn scroll_up_by(&mut self, n: u16) {
+        self.scroll_up = self.scroll_up.saturating_add(n);
+    }
+
+    pub fn scroll_down_by(&mut self, n: u16) {
+        self.scroll_up = self.scroll_up.saturating_sub(n);
+    }
+
     /// 往上翻一页。保留 1 行重叠，翻页后还能看到上一页的最后一行，不容易看丢
     pub fn page_up(&mut self) {
-        self.scroll_up = self.scroll_up.saturating_add(self.page_step());
+        self.scroll_up_by(self.page_step());
     }
 
     pub fn page_down(&mut self) {
-        self.scroll_up = self.scroll_up.saturating_sub(self.page_step());
+        self.scroll_down_by(self.page_step());
     }
 
     fn page_step(&self) -> u16 {
