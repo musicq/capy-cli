@@ -104,6 +104,10 @@ impl TurnView {
             self.running_tools
                 .insert(call.id.clone(), (index, call.clone()));
         }
+        // 流里开了头、最后却不在回复里的工具调用（Claude 被拒绝后换模型接手时会丢掉前面的）
+        for &index in started.iter().skip(reply.tool_calls().count()) {
+            messages.set_text(index, "✗ 已放弃".to_string());
+        }
     }
 
     /// 请用户确认一个工具调用：要做什么写在那次调用下面

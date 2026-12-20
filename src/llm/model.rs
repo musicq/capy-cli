@@ -4,18 +4,22 @@
 //! 上下文长度、价格这些等第一次用到时再照官方文档补上
 
 /// 协议。一种协议对应一个适配器
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Api {
     /// OpenAI Chat Completions 以及各家的兼容接口
     OpenAiCompletions,
+    /// Anthropic Messages（Claude）
+    AnthropicMessages,
 }
 
-/// “兼容 OpenAI”的各家在细节上不一样，差异写在这里，
+/// 同一个协议下各家、各模型在细节上的差异写在这里，
 /// 适配器按它调整，而不是到处写 if provider == "deepseek"
 #[derive(Debug)]
 pub struct Compat {
-    /// 思考内容放在 assistant 消息的哪个字段里。DeepSeek 是 reasoning_content
+    /// OpenAI 兼容：思考内容放在 assistant 消息的哪个字段里。DeepSeek 是 reasoning_content
     pub reasoning_field: Option<&'static str>,
+    /// Anthropic：被安全策略拒绝时，让服务器自动换一个模型接着回答（fallbacks: "default"）
+    pub refusal_fallbacks: bool,
 }
 
 #[derive(Debug)]
@@ -28,11 +32,16 @@ pub struct Model {
     pub base_url: &'static str,
     /// API key 从哪个环境变量读
     pub api_key_env: &'static str,
+    /// 每次请求的输出上限。None = 不发，用服务器默认值（Anthropic 必须发）
+    pub max_tokens: Option<u32>,
+    /// 思考强度。None = 不发，用服务器默认值
+    pub effort: Option<&'static str>,
     pub compat: Compat,
 }
 
 const DEEPSEEK_COMPAT: Compat = Compat {
     reasoning_field: Some("reasoning_content"),
+    refusal_fallbacks: false,
 };
 
 /// 程序里一直存在的静态数据：到处传 &'static Model，不用 clone，也不用管生命周期
@@ -43,6 +52,9 @@ pub static MODELS: &[Model] = &[
         api: Api::OpenAiCompletions,
         base_url: "https://api.deepseek.com",
         api_key_env: "DEEPSEEK_API_KEY",
+        max_tokens: None,
+        // DeepSeek 默认开思考、强度 high
+        effort: None,
         compat: DEEPSEEK_COMPAT,
     },
     Model {
@@ -51,7 +63,25 @@ pub static MODELS: &[Model] = &[
         api: Api::OpenAiCompletions,
         base_url: "https://api.deepseek.com",
         api_key_env: "DEEPSEEK_API_KEY",
+        max_tokens: None,
+        // DeepSeek 默认开思考、强度 high
+        effort: None,
         compat: DEEPSEEK_COMPAT,
+    },
+    Model {
+        provider: "anthropic",
+        id: "claude-opus-5-5",
+        api: Api::AnthropicMessages,
+        base_url: "https://api.anthropic.com",
+        // 没设置的话，适配器会试试 `ant auth login` 登录的账号
+        api_key_env: "ANTHROPIC_API_KEY",
+        max_tokens: Some(64_000),
+        // 这个模型默认是 medium，写代码用 high 更稳
+        effort: Some("high"),
+        compat: Compat {
+            reasoning_field: None,
+            refusal_fallbacks: true,
+        },
     },
 ];
 

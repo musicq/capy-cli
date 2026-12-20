@@ -112,7 +112,11 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
         return format!("✗ {first}");
     }
     match call.name.as_str() {
-        "read_file" => format!("读了 {} 行", result.content.lines().count()),
+        // 文件内容的每一行都是“行号\t内容”，末尾的提示行不算
+        "read_file" => {
+            let lines = result.content.lines().filter(|line| line.contains('\t'));
+            format!("读了 {} 行", lines.count())
+        }
         "grep" if result.content == "No matches." => "没有找到".to_string(),
         "grep" => format!("{} 处匹配", result.content.lines().count()),
         "edit_file" => "已修改".to_string(),

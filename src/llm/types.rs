@@ -4,6 +4,8 @@
 
 use serde_json::Value;
 
+use super::model::Api;
+
 /// 对话历史里的一条
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -31,9 +33,20 @@ pub struct AssistantMessage {
 #[derive(Debug, Clone)]
 pub enum AssistantContent {
     Text(String),
-    /// 思考过程。DeepSeek 带 tools 请求时要求原样传回，所以必须存进历史
-    Thinking(String),
+    /// 思考过程。DeepSeek 带 tools 请求时要求原样传回；Anthropic 的思考带签名，
+    /// 也要原样传回。所以必须存进历史
+    Thinking {
+        text: String,
+        /// Anthropic 用它验证思考内容没被改过。DeepSeek 没有，是 None
+        signature: Option<String>,
+    },
     ToolCall(ToolCall),
+    /// 某个协议特有、统一层不理解的块（比如 Anthropic 换模型接手时的 fallback 块）。
+    /// 原样存着，只有同一个协议的适配器会把它送回去，其他协议直接跳过
+    Opaque {
+        api: Api,
+        block: Value,
+    },
 }
 
 /// 模型要求调用一个工具

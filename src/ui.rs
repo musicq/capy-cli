@@ -234,6 +234,14 @@ impl App {
             self.toast.show(ToastKind::Error, "等这条回复完再发");
             return;
         }
+        // /model：查看或切换模型。本地命令，不发给模型
+        let mut words = text.split_whitespace();
+        if words.next() == Some("/model") {
+            let name = words.next().unwrap_or("");
+            self.messages.push(Role::User, text.clone());
+            self.switch_model(name);
+            return;
+        }
         // /md 是本地命令，显示 markdown 样例，不发给模型
         if text.trim() == "/md" {
             self.messages.push(Role::User, text);
@@ -256,6 +264,29 @@ impl App {
             handle,
             approval: None,
         });
+    }
+
+    /// 不带名字：列出所有模型。带名字：换成那个模型，之前的对话接着用
+    fn switch_model(&mut self, name: &str) {
+        let reply = if name.is_empty() {
+            let mut list = String::from("可用的模型（`/model 名字` 切换）：\n");
+            for model in llm::MODELS {
+                let full = format!("{}/{}", model.provider, model.id);
+                let current = if std::ptr::eq(model, self.model) {
+                    "（当前）"
+                } else {
+                    ""
+                };
+                list.push_str(&format!("\n- `{full}`{current}"));
+            }
+            list
+        } else if let Some(model) = llm::find(name) {
+            self.model = model;
+            format!("已切换到 `{name}`")
+        } else {
+            format!("⚠ 没有叫 `{name}` 的模型，输入 /model 查看全部")
+        };
+        self.messages.push(Role::Assistant, reply);
     }
 
     /// 看看 agent 有没有新消息。try_recv 不会阻塞：没有就马上返回。

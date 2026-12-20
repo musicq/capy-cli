@@ -3,8 +3,9 @@
 //! 上层（App，以后是 agent）只认识这里的类型：Message、Context、StreamEvent……
 //! 每家模型的 JSON 格式差异都关在各自的适配器里。适配器按“协议”分，不按“公司”分：
 //! DeepSeek、Kimi、Ollama 说的都是 OpenAI Chat Completions 协议，
-//! 区别只是模型表里的一份配置（地址、密钥、小怪癖）。
+//! 区别只是模型表里的一份配置（地址、密钥、小怪癖）；Claude 说的是 Anthropic Messages 协议。
 
+mod anthropic;
 mod http;
 mod model;
 mod openai;
@@ -12,7 +13,7 @@ mod sse;
 mod stream;
 mod types;
 
-pub use model::{Api, DEFAULT_MODEL, Model, find};
+pub use model::{Api, DEFAULT_MODEL, MODELS, Model, find};
 pub use stream::{EventStream, StreamEvent};
 pub use types::*;
 
@@ -32,5 +33,6 @@ pub trait Provider: Send + Sync {
 pub fn provider_for(api: &Api) -> &'static dyn Provider {
     match api {
         Api::OpenAiCompletions => &*openai::PROVIDER,
+        Api::AnthropicMessages => &*anthropic::PROVIDER,
     }
 }

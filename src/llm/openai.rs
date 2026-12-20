@@ -105,6 +105,12 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     if !ctx.tools.is_empty() {
         body["tools"] = ctx.tools.iter().map(tool_json).collect();
     }
+    if let Some(max_tokens) = model.max_tokens {
+        body["max_tokens"] = max_tokens.into();
+    }
+    if let Some(effort) = model.effort {
+        body["reasoning_effort"] = effort.into();
+    }
     body
 }
 
@@ -137,8 +143,11 @@ fn assistant_json(model: &Model, reply: &AssistantMessage) -> Value {
     for block in &reply.content {
         match block {
             AssistantContent::Text(t) => text.push_str(t),
-            AssistantContent::Thinking(t) => thinking.push_str(t),
+            // 别家模型（比如 Claude）的思考也当成思考内容传，签名这个协议用不上
+            AssistantContent::Thinking { text: t, .. } => thinking.push_str(t),
             AssistantContent::ToolCall(call) => tool_calls.push(tool_call_json(call)),
+            // 别的协议特有的块，这里用不上
+            AssistantContent::Opaque { .. } => {}
         }
     }
 
@@ -292,7 +301,10 @@ impl Partial {
     fn finish(self) -> AssistantMessage {
         let mut content = Vec::new();
         if !self.thinking.is_empty() {
-            content.push(AssistantContent::Thinking(self.thinking));
+            content.push(AssistantContent::Thinking {
+                text: self.thinking,
+                signature: None,
+            });
         }
         if !self.text.is_empty() {
             content.push(AssistantContent::Text(self.text));
@@ -380,7 +392,10 @@ mod tests {
     fn system_prompt_and_thinking_are_sent() {
         let reply = AssistantMessage {
             content: vec![
-                AssistantContent::Thinking("想一想".to_string()),
+                AssistantContent::Thinking {
+                    text: "想一想".to_string(),
+                    signature: None,
+                },
                 AssistantContent::Text("你好！".to_string()),
             ],
             stop: StopReason::EndTurn,
@@ -420,7 +435,7 @@ mod tests {
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert!(matches!(
             &reply.content[0],
-            AssistantContent::Thinking(t) if t == "想一想"
+            AssistantContent::Thinking { text, .. } if text == "想一想"
         ));
     }
 

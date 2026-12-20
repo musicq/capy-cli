@@ -78,9 +78,19 @@ async fn turn(
         if calls.is_empty() {
             return Ok(());
         }
-        // 输出被截断时，最后一个工具调用的参数可能只写了一半，不能执行
-        if reply.stop == StopReason::MaxTokens {
-            bail!("回复太长被截断，工具调用不完整，没有执行");
+        // 输出被截断时，最后一个工具调用的参数可能只写了一半；被拒绝时回复本身就不该继续。
+        // 这两种都不执行，这一回合到此为止。每个工具调用都必须有结果（不然下次请求 API 会报错），
+        // 所以给每个调用一个说明
+        if matches!(reply.stop, StopReason::MaxTokens | StopReason::Refusal) {
+            for call in &calls {
+                let result = ToolResult {
+                    call_id: call.id.clone(),
+                    content: "没有执行：回复被截断或被拒绝，工具调用可能不完整".to_string(),
+                    is_error: true,
+                };
+                emit(events, AgentEvent::ToolResult(result))?;
+            }
+            return Ok(());
         }
 
         // 一个一个执行，结果都加进历史，然后带着结果再请求一次
