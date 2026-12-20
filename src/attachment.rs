@@ -30,7 +30,7 @@ pub struct Attachment {
 impl Attachment {
     /// 屏幕上显示这张图用的说明
     pub fn label(&self) -> String {
-        format!("[图片 {}×{}]", self.width, self.height)
+        format!("[image {}×{}]", self.width, self.height)
     }
 }
 
@@ -170,7 +170,7 @@ mod tests {
         assert_eq!((attachment.width, attachment.height), (2, 2));
         let bytes = STANDARD.decode(&attachment.data).unwrap();
         assert_eq!(&bytes[..4], b"\x89PNG");
-        assert_eq!(attachment.label(), "[图片 2×2]");
+        assert_eq!(attachment.label(), "[image 2×2]");
     }
 
     #[test]

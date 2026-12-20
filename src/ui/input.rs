@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use ratatui::buffer::Buffer;
@@ -7,7 +8,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Padding, Widget};
-use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use ratatui_textarea::{CursorMove, DataCursor, TextArea, WrapMode};
 use regex::Regex;
 
 use super::theme::ACCENT;
@@ -34,7 +35,7 @@ pub struct InputBox {
     top_hover: bool,
     /// 正按着上边框拖动调整高度
     resizing: bool,
-    /// 挂在输入框上的图片。文字里的 [图片 N] 占位符里的 N 就是这里的第 N 张（从 1 数）
+    /// 挂在输入框上的图片。文字里的 [image N] 占位符里的 N 就是这里的第 N 张（从 1 数）
     images: Vec<Attachment>,
 }
 
@@ -85,12 +86,12 @@ impl InputBox {
         self.textarea.insert_str(text);
     }
 
-    /// 把一张图片挂到输入框上：在光标处插一个 [图片 N] 占位符，
+    /// 把一张图片挂到输入框上：在光标处插一个 [image N] 占位符，
     /// 和别的文字一样能编辑——把它删掉就是不要这张图了。返回占位符里的 N
     pub fn attach(&mut self, image: Attachment) -> usize {
         self.images.push(image);
         let number = self.images.len();
-        self.textarea.insert_str(format!("[图片 {number}]"));
+        self.textarea.insert_str(format!("[image {number}]"));
         number
     }
 
@@ -138,6 +139,19 @@ impl InputBox {
                 self.textarea.undo();
                 None
             }
+            // 图片占位符当成一个整体：光标落在里面时左右键整个跳过去，
+            // 退格 / Delete 一下删掉整个，不会留下半截 [image
+            KeyCode::Left if key.modifiers.is_empty() && self.skip_placeholder(false) => None,
+            KeyCode::Right if key.modifiers.is_empty() && self.skip_placeholder(true) => None,
+            KeyCode::Backspace if self.delete_placeholder(false) => None,
+            KeyCode::Delete if self.delete_placeholder(true) => None,
+            // Ctrl+W 删一个词：从占位符里面开始删的话也删整个，没碰到占位符就照 TextArea 的默认行为
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !self.delete_placeholder(false) {
+                    self.textarea.input(key);
+                }
+                None
+            }
             // 其他按键交给 TextArea 的默认映射：打字、删除、方向键，以及
             // Ctrl+A/E 行首行尾、Ctrl+K 删到行尾、Ctrl+W / Alt+Backspace 删一个词、Ctrl+R 重做等
             _ => {
@@ -145,6 +159,32 @@ impl InputBox {
                 None
             }
         }
+    }
+
+    /// 左右键跳过整个占位符。forward = 往右。返回 true 表示这次按键已经处理了
+    fn skip_placeholder(&mut self, forward: bool) -> bool {
+        let DataCursor(row, col) = self.textarea.cursor();
+        let Some(range) = placeholder_at(&self.textarea.lines()[row], col, forward) else {
+            return false;
+        };
+        let target = if forward { range.end } else { range.start };
+        self.textarea
+            .move_cursor(CursorMove::Jump(row as u16, target as u16));
+        true
+    }
+
+    /// 退格 / Delete 落在占位符上时一下删掉整个。forward = Delete（删光标后面的），
+    /// false = Backspace（删光标前面的）。返回 true 表示这次按键已经处理了
+    fn delete_placeholder(&mut self, forward: bool) -> bool {
+        let DataCursor(row, col) = self.textarea.cursor();
+        let Some(range) = placeholder_at(&self.textarea.lines()[row], col, forward) else {
+            return false;
+        };
+        // delete_str 从光标往后删，所以先把光标挪到占位符开头
+        self.textarea
+            .move_cursor(CursorMove::Jump(row as u16, range.start as u16));
+        self.textarea.delete_str(range.len());
+        true
     }
 
     /// 取出全部文字并清空输入框（图片也一起交出去）。空白内容不发送
@@ -250,16 +290,41 @@ impl InputBox {
     }
 }
 
-/// 文字里的图片占位符，比如 [图片 1]
+/// 文字里的图片占位符，比如 [image 1]
 static PLACEHOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[图片 (\d+)\]").expect("占位符正则写错了"));
+    LazyLock::new(|| Regex::new(r"\[image (\d+)\]").expect("占位符正则写错了"));
 
 /// 按 1..=count 拼出占位符，中间用空格隔开
 fn placeholders(count: usize) -> String {
     (1..=count)
-        .map(|n| format!("[图片 {n}]"))
+        .map(|n| format!("[image {n}]"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// 一行里所有占位符的字符范围（列从 0 数，和光标的位置对得上）
+fn placeholder_ranges(line: &str) -> Vec<Range<usize>> {
+    PLACEHOLDER
+        .find_iter(line)
+        .map(|found| {
+            let start = line[..found.start()].chars().count();
+            let end = start + found.as_str().chars().count();
+            start..end
+        })
+        .collect()
+}
+
+/// 光标所在位置碰到的占位符。forward = 看光标右边的字符（Delete / 右移），
+/// 否则看左边的（Backspace / 左移）。
+/// 光标正好在占位符开头时往右算碰到它，正好在结尾时往左算碰到它
+fn placeholder_at(line: &str, col: usize, forward: bool) -> Option<Range<usize>> {
+    placeholder_ranges(line).into_iter().find(|range| {
+        if forward {
+            range.start <= col && col < range.end
+        } else {
+            range.start < col && col <= range.end
+        }
+    })
 }
 
 /// 把文字里的占位符换成真正的图片：占位符的位置决定图片的顺序，
@@ -284,6 +349,12 @@ impl Widget for &mut InputBox {
         self.area = area;
         // &TextArea 本身就实现了 Widget，直接转交
         self.textarea.render(area, buf);
+        // 占位符要单独上色。TextArea 只能给整行上色，所以画完再在格子上把 [image N] 找出来改颜色
+        let inner = self
+            .textarea
+            .block()
+            .map_or(area, |block| block.inner(area));
+        color_placeholders(inner, buf);
 
         // 悬停或拖动时，把上边框那一行换成粗线并染成强调色。
         // 两个角用 ┍ ┑（竖线细、横线粗），才能和下面的细竖边框接上
@@ -298,6 +369,35 @@ impl Widget for &mut InputBox {
                     "━"
                 };
                 buf[(x, y)].set_symbol(symbol).set_fg(ACCENT);
+            }
+        }
+    }
+}
+
+/// 一个占位符最多占几格（"[image " + 几位数字 + "]"），在格子上找的时候只用看这么多
+const MAX_PLACEHOLDER_WIDTH: u16 = 24;
+
+/// 把画面上的 [image N] 占位符染成强调色。
+/// 直接在画好的格子上找：占位符全是 ASCII，一个字占一格，
+/// 从 "[" 那格开始往后拼一小段，正则认出来就改这几格的前景色
+fn color_placeholders(area: Rect, buf: &mut Buffer) {
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            if buf[(x, y)].symbol() != "[" {
+                continue;
+            }
+            let end = (x + MAX_PLACEHOLDER_WIDTH).min(area.right());
+            let text: String = (x..end).map(|i| buf[(i, y)].symbol()).collect();
+            let Some(found) = PLACEHOLDER.find(&text) else {
+                continue;
+            };
+            if found.start() != 0 {
+                continue;
+            }
+            for i in 0..found.end() as u16 {
+                let cell = &mut buf[(x + i, y)];
+                // 只改前景色，选区、光标反色这些修饰照旧
+                cell.set_style(cell.style().fg(ACCENT));
             }
         }
     }
@@ -318,6 +418,110 @@ mod tests {
             width,
             height: 10,
         }
+    }
+
+    fn text(input: &InputBox) -> String {
+        input.textarea.lines().join("\n")
+    }
+
+    fn cursor(input: &InputBox) -> (usize, usize) {
+        let DataCursor(row, col) = input.textarea.cursor();
+        (row, col)
+    }
+
+    #[test]
+    fn placeholder_moves_as_a_unit() {
+        let mut input = InputBox::default();
+        input.paste("ab");
+        input.attach(image(100));
+        assert_eq!(text(&input), "ab[image 1]");
+        // 光标在占位符后面：左键整段跳过去，落在 "[" 上
+        input.handle_key(key(KeyCode::Left));
+        assert_eq!(cursor(&input), (0, 2));
+        // 再往左就是普通的一格
+        input.handle_key(key(KeyCode::Left));
+        assert_eq!(cursor(&input), (0, 1));
+        // 右键从占位符开头整段跳到它后面
+        input.handle_key(key(KeyCode::Right));
+        input.handle_key(key(KeyCode::Right));
+        assert_eq!(cursor(&input), (0, 11));
+    }
+
+    #[test]
+    fn cursor_inside_a_placeholder() {
+        let mut input = InputBox::default();
+        input.attach(image(100));
+        input.paste("x");
+        assert_eq!(text(&input), "[image 1]x");
+        // 光标停在占位符中间：往右跳到它后面，往左跳到它前面
+        input.textarea.move_cursor(CursorMove::Jump(0, 4));
+        input.handle_key(key(KeyCode::Right));
+        assert_eq!(cursor(&input), (0, 9));
+        input.textarea.move_cursor(CursorMove::Jump(0, 4));
+        input.handle_key(key(KeyCode::Left));
+        assert_eq!(cursor(&input), (0, 0));
+        // 在中间按退格也是整个删掉
+        input.textarea.move_cursor(CursorMove::Jump(0, 4));
+        input.handle_key(key(KeyCode::Backspace));
+        assert_eq!(text(&input), "x");
+        assert_eq!(cursor(&input), (0, 0));
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_the_whole_placeholder() {
+        let mut input = InputBox::default();
+        input.paste("ab");
+        input.attach(image(100));
+        // 光标在占位符结尾：退格一下删掉整个
+        input.handle_key(key(KeyCode::Backspace));
+        assert_eq!(text(&input), "ab");
+        assert_eq!(cursor(&input), (0, 2));
+        // 再退格就是普通的一格
+        input.handle_key(key(KeyCode::Backspace));
+        assert_eq!(text(&input), "a");
+
+        // Delete：光标在占位符开头时删掉整个，光标留在原地
+        let mut input = InputBox::default();
+        input.attach(image(100));
+        input.paste("x");
+        // 左键先跳到 x 前面，再跳过整个占位符
+        input.handle_key(key(KeyCode::Left));
+        assert_eq!(cursor(&input), (0, 9));
+        input.handle_key(key(KeyCode::Left));
+        assert_eq!(cursor(&input), (0, 0));
+        input.handle_key(key(KeyCode::Delete));
+        assert_eq!(text(&input), "x");
+        assert_eq!(cursor(&input), (0, 0));
+    }
+
+    #[test]
+    fn delete_word_starting_in_a_placeholder() {
+        let mut input = InputBox::default();
+        input.paste("ab ");
+        input.attach(image(100));
+        // Ctrl+W：光标在占位符结尾，一下删掉整个占位符，不动前面的 "ab "
+        input.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(text(&input), "ab ");
+        // 不在占位符上就还是原来的删词
+        input.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(text(&input), "");
+    }
+
+    #[test]
+    fn placeholder_is_colored() {
+        let mut input = InputBox::default();
+        input.paste("ab ");
+        input.attach(image(100));
+        let area = Rect::new(0, 0, 30, 3);
+        let mut buf = Buffer::empty(area);
+        (&mut input).render(area, &mut buf);
+        // 第 1 行是内容行，文字从第 2 列开始（边框 1 格 + 内边距 1 格）
+        let line: String = (2..14).map(|x| buf[(x, 1)].symbol()).collect();
+        assert_eq!(line, "ab [image 1]");
+        // 普通文字不上色，占位符从头到尾都是强调色
+        assert_ne!(buf[(2, 1)].style().fg, Some(ACCENT));
+        assert_eq!(buf[(5, 1)].style().fg, Some(ACCENT));
+        assert_eq!(buf[(13, 1)].style().fg, Some(ACCENT));
     }
 
     #[test]
@@ -347,7 +551,7 @@ mod tests {
     fn placeholders_decide_images_and_order() {
         // 先引用的图排在前面；被删掉的占位符、瞎写的编号都不算
         let submission = parse_submission(
-            "看 [图片 2] 和 [图片 1]，还有 [图片 9]".to_string(),
+            "看 [image 2] 和 [image 1]，还有 [image 9]".to_string(),
             vec![image(100), image(200)],
         );
         assert_eq!(submission.text, "看  和 ，还有");
@@ -355,7 +559,7 @@ mod tests {
         assert_eq!(widths, vec![200, 100]);
 
         // 同一张图可以引用两次
-        let twice = parse_submission("[图片 1] [图片 1]".to_string(), vec![image(100)]);
+        let twice = parse_submission("[image 1] [image 1]".to_string(), vec![image(100)]);
         assert_eq!(twice.images.len(), 2);
         assert_eq!(twice.text, "");
 
