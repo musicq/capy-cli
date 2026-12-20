@@ -13,7 +13,10 @@ use serde_json::{Map, Value, json};
 use super::Provider;
 use super::model::Model;
 use super::stream::{EventStream, StreamEvent};
-use super::types::{AssistantContent, AssistantMessage, Context, Message, StopReason, UserContent};
+use super::types::{
+    AssistantContent, AssistantMessage, Context, Message, StopReason, ToolCall, ToolResult,
+    ToolSpec, UserContent,
+};
 
 /// 全程序共用一个适配器。LazyLock：第一次用到时才创建，之后一直复用
 pub static PROVIDER: LazyLock<OpenAiCompletions> = LazyLock::new(|| OpenAiCompletions {
@@ -77,12 +80,37 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
         messages.push(json!({"role": "system", "content": ctx.system}));
     }
     for message in &ctx.messages {
-        messages.push(match message {
-            Message::User(content) => json!({"role": "user", "content": user_text(content)}),
-            Message::Assistant(reply) => assistant_json(model, reply),
-        });
+        match message {
+            Message::User(content) => {
+                messages.push(json!({"role": "user", "content": user_text(content)}));
+            }
+            Message::Assistant(reply) => {
+                // 空的回复（出错时可能出现）有的 API 会拒绝，直接跳过
+                if !reply.content.is_empty() {
+                    messages.push(assistant_json(model, reply));
+                }
+            }
+            Message::ToolResult(result) => messages.push(tool_result_json(result)),
+        }
     }
-    json!({"model": model.id, "messages": messages})
+
+    let mut body = json!({"model": model.id, "messages": messages});
+    if !ctx.tools.is_empty() {
+        body["tools"] = ctx.tools.iter().map(tool_json).collect();
+    }
+    body
+}
+
+/// {"type": "function", "function": {name, description, parameters}}
+fn tool_json(tool: &ToolSpec) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+        },
+    })
 }
 
 fn user_text(content: &[UserContent]) -> String {
@@ -98,14 +126,23 @@ fn user_text(content: &[UserContent]) -> String {
 fn assistant_json(model: &Model, reply: &AssistantMessage) -> Value {
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut tool_calls = Vec::new();
     for block in &reply.content {
         match block {
             AssistantContent::Text(t) => text.push_str(t),
             AssistantContent::Thinking(t) => thinking.push_str(t),
+            AssistantContent::ToolCall(call) => tool_calls.push(tool_call_json(call)),
         }
     }
 
     let mut message = json!({"role": "assistant", "content": text});
+    if !tool_calls.is_empty() {
+        // 只调用工具、不说话的时候 content 用 null
+        if text.is_empty() {
+            message["content"] = Value::Null;
+        }
+        message["tool_calls"] = Value::Array(tool_calls);
+    }
     // DeepSeek：请求带 tools 时，之前每条回复的思考都必须原样传回，不然返回 400；
     // 不带 tools 时传了也会被忽略。所以有就总是传
     if let Some(field) = model.compat.reasoning_field
@@ -114,6 +151,30 @@ fn assistant_json(model: &Model, reply: &AssistantMessage) -> Value {
         message[field] = Value::String(thinking);
     }
     message
+}
+
+/// {"id", "type": "function", "function": {"name", "arguments": "JSON 字符串"}}
+fn tool_call_json(call: &ToolCall) -> Value {
+    // 这个协议里 arguments 是一个字符串，里面装着 JSON。当初解析失败存下来的原字符串原样送回
+    let arguments = match &call.arguments {
+        Value::String(raw) => raw.clone(),
+        other => other.to_string(),
+    };
+    json!({
+        "id": call.id,
+        "type": "function",
+        "function": {"name": call.name, "arguments": arguments},
+    })
+}
+
+fn tool_result_json(result: &ToolResult) -> Value {
+    // 有的 API 不接受空的 content
+    let content = if result.content.is_empty() {
+        "(no output)"
+    } else {
+        &result.content
+    };
+    json!({"role": "tool", "tool_call_id": result.call_id, "content": content})
 }
 
 // ---- 响应 JSON → 统一类型 ----
@@ -134,9 +195,32 @@ struct Choice {
 struct ResponseMessage {
     /// 只调用工具、不说话的时候是 null
     content: Option<String>,
+    tool_calls: Option<Vec<ResponseToolCall>>,
     /// 其他字段都收在这里。思考内容的字段名各家不一样（看 Compat），没法写死成 struct 字段
     #[serde(flatten)]
     rest: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct ResponseToolCall {
+    id: String,
+    function: ResponseFunction,
+}
+
+#[derive(Deserialize)]
+struct ResponseFunction {
+    name: String,
+    arguments: String,
+}
+
+/// 把 JSON 字符串形式的参数解析成对象。模型偶尔会写出坏 JSON：这时不报错中断，
+/// 原字符串存下来，执行工具时告诉模型“参数不是合法 JSON”，让它自己重试
+fn parse_arguments(raw: String) -> Value {
+    // 不带参数的工具，有的模型会给空字符串
+    if raw.trim().is_empty() {
+        return json!({});
+    }
+    serde_json::from_str(&raw).unwrap_or(Value::String(raw))
 }
 
 fn parse_response(model: &Model, response: Response) -> anyhow::Result<AssistantMessage> {
@@ -158,6 +242,13 @@ fn parse_response(model: &Model, response: Response) -> anyhow::Result<Assistant
         && !text.is_empty()
     {
         content.push(AssistantContent::Text(text));
+    }
+    for call in message.tool_calls.unwrap_or_default() {
+        content.push(AssistantContent::ToolCall(ToolCall {
+            id: call.id,
+            name: call.function.name,
+            arguments: parse_arguments(call.function.arguments),
+        }));
     }
 
     Ok(AssistantMessage {
@@ -193,8 +284,8 @@ mod tests {
     #[test]
     fn request_json() {
         let ctx = Context {
-            system: String::new(),
             messages: vec![user("你好")],
+            ..Context::default()
         };
         assert_eq!(
             request_body(deepseek(), &ctx),
@@ -217,6 +308,7 @@ mod tests {
         let ctx = Context {
             system: "你是 wren".to_string(),
             messages: vec![user("你好"), Message::Assistant(reply), user("再见")],
+            tools: Vec::new(),
         };
         assert_eq!(
             request_body(deepseek(), &ctx)["messages"],
@@ -248,6 +340,65 @@ mod tests {
             &reply.content[0],
             AssistantContent::Thinking(t) if t == "想一想"
         ));
+    }
+
+    #[test]
+    fn tool_round_trip() {
+        // 模型要求调用工具
+        let body = r#"{"choices": [{
+            "message": {
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "read_file", "arguments": "{\"path\": \"a.rs\"}"}},
+                    {"id": "call_2", "type": "function",
+                     "function": {"name": "read_file", "arguments": "{oops"}}
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }]}"#;
+        let reply = parse_response(deepseek(), serde_json::from_str(body).unwrap()).unwrap();
+        assert_eq!(reply.stop, StopReason::ToolUse);
+        let calls: Vec<_> = reply.tool_calls().collect();
+        assert_eq!(calls[0].arguments, json!({"path": "a.rs"}));
+        // 坏 JSON 原样留着
+        assert_eq!(calls[1].arguments, json!("{oops"));
+
+        // 下一次请求：带上工具定义、刚才的调用和工具结果
+        let ctx = Context {
+            system: String::new(),
+            messages: vec![
+                Message::Assistant(reply),
+                Message::ToolResult(ToolResult {
+                    call_id: "call_1".to_string(),
+                    content: String::new(),
+                    is_error: false,
+                }),
+            ],
+            tools: vec![ToolSpec {
+                name: "read_file".to_string(),
+                description: "读文件".to_string(),
+                parameters: json!({"type": "object"}),
+            }],
+        };
+        assert_eq!(
+            request_body(deepseek(), &ctx),
+            json!({
+                "model": "deepseek-flash",
+                "messages": [
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "call_1", "type": "function",
+                         "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}},
+                        {"id": "call_2", "type": "function",
+                         "function": {"name": "read_file", "arguments": "{oops"}},
+                    ]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "(no output)"},
+                ],
+                "tools": [{"type": "function", "function": {
+                    "name": "read_file", "description": "读文件", "parameters": {"type": "object"},
+                }}],
+            })
+        );
     }
 
     #[test]

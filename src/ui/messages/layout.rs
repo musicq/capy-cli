@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::markdown;
 use super::{Message, Role};
-use crate::ui::theme::{ACCENT, USER_TEXT};
+use crate::ui::theme::{ACCENT, MUTED, TOOL, USER_TEXT};
 
 /// 角色标记和续行缩进都占 2 格
 const PREFIX_WIDTH: usize = 2;
@@ -112,6 +112,7 @@ impl Document {
             match msg.role {
                 Role::User => render_plain(&mut builder, &msg.text),
                 Role::Assistant => markdown::render(&mut builder, &msg.text),
+                Role::Tool => render_tool(&mut builder, &msg.text),
             }
             let (text, lines) = builder.finish();
             doc.texts.push(text);
@@ -131,6 +132,22 @@ fn render_plain(builder: &mut MessageBuilder, text: &str) {
     let style = Style::new().fg(USER_TEXT);
     for line in text.split('\n') {
         builder.paragraph(&[(line.to_string(), style)], &[], &[]);
+    }
+}
+
+/// 工具调用：第一行是调用了什么，下面几行是结果摘要，暗色显示
+fn render_tool(builder: &mut MessageBuilder, text: &str) {
+    let muted = Style::new().fg(MUTED);
+    let indent = [Part::Decor("  ".to_string(), muted)];
+    for (i, line) in text.split('\n').enumerate() {
+        if i == 0 {
+            builder.paragraph(&[(line.to_string(), Style::new())], &[], &[]);
+        } else {
+            // 结果的第一行前面有个拐角，表示它属于上面那次调用。拐角是装饰，不会被复制
+            let corner = [Part::Decor("└ ".to_string(), muted)];
+            let first: &[Part] = if i == 1 { &corner } else { &indent };
+            builder.paragraph(&[(line.to_string(), muted)], first, &indent);
+        }
     }
 }
 
@@ -186,6 +203,8 @@ impl MessageBuilder {
             }
             // 回复：第一行一个绿点，其余行缩进对齐
             Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
+            // 工具调用：第一行一个菱形，结果缩进在下面
+            Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
         };
         MessageBuilder {
             msg,

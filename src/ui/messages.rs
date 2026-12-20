@@ -24,6 +24,8 @@ const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 pub enum Role {
     User,
     Assistant,
+    /// 一次工具调用：调用了什么，结果怎样
+    Tool,
 }
 
 pub struct Message {
@@ -70,12 +72,28 @@ pub struct MessageList {
 }
 
 impl MessageList {
-    pub fn push(&mut self, role: Role, text: String) {
+    /// 加一条消息，返回它的位置，以后可以用 set_text 改它
+    pub fn push(&mut self, role: Role, text: String) -> usize {
         self.messages.push(Message { role, text });
         // 内容变了，排版要重来
         self.layout = None;
         // 来了新消息就跳回底部
         self.scroll_up = 0;
+        self.messages.len() - 1
+    }
+
+    /// 改某一条消息的文字（工具结果回来了，补到那条工具调用下面）
+    pub fn set_text(&mut self, index: usize, text: String) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.text = text;
+            self.layout = None;
+        }
+    }
+
+    /// 去掉最后一条（没有文字的回复不用占一行“思考中…”）
+    pub fn pop(&mut self) {
+        self.messages.pop();
+        self.layout = None;
     }
 
     /// 替换最后一条消息的文字（占位的“思考中…”换成真正的回复）

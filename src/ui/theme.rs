@@ -8,6 +8,9 @@ pub const ACCENT: Color = Color::Rgb(78, 189, 98);
 /// 用户消息的文字：比正文暗一些的灰
 pub const USER_TEXT: Color = Color::Rgb(150, 156, 168);
 
+/// 工具调用前面的标记
+pub const TOOL: Color = Color::Rgb(209, 154, 102);
+
 /// 不重要的东西：边框、引用竖线、代码块语言标签
 pub const MUTED: Color = Color::DarkGray;
 

@@ -1,4 +1,6 @@
+mod agent;
 mod llm;
+mod tools;
 mod ui;
 
 use std::io;

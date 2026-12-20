@@ -5,6 +5,7 @@ mod pointer;
 mod theme;
 mod toast;
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -19,7 +20,9 @@ use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::llm::{self, AssistantMessage, Context, Message, Model, StopReason, UserContent};
+use crate::agent::{self, AgentEvent};
+use crate::llm::{self, AssistantMessage, Message, Model, StopReason, ToolCall, UserContent};
+use crate::tools;
 use clipboard::Clipboard;
 use input::InputBox;
 use messages::{MessageList, MouseResult, Role};
@@ -61,9 +64,6 @@ pub fn run() -> io::Result<()> {
     })
 }
 
-/// 后台请求的结果：模型的回复，或者出错的原因
-type Reply = anyhow::Result<AssistantMessage>;
-
 struct App {
     messages: MessageList,
     input: InputBox,
@@ -82,16 +82,20 @@ struct App {
     /// tokio 运行时：网络请求是 async 的，要在它上面跑。
     /// UI 循环本身还是同步的，只是把请求交给它在后台线程执行
     runtime: tokio::runtime::Runtime,
-    /// 后台任务通过这个 channel 把回复送回 UI 循环
-    reply_tx: Sender<Reply>,
-    reply_rx: Receiver<Reply>,
-    /// 正在等回复
+    /// agent 在后台任务里跑，通过这个 channel 把发生的事告诉 UI 循环
+    events_tx: Sender<AgentEvent>,
+    events_rx: Receiver<AgentEvent>,
+    /// agent 正在跑一个回合
     waiting: bool,
+    /// 最后一条消息是“思考中…”占位，回复到了要换掉
+    placeholder: bool,
+    /// 还没出结果的工具调用：调用 id → (这次调用在消息区的位置, 调用本身)
+    running_tools: HashMap<String, (usize, ToolCall)>,
 }
 
 impl App {
     fn new() -> io::Result<Self> {
-        let (reply_tx, reply_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
         Ok(App {
             messages: MessageList::default(),
             input: InputBox::default(),
@@ -102,9 +106,11 @@ impl App {
             history: Vec::new(),
             model: llm::find(llm::DEFAULT_MODEL).expect("默认模型应该在模型表里"),
             runtime: tokio::runtime::Runtime::new()?,
-            reply_tx,
-            reply_rx,
+            events_tx,
+            events_rx,
             waiting: false,
+            placeholder: false,
+            running_tools: HashMap::new(),
         })
     }
 
@@ -113,7 +119,7 @@ impl App {
             // 拖选到边上时的自动滚动是按时间走的：每一轮先看看到点没有。
             // 放在这里而不是只在“等事件超时”时做，是因为鼠标一直在动的话事件不断，永远等不到超时
             self.messages.on_tick();
-            self.receive_replies();
+            self.receive_events();
             terminal.draw(|frame| self.render(frame))?;
 
             // 有定时要做的事（提示到点要消失、自动滚动），就最多等到那个时候：
@@ -231,43 +237,76 @@ impl App {
         self.messages.push(Role::User, text.clone());
         self.history
             .push(Message::User(vec![UserContent::Text(text)]));
-        // 先放一条占位的回复，回复到了再替换掉
-        self.messages.push(Role::Assistant, "思考中…".to_string());
         self.waiting = true;
 
         // 后台任务要拿走自己的一份数据（'static）：历史复制一份，Sender 也复制一份。
-        // model 是 &'static，provider 也是 &'static，直接带进去就行
-        let ctx = Context {
-            system: String::new(),
-            messages: self.history.clone(),
-        };
-        let model = self.model;
-        let provider = llm::provider_for(&model.api);
-        let reply_tx = self.reply_tx.clone();
-        self.runtime.spawn(async move {
-            // 现在还不显示过程，只要最后的完整回复
-            let reply = provider.stream(model, &ctx).finish().await;
-            // UI 已经退出时接收端没了，send 会失败，忽略就好
-            let _ = reply_tx.send(reply);
-        });
+        // model 是 &'static，直接带进去就行
+        self.runtime.spawn(agent::run_turn(
+            self.model,
+            self.history.clone(),
+            self.events_tx.clone(),
+        ));
     }
 
-    /// 看看后台有没有送回回复。try_recv 不会阻塞：没有就马上返回
-    fn receive_replies(&mut self) {
-        while let Ok(reply) = self.reply_rx.try_recv() {
-            self.waiting = false;
-            match reply {
-                Ok(reply) => {
-                    let mut text = reply.text();
-                    if let Some(notice) = stop_notice(&reply.stop) {
-                        text.push_str(&format!("\n\n⚠ {notice}"));
-                    }
-                    self.messages.replace_last(text);
-                    // 历史里存完整的回复（包括思考），下次请求要原样传回去
-                    self.history.push(Message::Assistant(reply));
+    /// 看看 agent 有没有新消息。try_recv 不会阻塞：没有就马上返回
+    fn receive_events(&mut self) {
+        while let Ok(event) = self.events_rx.try_recv() {
+            match event {
+                AgentEvent::RequestStart => {
+                    // 先放一条占位的回复，回复到了再替换掉
+                    self.messages.push(Role::Assistant, "思考中…".to_string());
+                    self.placeholder = true;
                 }
-                Err(e) => self.messages.replace_last(format!("⚠ 请求失败：{e:#}")),
+                AgentEvent::Reply(reply) => self.show_reply(reply),
+                AgentEvent::ToolResult(result) => {
+                    if let Some((index, call)) = self.running_tools.remove(&result.call_id) {
+                        let summary = tools::summarize(&call, &result);
+                        self.messages
+                            .set_text(index, format!("{}\n{summary}", tools::describe(&call)));
+                    }
+                    self.history.push(Message::ToolResult(result));
+                }
+                AgentEvent::Error(e) => self.show_assistant(format!("⚠ 请求失败：{e}")),
+                AgentEvent::Done => {
+                    self.waiting = false;
+                    self.running_tools.clear();
+                }
             }
+        }
+    }
+
+    /// 模型的一条回复：文字换掉占位，每个工具调用单独一条
+    fn show_reply(&mut self, reply: AssistantMessage) {
+        let mut text = reply.text();
+        if let Some(notice) = stop_notice(&reply.stop) {
+            text.push_str(&format!("\n\n⚠ {notice}"));
+        }
+        if text.is_empty() {
+            // 只调用工具、不说话：占位直接去掉
+            if self.placeholder {
+                self.messages.pop();
+                self.placeholder = false;
+            }
+        } else {
+            self.show_assistant(text);
+        }
+
+        for call in reply.tool_calls() {
+            let index = self.messages.push(Role::Tool, tools::describe(call));
+            self.running_tools
+                .insert(call.id.clone(), (index, call.clone()));
+        }
+        // 历史里存完整的回复（包括思考），下次请求要原样传回去
+        self.history.push(Message::Assistant(reply));
+    }
+
+    /// 显示一条助手的话：有占位就换掉占位，没有就新加一条
+    fn show_assistant(&mut self, text: String) {
+        if self.placeholder {
+            self.messages.replace_last(text);
+            self.placeholder = false;
+        } else {
+            self.messages.push(Role::Assistant, text);
         }
     }
 
