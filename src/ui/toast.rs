@@ -12,6 +12,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget};
+use unicode_width::UnicodeWidthStr;
 
 use super::theme::ACCENT;
 
@@ -146,9 +147,18 @@ impl Widget for &Toast {
         let y = area.y + MARGIN_TOP;
         for pos in card_area.positions() {
             let target = Position::new(x + pos.x, y + pos.y);
-            if area.contains(target) {
-                buf[target] = card[pos].clone();
+            if !area.contains(target) {
+                continue;
             }
+            let mut cell = card[pos].clone();
+            // 中文这种宽字符占两格。卡片滑到一半时，宽字符可能刚好压在屏幕最后一列，
+            // 右半边在屏幕外面。终端在最后一列放不下两格宽的字，会把它折到下一行开头画出来，
+            // 而我们的 Buffer 不知道这件事，之后也不会去擦它，就留下了残影。
+            // 所以放不下的宽字符换成空格
+            if target.x + cell.symbol().width() as u16 > area.right() {
+                cell.set_symbol(" ");
+            }
+            buf[target] = cell;
         }
     }
 }
@@ -163,6 +173,23 @@ mod tests {
         assert_eq!(ease_out(1.0), 1.0);
         // 前半段已经走了大半，后半段慢下来
         assert!(ease_out(0.5) > 0.8);
+    }
+
+    #[test]
+    fn wide_char_never_on_last_column() {
+        let mut toast = Toast::default();
+        toast.show(ToastKind::Success, "已复制");
+        let area = Rect::new(0, 0, 20, 5);
+        // 把动画拨到不同的进度，每一帧都检查：最后一列不能是宽字符
+        for ms in 0..180 {
+            toast.current.as_mut().unwrap().shown_at = Instant::now() - Duration::from_millis(ms);
+            let mut buf = Buffer::empty(area);
+            (&toast).render(area, &mut buf);
+            for y in 0..area.height {
+                let last = &buf[(area.right() - 1, y)];
+                assert!(last.symbol().width() <= 1, "{ms}ms: {:?}", last.symbol());
+            }
+        }
     }
 
     #[test]
