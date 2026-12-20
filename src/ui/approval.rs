@@ -1,6 +1,6 @@
 //! 确认面板：agent 要改文件或跑命令时，在输入框的位置弹出来，问用户允不允许。
 //!
-//! 面板显示的时候按键都归它：↑↓ 选、Enter 确认，也可以直接按 y / n，Esc 等于拒绝。
+//! 面板显示的时候按键都归它：↑↓ 选、Enter 确认，也可以直接按 y / a / n，Esc 等于拒绝。
 //! 鼠标点选项也行
 
 use ratatui::buffer::Buffer;
@@ -16,19 +16,43 @@ use crate::tools;
 
 /// 预览最多显示几行，再多就省略
 const MAX_PREVIEW_LINES: usize = 12;
-/// 选项：显示的文字、快捷键
-const OPTIONS: [(&str, &str); 2] = [("允许", "y"), ("拒绝", "n")];
+/// 用户的选择
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice {
+    /// 这一次允许
+    Allow,
+    /// 允许，并且切到 full access，以后都不问
+    AllowAll,
+    Deny,
+}
+
+impl Choice {
+    pub fn allowed(self) -> bool {
+        self != Choice::Deny
+    }
+}
+
+/// 选项：选择、显示的文字、快捷键。顺序就是屏幕上的顺序
+const OPTIONS: [(Choice, &str, &str); 3] = [
+    (Choice::Allow, "允许", "y"),
+    (
+        Choice::AllowAll,
+        "允许，以后都不问（切到 full access）",
+        "a",
+    ),
+    (Choice::Deny, "拒绝", "n"),
+];
 
 pub struct ApprovalPrompt {
     /// 第一行：调用了什么工具、对什么东西
     title: String,
     /// 下面的预览：要写的内容、要改的行、完整的命令
     preview: Vec<String>,
-    /// 当前选中的选项：0 允许，1 拒绝
+    /// 当前选中的是 OPTIONS 里的第几个
     selected: usize,
-    /// 上一次画的时候整个面板和两个选项在屏幕上的位置，鼠标要用
+    /// 上一次画的时候整个面板和每个选项在屏幕上的位置，鼠标要用
     area: Rect,
-    option_areas: [Rect; 2],
+    option_areas: [Rect; OPTIONS.len()],
 }
 
 impl ApprovalPrompt {
@@ -39,26 +63,29 @@ impl ApprovalPrompt {
             preview: preview.lines().map(str::to_string).collect(),
             selected: 0,
             area: Rect::default(),
-            option_areas: [Rect::default(); 2],
+            option_areas: [Rect::default(); OPTIONS.len()],
         }
     }
 
-    /// 按键。做出选择时返回 Some(是否允许)
-    pub fn handle_key(&mut self, key: KeyEvent) -> Option<bool> {
+    /// 按键。做出选择时返回 Some(选择)。
+    /// Shift+Tab 不在这里：它是全局的切换模式键，App 先截走了
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Choice> {
+        let last = OPTIONS.len() - 1;
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.selected = 0,
-            KeyCode::Down | KeyCode::Char('j') => self.selected = 1,
-            KeyCode::Tab | KeyCode::BackTab => self.selected = 1 - self.selected,
-            KeyCode::Enter => return Some(self.selected == 0),
-            KeyCode::Char('y' | 'Y' | '1') => return Some(true),
-            KeyCode::Char('n' | 'N' | '2') | KeyCode::Esc => return Some(false),
+            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(last),
+            KeyCode::Tab => self.selected = (self.selected + 1) % OPTIONS.len(),
+            KeyCode::Enter => return Some(OPTIONS[self.selected].0),
+            KeyCode::Char('y' | 'Y' | '1') => return Some(Choice::Allow),
+            KeyCode::Char('a' | 'A' | '2') => return Some(Choice::AllowAll),
+            KeyCode::Char('n' | 'N' | '3') | KeyCode::Esc => return Some(Choice::Deny),
             _ => {}
         }
         None
     }
 
     /// 鼠标：移到选项上就选中它，点一下就是确定
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<bool> {
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Choice> {
         let pos = Position::new(mouse.column, mouse.row);
         let hovered = self
             .option_areas
@@ -66,7 +93,7 @@ impl ApprovalPrompt {
             .position(|area| area.contains(pos))?;
         self.selected = hovered;
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => Some(hovered == 0),
+            MouseEventKind::Down(MouseButton::Left) => Some(OPTIONS[hovered].0),
             _ => None,
         }
     }
@@ -76,7 +103,7 @@ impl ApprovalPrompt {
         self.area.contains(pos)
     }
 
-    /// 面板需要多高：边框 2 行 + 标题 1 行 + 预览 + 空行 1 行 + 选项 2 行
+    /// 面板需要多高：边框 2 行 + 标题 1 行 + 预览 + 空行 1 行 + 每个选项 1 行
     pub fn height(&self) -> u16 {
         let preview = self.preview_lines().len() as u16;
         2 + 1 + preview + 1 + OPTIONS.len() as u16
@@ -105,7 +132,7 @@ impl Widget for &mut ApprovalPrompt {
             .border_style(Style::new().fg(TOOL))
             .title(Span::styled(" 需要你确认 ", Style::new().fg(TOOL).bold()))
             .title_bottom(Span::styled(
-                " ↑↓ 选择 · Enter 确认 · y 允许 · n / Esc 拒绝 ",
+                " ↑↓ 选择 · Enter 确认 · y 允许 · a 都允许 · n / Esc 拒绝 ",
                 Style::new().fg(MUTED),
             ))
             .padding(Padding::horizontal(1));
@@ -126,7 +153,7 @@ impl Widget for &mut ApprovalPrompt {
 
         // 选项从第几行开始（相对面板内部）
         let first_option = lines.len() as u16;
-        for (i, (label, key)) in OPTIONS.iter().enumerate() {
+        for (i, (_, label, key)) in OPTIONS.iter().enumerate() {
             let selected = i == self.selected;
             let (marker, style) = if selected {
                 ("› ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
@@ -181,32 +208,43 @@ mod tests {
     #[test]
     fn keys_choose() {
         let mut p = prompt();
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Allow));
         assert_eq!(p.handle_key(key(KeyCode::Down)), None);
-        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(false));
-        p.handle_key(key(KeyCode::Up));
-        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(true));
-        assert_eq!(p.handle_key(key(KeyCode::Char('n'))), Some(false));
-        assert_eq!(p.handle_key(key(KeyCode::Esc)), Some(false));
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::AllowAll));
+        // 到底了再按也停在最后一个
+        p.handle_key(key(KeyCode::Down));
+        p.handle_key(key(KeyCode::Down));
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Deny));
+        // Tab 转一圈回到第一个
+        p.handle_key(key(KeyCode::Tab));
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Allow));
+        assert_eq!(
+            p.handle_key(key(KeyCode::Char('a'))),
+            Some(Choice::AllowAll)
+        );
+        assert_eq!(p.handle_key(key(KeyCode::Char('n'))), Some(Choice::Deny));
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), Some(Choice::Deny));
         assert_eq!(p.handle_key(key(KeyCode::Char('x'))), None);
     }
 
     #[test]
     fn click_an_option() {
         let mut p = prompt();
-        // 边框 + 标题 + 2 行预览 + 空行 + 2 个选项
-        assert_eq!(p.height(), 8);
+        // 边框 + 标题 + 2 行预览 + 空行 + 3 个选项
+        assert_eq!(p.height(), 9);
         let area = Rect::new(0, 10, 40, p.height());
         let mut buf = Buffer::empty(area);
         (&mut p).render(area, &mut buf);
-        // “拒绝”在第 10 + 1(边框) + 4 + 1 = 16 行
+        // 选项从第 10 + 1(边框) + 4 = 15 行开始，“拒绝”是第三个，在 17 行
         let click = |row| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 5,
             row,
             modifiers: KeyModifiers::NONE,
         };
-        assert_eq!(p.handle_mouse(click(16)), Some(false));
-        assert_eq!(p.handle_mouse(click(15)), Some(true));
+        assert_eq!(p.handle_mouse(click(17)), Some(Choice::Deny));
+        assert_eq!(p.handle_mouse(click(16)), Some(Choice::AllowAll));
+        assert_eq!(p.handle_mouse(click(15)), Some(Choice::Allow));
         assert_eq!(p.handle_mouse(click(12)), None);
     }
 }

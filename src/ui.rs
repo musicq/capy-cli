@@ -2,6 +2,7 @@ mod approval;
 mod clipboard;
 mod input;
 mod messages;
+mod permission;
 mod pointer;
 mod theme;
 mod toast;
@@ -18,17 +19,18 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
-use ratatui::layout::{Constraint, Layout, Position};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::agent::{self, AgentEvent};
 use crate::llm::{self, Message, Model, ToolResult, UserContent};
-use approval::ApprovalPrompt;
+use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
 use input::InputBox;
 use messages::{MessageList, MouseResult, Role};
+use permission::PermissionMode;
 use pointer::Pointer;
 use toast::{Toast, ToastKind};
 use turn::TurnView;
@@ -83,6 +85,8 @@ struct App {
     history: Vec<Message>,
     /// 当前用的模型。换模型只要换这一项，其他代码都不用动
     model: &'static Model,
+    /// 改文件、跑命令前问不问用户
+    permission: PermissionMode,
     /// tokio 运行时：网络请求是 async 的，要在它上面跑。
     /// UI 循环本身还是同步的，只是把请求交给它在后台线程执行
     runtime: tokio::runtime::Runtime,
@@ -124,6 +128,7 @@ impl App {
             exit: false,
             history: Vec::new(),
             model: llm::find(llm::DEFAULT_MODEL).expect("默认模型应该在模型表里"),
+            permission: PermissionMode::default(),
             runtime: tokio::runtime::Runtime::new()?,
             running: None,
             turn: TurnView::default(),
@@ -172,10 +177,13 @@ impl App {
         match key.code {
             // raw mode 下终端不会把 Ctrl+C 变成中断信号，它就是一个普通按键：c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
+            // Shift+Tab 切换权限模式，什么时候都能按，包括确认面板弹出来的时候。
+            // crossterm 把 Shift+Tab 报成一个单独的键 BackTab
+            KeyCode::BackTab => self.set_permission(self.permission.toggle()),
             // agent 在等确认时，按键都交给确认面板，不进输入框
             _ if self.is_asking() => {
-                if let Some(allowed) = self.approval_mut().and_then(|a| a.prompt.handle_key(key)) {
-                    self.answer(allowed);
+                if let Some(choice) = self.approval_mut().and_then(|a| a.prompt.handle_key(key)) {
+                    self.answer(choice);
                 }
             }
             // 回合进行中按 Esc：取消
@@ -200,8 +208,8 @@ impl App {
             let choice = self
                 .approval_mut()
                 .and_then(|a| a.prompt.handle_mouse(mouse));
-            if let Some(allowed) = choice {
-                self.answer(allowed);
+            if let Some(choice) = choice {
+                self.answer(choice);
             }
             false
         } else {
@@ -335,6 +343,7 @@ impl App {
             return;
         };
         let mut done = false;
+        let full_access = self.permission == PermissionMode::FullAccess;
         while let Ok(event) = running.events.try_recv() {
             let messages = &mut self.messages;
             match event {
@@ -344,6 +353,11 @@ impl App {
                     self.turn.reply(messages, &reply);
                     // 历史里存完整的回复（包括思考），下次请求要原样传回去
                     self.history.push(Message::Assistant(reply));
+                }
+                // full access：不弹面板，直接替用户说“允许”
+                AgentEvent::Approve { call, reply } if full_access => {
+                    self.turn.answered(messages, &call.id, true);
+                    let _ = reply.send(true);
                 }
                 AgentEvent::Approve { call, reply } => {
                     self.turn.ask_approval(messages, &call);
@@ -378,8 +392,27 @@ impl App {
         self.running.as_mut()?.approval.as_mut()
     }
 
+    /// 切换权限模式。切到 full access 时如果正好在问，就当用户点了允许
+    fn set_permission(&mut self, mode: PermissionMode) {
+        self.permission = mode;
+        let message = match mode {
+            PermissionMode::AlwaysAsk => "always ask：改文件、跑命令前会先问你",
+            PermissionMode::FullAccess => "full access：改文件、跑命令都不再问",
+        };
+        self.toast.show(ToastKind::Success, message);
+        if mode == PermissionMode::FullAccess && self.is_asking() {
+            self.answer(Choice::Allow);
+        }
+    }
+
     /// 用户做出了选择：告诉 agent，面板收起来
-    fn answer(&mut self, allowed: bool) {
+    fn answer(&mut self, choice: Choice) {
+        if choice == Choice::AllowAll {
+            // 切到 full access 时，set_permission 会顺手把正在问的这个答成“允许”
+            self.set_permission(PermissionMode::FullAccess);
+            return;
+        }
+        let allowed = choice.allowed();
         if let Some(running) = &mut self.running
             && let Some(approval) = running.approval.take()
         {
@@ -426,6 +459,14 @@ impl App {
             frame.render_widget(&mut approval.prompt, bottom_area);
         } else {
             frame.render_widget(&mut self.input, bottom_area);
+            // 权限模式写在输入框下边框上，靠右，左右各让出 2 格不压住圆角
+            let border = Rect::new(
+                bottom_area.x + 2,
+                bottom_area.bottom().saturating_sub(1),
+                bottom_area.width.saturating_sub(4),
+                1,
+            );
+            frame.render_widget(self.permission, border);
             // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
             if let Some(pos) = self.input.cursor_position(bottom_area) {
                 frame.set_cursor_position(pos);
