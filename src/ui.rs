@@ -82,6 +82,10 @@ impl App {
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
+        // 先给滚动条处理（点击、拖动），它没用掉的才当滚轮看
+        if self.messages.handle_mouse(mouse) {
+            return;
+        }
         // 滚轮一格滚 3 行。不管鼠标在哪个区域都滚消息区，输入框有自己的光标滚动
         match mouse.kind {
             MouseEventKind::ScrollUp => self.messages.scroll_up_by(3),
