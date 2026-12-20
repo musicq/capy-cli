@@ -6,13 +6,13 @@
 
 use std::ops::Range;
 
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{Message, Role};
-use crate::ui::theme::{ACCENT, SELECTION_BG};
+use crate::ui::theme::ACCENT;
 
 /// 角色标记和续行缩进都占 2 格
 const PREFIX_WIDTH: usize = 2;
@@ -42,7 +42,7 @@ pub struct VisualLine {
 
 impl VisualLine {
     /// 转成 ratatui 的 Line，借用 pieces 里的字符串，不复制。
-    /// selected = 这条消息里被选中的字节范围，落在其中的正文加上选中背景色，装饰不受影响
+    /// selected = 这条消息里被选中的字节范围，落在其中的正文反色显示，装饰不受影响
     pub fn to_line(&self, selected: Option<Range<usize>>) -> Line<'_> {
         let mut spans = Vec::new();
         for piece in &self.pieces {
@@ -55,7 +55,9 @@ impl VisualLine {
             let end = src + piece.text.len();
             let lo = sel.start.clamp(src, end) - src;
             let hi = sel.end.clamp(src, end) - src;
-            let highlight = piece.style.bg(SELECTION_BG);
+            // 反色：每段文字自己的前景色、背景色对调。红字选中后变成红底，
+            // 以后 markdown 里不同颜色的字，选中后也各自是对应的反色
+            let highlight = piece.style.add_modifier(Modifier::REVERSED);
             // 切成 选区前 / 选区内 / 选区后 三段，空的段跳过
             for (range, style) in [
                 (0..lo, piece.style),
