@@ -7,8 +7,6 @@ use ratatui::widgets::{Paragraph, Widget, Wrap};
 /// 一条消息是谁说的
 pub enum Role {
     User,
-    // 接上 agent 之后才会用到，先让编译器别报“没用到”的警告
-    #[allow(dead_code)]
     Assistant,
 }
 
@@ -17,19 +15,39 @@ pub struct Message {
     pub text: String,
 }
 
-/// 消息区：按顺序保存所有消息，画的时候自动滚到最新一条
+/// 消息区：按顺序保存所有消息，默认停在最新一条，可以用 PageUp/PageDown 往回翻
 #[derive(Default)]
 pub struct MessageList {
     messages: Vec<Message>,
+    /// 从底部往上滚了几行。0 = 停在底部，跟着最新消息（和之前输入框的做法一样）
+    scroll_up: u16,
+    /// 上一次画的时候可见区域有几行，翻页时用它决定一页翻多少
+    page_height: u16,
 }
 
 impl MessageList {
     pub fn push(&mut self, role: Role, text: String) {
         self.messages.push(Message { role, text });
+        // 来了新消息就跳回底部
+        self.scroll_up = 0;
+    }
+
+    /// 往上翻一页。保留 1 行重叠，翻页后还能看到上一页的最后一行，不容易看丢
+    pub fn page_up(&mut self) {
+        self.scroll_up = self.scroll_up.saturating_add(self.page_step());
+    }
+
+    pub fn page_down(&mut self) {
+        self.scroll_up = self.scroll_up.saturating_sub(self.page_step());
+    }
+
+    fn page_step(&self) -> u16 {
+        self.page_height.saturating_sub(1).max(1)
     }
 }
 
-impl Widget for &MessageList {
+/// 给 &mut 实现：render 时要修正 scroll_up，并记下可见高度
+impl Widget for &mut MessageList {
     fn render(self, area: Rect, buf: &mut Buffer) {
         // 左右各留 1 格，和输入框里的文字大致对齐
         let area = area.inner(Margin::new(1, 0));
@@ -40,11 +58,18 @@ impl Widget for &MessageList {
             text.extend(message_lines(msg));
         }
 
-        // 自动滚到底：折行后的总行数超过可见高度，就跳过前面多出来的行
         let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+
+        // 最多能往上滚几行 = 折行后总行数 - 可见行数（宽度和高度只有现在才知道）
         let lines = paragraph.line_count(area.width) as u16;
-        let scroll = lines.saturating_sub(area.height);
-        paragraph.scroll((scroll, 0)).render(area, buf);
+        let max_scroll = lines.saturating_sub(area.height);
+        // 翻过头了就修正回来，并记下这次的可见高度给下次翻页用
+        self.scroll_up = self.scroll_up.min(max_scroll);
+        self.page_height = area.height;
+
+        // Paragraph::scroll 要的是“从顶部跳过几行”，从底部的偏移换算一下
+        let top = max_scroll - self.scroll_up;
+        paragraph.scroll((top, 0)).render(area, buf);
     }
 }
 
