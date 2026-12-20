@@ -4,7 +4,6 @@ use std::io;
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout};
-use ratatui::widgets::Block;
 use ratatui::{DefaultTerminal, Frame};
 
 use input::InputBox;
@@ -39,11 +38,12 @@ impl App {
         Ok(())
     }
 
-    fn render(&self, frame: &mut Frame) {
+    fn render(&mut self, frame: &mut Frame) {
         // 上面占满剩余空间，底部固定 5 行（上下边框 + 3 行文字）
-        let [main_area, input_area] =
+        let [_, input_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(5)]).areas(frame.area());
 
-        frame.render_widget(&self.input, input_area);
+        // &mut：输入框画的时候要修正自己的滚动位置
+        frame.render_widget(&mut self.input, input_area);
     }
 }
