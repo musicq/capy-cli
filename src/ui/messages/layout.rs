@@ -117,7 +117,6 @@ impl Document {
                 Role::User => render_plain(&mut builder, &msg.text),
                 Role::Assistant => markdown::render(&mut builder, &msg.text),
                 Role::Tool => render_tool(&mut builder, msg),
-                Role::Thinking => render_thinking(&mut builder, &msg.text),
             }
             let (text, lines) = builder.finish();
             doc.texts.push(text);
@@ -224,14 +223,6 @@ fn render_detail(builder: &mut MessageBuilder, detail: &str, scroll: usize) {
     }
 }
 
-/// 思考过程：暗色斜体，按原样分行
-fn render_thinking(builder: &mut MessageBuilder, text: &str) {
-    let style = Style::new().fg(MUTED).add_modifier(Modifier::ITALIC);
-    for line in text.split('\n') {
-        builder.paragraph(&[(line.to_string(), style)], &[], &[]);
-    }
-}
-
 /// 交给 MessageBuilder 的一行里的一个片段
 #[derive(Clone)]
 pub enum Part {
@@ -286,7 +277,6 @@ impl MessageBuilder {
             Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             // 工具调用：第一行一个菱形，结果缩进在下面
             Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
-            Role::Thinking => (("✻ ", Style::new().fg(MUTED)), ("  ", Style::new())),
         };
         MessageBuilder {
             msg,

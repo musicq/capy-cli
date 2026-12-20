@@ -11,8 +11,10 @@ use super::types::AssistantMessage;
 pub enum StreamEvent {
     /// 一小段新的文字
     TextDelta(String),
-    /// 一小段新的思考内容
-    ThinkingDelta(String),
+    /// 一小段新的思考内容。界面现在只用它知道“在思考”，不显示内容；
+    /// 内容留着：适配器的测试靠它检查解析对不对，以后想显示也不用改适配器。
+    /// 用 allow 不用 expect：测试里读了它，测试编译时这个警告本来就不会出现
+    ThinkingDelta(#[allow(dead_code, reason = "界面暂时不显示思考内容")] String),
     /// 开始写一个工具调用了（参数还在路上，写文件时参数可能很长）
     ToolCallStart { name: String },
     /// 最后一个事件，带着拼好的完整回复

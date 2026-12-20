@@ -26,8 +26,6 @@ pub enum Role {
     Assistant,
     /// 一次工具调用：调用了什么，结果怎样
     Tool,
-    /// 模型的思考过程，暗色显示，想完折叠成一行
-    Thinking,
 }
 
 pub struct Message {
@@ -172,12 +170,6 @@ impl MessageList {
     /// 鼠标在不在可以点开的标题上（换成手形指针）
     pub fn on_toggle(&self, pos: Position) -> bool {
         self.toggle_at(pos).is_some()
-    }
-
-    /// 去掉最后一条（没有文字的回复不用占一行“思考中…”）
-    pub fn pop(&mut self) {
-        self.messages.pop();
-        self.layout = None;
     }
 
     /// 替换最后一条消息的文字（占位的“思考中…”换成真正的回复）

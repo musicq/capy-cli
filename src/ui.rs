@@ -22,6 +22,8 @@ use ratatui::crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -35,6 +37,7 @@ use input::{InputBox, Submission};
 use messages::{MessageList, MouseResult, Role};
 use permission::{PermissionBadge, PermissionMode};
 use pointer::Pointer;
+use theme::{ACCENT, MUTED};
 use toast::{Toast, ToastKind};
 use turn::TurnView;
 
@@ -99,6 +102,8 @@ struct App {
     running: Option<RunningTurn>,
     /// 正在进行的回合怎么显示
     turn: TurnView,
+    /// 上一次画出来的 thinking 秒数，变了才需要重画
+    drawn_thinking: Option<u64>,
 }
 
 /// 一个正在后台跑的 agent 回合
@@ -138,6 +143,7 @@ impl App {
             runtime: tokio::runtime::Runtime::new()?,
             running: None,
             turn: TurnView::default(),
+            drawn_thinking: None,
         })
     }
 
@@ -161,8 +167,11 @@ impl App {
             if let Some(timeout) = self.next_wakeup()
                 && !event::poll(timeout)?
             {
-                // 超时醒来：通知在动、正在自动滚动的话要画下一帧；只是来看看 agent 的话先不画
-                redraw = self.toast.next_frame().is_some() || self.messages.next_tick().is_some();
+                // 超时醒来：通知在动、正在自动滚动、thinking 的秒数变了，要画下一帧；
+                // 只是来看看 agent 的话先不画
+                redraw = self.toast.next_frame().is_some()
+                    || self.messages.next_tick().is_some()
+                    || self.turn.thinking_seconds() != self.drawn_thinking;
                 continue;
             }
             redraw = true;
@@ -448,7 +457,7 @@ impl App {
             received = true;
             let messages = &mut self.messages;
             match event {
-                AgentEvent::RequestStart => self.turn.request_start(messages),
+                AgentEvent::RequestStart => self.turn.request_start(),
                 AgentEvent::Stream(event) => self.turn.stream(messages, event),
                 AgentEvent::Reply(reply) => {
                     self.turn.reply(messages, &reply);
@@ -574,6 +583,17 @@ impl App {
             );
             self.permission_badge
                 .render(self.permission, border, frame.buffer_mut());
+            // 在等回复、在思考：输入框上边框左边显示 thinking 和秒数
+            self.drawn_thinking = self.turn.thinking_seconds();
+            if let Some(seconds) = self.drawn_thinking {
+                let title = Rect::new(
+                    bottom_area.x + 2,
+                    bottom_area.y,
+                    bottom_area.width.saturating_sub(4),
+                    1,
+                );
+                frame.render_widget(thinking_title(seconds), title);
+            }
             // 鼠标停在标签上时在输入框上面弹提示（写着快捷键），盖在消息区上面
             self.permission_badge
                 .render_tooltip(screen, bottom_area.y, frame.buffer_mut());
@@ -600,6 +620,15 @@ fn draw(terminal: &mut DefaultTerminal, render: impl FnOnce(&mut Frame)) -> io::
 
 /// markdown 渲染效果的样例，发 /md 就显示这一份
 const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
+
+/// 输入框上方的“✻ thinking 3s · esc 取消”
+fn thinking_title(seconds: u64) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(" ✻ ", Style::new().fg(ACCENT)),
+        Span::styled("thinking", Style::new().fg(ACCENT).italic()),
+        Span::styled(format!(" {seconds}s · esc 取消 "), Style::new().fg(MUTED)),
+    ])
+}
 
 /// 用户消息在屏幕上显示的文字：原来的文字后面跟上每张图的说明
 fn shown_text(text: &str, images: &[Attachment]) -> String {
