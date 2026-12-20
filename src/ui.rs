@@ -7,7 +7,7 @@ mod toast;
 mod turn;
 
 use std::io;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use ratatui::crossterm::event::{
@@ -19,9 +19,11 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::{DefaultTerminal, Frame};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::agent::{self, AgentEvent};
-use crate::llm::{self, Message, Model, UserContent};
+use crate::llm::{self, Message, Model, ToolResult, UserContent};
 use clipboard::Clipboard;
 use input::InputBox;
 use messages::{MessageList, MouseResult, Role};
@@ -82,18 +84,25 @@ struct App {
     /// tokio 运行时：网络请求是 async 的，要在它上面跑。
     /// UI 循环本身还是同步的，只是把请求交给它在后台线程执行
     runtime: tokio::runtime::Runtime,
-    /// agent 在后台任务里跑，通过这个 channel 把发生的事告诉 UI 循环
-    events_tx: Sender<AgentEvent>,
-    events_rx: Receiver<AgentEvent>,
-    /// agent 正在跑一个回合
-    waiting: bool,
+    /// 正在跑的回合。None = 空闲，可以发新消息
+    running: Option<RunningTurn>,
     /// 正在进行的回合怎么显示
     turn: TurnView,
 }
 
+/// 一个正在后台跑的 agent 回合
+struct RunningTurn {
+    /// agent 通过它把发生的事告诉 UI 循环。每个回合一个新 channel：
+    /// 取消时把它丢掉，被取消的任务再发什么都收不到，不会和下一回合混在一起
+    events: Receiver<AgentEvent>,
+    /// 后台任务的把手，abort() 可以中途停掉它
+    handle: JoinHandle<()>,
+    /// agent 在等用户确认：(哪次工具调用, 回答用的发送端)
+    approval: Option<(String, oneshot::Sender<bool>)>,
+}
+
 impl App {
     fn new() -> io::Result<Self> {
-        let (events_tx, events_rx) = mpsc::channel();
         Ok(App {
             messages: MessageList::default(),
             input: InputBox::default(),
@@ -104,9 +113,7 @@ impl App {
             history: Vec::new(),
             model: llm::find(llm::DEFAULT_MODEL).expect("默认模型应该在模型表里"),
             runtime: tokio::runtime::Runtime::new()?,
-            events_tx,
-            events_rx,
-            waiting: false,
+            running: None,
             turn: TurnView::default(),
         })
     }
@@ -142,7 +149,7 @@ impl App {
     fn next_wakeup(&self) -> Option<Duration> {
         // 等回复时每 50ms 醒来看一眼 channel 里有没有回复。
         // 这是最简单的做法；以后换成 tokio 的 select!，回复一到就能马上被唤醒
-        let waiting = self.waiting.then_some(Duration::from_millis(50));
+        let waiting = self.running.is_some().then_some(Duration::from_millis(50));
         [self.toast.next_frame(), self.messages.next_tick(), waiting]
             .into_iter()
             .flatten()
@@ -153,6 +160,10 @@ impl App {
         match key.code {
             // raw mode 下终端不会把 Ctrl+C 变成中断信号，它就是一个普通按键：c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
+            // agent 在等确认时，按键都用来回答，不进输入框
+            _ if self.is_asking() => self.answer(key),
+            // 回合进行中按 Esc：取消
+            KeyCode::Esc if self.running.is_some() => self.cancel(),
             // 消息区翻页。TextArea 默认也用 PageUp/PageDown 滚它自己，这里先截下来
             KeyCode::PageUp => self.messages.page_up(),
             KeyCode::PageDown => self.messages.page_down(),
@@ -218,7 +229,7 @@ impl App {
     /// 发送一条用户消息：记进历史，在后台请求模型
     fn send(&mut self, text: String) {
         // 上一条还没回来就先不发：把文字放回输入框，免得丢掉
-        if self.waiting {
+        if self.running.is_some() {
             self.input.paste(&text);
             self.toast.show(ToastKind::Error, "等这条回复完再发");
             return;
@@ -234,21 +245,27 @@ impl App {
         self.messages.push(Role::User, text.clone());
         self.history
             .push(Message::User(vec![UserContent::Text(text)]));
-        self.waiting = true;
-
-        // 后台任务要拿走自己的一份数据（'static）：历史复制一份，Sender 也复制一份。
+        // 后台任务要拿走自己的一份数据（'static）：历史复制一份，Sender 给它。
         // model 是 &'static，直接带进去就行
-        self.runtime.spawn(agent::run_turn(
-            self.model,
-            self.history.clone(),
-            self.events_tx.clone(),
-        ));
+        let (events_tx, events) = mpsc::channel();
+        let handle =
+            self.runtime
+                .spawn(agent::run_turn(self.model, self.history.clone(), events_tx));
+        self.running = Some(RunningTurn {
+            events,
+            handle,
+            approval: None,
+        });
     }
 
     /// 看看 agent 有没有新消息。try_recv 不会阻塞：没有就马上返回。
     /// 显示交给 TurnView，这里只管把回复和工具结果存进历史
     fn receive_events(&mut self) {
-        while let Ok(event) = self.events_rx.try_recv() {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        let mut done = false;
+        while let Ok(event) = running.events.try_recv() {
             let messages = &mut self.messages;
             match event {
                 AgentEvent::RequestStart => self.turn.request_start(messages),
@@ -258,16 +275,61 @@ impl App {
                     // 历史里存完整的回复（包括思考），下次请求要原样传回去
                     self.history.push(Message::Assistant(reply));
                 }
+                AgentEvent::Approve { call, reply } => {
+                    self.turn.ask_approval(messages, &call);
+                    running.approval = Some((call.id, reply));
+                }
                 AgentEvent::ToolResult(result) => {
                     self.turn.tool_result(messages, &result);
                     self.history.push(Message::ToolResult(result));
                 }
                 AgentEvent::Error(e) => self.turn.error(messages, &e),
-                AgentEvent::Done => {
-                    self.turn.done();
-                    self.waiting = false;
-                }
+                AgentEvent::Done => done = true,
             }
+        }
+        if done {
+            self.turn.done();
+            self.running = None;
+        }
+    }
+
+    /// agent 在等用户确认
+    fn is_asking(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.approval.is_some())
+    }
+
+    /// 回答确认：y 允许，n 或 Esc 拒绝，其他键不理
+    fn answer(&mut self, key: KeyEvent) {
+        let allowed = match key.code {
+            KeyCode::Char('y' | 'Y') => true,
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => false,
+            _ => return,
+        };
+        if let Some(running) = &mut self.running
+            && let Some((call_id, reply)) = running.approval.take()
+        {
+            self.turn.answered(&mut self.messages, &call_id, allowed);
+            // agent 已经不在了（比如出错结束）的话发送会失败，忽略
+            let _ = reply.send(allowed);
+        }
+    }
+
+    /// 取消正在跑的回合
+    fn cancel(&mut self) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        // abort 让后台任务在下一个 await 的地方停下。它手里的东西都会被 drop：
+        // 正在读的网络回复、正在跑的 bash 进程（kill_on_drop）
+        running.handle.abort();
+        for call_id in self.turn.cancel(&mut self.messages) {
+            self.history.push(Message::ToolResult(ToolResult {
+                call_id,
+                content: "用户取消了".to_string(),
+                is_error: true,
+            }));
         }
     }
 

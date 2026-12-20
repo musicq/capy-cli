@@ -9,9 +9,10 @@
 use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, bail};
+use tokio::sync::oneshot;
 
 use crate::llm::{
-    self, AssistantMessage, Context, Message, Model, StopReason, StreamEvent, ToolResult,
+    self, AssistantMessage, Context, Message, Model, StopReason, StreamEvent, ToolCall, ToolResult,
 };
 use crate::tools;
 
@@ -23,6 +24,12 @@ pub enum AgentEvent {
     Stream(StreamEvent),
     /// 模型回复了一条消息。界面要把它存进自己的历史，下一回合要用
     Reply(AssistantMessage),
+    /// 要执行一个会改文件或跑命令的工具，请用户确认。
+    /// 界面通过 reply 回答：true 允许，false 拒绝。oneshot 是只能发一次的 channel，正好用来问一个问题
+    Approve {
+        call: ToolCall,
+        reply: oneshot::Sender<bool>,
+    },
     /// 一个工具执行完了。同样要存进历史
     ToolResult(ToolResult),
     /// 出错了，这一回合提前结束
@@ -77,12 +84,43 @@ async fn turn(
         }
 
         // 一个一个执行，结果都加进历史，然后带着结果再请求一次
-        for call in &calls {
+        for (i, call) in calls.iter().enumerate() {
+            if tools::needs_approval(&call.name) && !ask(events, call).await? {
+                // 用户拒绝了：这个和后面的都不执行，结束这一回合，等用户说接下来怎么办。
+                // 每个工具调用都必须有结果，不然下次请求 API 会报错，所以没执行的也要给一个
+                for (j, skipped) in calls[i..].iter().enumerate() {
+                    let content = if j == 0 {
+                        "用户拒绝了这个操作"
+                    } else {
+                        "没有执行：用户拒绝了前面的操作"
+                    };
+                    let result = ToolResult {
+                        call_id: skipped.id.clone(),
+                        content: content.to_string(),
+                        is_error: true,
+                    };
+                    emit(events, AgentEvent::ToolResult(result))?;
+                }
+                return Ok(());
+            }
             let result = tools::run(call).await;
             ctx.messages.push(Message::ToolResult(result.clone()));
             emit(events, AgentEvent::ToolResult(result))?;
         }
     }
+}
+
+/// 问用户要不要执行这个工具调用。界面没回答就关了，当作拒绝
+async fn ask(events: &Sender<AgentEvent>, call: &ToolCall) -> anyhow::Result<bool> {
+    let (reply, answer) = oneshot::channel();
+    emit(
+        events,
+        AgentEvent::Approve {
+            call: call.clone(),
+            reply,
+        },
+    )?;
+    Ok(answer.await.unwrap_or(false))
 }
 
 /// 发给界面。界面已经关了的话就别再干了
@@ -98,6 +136,7 @@ fn system_prompt() -> String {
         "You are wren, a coding agent running in the user's terminal.\n\
          Working directory: {cwd}\n\
          Use the tools to look at the actual files instead of guessing. \
+         Read a file before editing it, and prefer edit_file for changes to existing files. \
          Relative paths are relative to the working directory. \
          Keep answers concise, and reply in the same language as the user."
     )
@@ -139,6 +178,7 @@ mod tests {
                         result.is_error
                     );
                 }
+                AgentEvent::Approve { .. } => panic!("这个问题不应该需要确认"),
                 AgentEvent::Error(e) => panic!("出错：{e}"),
                 AgentEvent::Done => println!("✓ 回合结束"),
             }

@@ -1,0 +1,114 @@
+//! bash：在工作目录里执行一条 shell 命令，返回输出。要用户确认。
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::parse_args;
+use crate::llm::ToolSpec;
+
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 600;
+/// 输出最多保留多少字符。太长的只留结尾：报错一般在最后
+const MAX_OUTPUT_CHARS: usize = 30_000;
+
+pub fn spec() -> ToolSpec {
+    ToolSpec {
+        name: "bash".to_string(),
+        description: format!(
+            "Run a shell command with `bash -c` in the working directory and return its \
+             stdout, stderr and exit code. No input can be given (stdin is closed), so don't \
+             run interactive programs. Times out after {DEFAULT_TIMEOUT_SECS} seconds unless \
+             timeout_secs is set (at most {MAX_TIMEOUT_SECS})."
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "The command to run"},
+                "timeout_secs": {"type": "integer", "description": "Timeout in seconds"},
+            },
+            "required": ["command"],
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+struct Args {
+    command: String,
+    timeout_secs: Option<u64>,
+}
+
+pub async fn run(arguments: &Value) -> anyhow::Result<String> {
+    let args: Args = parse_args(arguments)?;
+    let timeout = args
+        .timeout_secs
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .min(MAX_TIMEOUT_SECS);
+
+    let mut command = tokio::process::Command::new("bash");
+    command
+        .arg("-c")
+        .arg(&args.command)
+        .stdin(Stdio::null())
+        // 这次调用被取消（future 被 drop）时把进程也杀掉，不留在后台
+        .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(Duration::from_secs(timeout), command.output()).await {
+        Ok(output) => output.context("启动不了 bash")?,
+        Err(_) => bail!("命令超过 {timeout} 秒还没结束，已经停掉"),
+    };
+
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    let mut text = keep_tail(&text, MAX_OUTPUT_CHARS);
+    match output.status.code() {
+        Some(0) => {}
+        Some(code) => text.push_str(&format!("\n[exit code {code}]")),
+        None => text.push_str("\n[killed by a signal]"),
+    }
+    Ok(text)
+}
+
+/// 只留最后 max 个字符
+fn keep_tail(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    if total <= max {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(total - max).collect();
+    format!("... ({} characters cut)\n{tail}", total - max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runs_commands() {
+        let out = run(&json!({"command": "echo hi; echo oops >&2"}))
+            .await
+            .unwrap();
+        assert_eq!(out, "hi\noops\n");
+        let out = run(&json!({"command": "exit 3"})).await.unwrap();
+        assert_eq!(out, "\n[exit code 3]");
+        let err = run(&json!({"command": "sleep 5", "timeout_secs": 1}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("1 秒"));
+    }
+
+    #[test]
+    fn keeps_the_end() {
+        assert_eq!(keep_tail("abcdef", 3), "... (3 characters cut)\ndef");
+        assert_eq!(keep_tail("abc", 3), "abc");
+    }
+}

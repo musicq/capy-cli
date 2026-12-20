@@ -31,7 +31,7 @@ impl TurnView {
         self.thinking = None;
         self.text = None;
         self.started_tools.clear();
-        messages.push(Role::Assistant, "思考中…".to_string());
+        messages.push(Role::Assistant, "思考中…（Esc 取消）".to_string());
         self.placeholder = true;
     }
 
@@ -90,9 +90,11 @@ impl TurnView {
             None => {}
         }
 
+        // 流式时已经显示了“工具名 …”的，换成完整描述；没有的新加一条
+        let started = std::mem::take(&mut self.started_tools);
         for (i, call) in reply.tool_calls().enumerate() {
             let description = tools::describe(call);
-            let index = match self.started_tools.get(i) {
+            let index = match started.get(i) {
                 Some(&index) => {
                     messages.set_text(index, description);
                     index
@@ -102,6 +104,47 @@ impl TurnView {
             self.running_tools
                 .insert(call.id.clone(), (index, call.clone()));
         }
+    }
+
+    /// 请用户确认一个工具调用：要做什么写在那次调用下面
+    pub fn ask_approval(&mut self, messages: &mut MessageList, call: &ToolCall) {
+        if let Some((index, _)) = self.running_tools.get(&call.id) {
+            let mut text = tools::describe(call);
+            let preview = tools::preview(call);
+            if !preview.is_empty() {
+                text.push('\n');
+                text.push_str(&preview);
+            }
+            text.push_str("\n允许吗？ y 允许 · n 拒绝");
+            messages.set_text(*index, text);
+        }
+    }
+
+    /// 用户回答了确认：去掉提问，结果回来前先显示一个状态
+    pub fn answered(&mut self, messages: &mut MessageList, call_id: &str, allowed: bool) {
+        if let Some((index, call)) = self.running_tools.get(call_id) {
+            let state = if allowed { "执行中…" } else { "已拒绝" };
+            messages.set_text(*index, format!("{}\n{state}", tools::describe(call)));
+        }
+    }
+
+    /// 用户按 Esc 取消了这一回合。返回还没出结果的工具调用 id：
+    /// 历史里要给它们补上结果，不然下次请求 API 会报错
+    pub fn cancel(&mut self, messages: &mut MessageList) -> Vec<String> {
+        self.end_thinking(messages);
+        self.remove_placeholder(messages);
+        let mut unfinished = Vec::new();
+        for (id, (index, call)) in self.running_tools.drain() {
+            messages.set_text(index, format!("{}\n✗ 已取消", tools::describe(&call)));
+            unfinished.push(id);
+        }
+        // 还在写的工具调用（参数没收完）也标上
+        for &index in &self.started_tools {
+            messages.set_text(index, "✗ 已取消".to_string());
+        }
+        messages.push(Role::Assistant, "⚠ 已取消".to_string());
+        *self = TurnView::default();
+        unfinished
     }
 
     /// 工具结果回来了，补在那次调用下面
