@@ -25,6 +25,16 @@ pub struct Message {
     pub text: String,
 }
 
+/// 消息区处理鼠标事件的结果
+pub enum MouseResult {
+    /// 和消息区无关
+    Ignored,
+    /// 消息区用掉了这个事件
+    Handled,
+    /// 选完了一段文字（松开了鼠标），这是选中的内容，交给上层复制
+    Copy(String),
+}
+
 /// 消息区：按顺序保存所有消息，默认停在最新一条，可以往回翻
 #[derive(Default)]
 pub struct MessageList {
@@ -78,31 +88,31 @@ impl MessageList {
         self.page_height.saturating_sub(1).max(1)
     }
 
-    /// 处理鼠标事件。返回 true 表示这个事件被消息区用掉了
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+    /// 处理鼠标事件
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> MouseResult {
         // 滚动条优先，它不要的事件再看是不是在选文字
         match self
             .scrollbar
             .handle_mouse(mouse, self.total_lines, self.page_height)
         {
             ScrollbarAction::Ignored => self.handle_selection_mouse(mouse),
-            ScrollbarAction::Consumed => true,
+            ScrollbarAction::Consumed => MouseResult::Handled,
             ScrollbarAction::JumpTo(top) => {
                 self.scroll_up = self.max_scroll() - top;
-                true
+                MouseResult::Handled
             }
         }
     }
 
-    /// 按下开始选，拖动扩大选区，松开结束
-    fn handle_selection_mouse(&mut self, mouse: MouseEvent) -> bool {
-        match mouse.kind {
+    /// 按下开始选，拖动扩大选区，松开结束并把选中的文字交出去复制
+    fn handle_selection_mouse(&mut self, mouse: MouseEvent) -> MouseResult {
+        let handled = match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let pos = Position::new(mouse.column, mouse.row);
                 // 不管点在哪，旧的选区都取消；点在文字区里才开始新的一次
                 self.selection = None;
                 if !self.text_area.contains(pos) {
-                    return false;
+                    return MouseResult::Ignored;
                 }
                 self.selection = self.hit(mouse.column, mouse.row).map(Selection::start);
                 self.selecting = self.selection.is_some();
@@ -118,10 +128,24 @@ impl MessageList {
             }
             MouseEventKind::Up(MouseButton::Left) if self.selecting => {
                 self.selecting = false;
+                // 松开就复制（和很多终端的“选中即复制”一样）。只是点了一下没拖动时没有文字
+                if let Some(text) = self.selected_text() {
+                    return MouseResult::Copy(text);
+                }
                 true
             }
             _ => false,
+        };
+        if handled {
+            MouseResult::Handled
+        } else {
+            MouseResult::Ignored
         }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (_, doc) = self.layout.as_ref()?;
+        self.selection.as_ref()?.text(doc)
     }
 
     /// 屏幕坐标 → 原文位置。拖出文字区时夹回边上：拖到上面算第一行，拖到左边算行首

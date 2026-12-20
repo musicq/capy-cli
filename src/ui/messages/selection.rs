@@ -82,6 +82,26 @@ impl Selection {
         };
         Some(lo..hi)
     }
+
+    /// 取出选中的文字。跨消息时，消息之间空一行，和屏幕上看到的一样
+    pub fn text(&self, doc: &Document) -> Option<String> {
+        let (start, end) = self.range()?;
+        let parts: Vec<&str> = (start.msg..=end.msg)
+            .filter_map(|msg| {
+                let text = doc.texts.get(msg)?;
+                let lo = if msg == start.msg { start.offset } else { 0 };
+                let hi = if msg == end.msg {
+                    end.offset
+                } else {
+                    text.len()
+                };
+                Some(&text[lo..hi])
+            })
+            // 选区可能刚好从一条消息的末尾开始，那一条贡献的是空字符串
+            .filter(|part| !part.is_empty())
+            .collect();
+        Some(parts.join("\n\n"))
+    }
 }
 
 /// 排版后的第 row 行、第 col 列（都从 0 开始，col 不含左边距）落在原文哪里。
@@ -204,5 +224,23 @@ mod tests {
         // 高亮范围：第 0 条从 w 到末尾，第 1 条从开头到“你”后面
         assert_eq!(sel.range_in(0), Some(6..usize::MAX));
         assert_eq!(sel.range_in(1), Some(0..3));
+    }
+
+    #[test]
+    fn selection_text_skips_decoration() {
+        let doc = doc();
+        // 从 "world" 的 w 拖到 "你"
+        let mut sel = Selection::start(hit_test(&doc, 1, 2).unwrap());
+        assert_eq!(sel.text(&doc), None);
+        sel.extend(hit_test(&doc, 3, 2).unwrap());
+        assert_eq!(sel.text(&doc).as_deref(), Some("world\n\n你"));
+        // 反过来拖，结果一样
+        let mut sel = Selection::start(hit_test(&doc, 3, 2).unwrap());
+        sel.extend(hit_test(&doc, 1, 2).unwrap());
+        assert_eq!(sel.text(&doc).as_deref(), Some("world\n\n你"));
+        // 软换行处不会多出换行符
+        let mut sel = Selection::start(hit_test(&doc, 0, 2).unwrap());
+        sel.extend(hit_test(&doc, 1, 6).unwrap());
+        assert_eq!(sel.text(&doc).as_deref(), Some("hello world"));
     }
 }

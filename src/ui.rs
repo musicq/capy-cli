@@ -1,9 +1,12 @@
+mod clipboard;
 mod input;
 mod messages;
 mod pointer;
 mod theme;
+mod toast;
 
 use std::io;
+use std::time::Duration;
 
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -15,9 +18,11 @@ use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::{DefaultTerminal, Frame};
 
+use clipboard::Clipboard;
 use input::InputBox;
-use messages::{MessageList, Role};
+use messages::{MessageList, MouseResult, Role};
 use pointer::Pointer;
+use toast::Toast;
 
 /// ui 模块对外只暴露这一个函数
 pub fn run() -> io::Result<()> {
@@ -55,6 +60,9 @@ struct App {
     input: InputBox,
     /// 当前请求终端显示的鼠标指针，只在变化时才重新发送
     pointer: Pointer,
+    clipboard: Clipboard,
+    /// 右下角的小提示（“已复制”）
+    toast: Toast,
     exit: bool,
 }
 
@@ -62,6 +70,14 @@ impl App {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.exit {
             terminal.draw(|frame| self.render(frame))?;
+
+            // 有定时要做的事（比如提示到点要消失），就最多等到那个时候：
+            // 等不到事件就回到循环开头重画一次。没有的话就一直等下一个事件
+            if let Some(timeout) = self.next_wakeup()
+                && !event::poll(timeout)?
+            {
+                continue;
+            }
 
             // 现在有键盘和鼠标两种事件，用 match 分开处理
             match event::read()? {
@@ -71,6 +87,11 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// 最多再等多久就要醒来重画。None = 没有定时的事，一直等事件
+    fn next_wakeup(&self) -> Option<Duration> {
+        self.toast.remaining()
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -92,7 +113,14 @@ impl App {
         // 两个组件都要看到每个鼠标事件（各自更新悬停状态），所以分开调用，
         // 不写成 a || b —— 那样 a 返回 true 时 b 就不会被调用了
         let used_by_input = self.input.handle_mouse(mouse);
-        let used_by_messages = self.messages.handle_mouse(mouse);
+        let used_by_messages = match self.messages.handle_mouse(mouse) {
+            MouseResult::Ignored => false,
+            MouseResult::Handled => true,
+            MouseResult::Copy(text) => {
+                self.copy(&text);
+                true
+            }
+        };
 
         if !used_by_input && !used_by_messages {
             // 滚轮一格滚 3 行。不管鼠标在哪个区域都滚消息区，输入框有自己的光标滚动
@@ -123,6 +151,14 @@ impl App {
         Ok(())
     }
 
+    /// 复制到剪贴板，并在右下角提示一下结果
+    fn copy(&mut self, text: &str) {
+        match self.clipboard.copy(text) {
+            Ok(()) => self.toast.show("已复制"),
+            Err(_) => self.toast.show("复制失败"),
+        }
+    }
+
     /// 发送一条用户消息。现在用 echo 假装回复，以后换成真正调用 agent
     fn send(&mut self, text: String) {
         let reply = mock_reply(&text);
@@ -143,6 +179,7 @@ impl App {
                 .areas(frame.area());
 
         frame.render_widget(&mut self.messages, messages_area);
+        frame.render_widget(&self.toast, messages_area);
         frame.render_widget(&mut self.input, input_area);
         // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
         if let Some(pos) = self.input.cursor_position(input_area) {
