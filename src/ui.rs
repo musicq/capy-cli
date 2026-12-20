@@ -137,7 +137,7 @@ impl App {
         };
 
         if !used_by_input && !used_by_messages {
-            // 滚轮一格滚 3 行。不管鼠标在哪个区域都滚消息区，输入框有自己的光标滚动
+            // 滚轮一格滚 3 行。输入框上的滚轮已经被输入框自己用掉了，剩下的都滚消息区
             match mouse.kind {
                 MouseEventKind::ScrollUp => self.messages.scroll_up_by(3),
                 MouseEventKind::ScrollDown => self.messages.scroll_down_by(3),

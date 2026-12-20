@@ -15,6 +15,8 @@ const MIN_LINES: u16 = 3;
 const AUTO_MAX_LINES: u16 = 6;
 /// 上下边框各占 1 行
 const BORDER_ROWS: u16 = 2;
+/// 滚轮一格滚几行，和消息区一样
+const WHEEL_LINES: i16 = 3;
 
 /// 底部输入框：编辑、折行、滚动都交给 ratatui-textarea，我们只做配置和真光标
 pub struct InputBox {
@@ -162,6 +164,16 @@ impl InputBox {
             }
             MouseEventKind::Up(MouseButton::Left) if self.resizing => {
                 self.resizing = false;
+                true
+            }
+            // 鼠标在输入框上滚轮：滚输入框自己的内容，一格 3 行。
+            // TextArea::scroll 移动可见区域，光标被挤出去时会跟着移回可见区域里
+            MouseEventKind::ScrollUp if self.area.contains(pos) => {
+                self.textarea.scroll((-WHEEL_LINES, 0));
+                true
+            }
+            MouseEventKind::ScrollDown if self.area.contains(pos) => {
+                self.textarea.scroll((WHEEL_LINES, 0));
                 true
             }
             _ => false,
