@@ -9,9 +9,9 @@ use std::io;
 use std::time::Duration;
 
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyboardEnhancementFlags, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEvent,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
@@ -41,11 +41,16 @@ pub fn run() -> io::Result<()> {
         // 让终端把鼠标事件（包括滚轮）发给我们，而不是自己处理。
         // 副作用：终端原生的拖动选中被接管，Zed 里按住 Shift 拖动才能选中文字
         execute!(io::stdout(), EnableMouseCapture)?;
+        // 不开的话，粘贴进来的文字就是一串普通按键，里面的换行会被当成 Enter 直接发送。
+        // 打开 bracketed paste 后，终端会把整段粘贴包在一对标记里，crossterm 收到的是一个
+        // Event::Paste(整段文字)
+        execute!(io::stdout(), EnableBracketedPaste)?;
 
         let result = app.run(terminal);
 
         // 指针形状也要交还给终端
         Pointer::Reset.apply()?;
+        execute!(io::stdout(), DisableBracketedPaste)?;
         execute!(io::stdout(), DisableMouseCapture)?;
         if enhanced {
             execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
@@ -86,6 +91,7 @@ impl App {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
                 Event::Mouse(mouse) => self.on_mouse(mouse)?,
+                Event::Paste(text) => self.input.paste(&text),
                 _ => {}
             }
         }
@@ -103,7 +109,8 @@ impl App {
 
     fn on_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => self.exit = true,
+            // raw mode 下终端不会把 Ctrl+C 变成中断信号，它就是一个普通按键：c + CONTROL
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
             // 消息区翻页。TextArea 默认也用 PageUp/PageDown 滚它自己，这里先截下来
             KeyCode::PageUp => self.messages.page_up(),
             KeyCode::PageDown => self.messages.page_down(),

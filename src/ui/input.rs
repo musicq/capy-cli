@@ -63,6 +63,13 @@ fn new_textarea() -> TextArea<'static> {
 }
 
 impl InputBox {
+    /// 粘贴：整段文字原样插进光标处，里面的换行只是换行，不会触发发送。
+    /// 有的终端粘贴时把换行发成 \r，统一换成 \n
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.textarea.insert_str(text);
+    }
+
     /// 处理按键。按 Enter 发送时返回输入的文字，其他情况返回 None
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<String> {
         match key.code {
