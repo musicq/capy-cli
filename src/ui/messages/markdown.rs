@@ -82,7 +82,8 @@ impl Renderer<'_> {
             Event::End(tag) => self.end(tag),
             Event::Text(text) => self.push_text(&text, self.style()),
             Event::Code(code) => {
-                let style = self.style().fg(CODE_FG).bg(CODE_BG);
+                // 行内代码只换颜色，不加背景
+                let style = self.style().fg(CODE_FG);
                 self.push_text(&code, style);
             }
             // 段落里的单个换行在 markdown 里只是空格
