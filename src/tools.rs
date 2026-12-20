@@ -41,11 +41,14 @@ pub fn preview(call: &ToolCall) -> String {
     match call.name.as_str() {
         "write_file" => write_file::preview(&call.arguments),
         "edit_file" => edit_file::preview(&call.arguments),
-        // 命令本身就是要确认的内容。describe 只显示第一行，多行命令这里全显示出来
+        // 命令本身就是要确认的内容。describe 只显示第一行的前 80 个字，
+        // 多行或者很长的命令这里完整显示
         "bash" => {
             let command = call.arguments.get("command").and_then(Value::as_str);
             match command {
-                Some(command) if command.contains('\n') => command.to_string(),
+                Some(command) if command.contains('\n') || command.chars().count() > 80 => {
+                    command.to_string()
+                }
                 _ => String::new(),
             }
         }

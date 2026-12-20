@@ -110,16 +110,10 @@ impl TurnView {
         }
     }
 
-    /// 请用户确认一个工具调用：要做什么写在那次调用下面
+    /// 请用户确认一个工具调用。问题本身在下面的确认面板里，这里只标一下状态
     pub fn ask_approval(&mut self, messages: &mut MessageList, call: &ToolCall) {
         if let Some((index, _)) = self.running_tools.get(&call.id) {
-            let mut text = tools::describe(call);
-            let preview = tools::preview(call);
-            if !preview.is_empty() {
-                text.push('\n');
-                text.push_str(&preview);
-            }
-            text.push_str("\n允许吗？ y 允许 · n 拒绝");
+            let text = format!("{}\n等你确认（看下方）", tools::describe(call));
             messages.set_text(*index, text);
         }
     }

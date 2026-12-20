@@ -1,3 +1,4 @@
+mod approval;
 mod clipboard;
 mod input;
 mod messages;
@@ -24,6 +25,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::{self, AgentEvent};
 use crate::llm::{self, Message, Model, ToolResult, UserContent};
+use approval::ApprovalPrompt;
 use clipboard::Clipboard;
 use input::InputBox;
 use messages::{MessageList, MouseResult, Role};
@@ -97,8 +99,18 @@ struct RunningTurn {
     events: Receiver<AgentEvent>,
     /// 后台任务的把手，abort() 可以中途停掉它
     handle: JoinHandle<()>,
-    /// agent 在等用户确认：(哪次工具调用, 回答用的发送端)
-    approval: Option<(String, oneshot::Sender<bool>)>,
+    /// agent 在等用户确认
+    approval: Option<Approval>,
+}
+
+/// 一个等用户回答的确认
+struct Approval {
+    /// 哪次工具调用
+    call_id: String,
+    /// 回答用的发送端
+    reply: oneshot::Sender<bool>,
+    /// 显示在输入框位置的面板
+    prompt: ApprovalPrompt,
 }
 
 impl App {
@@ -160,8 +172,12 @@ impl App {
         match key.code {
             // raw mode 下终端不会把 Ctrl+C 变成中断信号，它就是一个普通按键：c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
-            // agent 在等确认时，按键都用来回答，不进输入框
-            _ if self.is_asking() => self.answer(key),
+            // agent 在等确认时，按键都交给确认面板，不进输入框
+            _ if self.is_asking() => {
+                if let Some(allowed) = self.approval_mut().and_then(|a| a.prompt.handle_key(key)) {
+                    self.answer(allowed);
+                }
+            }
             // 回合进行中按 Esc：取消
             KeyCode::Esc if self.running.is_some() => self.cancel(),
             // 消息区翻页。TextArea 默认也用 PageUp/PageDown 滚它自己，这里先截下来
@@ -179,7 +195,18 @@ impl App {
     fn on_mouse(&mut self, mouse: MouseEvent) -> io::Result<()> {
         // 两个组件都要看到每个鼠标事件（各自更新悬停状态），所以分开调用，
         // 不写成 a || b —— 那样 a 返回 true 时 b 就不会被调用了
-        let used_by_input = self.input.handle_mouse(mouse);
+        // 确认面板盖在输入框的位置上，这时鼠标归面板，输入框不处理
+        let used_by_input = if self.is_asking() {
+            let choice = self
+                .approval_mut()
+                .and_then(|a| a.prompt.handle_mouse(mouse));
+            if let Some(allowed) = choice {
+                self.answer(allowed);
+            }
+            false
+        } else {
+            self.input.handle_mouse(mouse)
+        };
         let used_by_messages = match self.messages.handle_mouse(mouse) {
             MouseResult::Ignored => false,
             MouseResult::Handled => true,
@@ -203,7 +230,19 @@ impl App {
 
     /// 根据鼠标位置和拖动状态决定指针形状。拖动中优先，鼠标移出区域也保持
     fn update_pointer(&mut self, pos: Position) -> io::Result<()> {
-        let wanted = if self.input.is_resizing() || self.input.on_top_border(pos) {
+        let over_prompt = self
+            .running
+            .as_ref()
+            .and_then(|r| r.approval.as_ref())
+            .map(|a| a.prompt.contains(pos));
+        let wanted = if let Some(over_prompt) = over_prompt {
+            // 确认面板显示时输入框不在屏幕上，不看它的边框；面板上显示普通箭头
+            if over_prompt || self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
+                Pointer::Arrow
+            } else {
+                Pointer::Text
+            }
+        } else if self.input.is_resizing() || self.input.on_top_border(pos) {
             Pointer::ResizeVertical
         } else if self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
             Pointer::Arrow
@@ -308,7 +347,11 @@ impl App {
                 }
                 AgentEvent::Approve { call, reply } => {
                     self.turn.ask_approval(messages, &call);
-                    running.approval = Some((call.id, reply));
+                    running.approval = Some(Approval {
+                        prompt: ApprovalPrompt::new(&call),
+                        call_id: call.id,
+                        reply,
+                    });
                 }
                 AgentEvent::ToolResult(result) => {
                     self.turn.tool_result(messages, &result);
@@ -331,19 +374,19 @@ impl App {
             .is_some_and(|running| running.approval.is_some())
     }
 
-    /// 回答确认：y 允许，n 或 Esc 拒绝，其他键不理
-    fn answer(&mut self, key: KeyEvent) {
-        let allowed = match key.code {
-            KeyCode::Char('y' | 'Y') => true,
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => false,
-            _ => return,
-        };
+    fn approval_mut(&mut self) -> Option<&mut Approval> {
+        self.running.as_mut()?.approval.as_mut()
+    }
+
+    /// 用户做出了选择：告诉 agent，面板收起来
+    fn answer(&mut self, allowed: bool) {
         if let Some(running) = &mut self.running
-            && let Some((call_id, reply)) = running.approval.take()
+            && let Some(approval) = running.approval.take()
         {
-            self.turn.answered(&mut self.messages, &call_id, allowed);
+            self.turn
+                .answered(&mut self.messages, &approval.call_id, allowed);
             // agent 已经不在了（比如出错结束）的话发送会失败，忽略
-            let _ = reply.send(allowed);
+            let _ = approval.reply.send(allowed);
         }
     }
 
@@ -366,23 +409,30 @@ impl App {
 
     // &mut self：消息区画的时候要修正自己的滚动位置
     fn render(&mut self, frame: &mut Frame) {
-        // 输入框高度随内容变化（或被用户拖高），但至少给消息区留 3 行
+        // 底部是输入框，或者在等确认时换成确认面板。高度随内容变化，但至少给消息区留 3 行
         let screen = frame.area();
-        let input_height = self
-            .input
-            .height(screen.width, screen.height.saturating_sub(3));
-        let [messages_area, input_area] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(input_height)])
-                .areas(frame.area());
+        let max_height = screen.height.saturating_sub(3);
+        let bottom_height = match self.running.as_ref().and_then(|r| r.approval.as_ref()) {
+            Some(approval) => approval.prompt.height().min(max_height),
+            None => self.input.height(screen.width, max_height),
+        };
+        let [messages_area, bottom_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(bottom_height)])
+                .areas(screen);
 
         frame.render_widget(&mut self.messages, messages_area);
-        frame.render_widget(&mut self.input, input_area);
+        if let Some(approval) = self.approval_mut() {
+            // 确认时不显示光标：这时打字不会进输入框
+            frame.render_widget(&mut approval.prompt, bottom_area);
+        } else {
+            frame.render_widget(&mut self.input, bottom_area);
+            // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
+            if let Some(pos) = self.input.cursor_position(bottom_area) {
+                frame.set_cursor_position(pos);
+            }
+        }
         // 通知最后画，盖在所有东西上面
         frame.render_widget(&self.toast, screen);
-        // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
-        if let Some(pos) = self.input.cursor_position(input_area) {
-            frame.set_cursor_position(pos);
-        }
     }
 }
 
