@@ -33,6 +33,21 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub text: String,
+    /// 折叠起来的详细内容（工具的完整输出、改动的 diff）。有它的消息点一下标题能展开
+    pub detail: Option<String>,
+    /// 现在是不是展开的
+    pub expanded: bool,
+}
+
+impl Message {
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        Message {
+            role,
+            text: text.into(),
+            detail: None,
+            expanded: false,
+        }
+    }
 }
 
 /// 消息区处理鼠标事件的结果
@@ -71,12 +86,16 @@ pub struct MessageList {
     drag_pos: Position,
     /// 下一次自动滚动的时间。None = 现在不需要自动滚动
     next_autoscroll: Option<Instant>,
+    /// 按下鼠标时是不是点在可以展开的标题上，松开时没有选中文字就展开/收起它
+    pressed_toggle: Option<usize>,
+    /// 展开/收起之后，下次 render 要保持的顶部位置
+    keep_top: Option<u16>,
 }
 
 impl MessageList {
     /// 加一条消息，返回它的位置，以后可以用 set_text 改它
     pub fn push(&mut self, role: Role, text: String) -> usize {
-        self.messages.push(Message { role, text });
+        self.messages.push(Message::new(role, text));
         // 内容变了，排版要重来
         self.layout = None;
         // 来了新消息就跳回底部
@@ -90,6 +109,41 @@ impl MessageList {
             msg.text = text;
             self.layout = None;
         }
+    }
+
+    /// 给某一条消息放上可以展开的详细内容
+    pub fn set_detail(&mut self, index: usize, detail: String) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.detail = Some(detail);
+            self.layout = None;
+        }
+    }
+
+    /// 展开或收起一条消息。点击的那一行在屏幕上不动：
+    /// scroll_up 是从底部数的，下面的内容变长变短会让上面的东西跟着跑，所以记住现在的顶部，
+    /// 下次 render 排好版、知道新的总行数以后再换算回去
+    fn toggle(&mut self, index: usize) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.expanded = !msg.expanded;
+            self.layout = None;
+            self.keep_top = Some(self.top());
+        }
+    }
+
+    /// 屏幕上这个位置是不是一条可以展开/收起的标题行，是的话返回消息的位置
+    fn toggle_at(&self, pos: Position) -> Option<usize> {
+        let (_, doc) = self.layout.as_ref()?;
+        if !self.text_area.contains(pos) {
+            return None;
+        }
+        let row = usize::from(self.top()) + usize::from(pos.y - self.text_area.y);
+        let line = doc.lines.get(row)?;
+        line.toggle.then_some(line.msg)
+    }
+
+    /// 鼠标在不在可以点开的标题上（换成手形指针）
+    pub fn on_toggle(&self, pos: Position) -> bool {
+        self.toggle_at(pos).is_some()
     }
 
     /// 去掉最后一条（没有文字的回复不用占一行“思考中…”）
@@ -154,7 +208,12 @@ impl MessageList {
                 if !self.text_area.contains(pos) {
                     return MouseResult::Ignored;
                 }
-                let clicks = self.clicks.click(mouse.column, mouse.row);
+                self.pressed_toggle = self.toggle_at(pos);
+                // 标题行上快速点两下是展开又收起，不当成双击选词
+                let clicks = match self.pressed_toggle {
+                    Some(_) => 1,
+                    None => self.clicks.click(mouse.column, mouse.row),
+                };
                 self.selection = match (&self.layout, self.hit(mouse.column, mouse.row)) {
                     (Some((_, doc)), Some(hit)) => Some(Selection::start_unit(doc, hit, clicks)),
                     _ => None,
@@ -178,12 +237,19 @@ impl MessageList {
                 self.selecting = false;
                 self.next_autoscroll = None;
                 // 松开就复制（和很多终端的“选中即复制”一样），然后马上取消选中，
-                // 高亮消失，恢复原样。只是点了一下没拖动时没有文字，什么都不做
+                // 高亮消失，恢复原样。只是点了一下没拖动时没有文字：点在标题上就展开/收起
                 let text = self.selected_text();
                 self.selection = None;
+                let pressed = self.pressed_toggle.take();
                 match text {
                     Some(text) => return MouseResult::Copy(text),
-                    None => true,
+                    None => {
+                        let released = self.toggle_at(Position::new(mouse.column, mouse.row));
+                        if let Some(index) = pressed.filter(|&i| released == Some(i)) {
+                            self.toggle(index);
+                        }
+                        true
+                    }
                 }
             }
             _ => false,
@@ -309,6 +375,9 @@ impl Widget for &mut MessageList {
         // 宽度和高度只有现在才知道：记下来，再把翻过头的 scroll_up 修正回来
         self.total_lines = doc.lines.len() as u16;
         self.page_height = area.height;
+        if let Some(top) = self.keep_top.take() {
+            self.scroll_up = self.max_scroll().saturating_sub(top);
+        }
         self.scroll_up = self.scroll_up.min(self.max_scroll());
         let top = self.top();
 

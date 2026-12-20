@@ -247,6 +247,8 @@ impl App {
             // 确认面板显示时输入框不在屏幕上，不看它的边框；面板上显示普通箭头
             if over_prompt || self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
                 Pointer::Arrow
+            } else if self.messages.on_toggle(pos) {
+                Pointer::Hand
             } else {
                 Pointer::Text
             }
@@ -254,6 +256,8 @@ impl App {
             Pointer::ResizeVertical
         } else if self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
             Pointer::Arrow
+        } else if self.messages.on_toggle(pos) {
+            Pointer::Hand
         } else {
             Pointer::Text
         };

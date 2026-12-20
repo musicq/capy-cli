@@ -273,14 +273,8 @@ mod tests {
 
     fn doc() -> Document {
         let messages = vec![
-            Message {
-                role: Role::User,
-                text: "hello world".into(),
-            },
-            Message {
-                role: Role::Assistant,
-                text: "你好\nsecond".into(),
-            },
+            Message::new(Role::User, "hello world"),
+            Message::new(Role::Assistant, "你好\nsecond"),
         ];
         // 正文宽 8 格："hello " / "world" 折成两行
         Document::build(&messages, 10)
@@ -336,10 +330,10 @@ mod tests {
 
     #[test]
     fn double_and_triple_click() {
-        let messages = vec![Message {
-            role: Role::User,
-            text: "open src/ui/messages.rs now, 然后看看\nnext line".into(),
-        }];
+        let messages = vec![Message::new(
+            Role::User,
+            "open src/ui/messages.rs now, 然后看看\nnext line",
+        )];
         let doc = Document::build(&messages, 80);
         // 双击路径中间的 "ui"：整条路径都选上
         let sel = Selection::start_unit(&doc, hit_test(&doc, 0, 11).unwrap(), 2);

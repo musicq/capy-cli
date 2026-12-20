@@ -124,21 +124,23 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
         "grep" => format!("{} 处匹配", result.content.lines().count()),
         "edit_file" => "已修改".to_string(),
         "write_file" => "已写入".to_string(),
-        // 命令输出只显示最后几行，完整的发给模型
-        "bash" => {
-            let lines: Vec<&str> = result.content.trim_end().lines().collect();
-            let start = lines.len().saturating_sub(5);
-            let tail = lines[start..].join("\n");
-            if tail.is_empty() {
-                "（没有输出）".to_string()
-            } else if start > 0 {
-                format!("… {start} 行\n{tail}")
-            } else {
-                tail
-            }
-        }
+        // 命令输出只说有几行，点开才看得到内容
+        "bash" => match result.content.trim_end().lines().count() {
+            0 => "（没有输出）".to_string(),
+            n => format!("输出 {n} 行"),
+        },
         _ => String::new(),
     }
+}
+
+/// 折叠起来、点开才显示的详细内容。
+/// 改文件的显示改了什么（和确认时的预览一样），其他的显示工具的完整输出
+pub fn detail(call: &ToolCall, result: &ToolResult) -> Option<String> {
+    let detail = match call.name.as_str() {
+        "edit_file" | "write_file" if !result.is_error => preview(call),
+        _ => result.content.clone(),
+    };
+    (!detail.trim().is_empty()).then_some(detail)
 }
 
 /// 把 JSON 参数转成工具自己的参数 struct。serde 会检查字段和类型，

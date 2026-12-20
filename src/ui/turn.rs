@@ -150,6 +150,9 @@ impl TurnView {
         if let Some((index, call)) = self.running_tools.remove(&result.call_id) {
             let summary = tools::summarize(&call, result);
             messages.set_text(index, format!("{}\n{summary}", tools::describe(&call)));
+            if let Some(detail) = tools::detail(&call, result) {
+                messages.set_detail(index, detail);
+            }
         }
     }
 

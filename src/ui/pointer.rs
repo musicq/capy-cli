@@ -14,6 +14,8 @@ pub enum Pointer {
     Arrow,
     /// 上下双向箭头，表示可以上下拖动调整大小
     ResizeVertical,
+    /// 手形，表示可以点
+    Hand,
 }
 
 impl Pointer {
@@ -24,6 +26,7 @@ impl Pointer {
             Pointer::Text => "text",
             Pointer::Arrow => "default",
             Pointer::ResizeVertical => "ns-resize",
+            Pointer::Hand => "pointer",
         }
     }
 

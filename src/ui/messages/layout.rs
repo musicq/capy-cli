@@ -39,6 +39,8 @@ pub struct VisualLine {
     /// 属于第几条消息
     pub msg: usize,
     pub pieces: Vec<Piece>,
+    /// 点这一行会展开/收起这条消息（工具调用的标题行）
+    pub toggle: bool,
 }
 
 impl VisualLine {
@@ -112,7 +114,7 @@ impl Document {
             match msg.role {
                 Role::User => render_plain(&mut builder, &msg.text),
                 Role::Assistant => markdown::render(&mut builder, &msg.text),
-                Role::Tool => render_tool(&mut builder, &msg.text),
+                Role::Tool => render_tool(&mut builder, msg),
                 Role::Thinking => render_thinking(&mut builder, &msg.text),
             }
             let (text, lines) = builder.finish();
@@ -122,6 +124,7 @@ impl Document {
             doc.lines.push(VisualLine {
                 msg: msg_index,
                 pieces: Vec::new(),
+                toggle: false,
             });
         }
         doc
@@ -136,19 +139,46 @@ fn render_plain(builder: &mut MessageBuilder, text: &str) {
     }
 }
 
-/// 工具调用：第一行是调用了什么，下面几行是结果摘要，暗色显示
-fn render_tool(builder: &mut MessageBuilder, text: &str) {
+/// 展开后最多显示多少行详细内容，再多就省略
+const MAX_DETAIL_LINES: usize = 200;
+
+/// 工具调用。text 第一行是调用了什么，后面是状态（执行中、读了 N 行……），合成一行显示。
+/// 有详细内容的话标记换成 ▸ / ▾，点标题展开，内容缩进显示在下面
+fn render_tool(builder: &mut MessageBuilder, msg: &Message) {
     let muted = Style::new().fg(MUTED);
-    let indent = [Part::Decor("  ".to_string(), muted)];
-    for (i, line) in text.split('\n').enumerate() {
-        if i == 0 {
-            builder.paragraph(&[(line.to_string(), Style::new())], &[], &[]);
-        } else {
-            // 结果的第一行前面有个拐角，表示它属于上面那次调用。拐角是装饰，不会被复制
-            let corner = [Part::Decor("└ ".to_string(), muted)];
-            let first: &[Part] = if i == 1 { &corner } else { &indent };
-            builder.paragraph(&[(line.to_string(), muted)], first, &indent);
+    let (title, status) = msg.text.split_once('\n').unwrap_or((&msg.text, ""));
+    let mut runs = vec![(title.to_string(), Style::new())];
+    if !status.is_empty() {
+        runs.push((format!("  {}", status.replace('\n', " ")), muted));
+    }
+    if msg.detail.is_some() {
+        let arrow = if msg.expanded { "▾ " } else { "▸ " };
+        builder.marker = (arrow, Style::new().fg(TOOL));
+    }
+    builder.paragraph(&runs, &[], &[]);
+    // 标题可能折成好几行，都能点
+    if msg.detail.is_some() {
+        for line in &mut builder.lines {
+            line.toggle = true;
         }
+    }
+
+    let Some(detail) = msg.detail.as_ref().filter(|_| msg.expanded) else {
+        return;
+    };
+    // 内容的第一行前面有个拐角，表示它属于上面那次调用。拐角和缩进是装饰，不会被复制
+    let corner = [Part::Decor("└ ".to_string(), muted)];
+    let indent = [Part::Decor("  ".to_string(), muted)];
+    let lines: Vec<&str> = detail.trim_end().lines().collect();
+    for (i, line) in lines.iter().take(MAX_DETAIL_LINES).enumerate() {
+        let first: &[Part] = if i == 0 { &corner } else { &indent };
+        // 制表符在终端里宽度不定（read_file 的行号后面就是一个），换成空格
+        let line = line.replace('\t', "  ");
+        builder.paragraph(&[(line, muted)], first, &indent);
+    }
+    if lines.len() > MAX_DETAIL_LINES {
+        let more = format!("… 还有 {} 行", lines.len() - MAX_DETAIL_LINES);
+        builder.paragraph(&[(more, muted)], &indent, &indent);
     }
 }
 
@@ -273,6 +303,7 @@ impl MessageBuilder {
         self.lines.push(VisualLine {
             msg: self.msg,
             pieces,
+            toggle: false,
         });
     }
 
@@ -414,5 +445,26 @@ mod tests {
     #[test]
     fn empty_line() {
         assert_eq!(rows("", 10), [""]);
+    }
+
+    #[test]
+    fn tool_detail_folds() {
+        let text = |doc: &Document| -> Vec<String> {
+            doc.lines
+                .iter()
+                .map(|l| l.pieces.iter().map(|p| p.text.as_str()).collect())
+                .collect()
+        };
+        let mut msg = Message::new(Role::Tool, "bash  ls\n输出 2 行");
+        msg.detail = Some("a\nb".to_string());
+        // 收起：只有一行标题（加消息后面的空行），能点
+        let doc = Document::build(std::slice::from_ref(&msg), 40);
+        assert_eq!(text(&doc), ["▸ bash  ls  输出 2 行", ""]);
+        assert!(doc.lines[0].toggle);
+        // 展开：内容缩进在下面，内容行不能点
+        msg.expanded = true;
+        let doc = Document::build(std::slice::from_ref(&msg), 40);
+        assert_eq!(text(&doc), ["▾ bash  ls  输出 2 行", "  └ a", "    b", ""]);
+        assert!(!doc.lines[1].toggle);
     }
 }

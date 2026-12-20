@@ -493,10 +493,7 @@ mod tests {
 
     /// 渲染一段 markdown，返回 (屏幕上的每一行, 可复制文字)
     fn render(source: &str, width: u16) -> (Vec<String>, String) {
-        let messages = vec![Message {
-            role: Role::Assistant,
-            text: source.into(),
-        }];
+        let messages = vec![Message::new(Role::Assistant, source)];
         let doc = Document::build(&messages, width);
         let lines = doc
             .lines
