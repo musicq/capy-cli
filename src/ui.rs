@@ -1,4 +1,5 @@
 mod input;
+mod messages;
 
 use std::io;
 
@@ -12,6 +13,7 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::{DefaultTerminal, Frame};
 
 use input::InputBox;
+use messages::{MessageList, Role};
 
 /// ui 模块对外只暴露这一个函数
 pub fn run() -> io::Result<()> {
@@ -37,6 +39,7 @@ pub fn run() -> io::Result<()> {
 
 #[derive(Default)]
 struct App {
+    messages: MessageList,
     input: InputBox,
     exit: bool,
 }
@@ -53,8 +56,9 @@ impl App {
                     KeyCode::Esc => self.exit = true,
                     // 其他按键都交给输入框自己处理
                     _ => {
-                        if let Some(_text) = self.input.handle_key(key) {
-                            // TODO: 以后把 _text 发给 agent。现在还没有地方显示，先丢掉
+                        if let Some(text) = self.input.handle_key(key) {
+                            // TODO: 以后还要把 text 发给 agent，现在先显示在消息区
+                            self.messages.push(Role::User, text);
                         }
                     }
                 }
@@ -66,10 +70,11 @@ impl App {
     fn render(&self, frame: &mut Frame) {
         // 输入框高度随内容变化：文字 3 到 6 行，再加上下边框
         let input_height = self.input.height(frame.area().width);
-        let [_, input_area] =
+        let [messages_area, input_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(input_height)])
                 .areas(frame.area());
 
+        frame.render_widget(&self.messages, messages_area);
         frame.render_widget(&self.input, input_area);
         // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
         if let Some(pos) = self.input.cursor_position(input_area) {
