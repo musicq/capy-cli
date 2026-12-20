@@ -2,7 +2,7 @@
 //!
 //! 以前直接交给 Paragraph 折行，画完就只剩屏幕上的字符，分不清哪些是正文、哪些是
 //! 角色标记和缩进。现在自己折行，每一段都带上出处，选中和复制就能只认正文。
-//! 以后 markdown 渲染也输出成这里的 VisualLine。
+//! 纯文本和 markdown 都通过 MessageBuilder 输出成这里的 VisualLine。
 
 use std::ops::Range;
 
@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::markdown;
 use super::{Message, Role};
 use crate::ui::theme::ACCENT;
 
@@ -94,67 +95,209 @@ impl VisualLine {
 /// 排好版的整个消息区
 #[derive(Default)]
 pub struct Document {
-    /// 每条消息可以被选中、复制的文字。现在就是原文；以后 markdown 时是去掉标记、
-    /// 真正显示出来的那些字。TextPos.offset 指的就是这里面的字节
+    /// 每条消息可以被选中、复制的文字：真正显示出来的那些字（markdown 的 ** 之类的标记、
+    /// 列表符号、表格边框都不在里面）。TextPos.offset 指的就是这里面的字节
     pub texts: Vec<String>,
     pub lines: Vec<VisualLine>,
 }
 
 impl Document {
-    /// 按宽度把所有消息排版成屏幕行
+    /// 按宽度把所有消息排版成屏幕行。用户消息原样显示，助手消息按 markdown 渲染
     pub fn build(messages: &[Message], width: u16) -> Self {
         let mut doc = Document::default();
-        // 正文可用的宽度 = 总宽度 - 前面的标记/缩进
+        // 正文可用的宽度 = 总宽度 - 前面的角色标记/缩进
         let text_width = usize::from(width).saturating_sub(PREFIX_WIDTH);
         for (msg_index, msg) in messages.iter().enumerate() {
-            push_message(&mut doc.lines, msg_index, msg, text_width);
-            doc.texts.push(msg.text.clone());
+            let mut builder = MessageBuilder::new(msg_index, &msg.role, text_width);
+            match msg.role {
+                Role::User => render_plain(&mut builder, &msg.text),
+                Role::Assistant => markdown::render(&mut builder, &msg.text),
+            }
+            let (text, lines) = builder.finish();
+            doc.texts.push(text);
+            doc.lines.extend(lines);
+            // 消息之间空一行。这一行不属于任何消息的文字
+            doc.lines.push(VisualLine {
+                msg: msg_index,
+                pieces: Vec::new(),
+            });
         }
         doc
     }
 }
 
-/// 一条消息 → 若干屏幕行：第一行带角色标记，其余行（包括折下来的行）都缩进 2 格对齐，
-/// 最后空一行把消息隔开
-fn push_message(lines: &mut Vec<VisualLine>, msg_index: usize, msg: &Message, text_width: usize) {
-    let marker = match msg.role {
-        Role::User => ("› ", Style::new().cyan()),
-        Role::Assistant => ("● ", Style::new().fg(ACCENT)),
-    };
+/// 纯文本：按 '\n' 分行，每行自动折行
+fn render_plain(builder: &mut MessageBuilder, text: &str) {
+    for line in text.split('\n') {
+        builder.paragraph(&[(line.to_string(), Style::new())], &[], &[]);
+    }
+}
 
-    // 按 '\n' 拆成原文里的一行行，同时记下每行在原文里的起点
-    let mut line_start = 0;
-    for hard_line in msg.text.split('\n') {
-        for row in wrap(hard_line, text_width) {
-            let prefix = if lines.last().is_none_or(|l| l.msg != msg_index) {
-                marker
-            } else {
-                ("  ", Style::new())
-            };
-            lines.push(VisualLine {
-                msg: msg_index,
-                pieces: vec![
-                    Piece {
-                        text: prefix.0.to_string(),
-                        style: prefix.1,
-                        source: None,
-                    },
-                    Piece {
-                        text: hard_line[row.clone()].to_string(),
-                        style: Style::new(),
-                        source: Some(line_start + row.start),
-                    },
-                ],
-            });
+/// 交给 MessageBuilder 的一行里的一个片段
+#[derive(Clone)]
+pub enum Part {
+    /// 正文：显示出来，写进这条消息的可复制文字，能被选中
+    Text(String, Style),
+    /// 装饰：列表符号、引用竖线、表格边框、补齐背景色的空格……只显示，不能选中
+    Decor(String, Style),
+    /// 只进可复制文字、不显示：比如表格单元格之间的制表符，复制出来贴到表格软件里正好分列
+    CopyOnly(&'static str),
+}
+
+/// 一串带样式的文字，比如 “普通 **粗体** 普通” 是三段
+pub type Runs = Vec<(String, Style)>;
+
+/// 一组片段一共占几格
+pub fn parts_width(parts: &[Part]) -> usize {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Text(text, _) | Part::Decor(text, _) => text.width(),
+            Part::CopyOnly(_) => 0,
+        })
+        .sum()
+}
+
+/// 排版一条消息：渲染器一行行往里加，它负责加角色标记，
+/// 并同时拼出这条消息的可复制文字（Document.texts 里的那一份）
+pub struct MessageBuilder {
+    msg: usize,
+    marker: (&'static str, Style),
+    /// 正文可用的宽度（已经扣掉了角色标记那 2 格）
+    pub width: usize,
+    text: String,
+    /// 欠着还没写进 text 的换行。等下一段正文来了再补上，
+    /// 这样开头和结尾的边框、空行不会让复制出来的文字多出空行
+    pending_newlines: usize,
+    lines: Vec<VisualLine>,
+}
+
+impl MessageBuilder {
+    fn new(msg: usize, role: &Role, width: usize) -> Self {
+        let marker = match role {
+            Role::User => ("› ", Style::new().cyan()),
+            Role::Assistant => ("● ", Style::new().fg(ACCENT)),
+        };
+        MessageBuilder {
+            msg,
+            marker,
+            width,
+            text: String::new(),
+            pending_newlines: 0,
+            lines: Vec::new(),
         }
-        // +1 跳过 '\n' 本身
-        line_start += hard_line.len() + 1;
     }
 
-    lines.push(VisualLine {
-        msg: msg_index,
-        pieces: Vec::new(),
-    });
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// 加一个屏幕行。
+    /// new_line = true：这是新的一行，可复制文字里先补一个换行；
+    /// false：上一行折下来的续行，或者没有正文的装饰行（边框、分隔线），文字接着往后写
+    pub fn push_line(&mut self, parts: Vec<Part>, new_line: bool) {
+        if new_line && !self.lines.is_empty() {
+            self.pending_newlines += 1;
+        }
+        // 第一行放角色标记，后面的行缩进对齐
+        let (marker, marker_style) = if self.lines.is_empty() {
+            self.marker
+        } else {
+            ("  ", Style::new())
+        };
+        let mut pieces = vec![Piece {
+            text: marker.to_string(),
+            style: marker_style,
+            source: None,
+        }];
+        for part in parts {
+            match part {
+                Part::Text(text, style) => {
+                    self.write_pending_newlines();
+                    pieces.push(Piece {
+                        source: Some(self.text.len()),
+                        style,
+                        text: text.clone(),
+                    });
+                    self.text.push_str(&text);
+                }
+                Part::Decor(text, style) => pieces.push(Piece {
+                    text,
+                    style,
+                    source: None,
+                }),
+                Part::CopyOnly(text) => {
+                    self.write_pending_newlines();
+                    self.text.push_str(text);
+                }
+            }
+        }
+        self.lines.push(VisualLine {
+            msg: self.msg,
+            pieces,
+        });
+    }
+
+    /// 正文前面补上欠着的换行。文字还是空的时候（消息开头）不补
+    fn write_pending_newlines(&mut self) {
+        if !self.text.is_empty() {
+            for _ in 0..self.pending_newlines {
+                self.text.push('\n');
+            }
+        }
+        self.pending_newlines = 0;
+    }
+
+    /// 加一段会自动折行的富文本。第一行前面放 first（比如列表符号 "• "），
+    /// 折下来的行放 rest（比如和符号一样宽的空格），这样续行和第一行的文字对齐
+    pub fn paragraph(&mut self, runs: &[(String, Style)], first: &[Part], rest: &[Part]) {
+        let joined: String = runs.iter().map(|(text, _)| text.as_str()).collect();
+        let prefix_width = parts_width(first).max(parts_width(rest));
+        let rows = wrap(&joined, self.width.saturating_sub(prefix_width));
+        for (i, row) in rows.into_iter().enumerate() {
+            let mut parts = if i == 0 {
+                first.to_vec()
+            } else {
+                rest.to_vec()
+            };
+            let texts = slice_runs(runs, row);
+            if texts.is_empty() {
+                // 空行也放一段空的正文，这样点在空行上能定位到这里
+                parts.push(Part::Text(String::new(), Style::new()));
+            }
+            parts.extend(
+                texts
+                    .into_iter()
+                    .map(|(text, style)| Part::Text(text, style)),
+            );
+            self.push_line(parts, i == 0);
+        }
+    }
+
+    fn finish(mut self) -> (String, Vec<VisualLine>) {
+        // 什么都没渲染出来（比如空消息）：至少留一行，让角色标记显示出来
+        if self.lines.is_empty() {
+            self.push_line(Vec::new(), true);
+        }
+        (self.text, self.lines)
+    }
+}
+
+/// 从一串带样式的文字里切出字节范围 range（range 是拼起来以后的下标），保留各段的样式
+pub fn slice_runs(runs: &[(String, Style)], range: Range<usize>) -> Runs {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (text, style) in runs {
+        let end = start + text.len();
+        // 这一段和 range 的交集
+        let lo = range.start.clamp(start, end);
+        let hi = range.end.clamp(start, end);
+        if lo < hi {
+            out.push((text[lo - start..hi - start].to_string(), *style));
+        }
+        start = end;
+    }
+    out
 }
 
 /// 把一段不含换行符的文字按宽度折行，返回每一行在这段文字里的字节范围。

@@ -1,7 +1,8 @@
 //! 消息区：保存所有消息，负责滚动和把排好版的行画出来。
-//! 排版在 layout，滚动条在 scrollbar，选中文字在 selection
+//! 排版在 layout（助手消息的 markdown 在 markdown），滚动条在 scrollbar，选中文字在 selection
 
 mod layout;
+mod markdown;
 mod scrollbar;
 mod selection;
 

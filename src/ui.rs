@@ -203,7 +203,14 @@ impl App {
     }
 }
 
-/// 假回复：原样 echo 回去
+/// markdown 渲染效果的样例，发 /md 就回这一份
+const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
+
+/// 假回复：/md 回 markdown 样例，其他原样 echo 回去（助手消息按 markdown 渲染，
+/// 所以直接粘贴一段 markdown 发送，也能看到渲染效果）
 fn mock_reply(text: &str) -> String {
-    format!("echo: {text}")
+    match text.trim() {
+        "/md" => MARKDOWN_DEMO.to_string(),
+        _ => format!("echo: {text}"),
+    }
 }
