@@ -22,7 +22,7 @@ use clipboard::Clipboard;
 use input::InputBox;
 use messages::{MessageList, MouseResult, Role};
 use pointer::Pointer;
-use toast::Toast;
+use toast::{Toast, ToastKind};
 
 /// ui 模块对外只暴露这一个函数
 pub fn run() -> io::Result<()> {
@@ -66,7 +66,7 @@ struct App {
     /// 当前请求终端显示的鼠标指针，只在变化时才重新发送
     pointer: Pointer,
     clipboard: Clipboard,
-    /// 右下角的小提示（“已复制”）
+    /// 右上角弹出的通知（“已复制”）
     toast: Toast,
     exit: bool,
 }
@@ -101,7 +101,7 @@ impl App {
     /// 最多再等多久就要醒来重画。None = 没有定时的事，一直等事件
     fn next_wakeup(&self) -> Option<Duration> {
         // 两个里面取更早的那个；Option 的 min 会把 None 当成最小，所以要分开处理
-        match (self.toast.remaining(), self.messages.next_tick()) {
+        match (self.toast.next_frame(), self.messages.next_tick()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -168,8 +168,8 @@ impl App {
     /// 复制到剪贴板，并在右下角提示一下结果
     fn copy(&mut self, text: &str) {
         match self.clipboard.copy(text) {
-            Ok(()) => self.toast.show("已复制"),
-            Err(_) => self.toast.show("复制失败"),
+            Ok(()) => self.toast.show(ToastKind::Success, "已复制"),
+            Err(_) => self.toast.show(ToastKind::Error, "复制失败"),
         }
     }
 
@@ -193,8 +193,9 @@ impl App {
                 .areas(frame.area());
 
         frame.render_widget(&mut self.messages, messages_area);
-        frame.render_widget(&self.toast, messages_area);
         frame.render_widget(&mut self.input, input_area);
+        // 通知最后画，盖在所有东西上面
+        frame.render_widget(&self.toast, screen);
         // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
         if let Some(pos) = self.input.cursor_position(input_area) {
             frame.set_cursor_position(pos);
