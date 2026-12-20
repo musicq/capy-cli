@@ -1,3 +1,4 @@
+mod llm;
 mod ui;
 
 use std::io;

@@ -6,6 +6,8 @@ mod theme;
 mod toast;
 
 use std::io;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use ratatui::crossterm::event::{
@@ -18,6 +20,7 @@ use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::llm::{self, ChatMessage};
 use clipboard::Clipboard;
 use input::InputBox;
 use messages::{MessageList, MouseResult, Role};
@@ -26,7 +29,7 @@ use toast::{Toast, ToastKind};
 
 /// ui 模块对外只暴露这一个函数
 pub fn run() -> io::Result<()> {
-    let mut app = App::default();
+    let mut app = App::new()?;
     ratatui::run(|terminal| {
         // 普通模式下，终端对 Enter 和 Shift+Enter 发的是同一个字节，程序分不出来。
         // 支持 kitty 键盘协议的终端（kitty、Ghostty、WezTerm、新版 iTerm2 等）可以打开
@@ -59,7 +62,9 @@ pub fn run() -> io::Result<()> {
     })
 }
 
-#[derive(Default)]
+/// 后台请求的结果：模型的回复，或者出错的原因
+type Reply = anyhow::Result<String>;
+
 struct App {
     messages: MessageList,
     input: InputBox,
@@ -69,14 +74,50 @@ struct App {
     /// 右上角弹出的通知（“已复制”）
     toast: Toast,
     exit: bool,
+
+    /// 发给模型的对话历史。和 messages（屏幕上显示的）分开存：
+    /// 屏幕上可能有错误提示、/md 样例这些不该发给模型的东西
+    history: Vec<ChatMessage>,
+    /// DeepSeek 客户端。没设置 key 时是错误原因，发消息时显示出来
+    llm: Result<Arc<llm::Client>, String>,
+    /// tokio 运行时：网络请求是 async 的，要在它上面跑。
+    /// UI 循环本身还是同步的，只是把请求交给它在后台线程执行
+    runtime: tokio::runtime::Runtime,
+    /// 后台任务通过这个 channel 把回复送回 UI 循环
+    reply_tx: Sender<Reply>,
+    reply_rx: Receiver<Reply>,
+    /// 正在等回复
+    waiting: bool,
 }
 
 impl App {
+    fn new() -> io::Result<Self> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        Ok(App {
+            messages: MessageList::default(),
+            input: InputBox::default(),
+            pointer: Pointer::default(),
+            clipboard: Clipboard::default(),
+            toast: Toast::default(),
+            exit: false,
+            history: Vec::new(),
+            // {:#} 会把 anyhow 错误的整条原因链打印出来
+            llm: llm::Client::from_env()
+                .map(Arc::new)
+                .map_err(|e| format!("{e:#}")),
+            runtime: tokio::runtime::Runtime::new()?,
+            reply_tx,
+            reply_rx,
+            waiting: false,
+        })
+    }
+
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.exit {
             // 拖选到边上时的自动滚动是按时间走的：每一轮先看看到点没有。
             // 放在这里而不是只在“等事件超时”时做，是因为鼠标一直在动的话事件不断，永远等不到超时
             self.messages.on_tick();
+            self.receive_replies();
             terminal.draw(|frame| self.render(frame))?;
 
             // 有定时要做的事（提示到点要消失、自动滚动），就最多等到那个时候：
@@ -100,11 +141,13 @@ impl App {
 
     /// 最多再等多久就要醒来重画。None = 没有定时的事，一直等事件
     fn next_wakeup(&self) -> Option<Duration> {
-        // 两个里面取更早的那个；Option 的 min 会把 None 当成最小，所以要分开处理
-        match (self.toast.next_frame(), self.messages.next_tick()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        // 等回复时每 50ms 醒来看一眼 channel 里有没有回复。
+        // 这是最简单的做法；以后换成 tokio 的 select!，回复一到就能马上被唤醒
+        let waiting = self.waiting.then_some(Duration::from_millis(50));
+        [self.toast.next_frame(), self.messages.next_tick(), waiting]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -175,10 +218,55 @@ impl App {
 
     /// 发送一条用户消息。现在用 echo 假装回复，以后换成真正调用 agent
     fn send(&mut self, text: String) {
-        let reply = mock_reply(&text);
-        // text 的所有权移进消息列表，之后这里就不能再用 text 了，所以先算好 reply
-        self.messages.push(Role::User, text);
-        self.messages.push(Role::Assistant, reply);
+        // 上一条还没回来就先不发：把文字放回输入框，免得丢掉
+        if self.waiting {
+            self.input.paste(&text);
+            self.toast.show(ToastKind::Error, "等这条回复完再发");
+            return;
+        }
+        // /md 是本地命令，显示 markdown 样例，不发给模型
+        if text.trim() == "/md" {
+            self.messages.push(Role::User, text);
+            self.messages
+                .push(Role::Assistant, MARKDOWN_DEMO.to_string());
+            return;
+        }
+
+        self.messages.push(Role::User, text.clone());
+        let llm = match &self.llm {
+            Ok(llm) => Arc::clone(llm),
+            Err(reason) => {
+                self.messages.push(Role::Assistant, format!("⚠ {reason}"));
+                return;
+            }
+        };
+        self.history.push(ChatMessage::user(text));
+        // 先放一条占位的回复，回复到了再替换掉
+        self.messages.push(Role::Assistant, "思考中…".to_string());
+        self.waiting = true;
+
+        // 后台任务要拿走自己的一份数据（'static）：历史复制一份，Sender 也复制一份
+        let history = self.history.clone();
+        let reply_tx = self.reply_tx.clone();
+        self.runtime.spawn(async move {
+            let reply = llm.chat(&history).await;
+            // UI 已经退出时接收端没了，send 会失败，忽略就好
+            let _ = reply_tx.send(reply);
+        });
+    }
+
+    /// 看看后台有没有送回回复。try_recv 不会阻塞：没有就马上返回
+    fn receive_replies(&mut self) {
+        while let Ok(reply) = self.reply_rx.try_recv() {
+            self.waiting = false;
+            match reply {
+                Ok(text) => {
+                    self.history.push(ChatMessage::assistant(text.clone()));
+                    self.messages.replace_last(text);
+                }
+                Err(e) => self.messages.replace_last(format!("⚠ 请求失败：{e:#}")),
+            }
+        }
     }
 
     // &mut self：消息区画的时候要修正自己的滚动位置
@@ -203,14 +291,5 @@ impl App {
     }
 }
 
-/// markdown 渲染效果的样例，发 /md 就回这一份
+/// markdown 渲染效果的样例，发 /md 就显示这一份
 const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
-
-/// 假回复：/md 回 markdown 样例，其他原样 echo 回去（助手消息按 markdown 渲染，
-/// 所以直接粘贴一段 markdown 发送，也能看到渲染效果）
-fn mock_reply(text: &str) -> String {
-    match text.trim() {
-        "/md" => MARKDOWN_DEMO.to_string(),
-        _ => format!("echo: {text}"),
-    }
-}

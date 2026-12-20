@@ -78,6 +78,14 @@ impl MessageList {
         self.scroll_up = 0;
     }
 
+    /// 替换最后一条消息的文字（占位的“思考中…”换成真正的回复）
+    pub fn replace_last(&mut self, text: String) {
+        if let Some(last) = self.messages.last_mut() {
+            last.text = text;
+            self.layout = None;
+        }
+    }
+
     /// 往上滚 n 行。这里不管上限，render 时才知道最多能滚多少
     pub fn scroll_up_by(&mut self, n: u16) {
         self.scroll_up = self.scroll_up.saturating_add(n);
