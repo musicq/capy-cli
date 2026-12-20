@@ -162,7 +162,10 @@ pub fn parts_width(parts: &[Part]) -> usize {
 /// 并同时拼出这条消息的可复制文字（Document.texts 里的那一份）
 pub struct MessageBuilder {
     msg: usize,
+    /// 第一行前面的标记
     marker: (&'static str, Style),
+    /// 其余行前面放什么
+    continuation: (&'static str, Style),
     /// 正文可用的宽度（已经扣掉了角色标记那 2 格）
     pub width: usize,
     text: String,
@@ -174,13 +177,19 @@ pub struct MessageBuilder {
 
 impl MessageBuilder {
     fn new(msg: usize, role: &Role, width: usize) -> Self {
-        let marker = match role {
-            Role::User => ("› ", Style::new().cyan()),
-            Role::Assistant => ("● ", Style::new().fg(ACCENT)),
+        let (marker, continuation) = match role {
+            // 用户消息：每一行左边都有一条青色竖条，整条消息连成一块，和回复区分开
+            Role::User => {
+                let bar = ("▎ ", Style::new().cyan());
+                (bar, bar)
+            }
+            // 回复：第一行一个绿点，其余行缩进对齐
+            Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
         };
         MessageBuilder {
             msg,
             marker,
+            continuation,
             width,
             text: String::new(),
             pending_newlines: 0,
@@ -199,11 +208,10 @@ impl MessageBuilder {
         if new_line && !self.lines.is_empty() {
             self.pending_newlines += 1;
         }
-        // 第一行放角色标记，后面的行缩进对齐
         let (marker, marker_style) = if self.lines.is_empty() {
             self.marker
         } else {
-            ("  ", Style::new())
+            self.continuation
         };
         let mut pieces = vec![Piece {
             text: marker.to_string(),
