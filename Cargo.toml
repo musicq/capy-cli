@@ -2,6 +2,8 @@
 name = "capy-cli"
 version = "0.1.0"
 edition = "2024"
+# Release archives and the update manifest point here (dist, src/update)
+repository = "https://github.com/musicq/capy-cli"
 
 # The command is `capy`; the package is capy-cli
 [[bin]]
@@ -48,3 +50,20 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 minisign = "0.11"
 tempfile = { version = "3", default-features = false }
 
+# Builds and signs the release manifest (docs/release.md); `test = true` runs its tests with `cargo test`
+[[example]]
+name = "release_manifest"
+test = true
+
+# The profile dist builds release archives with (dist-workspace.toml)
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+# The release key's password KDF (examples/release_manifest.rs) takes seconds unoptimized
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3

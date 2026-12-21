@@ -1,0 +1,19 @@
+# Release builds: `dist` (cargo-dist) generates .github/workflows/release.yml from this file.
+# After changing it, run `dist generate` (dist 0.34.0) and commit both. See docs/release.md.
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+# capy ships its own install.sh (installs into ~/.capy/versions, see src/update); no dist installers
+installers = []
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+# The updater unpacks with flate2 + tar only
+unix-archive = ".tar.gz"
+# Checks every archive on its platform, then builds and signs latest.json (.github/workflows/release-manifest.yml).
+# Runs before the release is created, so latest.json is published together with the archives
+global-artifacts-jobs = ["./release-manifest"]
+# dist 0.34 writes the job above as `uses: $/.github/workflows/release-manifest.yml`; release.yml carries the
+# corrected `./` path by hand, so dist must not insist on its own copy. Re-apply after `dist generate`
+allow-dirty = ["ci"]

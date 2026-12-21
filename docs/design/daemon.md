@@ -1033,7 +1033,8 @@ keep_days = 90
 
 | Variable | Effect |
 | --- | --- |
-| `CAPY_NO_UPDATE=1` | No check, no download, no network. Also implied when `CI` is set. |
+| `CAPY_NO_UPDATE=1` | No check, no download, no network, not even `capy update`. |
+| `CI` | No background check. An explicit `capy update` still runs (as built in phase 4). |
 | `CAPY_UPDATE_URL` | Base URL instead of the GitHub one (tests, mirrors). The signature is still required. |
 | `CAPY_NO_DAEMON=1` | Embedded mode. |
 | `CAPY_HOME` | Root instead of `~/.capy`. |
@@ -1306,6 +1307,58 @@ Phase 1a rewrites how `ui::App` and `headless.rs` drive the agent, and phase
   layout), `self-replace` (nothing is replaced in place).
 - Ships: `curl | sh` install and one-click client updates. Daemons pick up
   the new version when they next start.
+
+**As built (client side, CLI first).** Where this differs from sections 6
+and 7, this list describes the code:
+
+- Built: `src/update/{mod,check,manifest,install,keys}.rs`, `capy update
+  [--check | --rollback | --status]` and the hidden `--install-self`,
+  `[update] mode / check_interval_hours / pin`, `install.sh`, dist config and
+  the generated workflow, `release-manifest.yml`, `docs/release.md`.
+- Not yet (needs phases 1b and 3): the border label, `/update`, UI state
+  save and restore, client `exec` in place. The TUI runs the background check
+  at start and shows one toast plus one line in the message area: "capy X is
+  installed. Restart capy to use it." (`auto`, after staging) or "capy X is
+  available — run `capy update`" (`notify`, or staging failed), or the
+  install's own hint for installs capy doesn't manage. `auto` stages only in
+  the round that verified the manifest; a later start just reports.
+- `latest.json` is built and signed by `examples/release_manifest.rs` (the
+  `minisign` crate, a dev-dependency), not the `minisign` tool. It refuses to
+  sign unless the result verifies against `src/update/release.pub`, the file
+  `keys.rs` compiles in, so CI cannot publish a manifest no client accepts.
+  The release key is Ed25519; the verifier also takes SLH-DSA.
+- The signing job is dist's `global-artifacts-jobs`, so it runs before the
+  host job creates the release and `latest.json` is published together with
+  the archives. dist 0.34.0 generates that job's path as `$/.github/…`;
+  `release.yml` carries a one-line hand fix and `allow-dirty = ["ci"]`.
+- macOS: the release verifies the linker's ad-hoc signature (`codesign
+  --verify --strict`) on each archive instead of re-signing, because
+  re-signing after dist would change the archives after their checksums.
+  Intel binaries come out unsigned, which Intel Macs and Rosetta accept;
+  there only a broken signature fails.
+  The same job runs every archive's `capy --version` on its platform and
+  checks that the musl binaries are static.
+- `pin` fetches that version's own manifest
+  (`releases/download/v<pin>/latest.json`, uploaded with every release) and
+  may go below the running version or `highest_seen`; the manifest must name
+  exactly the pinned version.
+- The manifest's `protocol` field is optional and not written yet; phase 2
+  defines the protocol.
+- `update.lock` is `File::try_lock`, polled so async code never blocks on
+  it. Background checks give up when it stays held for a second; `capy
+  update` waits up to 10 minutes.
+- Garbage collection keeps `current`, `previous`, the running version (when
+  managed) and every version named in `run/*.json`. It does not yet check
+  that those daemons are alive; phase 2 must remove its `run/` files on exit
+  (it already plans to) or GC keeps their versions.
+- A development build is a debug build or an executable under a `target/`
+  directory next to a `Cargo.toml`. `capy update --check` still works there,
+  for testing with `CAPY_UPDATE_URL`.
+- `update::home()` is `paths::Home` (`CAPY_HOME` or `~/.capy`), and the
+  updater reads `[update]` from that root's `config.toml`. `llm/config.rs`
+  still reads `$HOME/.capy/config.toml` and ignores `CAPY_HOME`.
+- `install.sh` also downloads the archive's `.sha256` to catch a damaged
+  download; trust for the first install is still HTTPS to github.com.
 
 ### Phase 5a: daemon upgrade at idle
 
