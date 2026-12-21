@@ -357,7 +357,7 @@ impl App {
             Some(line) if !self.is_asking() && self.picker.is_none() => line,
             _ => "",
         };
-        let items = commands::completions(self, line);
+        let items = commands::completions(line);
         let open = self.command_popup.sync(line, &items);
         if open { items } else { Vec::new() }
     }
@@ -376,19 +376,17 @@ impl App {
             KeyCode::Down if plain => self.command_popup.step(1),
             KeyCode::Char('p') if ctrl => self.command_popup.step(-1),
             KeyCode::Char('n') if ctrl => self.command_popup.step(1),
-            KeyCode::Tab if plain => self.input.replace_first_line(&item.completion),
-            // Shift+Enter still inserts a newline
-            KeyCode::Enter if plain => self.run_item(item),
+            // Tab and Enter both choose the row; Shift+Enter still inserts a newline
+            KeyCode::Tab | KeyCode::Enter if plain => self.run_item(item),
             KeyCode::Esc => self.command_popup.dismiss(),
             _ => return false,
         }
         true
     }
 
-    /// Enter on a popup row: complete it and send it as if typed. "/con" runs /config, an argument runs
-    /// "/model <name>", and a command that takes arguments runs without any ("/model" opens its picker)
+    /// Choosing a popup row: complete it and send it as if typed. "/con" runs /config, "/mo" opens the model picker
     fn run_item(&mut self, item: &Item) {
-        self.input.replace_first_line(item.run_text());
+        self.input.replace_first_line(&item.label);
         if let Some(submission) = self.input.submit() {
             self.submit(submission);
         }
@@ -403,17 +401,12 @@ impl App {
             self.open_picker();
         }
         // The command popup lies over the message area: over it, the mouse is the popup's, unless a selection drag
-        // in the message area is going on. A click on a row completes it like Tab, or runs it when that's complete
+        // in the message area is going on. A click on a row runs it, like Enter
         let items = self.sync_popup();
         let pos = Position::new(mouse.column, mouse.row);
         let over_popup = self.command_popup.contains(pos) && !self.messages.is_dragging();
         if let Some(entry) = self.command_popup.handle_mouse(mouse) {
-            let item = &items[entry];
-            if item.runs_on_click() {
-                self.run_item(item);
-            } else {
-                self.input.replace_first_line(&item.completion);
-            }
+            self.run_item(&items[entry]);
         }
         // The usage meter sits on the input box's top border. Keep it out of the way while dragging to resize;
         // otherwise it handles its own hover/click before the input box's top-border resize sees the event
@@ -645,7 +638,7 @@ impl App {
         self.running = Some(RunningTurn::new(self.model, events, handle));
     }
 
-    /// Levels offered by /effort and command completion, in cycling order.
+    /// Levels offered by the /effort picker, in cycling order.
     fn effort_levels(&self) -> &'static [&'static str] {
         self.model.efforts
     }
@@ -1757,12 +1750,7 @@ mod tests {
     #[test]
     fn effort_none_shows_waiting_then_only_the_text_reply() {
         let mut app = App::new().unwrap();
-        typed(&mut app, "/effort ");
-        let levels = popup_rows(&mut app);
-        assert_eq!(levels.len(), 4);
-        assert!(levels[2].contains("› ● high"));
-        typed(&mut app, "none");
-        key(&mut app, KeyCode::Enter);
+        send(&mut app, "/effort none");
         assert_eq!(app.toast.text(), Some("Effort: none"));
         assert!(bottom_row(&mut app, 80).starts_with("╰─ deepseek/deepseek-flash · none ─"));
         assert!(app.history.is_empty());
@@ -1994,7 +1982,7 @@ mod tests {
             rows[17].trim_end(),
             "│   /config  Show config and key sources │"
         );
-        assert!(rows[18].starts_with("╰ Tab complete · Enter run · Esc close ──╯"));
+        assert!(rows[18].starts_with("╰ ↑↓ choose · Enter select · Esc close ──╯"));
         assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
         // /md still runs, but isn't offered
         assert!(!rows.iter().any(|row| row.contains("/md")));
@@ -2036,45 +2024,39 @@ mod tests {
     }
 
     #[test]
-    fn tab_completes_a_command_then_its_argument() {
+    fn tab_chooses_a_command_like_enter() {
         let mut app = App::new().unwrap();
+        // /model opens the model picker, the same one the label and a bare "/model" open
         typed(&mut app, "/mo");
         key(&mut app, KeyCode::Tab);
-        assert_eq!(app.input.command_line(), Some("/model "));
-        // The arguments now: every model, the current one marked and selected
-        let rows = popup_rows(&mut app);
-        assert_eq!(rows.len(), 6, "{rows:#?}");
-        assert!(
-            rows[0].starts_with("│ › ● deepseek/deepseek-flash"),
-            "{rows:#?}"
-        );
-        assert!(
-            rows[3].starts_with("│     anthropic/claude-opus-5-5"),
-            "{rows:#?}"
-        );
-        typed(&mut app, "opus");
-        key(&mut app, KeyCode::Tab);
-        assert_eq!(
-            app.input.command_line(),
-            Some("/model anthropic/claude-opus-5-5")
-        );
-        key(&mut app, KeyCode::Enter);
-        assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
+        assert!(app.picker.is_some());
         assert_eq!(app.input.command_line(), Some(""));
-        assert!(popup_rows(&mut app).is_empty());
-        // /effort completes to its levels too
+        assert!(screen(&mut app, 80, 24).join("\n").contains("Switch model"));
+        key(&mut app, KeyCode::Esc);
+        // /effort opens the effort picker
         typed(&mut app, "/ef");
         key(&mut app, KeyCode::Tab);
-        let rows = popup_rows(&mut app);
-        assert!(rows[2].starts_with("│ › ● high"), "{rows:#?}");
-        assert_eq!(rows.len(), 5);
+        assert!(app.picker.is_some());
+        assert!(
+            screen(&mut app, 80, 24)
+                .join("\n")
+                .contains("Thinking effort")
+        );
+        key(&mut app, KeyCode::Esc);
+        // A command without a picker runs
+        typed(&mut app, "/con");
+        key(&mut app, KeyCode::Tab);
+        assert!(
+            screen(&mut app, 140, 50)
+                .join("\n")
+                .contains("Startup model")
+        );
     }
 
     #[test]
     fn effort_popup_uses_supported_levels_and_the_session_choice() {
         let mut app = app_with_plain_model();
-        typed(&mut app, "/effort ");
-        assert!(popup_rows(&mut app).is_empty());
+        typed(&mut app, "/effort");
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.text(), Some("plain has no effort setting"));
         assert!(app.picker.is_none());
@@ -2083,15 +2065,14 @@ mod tests {
         typed(&mut app, "/effort");
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_some());
-        key(&mut app, KeyCode::Esc);
-        typed(&mut app, "/effort ");
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.text(), Some("Effort: xhigh"));
         assert_eq!(app.model.effort, Some("high"));
-        typed(&mut app, "/effort ");
-        let rows = popup_rows(&mut app);
-        assert!(rows[3].starts_with("│ › ● xhigh"), "{rows:#?}");
+        typed(&mut app, "/effort");
+        key(&mut app, KeyCode::Enter);
+        let text = screen(&mut app, 80, 24).join("\n");
+        assert!(text.contains("› ● xhigh"), "{text}");
         assert!(app.history.is_empty() && app.running.is_none());
     }
 
@@ -2113,10 +2094,8 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_some());
         key(&mut app, KeyCode::Esc);
-        // An argument runs "/model <name>"
-        typed(&mut app, "/model ");
-        key(&mut app, KeyCode::Down);
-        key(&mut app, KeyCode::Enter);
+        // Arguments typed by hand still run "/model <name>"
+        send(&mut app, "/model deepseek/deepseek-v4-pro");
         assert_eq!(app.model.name(), "deepseek/deepseek-v4-pro");
         // Nothing matches: the popup is closed and Enter sends as today
         send(&mut app, "/model nope/nope");
@@ -2132,23 +2111,17 @@ mod tests {
     }
 
     #[test]
-    fn model_arguments_filter_by_substring() {
+    fn the_popup_closes_once_arguments_start() {
+        for line in ["/model ", "/model SON", "/effort m", "/config "] {
+            let mut app = App::new().unwrap();
+            typed(&mut app, line);
+            assert!(popup_rows(&mut app).is_empty(), "{line}");
+        }
+        // Enter then sends the line as typed
         let mut app = App::new().unwrap();
-        typed(&mut app, "/model SON");
-        let rows = popup_rows(&mut app);
-        assert_eq!(rows, ["│ › anthropic/claude-sonnet-5-5        │"]);
-        typed(&mut app, "x");
-        assert!(popup_rows(&mut app).is_empty());
-        let mut app = App::new().unwrap();
-        typed(&mut app, "/model anth");
-        assert_eq!(popup_rows(&mut app).len(), 4);
-        // A second word: nothing more to offer
-        typed(&mut app, " more");
-        assert!(popup_rows(&mut app).is_empty());
-        // Commands without arguments don't list any
-        let mut app = App::new().unwrap();
-        typed(&mut app, "/config ");
-        assert!(popup_rows(&mut app).is_empty());
+        typed(&mut app, "/model anthropic/claude-sonnet-5-5");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
     }
 
     #[test]
@@ -2191,7 +2164,7 @@ mod tests {
         app.open_picker();
         let rows = screen(&mut app, 80, 24);
         assert!(
-            !rows.iter().any(|row| row.contains("Tab complete")),
+            !rows.iter().any(|row| row.contains("Enter select")),
             "{rows:#?}"
         );
         assert!(!app.command_popup.contains(Position::new(3, 15)));
@@ -2203,14 +2176,14 @@ mod tests {
         let _answer = ask(&mut app, &tx, "bash");
         let rows = screen(&mut app, 80, 24);
         assert!(
-            !rows.iter().any(|row| row.contains("Tab complete")),
+            !rows.iter().any(|row| row.contains("Enter select")),
             "{rows:#?}"
         );
         assert!(rows.iter().any(|row| row.contains("Approval needed")));
     }
 
     #[test]
-    fn clicking_a_row_completes_or_runs_it() {
+    fn clicking_a_row_runs_it() {
         let mut app = App::new().unwrap();
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
@@ -2221,7 +2194,7 @@ mod tests {
         // The border is the popup's too: an arrow, and it doesn't start a selection in the message area
         mouse(&mut app, MouseEventKind::Moved, 6, config + 1);
         assert_eq!(app.pointer, Pointer::Arrow);
-        // A complete command runs
+        // A command runs
         click(&mut app, 6, config);
         assert!(
             screen(&mut app, 140, 50)
@@ -2230,15 +2203,12 @@ mod tests {
         );
         assert!(popup_rows(&mut app).is_empty());
         assert_ne!(app.pointer, Pointer::Hand);
-        // One that takes arguments completes, and its arguments show
+        // /model opens its picker, as Enter and Tab do
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
         click(&mut app, 6, popup_row_of(&rows, "/model "));
-        assert_eq!(app.input.command_line(), Some("/model "));
-        let rows = screen(&mut app, 80, 24);
-        let haiku = popup_row_of(&rows, "claude-haiku-5-5");
-        click(&mut app, 10, haiku);
-        assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
+        assert!(app.picker.is_some());
+        assert_eq!(app.input.command_line(), Some(""));
     }
 
     fn send_usage(tx: &mpsc::Sender<AgentEvent>, usage: Usage) {
@@ -2519,7 +2489,7 @@ mod tests {
         typed(&mut app, "/");
         let with_popup = screen(&mut app, 80, 24);
         let text = with_popup.join("\n");
-        assert!(text.contains("Tab complete"), "{text}");
+        assert!(text.contains("Enter select"), "{text}");
         assert!(!text.contains("Session usage"), "{text}");
         assert!(with_popup[19].ends_with("─ 12.0k tokens ─╮"), "{text}");
 

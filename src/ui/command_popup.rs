@@ -1,6 +1,6 @@
 //! The slash-command popup: while the input box's first line starts with "/", a small list above the input box offers
-//! the matching commands, or a command's arguments after "/name ". Typing stays in the input box; App sends the popup
-//! only the keys it takes (↑↓, Ctrl+P / Ctrl+N, Tab, Enter, Esc) and the mouse.
+//! the matching commands. Choosing one runs it, so /model and /effort open their own pickers. Typing stays in the
+//! input box; App sends the popup only the keys it takes (↑↓, Ctrl+P / Ctrl+N, Tab, Enter, Esc) and the mouse.
 //!
 //! The rows themselves come from commands.rs each time (they follow the text); this keeps what has to last between
 //! frames: the selection, the scroll position, whether Esc closed it, and where it was drawn
@@ -23,7 +23,7 @@ const WHEEL_ROWS: isize = 3;
 /// Blank cells between the name and its description
 const GAP: &str = "  ";
 /// The keys, on the bottom border
-const KEYS: &str = " Tab complete · Enter run · Esc close ";
+const KEYS: &str = " ↑↓ choose · Enter select · Esc close ";
 
 #[derive(Default)]
 pub struct CommandPopup {
@@ -53,8 +53,7 @@ impl CommandPopup {
         if line != self.line {
             self.line = line.to_string();
             self.dismissed = false;
-            // An argument list starts on the value in use, so Enter right away changes nothing
-            self.selected = items.iter().position(|item| item.current).unwrap_or(0);
+            self.selected = 0;
             self.scroll = 0;
             self.pressed = None;
         }
@@ -90,7 +89,7 @@ impl CommandPopup {
     }
 
     /// Mouse: moving over a row highlights it, the wheel over the popup scrolls it, and a press and release on the
-    /// same row returns that item (an index into the items) for App to complete or run
+    /// same row returns that item (an index into the items) for App to run
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<usize> {
         let pos = Position::new(mouse.column, mouse.row);
         let entry = self.entry_at(pos);
@@ -171,9 +170,8 @@ impl CommandPopup {
             .map(|item| item.label.width())
             .max()
             .unwrap_or(0);
-        let marks = items.iter().any(|item| item.current);
         let rows: Vec<Line> = (self.scroll..items.len().min(self.scroll + self.visible))
-            .map(|entry| row_line(&items[entry], entry == self.selected, label_width, marks))
+            .map(|entry| row_line(&items[entry], entry == self.selected, label_width))
             .collect();
         // More than fits: where the selection is, at the right of the bottom border
         let position = (items.len() > self.visible)
@@ -204,9 +202,9 @@ impl CommandPopup {
     }
 }
 
-/// One row: "› /model   Switch model", or for an argument "› ● anthropic/claude-opus-5-5".
-/// The part that matches what was typed is in the accent colour; the selected row is bold
-fn row_line(item: &Item, selected: bool, label_width: usize, marks: bool) -> Line<'static> {
+/// One row: "› /model   Switch model". The part that matches what was typed is in the accent colour; the selected
+/// row is bold
+fn row_line(item: &Item, selected: bool, label_width: usize) -> Line<'static> {
     let mut spans = Vec::new();
     let mut label = Style::new();
     if selected {
@@ -214,12 +212,6 @@ fn row_line(item: &Item, selected: bool, label_width: usize, marks: bool) -> Lin
         label = label.add_modifier(Modifier::BOLD);
     } else {
         spans.push(Span::raw("  "));
-    }
-    if marks {
-        spans.push(match item.current {
-            true => Span::styled("● ", Style::new().fg(ACCENT)),
-            false => Span::raw("  "),
-        });
     }
     // Split the label at the matched char range
     let chars: Vec<char> = item.label.chars().collect();
@@ -235,10 +227,10 @@ fn row_line(item: &Item, selected: bool, label_width: usize, marks: bool) -> Lin
             spans.push(Span::styled(text, style));
         }
     }
-    if let Some(description) = item.description {
+    if !item.description.is_empty() {
         let pad = label_width.saturating_sub(item.label.width());
         spans.push(Span::raw(format!("{}{GAP}", " ".repeat(pad))));
-        spans.push(Span::styled(description, Style::new().fg(MODEL_LABEL)));
+        spans.push(Span::styled(item.description, Style::new().fg(MODEL_LABEL)));
     }
     Line::from(spans)
 }
@@ -247,19 +239,17 @@ fn row_line(item: &Item, selected: bool, label_width: usize, marks: bool) -> Lin
 mod tests {
     use super::*;
 
-    fn item(label: &str, matched: std::ops::Range<usize>, current: bool) -> Item {
+    fn item(label: &str, matched: std::ops::Range<usize>) -> Item {
         Item {
             label: label.into(),
-            description: None,
+            description: "",
             matched,
-            current,
-            completion: format!("/x {label}"),
         }
     }
 
     fn many(n: usize) -> Vec<Item> {
         (0..n)
-            .map(|i| item(&format!("value-{i:02}"), 0..0, false))
+            .map(|i| item(&format!("value-{i:02}"), 0..0))
             .collect()
     }
 
@@ -274,10 +264,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_line_starts_on_the_current_value_and_esc_holds_until_it_changes() {
+    fn a_new_line_starts_on_the_first_row_and_esc_holds_until_it_changes() {
         let mut popup = CommandPopup::default();
-        let items = vec![item("a", 0..0, false), item("b", 0..0, true)];
+        let items = vec![item("a", 0..0), item("b", 0..0)];
         assert!(popup.sync("/x ", &items));
+        assert_eq!(popup.selected(), 0);
+        popup.step(1);
         assert_eq!(popup.selected(), 1);
         popup.step(1);
         assert_eq!(popup.selected(), 0);
@@ -300,7 +292,7 @@ mod tests {
         assert!(rows[10].starts_with("╭─"), "{rows:#?}");
         assert!(rows[11].starts_with("│ › value-00"), "{rows:#?}");
         assert!(rows[18].contains("value-07"));
-        assert!(rows[19].starts_with("╰ Tab complete · Enter run · Esc close"));
+        assert!(rows[19].starts_with(&format!("╰{KEYS}")));
         assert!(rows[19].contains(" 1/12 "), "{rows:#?}");
         // Up wraps to the last one and the list scrolls to it
         popup.step(-1);
@@ -321,14 +313,14 @@ mod tests {
     #[test]
     fn the_width_fits_the_content_and_the_screen() {
         let mut popup = CommandPopup::default();
-        let items = vec![item(&"x".repeat(100), 0..0, false)];
+        let items = vec![item(&"x".repeat(100), 0..0)];
         popup.sync("/x ", &items);
         let rows = draw(&mut popup, &items);
         assert!(
             rows[17].starts_with("╭") && rows[17].ends_with("╮"),
             "{rows:#?}"
         );
-        let items = vec![item("short", 0..0, false)];
+        let items = vec![item("short", 0..0)];
         popup.sync("/x s", &items);
         let rows = draw(&mut popup, &items);
         // The keys on the bottom border set the width here
@@ -338,7 +330,7 @@ mod tests {
     #[test]
     fn the_match_is_highlighted() {
         let mut popup = CommandPopup::default();
-        let items = vec![item("anthropic/claude", 10..13, false)];
+        let items = vec![item("anthropic/claude", 10..13)];
         popup.sync("/x cla", &items);
         draw(&mut popup, &items);
         let screen = Rect::new(0, 0, 80, 24);
