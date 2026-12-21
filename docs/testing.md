@@ -1,0 +1,111 @@
+# Testing capy
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+`cargo test` runs the unit tests in `src/` and the integration tests in
+`tests/`, which run the real binary (`target/debug/capy`). Neither needs a
+network or an API key.
+
+Tests must never touch the real `~/.capy`. Unit tests get no config file
+(`REGISTRY` skips it under `cfg(test)`) and use temporary directories for
+anything they write. Integration tests start capy with a cleared environment
+and `HOME` pointing at a temporary directory (see `tests/scripted_llm.rs`).
+
+## The scripted model: a fake LLM
+
+Setting `CAPY_TEST_LLM_SCRIPT` to a script file adds the model
+`test/scripted` to the registry and makes it the startup model, so both
+`capy -p` and the TUI use it without flags or a config file. It replays the
+script instead of calling a server. Without the variable the model does not
+exist and is never listed.
+
+```sh
+CAPY_TEST_LLM_SCRIPT=script.jsonl capy -p "what is in this folder?" --output-format json
+```
+
+The model needs no key, accepts images (`vision`), has no effort levels, and
+has fixed test prices so cost estimates are predictable: $1 input, $2 output,
+$0.10 cache read and $1.25 cache write per million tokens. `/config` shows the
+script path as its endpoint. Picking it in `/model` is not saved to
+`config.toml`.
+
+### Script format
+
+JSON Lines. Each line is one model request, taken in order. Blank lines and
+lines starting with `#` are skipped. Unknown fields are errors, so typos fail
+at once.
+
+```jsonl
+# request 1: the model lists the workspace
+{"expect":{"last_user_text":"what is in this folder?"},"events":[{"text":"Let me look."},{"tool_call":{"id":"call_1","name":"ls"}},{"tool_args":"{\"path\":\".\"}"},{"usage":{"input":100,"output":20}}]}
+# request 2: capy sends the ls output back
+{"expect":{"tool_results":["call_1"],"tool_result_contains":"notes.txt"},"events":[{"pause_ms":200},{"text":"It has notes.txt."}]}
+```
+
+A line has these fields, all optional:
+
+| Field | Meaning |
+| --- | --- |
+| `events` | What the request streams, in order (below). |
+| `stop` | The reply's stop reason: `end_turn`, `tool_use`, `max_tokens`, `refusal`, or any other string (kept as is). Default: `tool_use` if the reply has tool calls, else `end_turn`. |
+| `error` | End the request with an error instead of a reply, after the events: `{"status": 529, "message": "overloaded"}`. With `status` the error reads like a server's (`test returned 529 <unknown status code>: overloaded`). Without it, `message` is the error as is, like a connection that fails mid-stream. Not together with `stop`. |
+| `expect` | Checks on the request capy sends (below). A failed check ends the request with an error that says what differed. |
+
+`{}` is a valid line: an empty reply that ends the turn.
+
+**Events.** Each is an object with one key.
+
+| Event | Meaning |
+| --- | --- |
+| `{"text": "…"}` | A text delta. Consecutive text deltas form one text block of the reply. |
+| `{"thinking": "…"}` | A thinking delta. Consecutive ones form one thinking block (no signature). |
+| `{"tool_call": {"id": "…", "name": "…", "arguments": {…}}}` | A tool call starts. Give `arguments` whole here, or leave it out and stream it with `tool_args`. |
+| `{"tool_args": "…"}` | A piece of the last tool call's arguments, as JSON text. The pieces are joined and parsed when the reply ends: nothing is `{}`, text that is not JSON stays a string (as with a real model, the tool then reports the error). |
+| `{"pause_ms": 500}` | Wait before the next event. A cancelled turn (Esc, Ctrl+C) ends the pause at once. |
+| `{"usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}}` | A usage delta, as the adapters report it. Missing counts are 0. |
+
+The reply that capy stores is assembled from the events, in their order.
+
+**Expectations.** All are optional; each one given must hold.
+
+| Field | Holds when |
+| --- | --- |
+| `last_user_text` | The text of the last user message (its text parts joined) equals this. |
+| `last_user_contains` | That text contains this. |
+| `tool_results` | The ids of the tool results after the last assistant message, in order, equal this list. |
+| `tool_result_contains` | One of those tool results contains this. |
+| `system_contains` | The system prompt contains this. |
+| `tools` | Every tool named here is offered. |
+| `messages` | The history has this many messages. |
+
+**Errors.** They end the request, so the turn fails with the message (exit 1
+in `capy -p`):
+
+- the script cannot be read or a line does not parse:
+  `CAPY_TEST_LLM_SCRIPT /path/script.jsonl: line 2: …`. Every request reports it.
+- the script has run out: `CAPY_TEST_LLM_SCRIPT /path/script.jsonl: no step left for request 3 (the script has 2)`.
+- an expectation failed: `scripted request 2 (line 4): expected tool results ["call_1"], got []`.
+
+The position in the script is kept in memory, per process. A second process
+(another `capy -p`, a restarted daemon) starts again at the first line, so
+give each process its own script.
+
+### In-process tests
+
+Unit tests in the crate do not use the variable (the environment is shared by
+tests running in parallel). They create a model with its own script instead:
+
+```rust
+let model = crate::llm::scripted::model(r#"{"events":[{"text":"hi"}]}"#)?;
+let model: &'static Model = Box::leak(Box::new(model));
+// pass it to agent::run_turn, a Session, …
+```
+
+Each call gets a fresh id (`test/scripted-N`), so tests never share a script.
+`vision`, `efforts`, `effort` and `price` can be changed before leaking; `id`
+cannot (it finds the script). `scripted::consumed(model)` says how many
+requests have taken a step.

@@ -23,7 +23,14 @@ pub static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
             .filter(|home| !home.is_empty())
             .map(|home| PathBuf::from(home).join(".capy/config.toml"))
     };
-    Registry::load(path.as_deref())
+    let mut registry = Registry::load(path.as_deref());
+    // Never in unit tests, which must not depend on the developer's environment
+    if !cfg!(test)
+        && let Some(model) = super::scripted::from_env()
+    {
+        registry.add_scripted(model);
+    }
+    registry
 });
 
 /// Keep the effective settings and the result of loading them together so `/config`
@@ -202,6 +209,14 @@ impl Registry {
         registry
     }
 
+    /// Add the test model from CAPY_TEST_LLM_SCRIPT and start with it: setting the variable means a test is
+    /// driving capy, and the TUI has no flag to pick a model. The config's `model` and `effort` give way.
+    pub(super) fn add_scripted(&mut self, model: Model) {
+        self.startup = model.name();
+        self.startup_effort = None;
+        self.models.push(model);
+    }
+
     /// Split provider/id only once because the API's own id can contain slashes.
     pub fn find(&self, name: &str) -> Option<&Model> {
         let (provider, id) = name.split_once('/')?;
@@ -229,7 +244,8 @@ impl Registry {
     /// (otherwise remove it, so a later change to the default applies). The rest of the file, comments and
     /// formatting included, stays as it is. Without a file path (no HOME, tests) nothing is written
     pub fn save_choice(&self, model: &Model, effort: Option<&str>) -> Result<()> {
-        let Some(path) = &self.file else {
+        // The test model only exists while its variable is set; don't make it the next start's model
+        let Some(path) = self.file.as_ref().filter(|_| model.api != Api::Scripted) else {
             return Ok(());
         };
         let effort = effort.filter(|&level| Some(level) != model.effort);

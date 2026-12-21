@@ -16,6 +16,10 @@ pub enum Api {
     /// Anthropic Messages, where Claude returns a series of typed content blocks.
     #[serde(rename = "anthropic")]
     AnthropicMessages,
+    /// The test provider (scripted.rs): replays CAPY_TEST_LLM_SCRIPT instead of calling a server.
+    /// Never accepted from the config file.
+    #[serde(skip)]
+    Scripted,
 }
 
 /// Keep vendor differences out of the adapters. A compatible endpoint may reject

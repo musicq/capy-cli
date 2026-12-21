@@ -1085,6 +1085,26 @@ Phase 1a rewrites how `ui::App` and `headless.rs` drive the agent, and phase
   `test/scripted` available. Each script line is a step: stream these deltas,
   with these pauses, end with this reply (tool calls included). It is compiled
   in always (it is small) so that integration tests can run the real binary.
+  *Implemented* (`src/llm/scripted.rs`, format in `docs/testing.md`) as a
+  third `Api` variant (`Api::Scripted`, never accepted from `config.toml`)
+  dispatched by `provider_for` like the other two. Choices made while
+  building it:
+  - Setting the variable also makes `test/scripted` the **startup model**
+    (the config's `model` and `effort` give way), because the TUI has no flag
+    to pick a model and a tmux test should not need a config file. Picking it
+    is never saved to `config.toml`.
+  - A line can `expect` things about the request (last user text, tool result
+    ids and contents, system prompt, offered tools, history length), and can
+    end in an `error` (an HTTP-like status or a mid-stream failure).
+    `pause_ms` ends at once when the stream is dropped, so cancel tests do
+    not wait out the pause.
+  - The script position is **per process**. A restarted or upgraded daemon
+    (phases 2, 5a) starts again at line 1. Tests that span processes give each
+    its own script; a shared position file can be added if a test needs one.
+  - Scripts are keyed by model id. In-process tests (phase 1a session tests)
+    call `llm::scripted::model(text)` for a model with a fresh id
+    (`test/scripted-N`), so parallel tests never share a script and never set
+    process environment variables.
 - **Hermetic home.** Tests set `CAPY_HOME` to a temporary directory.
 - **In-memory transport.** `tokio::io::duplex` between a `Client` and a
   `Session`, no socket, for protocol tests.

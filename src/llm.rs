@@ -10,6 +10,8 @@ mod config;
 mod http;
 mod model;
 mod openai;
+/// The test provider behind CAPY_TEST_LLM_SCRIPT (docs/testing.md). Public so in-process tests can make scripted models
+pub mod scripted;
 mod sse;
 mod stream;
 mod types;
@@ -44,5 +46,6 @@ pub fn provider_for(api: &Api) -> &'static dyn Provider {
     match api {
         Api::OpenAiCompletions => &*openai::PROVIDER,
         Api::AnthropicMessages => &*anthropic::PROVIDER,
+        Api::Scripted => &*scripted::PROVIDER,
     }
 }

@@ -61,6 +61,11 @@ impl EventSender {
             .map_err(|_| anyhow!("no receiver"))
     }
 
+    /// Resolves once the EventStream is gone, so an adapter that is waiting (not sending) can stop too
+    pub async fn closed(&self) {
+        self.tx.closed().await
+    }
+
     /// Report an error. Ignored if nobody is listening any more
     pub async fn error(&self, error: anyhow::Error) {
         let _ = self.tx.send(Err(error)).await;

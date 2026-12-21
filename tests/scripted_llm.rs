@@ -1,0 +1,216 @@
+//! Run the real binary against the scripted test provider (CAPY_TEST_LLM_SCRIPT), with no network and no key.
+//! Every run gets an empty HOME and workspace in a temporary directory, so nothing touches the real ~/.capy.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+struct Sandbox {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    work: PathBuf,
+    script: PathBuf,
+}
+
+impl Sandbox {
+    fn new(script: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::write(work.join("notes.txt"), "hello\n").unwrap();
+        let script_path = dir.path().join("script.jsonl");
+        std::fs::write(&script_path, script).unwrap();
+        Self {
+            _dir: dir,
+            home,
+            work,
+            script: script_path,
+        }
+    }
+
+    /// `capy -p` with a clean environment: only PATH (bash needs it), the temporary HOME and the script
+    fn capy(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_capy"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &self.home)
+            .env("CAPY_TEST_LLM_SCRIPT", &self.script)
+            .current_dir(&self.work)
+            .arg("-p")
+            .args(args)
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run_json(&self, prompt: &str) -> (Output, Value) {
+        let output = self
+            .capy(&[prompt, "--output-format", "json"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let result = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "stdout isn't one JSON object ({e}): {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output, result)
+    }
+}
+
+fn assert_no_capy_home_written(home: &Path) {
+    // -p never writes history or config; the scripted model must not be saved either
+    assert!(!home.join(".capy/config.toml").exists());
+}
+
+#[test]
+fn a_turn_with_a_tool_call() {
+    let sandbox = Sandbox::new(concat!(
+        "# request 1: the user's task arrives; the model lists the workspace\n",
+        r#"{"expect":{"last_user_text":"what is in this folder?","tools":["ls","bash"],"messages":1},"#,
+        r#""events":[{"thinking":"Use ls."},{"text":"Let me look."},{"tool_call":{"id":"call_1","name":"ls"}},{"tool_args":"{\"path\":"},{"tool_args":"\".\"}"},{"usage":{"input":100,"output":20}}]}"#,
+        "\n",
+        "# request 2: capy sends the ls output back\n",
+        r#"{"expect":{"tool_results":["call_1"],"tool_result_contains":"notes.txt","messages":3},"#,
+        r#""events":[{"pause_ms":20},{"text":"It has notes.txt "},{"text":"and src/."},{"usage":{"input":150,"cache_read":40,"output":10}}]}"#,
+        "\n",
+    ));
+    let (output, result) = sandbox.run_json("what is in this folder?");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{result}\n{stderr}");
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["result"], "It has notes.txt and src/.");
+    assert_eq!(result["model"], "test/scripted");
+    assert_eq!(result["effort"], Value::Null);
+    assert_eq!(result["turns"], 2);
+    assert_eq!(result["tool_calls"], 1);
+    assert_eq!(result["is_error"], false);
+    assert_eq!(
+        result["usage"],
+        serde_json::json!({"input": 250, "output": 30, "cache_read": 40, "cache_write": 0})
+    );
+    // Documented test prices: $1 input, $2 output, $0.10 cache read per million tokens
+    let cost = result["cost_usd"].as_f64().unwrap();
+    assert!((cost - 0.000314).abs() < 1e-9, "{cost}");
+    assert_no_capy_home_written(&sandbox.home);
+}
+
+#[test]
+fn a_failed_expectation_or_an_exhausted_script_fails_the_run() {
+    // The model asks for a tool, but the script has no step for the request that carries its result
+    let sandbox =
+        Sandbox::new(r#"{"events":[{"tool_call":{"id":"c1","name":"ls","arguments":{}}}]}"#);
+    let (output, result) = sandbox.run_json("go");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(result["is_error"], true);
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("no step left for request 2 (the script has 1)"),
+        "{error}"
+    );
+
+    let sandbox = Sandbox::new(r#"{"expect":{"last_user_text":"something else"}}"#);
+    let (output, result) = sandbox.run_json("go");
+    assert_eq!(output.status.code(), Some(1));
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains(
+            "scripted request 1 (line 1): expected last user text \"something else\", got \"go\""
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_error_line_fails_the_request() {
+    let sandbox = Sandbox::new(r#"{"error":{"status":529,"message":"overloaded"}}"#);
+    let (output, result) = sandbox.run_json("hi");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["turns"], 1);
+    let error = result["error"].as_str().unwrap();
+    // Shown like http::send shows a real server's status
+    assert_eq!(error, "test returned 529 <unknown status code>: overloaded");
+
+    // Mid-stream: text arrives, then the connection fails
+    let sandbox = Sandbox::new(
+        r#"{"events":[{"text":"Half a"}],"error":{"message":"connection lost while reading the reply"}}"#,
+    );
+    let (output, result) = sandbox.run_json("hi");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("connection lost while reading the reply")
+    );
+}
+
+#[test]
+fn an_unreadable_script_is_a_clear_error() {
+    let sandbox = Sandbox::new("{\"events\":[]}\n{oops}\n");
+    let (output, result) = sandbox.run_json("hi");
+    assert_eq!(output.status.code(), Some(1));
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains("CAPY_TEST_LLM_SCRIPT"), "{error}");
+    assert!(error.contains("line 2"), "{error}");
+}
+
+#[test]
+fn without_the_variable_the_model_does_not_exist() {
+    let sandbox = Sandbox::new("");
+    let output = sandbox
+        .capy(&["hi", "-m", "test/scripted"])
+        .env_remove("CAPY_TEST_LLM_SCRIPT")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown model `test/scripted`"), "{stderr}");
+    assert!(!stderr.contains("valid models: test/"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_during_a_long_pause_stops_the_run() {
+    let sandbox =
+        Sandbox::new(r#"{"events":[{"text":"Thinking it over"},{"pause_ms":60000},{"text":"!"}]}"#);
+    let mut child = sandbox
+        .capy(&["hi", "--output-format", "stream-json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Wait for the request to start, so the pause is what's running when the signal comes
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(stdout.read_line(&mut line).unwrap() > 0, "no request line");
+        let started = line.contains(r#""type":"request""#);
+        lines.push(line);
+        if started {
+            break;
+        }
+    }
+    let start = Instant::now();
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = child.wait().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(status.code(), Some(130));
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    let last: Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
+    assert_eq!(last["type"], "result");
+    assert_eq!(last["error"], "interrupted");
+}

@@ -65,6 +65,9 @@ impl WebApi {
 impl Model {
     /// Let `/model` and `/config` check for a key without exposing its value or running ant.
     pub fn key_source(&self) -> Option<String> {
+        if self.api == super::Api::Scripted {
+            return Some("no key needed (scripted)".into());
+        }
         key(self).map(|key| key.source)
     }
 }
