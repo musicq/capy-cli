@@ -11,6 +11,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
+use serde::{Deserialize, Serialize};
 
 use crate::llm::Model;
 
@@ -55,31 +56,39 @@ const CLOCK_CHECK_INTERVAL: usize = 256;
 const MACOS_BSD_NOTE: &str = "; BSD tools, not GNU: no grep -P, date -d, stat -c or find -printf";
 
 /// Environment and project guidance captured once when the app starts.
-#[derive(Debug, Clone)]
+/// Serializable so a thread's journal can keep it and a resumed thread renders the same system prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPrompt {
     cwd: PathBuf,
-    os: &'static str,
-    arch: &'static str,
+    os: String,
+    arch: String,
+    #[serde(default)]
     bash_version: Option<String>,
+    #[serde(default)]
     git: Option<GitInfo>,
+    #[serde(default)]
     date: Option<String>,
+    #[serde(default)]
     guidance: ProjectGuidance,
+    #[serde(default)]
     skills_section: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GitInfo {
     root: String,
     head: GitHead,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum GitHead {
     Branch(String),
     Detached(String),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct ProjectGuidance {
     /// Files included as `<agents_md>` blocks, outermost first (may contain one truncated file).
     included: Vec<GuidanceFile>,
@@ -93,7 +102,7 @@ struct ProjectGuidance {
     elsewhere_partial: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GuidanceFile {
     path: String,
     content: String,
@@ -151,8 +160,8 @@ impl SessionPrompt {
         let guidance = discover_guidance(&cwd, MAX_GUIDANCE_BYTES, WalkLimits::default());
         Ok(Self {
             cwd,
-            os: std::env::consts::OS,
-            arch: std::env::consts::ARCH,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
             bash_version,
             git,
             date,
@@ -645,8 +654,8 @@ mod tests {
     fn sample_snapshot(os: &'static str, git: Option<GitInfo>) -> SessionPrompt {
         SessionPrompt {
             cwd: PathBuf::from("/workspace/demo"),
-            os,
-            arch: "aarch64",
+            os: os.to_string(),
+            arch: "aarch64".to_string(),
             bash_version: Some("3.2.57".to_string()),
             git,
             date: Some("2026-12-21".to_string()),
@@ -1006,8 +1015,8 @@ mod tests {
         let guidance = discover_guidance(&cwd, MAX_GUIDANCE_BYTES, WalkLimits::default());
         let snap = SessionPrompt {
             cwd: cwd.clone(),
-            os: std::env::consts::OS,
-            arch: std::env::consts::ARCH,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
             bash_version: detect_bash_version(),
             git: Some(GitInfo {
                 root: tree.0.display().to_string(),

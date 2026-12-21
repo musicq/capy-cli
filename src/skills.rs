@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthChar;
 
 /// Maximum `SKILL.md` file size read during discovery or slash invocation.
@@ -29,7 +30,8 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
 
 /// Which tool's skills folder a skill lives in, ordered by precedence within one directory level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkillKind {
     Capy,
     Agents,
@@ -47,7 +49,8 @@ impl SkillKind {
 }
 
 /// Where a skill was discovered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkillSource {
     /// Discovered in the workspace root (`location: None`), the git repo root
     /// (`Some("repo root")`), or an intermediate ancestor directory (`Some("packages/web")`).

@@ -265,8 +265,10 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "syntect",
  "tempfile",
  "tokio",
@@ -274,6 +276,7 @@ dependencies = [
  "toml_edit",
  "unicode-segmentation",
  "unicode-width",
+ "uuid",
 ]
 
 [[package]]
@@ -3426,6 +3429,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

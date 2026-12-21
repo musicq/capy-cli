@@ -419,6 +419,67 @@ The history is then valid for the next request (every tool call has a
 result). The request is not re-issued. The same repair covers a reboot, a
 crash and `SIGKILL`.
 
+### 3.6 As built (phase 1b storage library)
+
+`src/paths.rs` and `src/thread/{mod,journal,store}.rs` implement 1.3, 1.5
+and 3.1 to 3.5. Where they settle details the text above left open, or differ
+from it:
+
+- **Record types are the journal's own**, not the `llm` types with serde
+  added, so the in-memory types can change without changing the file. The
+  `llm` types are unchanged. `prompt.rs` and `skills.rs` derive serde for the
+  snapshot (`SessionPrompt.os` and `arch` became `String`).
+- **Content parts are internally tagged**, so readers can skip unknown parts:
+  `{"type":"text","text":…}`, `{"type":"image","mime","blob","width","height"}`
+  (width and height when the image header gives them). Assistant messages are
+  `{"content":[{"type":"text"|"thinking"|"tool_call"|"opaque",…}],"stop":"end_turn"|…}`.
+  Unknown record types, fields, parts and enum values are read and skipped.
+- **Numbering:** turns count from 1, `request` from 0 within a turn.
+  `thread_started` is boxed in memory, which does not change the format.
+- **Repair cuts less than "the first line that does not parse".** Only a line
+  that is not JSON, has no newline, or is over 8 MiB is treated as a torn
+  write and cut off, together with everything after it. If the cut-off bytes
+  held at least one complete line, they are first saved to
+  `journal.jsonl.discarded-<ms>` (0600). A complete JSON line that is a
+  known record with bad fields is not cut: the open fails with "damaged" and
+  the file is left alone. Truncating there could throw away a valid tail.
+- **History rebuild is defensive.** A tool call without a result in an
+  already-ended turn (only a bug can leave one) gets an in-memory
+  "interrupted" result, and a result without a call is left out. Every
+  rebuilt history is a valid request.
+- **Writes:** a write that fails partway is cut back to the previous length,
+  so a fragment never glues itself to the next record. `meta.json` is also
+  written at the first user message, so a thread whose first turn crashed is
+  listed. A failed `meta.json` write never fails an append. Listings rebuild a
+  missing or damaged `meta.json` from the journal in memory, and only the
+  owner writes it.
+- **Lock files:** `run/<id>.lock` is removed when the lock is released, while
+  it is still held. After locking, a taker checks that the path still names
+  the file it locked (device and inode) and retries if not, which makes the
+  removal race-free. Listings probe with a shared `try_lock` and create
+  nothing. `lock` retries for about 50 ms before it reports `Locked`, so a
+  probe cannot make a starting daemon give up.
+- **Permissions:** `threads/`, `run/`, thread directories and `blobs/` are
+  created `0700` (a wider existing mode is tightened). Journal, meta, blobs
+  and lock files are `0600`. An existing `~/.capy` is not tightened, since
+  older capy created it `0755` and it holds only config and input history
+  directly. It is refused if it belongs to another user or is group- or
+  world-writable. The socket fallback directory must be a real directory of
+  the user with mode exactly `0700`.
+- **Retention:** `prune(keep_days, now)` uses `meta.updated_ms` (else file
+  times) and deletes under the thread's lock, so live threads are skipped.
+  `keep_days = 0` keeps everything. Directories in `threads/` that are not
+  thread ids are never touched.
+- **`persist = false`** is `ThreadStore::with_persist(false)`. New threads
+  write nothing (no journal, meta or blobs; records still get their `seq`).
+  Locks still work. Threads already on disk open as usual.
+- **Not done in this slice:** parsing `[threads] keep_days` and `persist` in
+  `llm/config.rs` (the phase 4 config change adds the new tables; the store
+  takes both as arguments). `config.toml`, `history.jsonl` and `skills/` still
+  build `~/.capy` from `HOME` and ignore `CAPY_HOME`. Moving them to
+  `paths::Home` changes behaviour in shared files, so it is left for the
+  wiring step.
+
 ## 4. Protocol
 
 ### 4.1 Transport and framing

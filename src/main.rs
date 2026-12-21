@@ -4,8 +4,10 @@ mod cli;
 mod headless;
 mod llm;
 mod mcp;
+mod paths;
 mod prompt;
 mod skills;
+mod thread;
 mod tools;
 mod ui;
 
