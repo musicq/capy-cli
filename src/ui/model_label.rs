@@ -1,7 +1,7 @@
 //! The current model, shown as a quiet label on the left of the input box's bottom border.
 //!
-//! It's the permission badge's quieter sibling: same row, same mouse rules (hover shows the hand pointer,
-//! press and release both on it is a click), and clicking it lists the models like `/model` does.
+//! It has the whole border row to itself. Hover shows the hand pointer, press and release both on it is a click,
+//! and clicking it opens the model picker like `/model` does.
 //! It only gets plain strings, so it doesn't depend on the model table's types
 
 use ratatui::buffer::Buffer;
@@ -27,7 +27,7 @@ pub struct ModelName<'a> {
 /// Fewest characters of the id kept when cutting it (the "…" comes on top); with less room the label hides
 const MIN_ID_CHARS: usize = 4;
 
-/// The model label on the left of the input box's bottom border. Like the badge, it remembers where it was drawn
+/// The model label on the left of the input box's bottom border. It remembers where it was drawn
 /// and whether it's hovered or pressed, so App keeps one around
 #[derive(Default)]
 pub struct ModelLabel {
@@ -64,22 +64,14 @@ impl ModelLabel {
         }
     }
 
-    /// The label is no longer shown (the approval panel popped up): an invisible label can't be hovered or clicked
+    /// The label is no longer shown (a panel took the input box's place): an invisible label can't be hovered or clicked
     pub fn hide(&mut self) {
         *self = Self::default();
     }
 
-    /// Draw on the input box's bottom border row, left-aligned. border is the drawable range without the rounded
-    /// corners; badge is where the permission badge was just drawn (empty if it isn't shown). The badge always wins:
-    /// the label only gets the cells left of it, with one cell of border between the two
-    pub fn render(&mut self, name: &ModelName, border: Rect, badge: Rect, buf: &mut Buffer) {
-        let right = if badge.is_empty() {
-            border.right()
-        } else {
-            badge.x.saturating_sub(1)
-        };
-        let room = right.saturating_sub(border.x);
-        let Some(line) = self.line(name, room) else {
+    /// Draw on the input box's bottom border row, left-aligned. border is the drawable range without the rounded corners
+    pub fn render(&mut self, name: &ModelName, border: Rect, buf: &mut Buffer) {
+        let Some(line) = self.line(name, border.width) else {
             self.area = Rect::default();
             return;
         };
@@ -87,7 +79,7 @@ impl ModelLabel {
         line.render(self.area, buf);
     }
 
-    /// The longest form that fits in room cells, padded with one blank cell on each side like the badge.
+    /// The longest form that fits in room cells, padded with one blank cell on each side.
     /// In order: provider/id · effort, id · effort, id, then the id cut with "…"; None if not even that fits
     fn line(&self, name: &ModelName, room: u16) -> Option<Line<'static>> {
         // The id carries the label; the provider and effort are quieter still
@@ -196,18 +188,17 @@ mod tests {
     }
 
     #[test]
-    fn stays_left_of_the_badge() {
+    fn fits_the_border() {
         let mut label = ModelLabel::default();
-        let border = Rect::new(2, 9, 36, 1);
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
-        // Badge at 24..38: the label may use 2..23, so 21 cells
-        label.render(&OPUS, border, Rect::new(24, 9, 14, 1), &mut buf);
+        // 21 cells: provider and effort don't fit, the id does
+        label.render(&OPUS, Rect::new(2, 9, 21, 1), &mut buf);
         assert_eq!(label.area, Rect::new(2, 9, 17, 1));
         let row: String = (0..40).map(|x| buf[(x, 9)].symbol()).collect();
         assert_eq!(row.trim_end(), "   claude-opus-5-5");
-        // The badge takes almost everything: no room, nothing drawn, no mouse area
+        // No room: nothing drawn, no mouse area
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
-        label.render(&OPUS, border, Rect::new(6, 9, 32, 1), &mut buf);
+        label.render(&OPUS, Rect::new(2, 9, 6, 1), &mut buf);
         assert!(label.area.is_empty());
         assert!(buf.content.iter().all(|cell| cell.symbol() == " "));
     }
@@ -216,7 +207,7 @@ mod tests {
     fn click_is_press_and_release_on_it() {
         let mut label = ModelLabel::default();
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
-        label.render(&OPUS, Rect::new(2, 9, 36, 1), Rect::default(), &mut buf);
+        label.render(&OPUS, Rect::new(2, 9, 36, 1), &mut buf);
         let mouse = |kind, column| MouseEvent {
             kind,
             column,

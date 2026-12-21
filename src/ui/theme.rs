@@ -40,7 +40,7 @@ pub const DIFF_DEL: Color = Color::Rgb(195, 80, 80);
 pub const MUTED: Color = Color::DarkGray;
 
 /// The model label on the left of the input box's bottom border: a mid grey, readable on light and dark terminals
-/// and quieter than the badge's text; its provider and effort add DIM on top
+/// and quiet; its provider and effort add DIM on top
 pub const MODEL_LABEL: Color = Color::Rgb(128, 128, 128);
 
 // The model picker (see model_picker.rs), the approval panel's sibling. Mid-tones again, for light and dark terminals;

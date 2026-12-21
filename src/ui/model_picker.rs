@@ -126,7 +126,7 @@ impl ModelPicker {
     }
 
     /// Keys. Returns Some(action) when the user switches or cancels.
-    /// Shift+Tab and Ctrl+C aren't here: they're global keys and App takes them first
+    /// Ctrl+C isn't here: it's a global key and App takes it first
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<PickerAction> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {

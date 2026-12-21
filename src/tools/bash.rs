@@ -1,4 +1,5 @@
-//! bash: run a shell command in the working directory and return its output. Needs the user's approval.
+//! bash: run a shell command in the working directory and return its output. Asks the user first only when
+//! risk.rs finds the command hard to undo.
 
 use std::process::Stdio;
 use std::time::Duration;

@@ -1,4 +1,4 @@
-//! write_file: create a file or overwrite it completely. Needs the user's approval.
+//! write_file: create a file or overwrite it completely. Asks first only when the file is outside the project.
 
 use anyhow::Context as _;
 use serde::Deserialize;

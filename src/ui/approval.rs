@@ -1,4 +1,5 @@
-//! The approval panel: when the agent wants to change files or run a command, it pops up in place of the input box and asks the user.
+//! The approval panel: when the agent wants to make a call that is hard to undo (see tools::risk), it pops up in place
+//! of the input box, says why it asks, and lets the user allow or deny.
 //!
 //! While it's shown it takes all keys: ↑↓ to choose, Enter to confirm, or press a shown shortcut directly. Esc means deny.
 //! Clicking an option works too
@@ -19,24 +20,16 @@ const MAX_PREVIEW_LINES: usize = 12;
 /// The user's choice
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
-    /// Allow this once
+    /// Run this call
     Allow,
-    /// Allow file changes until this turn ends, still asking before commands
-    AllowTurn,
-    /// Allow, and switch to full access so it never asks again
-    AllowAll,
+    /// Don't run it, nor the rest of the reply's calls
     Deny,
 }
 
 impl Choice {
     pub fn allowed(self) -> bool {
-        self != Choice::Deny
+        self == Choice::Allow
     }
-}
-
-/// Use the same list for offering and honoring the grant. New tools should still ask by default.
-pub fn is_file_change(call: &ToolCall) -> bool {
-    matches!(call.name.as_str(), "edit_file" | "write_file")
 }
 
 /// Keep each shortcut and mouse target with its row so only visible choices can be selected.
@@ -61,6 +54,8 @@ impl OptionRow {
 pub struct ApprovalPrompt {
     /// First line: which tool, on what
     title: String,
+    /// Second line: why this call stops for approval, e.g. "pushes to a remote"
+    reason: String,
     /// The preview below: content to write, lines to change, the full command
     preview: Vec<String>,
     options: Vec<OptionRow>,
@@ -71,24 +66,15 @@ pub struct ApprovalPrompt {
 }
 
 impl ApprovalPrompt {
-    pub fn new(call: &ToolCall) -> Self {
+    pub fn new(call: &ToolCall, reason: &str) -> Self {
         let preview = tools::preview(call);
-        let mut options = vec![OptionRow::new(Choice::Allow, "Allow", 'y')];
-        if is_file_change(call) {
-            options.push(OptionRow::new(
-                Choice::AllowTurn,
-                "Allow file changes for the rest of this turn",
-                't',
-            ));
-        }
-        options.push(OptionRow::new(
-            Choice::AllowAll,
-            "Allow, don't ask again (switch to full access)",
-            'a',
-        ));
-        options.push(OptionRow::new(Choice::Deny, "Deny", 'n'));
+        let options = vec![
+            OptionRow::new(Choice::Allow, "Allow", 'y'),
+            OptionRow::new(Choice::Deny, "Deny", 'n'),
+        ];
         ApprovalPrompt {
             title: tools::describe(call),
+            reason: reason.to_string(),
             preview: preview.lines().map(str::to_string).collect(),
             options,
             selected: 0,
@@ -97,7 +83,6 @@ impl ApprovalPrompt {
     }
 
     /// Keys. Returns Some(choice) when a choice is made.
-    /// Shift+Tab isn't here: it's the global mode switch key and App takes it first
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Choice> {
         let last = self.options.len() - 1;
         match key.code {
@@ -140,10 +125,10 @@ impl ApprovalPrompt {
         self.area.contains(pos)
     }
 
-    /// Height of the panel: 2 border rows + 1 title row + preview + 1 empty row + 1 row per option
+    /// Height of the panel: 2 border rows + 1 title row + 1 reason row + preview + 1 empty row + 1 row per option
     pub fn height(&self) -> u16 {
         let preview = self.preview_lines().len() as u16;
-        2 + 1 + preview + 1 + self.options.len() as u16
+        2 + 2 + preview + 1 + self.options.len() as u16
     }
 
     /// The preview lines to show: long previews are cut, with a final "…" line
@@ -164,15 +149,7 @@ impl ApprovalPrompt {
 /// &mut: drawing also records where the options are, for the mouse
 impl Widget for &mut ApprovalPrompt {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let shortcuts = if self
-            .options
-            .iter()
-            .any(|row| row.choice == Choice::AllowTurn)
-        {
-            " ↑↓ choose · Enter confirm · y allow · t this turn · a allow all · n/Esc deny "
-        } else {
-            " ↑↓ choose · Enter confirm · y allow · a allow all · n / Esc deny "
-        };
+        let shortcuts = " ↑↓ choose · Enter confirm · y allow · n / Esc deny ";
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(TOOL))
@@ -189,6 +166,10 @@ impl Widget for &mut ApprovalPrompt {
             Span::styled("◆ ", Style::new().fg(TOOL)),
             Span::styled(self.title.clone(), Style::new().bold()),
         ])];
+        lines.push(Line::from(vec![
+            Span::styled("  asks because: ", Style::new().fg(MUTED)),
+            Span::styled(self.reason.clone(), Style::new().fg(TOOL)),
+        ]));
         for line in self.preview_lines() {
             lines.push(Line::from(vec![
                 Span::raw("  "),
@@ -239,14 +220,14 @@ mod tests {
     use serde_json::json;
 
     fn prompt() -> ApprovalPrompt {
-        ApprovalPrompt::new(&ToolCall {
-            id: "1".to_string(),
-            name: "edit_file".to_string(),
-            arguments: json!({
-                "path": "a.rs",
-                "edits": [{"old_string": "x", "new_string": "y"}],
-            }),
-        })
+        ApprovalPrompt::new(
+            &ToolCall {
+                id: "1".to_string(),
+                name: "bash".to_string(),
+                arguments: json!({"command": "git push origin main"}),
+            },
+            "pushes to a remote",
+        )
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -258,30 +239,33 @@ mod tests {
         let mut p = prompt();
         assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Allow));
         assert_eq!(p.handle_key(key(KeyCode::Down)), None);
-        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::AllowTurn));
-        assert_eq!(p.handle_key(key(KeyCode::Down)), None);
-        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::AllowAll));
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Deny));
         // Pressing down at the end stays on the last one
-        p.handle_key(key(KeyCode::Down));
         p.handle_key(key(KeyCode::Down));
         assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Deny));
         // Tab cycles back to the first one
         p.handle_key(key(KeyCode::Tab));
         assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Allow));
-        assert_eq!(
-            p.handle_key(key(KeyCode::Char('a'))),
-            Some(Choice::AllowAll)
-        );
-        assert_eq!(p.handle_key(key(KeyCode::Char('n'))), Some(Choice::Deny));
+        for c in ['y', 'Y', '1'] {
+            assert_eq!(p.handle_key(key(KeyCode::Char(c))), Some(Choice::Allow));
+        }
+        for c in ['n', 'N', '2'] {
+            assert_eq!(p.handle_key(key(KeyCode::Char(c))), Some(Choice::Deny));
+        }
         assert_eq!(p.handle_key(key(KeyCode::Esc)), Some(Choice::Deny));
-        assert_eq!(p.handle_key(key(KeyCode::Char('x'))), None);
+        // The old shortcuts are gone
+        for c in ['t', 'a', '3', 'x'] {
+            assert_eq!(p.handle_key(key(KeyCode::Char(c))), None);
+        }
     }
 
-    fn draw(p: &mut ApprovalPrompt) -> String {
+    fn draw(p: &mut ApprovalPrompt) -> Vec<String> {
         let area = Rect::new(0, 10, 80, p.height());
         let mut buf = Buffer::empty(area);
         p.render(area, &mut buf);
-        buf.content.iter().map(|cell| cell.symbol()).collect()
+        (area.y..area.bottom())
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
     }
 
     fn click(row: u16) -> MouseEvent {
@@ -294,63 +278,54 @@ mod tests {
     }
 
     #[test]
+    fn shows_the_reason_and_only_allow_or_deny() {
+        let mut p = prompt();
+        // Borders + title + reason + empty line + 2 options (a short command has no preview)
+        assert_eq!(p.height(), 7);
+        let rows = draw(&mut p);
+        assert!(
+            rows[1].contains("◆ bash  git push origin main"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[2].contains("  asks because: pushes to a remote"),
+            "{rows:#?}"
+        );
+        assert!(rows[4].contains("› 1. Allow  y"), "{rows:#?}");
+        assert!(rows[5].contains("  2. Deny  n"), "{rows:#?}");
+        assert!(rows[6].contains("↑↓ choose · Enter confirm · y allow · n / Esc deny"));
+        let text = rows.join("\n");
+        assert!(!text.contains("this turn") && !text.contains("full access"));
+    }
+
+    #[test]
     fn click_an_option() {
         let mut p = prompt();
-        // Borders + title + 2 preview lines + empty line + 4 options
-        assert_eq!(p.height(), 10);
         draw(&mut p);
-        assert_eq!(p.handle_mouse(click(18)), Some(Choice::Deny));
-        assert_eq!(p.handle_mouse(click(17)), Some(Choice::AllowAll));
-        assert_eq!(p.handle_mouse(click(16)), Some(Choice::AllowTurn));
-        assert_eq!(p.handle_mouse(click(15)), Some(Choice::Allow));
-        assert_eq!(p.handle_mouse(click(12)), None);
-    }
-
-    #[test]
-    fn file_changes_offer_turn_approval() {
-        let write = ApprovalPrompt::new(&ToolCall {
-            id: "2".into(),
-            name: "write_file".into(),
-            arguments: json!({"path": "a.rs", "content": "y"}),
-        });
-        for mut p in [prompt(), write] {
-            let text = draw(&mut p);
-            assert!(text.contains("2. Allow file changes for the rest of this turn  t"));
-            assert!(text.contains("n/Esc deny"));
-            for c in ['t', 'T', '2'] {
-                assert_eq!(p.handle_key(key(KeyCode::Char(c))), Some(Choice::AllowTurn));
-            }
-            assert_eq!(p.handle_key(key(KeyCode::Char('1'))), Some(Choice::Allow));
-            assert_eq!(
-                p.handle_key(key(KeyCode::Char('3'))),
-                Some(Choice::AllowAll)
-            );
-            assert_eq!(p.handle_key(key(KeyCode::Char('4'))), Some(Choice::Deny));
-        }
-    }
-
-    #[test]
-    fn bash_keeps_three_choices() {
-        let mut p = ApprovalPrompt::new(&ToolCall {
-            id: "3".into(),
-            name: "bash".into(),
-            arguments: json!({"command": "pwd"}),
-        });
-        let text = draw(&mut p);
-        assert!(!text.contains("this turn"));
-        assert!(text.contains("2. Allow, don't ask again"));
-        assert!(text.contains("3. Deny"));
-        for c in ['t', 'T', '4'] {
-            assert_eq!(p.handle_key(key(KeyCode::Char(c))), None);
-        }
-        assert_eq!(
-            p.handle_key(key(KeyCode::Char('2'))),
-            Some(Choice::AllowAll)
-        );
-        assert_eq!(p.handle_key(key(KeyCode::Char('3'))), Some(Choice::Deny));
-        assert_eq!(p.handle_mouse(click(13)), Some(Choice::Allow));
-        assert_eq!(p.handle_mouse(click(14)), Some(Choice::AllowAll));
+        assert_eq!(p.handle_mouse(click(14)), Some(Choice::Allow));
         assert_eq!(p.handle_mouse(click(15)), Some(Choice::Deny));
+        assert_eq!(p.handle_mouse(click(12)), None);
         assert_eq!(p.handle_mouse(click(16)), None);
+    }
+
+    #[test]
+    fn the_reason_comes_before_the_preview() {
+        let mut p = ApprovalPrompt::new(
+            &ToolCall {
+                id: "2".into(),
+                name: "write_file".into(),
+                arguments: json!({"path": "/tmp/capy-elsewhere.txt", "content": "y"}),
+            },
+            "writes outside the project",
+        );
+        let rows = draw(&mut p);
+        assert!(
+            rows[2].contains("asks because: writes outside the project"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[3].contains("Create file") && rows[4].contains("+ y"),
+            "{rows:#?}"
+        );
     }
 }

@@ -7,7 +7,6 @@ mod input;
 mod messages;
 mod model_label;
 mod model_picker;
-mod permission;
 mod pointer;
 mod theme;
 mod toast;
@@ -45,7 +44,6 @@ use input::{InputBox, Submission};
 use messages::{MessageList, MouseResult, Role};
 use model_label::{ModelLabel, ModelName};
 use model_picker::{KeyStatus, ModelPicker, PickerAction, PickerRow};
-use permission::{PermissionBadge, PermissionMode};
 use pointer::Pointer;
 use theme::{ACCENT, MUTED};
 use toast::{Toast, ToastKind};
@@ -106,11 +104,7 @@ struct App {
     registry: &'static llm::Registry,
     /// The current model. Switching models only changes this; no other code needs to change
     model: &'static Model,
-    /// Whether to ask the user before changing files or running commands
-    permission: PermissionMode,
-    /// The permission badge on the input box's bottom border: click to switch modes, hover for the shortcut
-    permission_badge: PermissionBadge,
-    /// The current model on the input box's bottom border, left of the badge: click to open the model picker
+    /// The current model on the input box's bottom border: click to open the model picker
     model_label: ModelLabel,
     /// The model picker, shown in place of the input box after /model or a click on the model label. None = closed
     picker: Option<ModelPicker>,
@@ -138,8 +132,6 @@ struct RunningTurn {
     handle: JoinHandle<()>,
     /// The agent is waiting for the user's approval
     approval: Option<Approval>,
-    /// Keep the grant across model requests, but drop it with the turn on completion or cancellation.
-    allow_file_changes: bool,
 }
 
 impl RunningTurn {
@@ -148,7 +140,6 @@ impl RunningTurn {
             events,
             handle,
             approval: None,
-            allow_file_changes: false,
         }
     }
 }
@@ -194,8 +185,6 @@ impl App {
             inputs,
             registry,
             model: registry.startup(),
-            permission: PermissionMode::default(),
-            permission_badge: PermissionBadge::default(),
             model_label: ModelLabel::default(),
             picker: None,
             runtime: tokio::runtime::Runtime::new()?,
@@ -291,9 +280,6 @@ impl App {
         match key.code {
             // In raw mode the terminal doesn't turn Ctrl+C into an interrupt signal; it's an ordinary key: c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
-            // Shift+Tab switches the permission mode, any time, including while the approval panel is up.
-            // crossterm reports Shift+Tab as a separate key, BackTab
-            KeyCode::BackTab => self.set_permission(self.permission.toggle()),
             // While the agent waits for approval, keys go to the approval panel, not the input box
             _ if self.is_asking() => {
                 if let Some(choice) = self.approval_mut().and_then(|a| a.prompt.handle_key(key)) {
@@ -336,17 +322,11 @@ impl App {
     fn on_mouse(&mut self, mouse: MouseEvent) -> io::Result<()> {
         // Like a key, any mouse event ends the splash before it's handled
         self.splash.skip();
-        // The permission badge sits on the input box's bottom border: click to switch modes, hover for the shortcut.
-        // While the approval panel is up the badge isn't shown, its area is empty and it gets no clicks
-        if self.permission_badge.handle_mouse(mouse) {
-            self.set_permission(self.permission.toggle());
-        }
-        // The model label next to it: a click opens the model picker, like typing /model
+        // The model label sits on the input box's bottom border: a click opens the model picker, like typing /model.
+        // While a panel is up the label isn't shown, its area is empty and it gets no clicks
         if self.model_label.handle_mouse(mouse) {
             self.open_picker();
         }
-        // Both components need to see every mouse event (each updates its own hover state), so call them separately,
-        // not as a || b, because then b isn't called when a returns true
         // The approval panel covers the input box's place; then the mouse belongs to the panel and the input box ignores it
         let used_by_input = if self.is_asking() {
             let choice = self
@@ -423,10 +403,7 @@ impl App {
             Pointer::ResizeVertical
         } else if self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
             Pointer::Arrow
-        } else if self.messages.on_toggle(pos)
-            || self.permission_badge.contains(pos)
-            || self.model_label.contains(pos)
-        {
+        } else if self.messages.on_toggle(pos) || self.model_label.contains(pos) {
             Pointer::Hand
         } else {
             Pointer::Text
@@ -567,6 +544,7 @@ impl App {
             self.model,
             system,
             self.history.clone(),
+            self.prompt.project_dir(),
             events_tx,
         ));
         self.running = Some(RunningTurn::new(events, handle));
@@ -644,7 +622,6 @@ impl App {
         };
         let mut received = false;
         let mut done = false;
-        let full_access = self.permission == PermissionMode::FullAccess;
         while let Ok(event) = running.events.try_recv() {
             received = true;
             let messages = &mut self.messages;
@@ -656,18 +633,14 @@ impl App {
                     // The history keeps the full reply (including thinking); the next request must send it back unchanged
                     self.history.push(Message::Assistant(reply));
                 }
-                // Both grants skip the panel and show the call as running right away.
-                AgentEvent::Approve { call, reply }
-                    if full_access
-                        || (running.allow_file_changes && approval::is_file_change(&call)) =>
-                {
-                    self.turn.answered(messages, &call.id, true);
-                    let _ = reply.send(true);
-                }
-                AgentEvent::Approve { call, reply } => {
+                AgentEvent::Approve {
+                    call,
+                    reason,
+                    reply,
+                } => {
                     self.turn.ask_approval(messages, &call);
                     running.approval = Some(Approval {
-                        prompt: ApprovalPrompt::new(&call),
+                        prompt: ApprovalPrompt::new(&call, reason),
                         call_id: call.id,
                         reply,
                     });
@@ -698,41 +671,12 @@ impl App {
         self.running.as_mut()?.approval.as_mut()
     }
 
-    /// Switch the permission mode. If switching to full access while a question is open, treat it as the user clicking allow
-    fn set_permission(&mut self, mode: PermissionMode) {
-        self.permission = mode;
-        let message = match mode {
-            PermissionMode::AlwaysAsk => {
-                // Explicitly switching back to asking should restore prompts for files too.
-                if let Some(running) = &mut self.running {
-                    running.allow_file_changes = false;
-                }
-                "always ask: you'll be asked before file changes and commands"
-            }
-            PermissionMode::FullAccess => {
-                "full access: file changes and commands run without asking"
-            }
-        };
-        self.toast.show(ToastKind::Success, message);
-        if mode == PermissionMode::FullAccess && self.is_asking() {
-            self.answer(Choice::Allow);
-        }
-    }
-
     /// The user made a choice: tell the agent and close the panel
     fn answer(&mut self, choice: Choice) {
-        if choice == Choice::AllowAll {
-            // When switching to full access, set_permission also answers the open question with "allow"
-            self.set_permission(PermissionMode::FullAccess);
-            return;
-        }
         let allowed = choice.allowed();
         if let Some(running) = &mut self.running
             && let Some(approval) = running.approval.take()
         {
-            if choice == Choice::AllowTurn {
-                running.allow_file_changes = true;
-            }
             self.turn
                 .answered(&mut self.messages, &approval.call_id, allowed);
             // If the agent is already gone (e.g. it ended with an error), sending fails; ignore it
@@ -782,10 +726,9 @@ impl App {
         }
 
         frame.render_widget(&mut self.messages, messages_area);
-        // While the approval panel is up the permission badge isn't on screen; clear its area so an invisible badge can't be hovered or clicked
-        // The same goes for the model label, and for the model picker
+        // While the approval panel or the model picker is up the model label isn't on screen; clear its area so an
+        // invisible label can't be hovered or clicked
         if self.is_asking() || self.picker.is_some() {
-            self.permission_badge.hide();
             self.model_label.hide();
         }
         if let Some(approval) = self.approval_mut() {
@@ -796,32 +739,20 @@ impl App {
             frame.render_widget(picker, bottom_area);
         } else {
             frame.render_widget(&mut self.input, bottom_area);
-            // The permission mode goes on the input box's bottom border, right-aligned, 2 cells in from each side to stay clear of the rounded corners
+            // The model goes on the input box's bottom border, left-aligned, 2 cells in from each side to stay clear of
+            // the rounded corners
             let border = Rect::new(
                 bottom_area.x + 2,
                 bottom_area.bottom().saturating_sub(1),
                 bottom_area.width.saturating_sub(4),
                 1,
             );
-            let allow_file_changes = self.running.as_ref().is_some_and(|r| r.allow_file_changes);
-            self.permission_badge.render(
-                self.permission,
-                allow_file_changes,
-                border,
-                frame.buffer_mut(),
-            );
-            // The model goes on the same border, left-aligned, in whatever room the badge leaves
             let model = ModelName {
                 provider: &self.model.provider,
                 id: &self.model.id,
                 effort: self.model.effort,
             };
-            self.model_label.render(
-                &model,
-                border,
-                self.permission_badge.area(),
-                frame.buffer_mut(),
-            );
+            self.model_label.render(&model, border, frame.buffer_mut());
             // Waiting for a reply or thinking: "thinking" and the seconds on the left of the input box's top border
             self.drawn_thinking = self.turn.thinking_seconds();
             if let Some(seconds) = self.drawn_thinking {
@@ -833,9 +764,6 @@ impl App {
                 );
                 frame.render_widget(thinking_title(seconds), title);
             }
-            // While hovering the badge, show a tooltip above the input box (with the shortcut), over the message area
-            self.permission_badge
-                .render_tooltip(screen, bottom_area.y, frame.buffer_mut());
             // The real cursor can only be set through Frame: the input box computes the position, and it's placed here
             if let Some(pos) = self.input.cursor_position(bottom_area) {
                 frame.set_cursor_position(pos);
@@ -909,81 +837,101 @@ mod tests {
     }
 
     fn ask(app: &mut App, tx: &mpsc::Sender<AgentEvent>, name: &str) -> oneshot::Receiver<bool> {
+        ask_with(
+            app,
+            tx,
+            name,
+            serde_json::json!({}),
+            "deletes files recursively",
+        )
+    }
+
+    fn ask_with(
+        app: &mut App,
+        tx: &mpsc::Sender<AgentEvent>,
+        name: &str,
+        arguments: serde_json::Value,
+        reason: &'static str,
+    ) -> oneshot::Receiver<bool> {
         let call = llm::ToolCall {
             id: name.into(),
             name: name.into(),
-            arguments: serde_json::json!({}),
+            arguments,
         };
         let (reply, answer) = oneshot::channel();
-        tx.send(AgentEvent::Approve { call, reply }).unwrap();
+        tx.send(AgentEvent::Approve {
+            call,
+            reason,
+            reply,
+        })
+        .unwrap();
         assert!(app.receive_events());
         answer
     }
 
-    fn badge_row(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let frame = terminal.draw(|frame| app.render(frame)).unwrap();
-        (0..80).map(|x| frame.buffer[(x, 23)].symbol()).collect()
-    }
-
     #[test]
-    fn turn_approval_only_covers_file_changes() {
+    fn the_approval_panel_shows_the_reason_and_only_allow_or_deny() {
         let mut app = App::new().unwrap();
         let tx = start_turn(&mut app);
-        let mut first = ask(&mut app, &tx, "edit_file");
-        assert!(app.is_asking());
-        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
-        assert!(first.try_recv().unwrap());
-        assert_eq!(app.permission, PermissionMode::AlwaysAsk);
-        assert!(badge_row(&mut app).contains("file changes allowed this turn"));
-
-        tx.send(AgentEvent::RequestStart).unwrap();
-        for name in ["write_file", "edit_file"] {
-            assert!(ask(&mut app, &tx, name).try_recv().unwrap());
-            assert!(!app.is_asking());
+        let command = serde_json::json!({"command": "git push origin main"});
+        let mut answer = ask_with(&mut app, &tx, "bash", command.clone(), "pushes to a remote");
+        let rows = screen(&mut app, 80, 24);
+        let text = rows.join("\n");
+        assert!(text.contains("◆ bash  git push origin main"), "{text}");
+        assert!(text.contains("asks because: pushes to a remote"), "{text}");
+        assert!(
+            text.contains("1. Allow  y") && text.contains("2. Deny  n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("this turn") && !text.contains("full access"),
+            "{text}"
+        );
+        // The old shortcuts and Shift+Tab do nothing: still asking
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('t'),
+            KeyCode::Char('3'),
+            KeyCode::BackTab,
+        ] {
+            key(&mut app, code);
+            assert!(app.is_asking());
         }
-        let mut command = ask(&mut app, &tx, "bash");
-        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
-        assert!(app.is_asking());
-        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!command.try_recv().unwrap());
+        assert!(answer.try_recv().is_err());
+        key(&mut app, KeyCode::Char('n'));
+        assert!(!answer.try_recv().unwrap());
+        assert!(!app.is_asking());
 
-        tx.send(AgentEvent::Done).unwrap();
-        app.receive_events();
-        assert!(badge_row(&mut app).contains("always ask"));
-        let tx = start_turn(&mut app);
-        let _answer = ask(&mut app, &tx, "write_file");
-        assert!(app.is_asking());
+        // Enter allows the highlighted first option
+        let mut answer = ask_with(&mut app, &tx, "bash", command, "pushes to a remote");
+        key(&mut app, KeyCode::Enter);
+        assert!(answer.try_recv().unwrap());
     }
 
     #[test]
-    fn switching_back_to_always_ask_restores_file_prompts() {
+    fn no_permission_badge_and_shift_tab_does_nothing_special() {
         let mut app = App::new().unwrap();
-        let tx = start_turn(&mut app);
-        let mut file = ask(&mut app, &tx, "write_file");
-        app.answer(Choice::AllowTurn);
-        assert!(file.try_recv().unwrap());
-        let mut command = ask(&mut app, &tx, "bash");
-        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
-        assert!(command.try_recv().unwrap());
-        assert!(badge_row(&mut app).contains("full access"));
-        assert!(ask(&mut app, &tx, "bash").try_recv().unwrap());
-
-        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.permission, PermissionMode::AlwaysAsk);
-        let _answer = ask(&mut app, &tx, "edit_file");
-        assert!(app.is_asking());
+        let row = bottom_row(&mut app, 80);
+        assert!(
+            !row.contains("always ask") && !row.contains("full access"),
+            "{row}"
+        );
+        let before = screen(&mut app, 80, 24);
+        key(&mut app, KeyCode::BackTab);
+        assert!(app.toast.text().is_none());
+        assert_eq!(screen(&mut app, 80, 24), before);
+        // The bottom border's right end is plain border; hovering it isn't a hand any more
+        mouse(&mut app, MouseEventKind::Moved, 70, 23);
+        assert_ne!(app.pointer, Pointer::Hand);
     }
 
     #[test]
-    fn errors_and_cancellation_drop_turn_approval() {
+    fn errors_and_cancellation_close_the_approval_panel() {
         let mut app = App::new().unwrap();
         for cancel in [false, true] {
             let tx = start_turn(&mut app);
-            let mut first = ask(&mut app, &tx, "write_file");
+            let _answer = ask(&mut app, &tx, "bash");
             assert!(app.is_asking());
-            app.on_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
-            assert!(first.try_recv().unwrap());
             if cancel {
                 app.cancel();
             } else {
@@ -992,7 +940,8 @@ mod tests {
                 app.receive_events();
             }
             assert!(app.running.is_none());
-            assert_eq!(app.permission, PermissionMode::AlwaysAsk);
+            assert!(!app.is_asking());
+            assert!(bottom_row(&mut app, 80).starts_with("╰─ deepseek/deepseek-flash ─"));
         }
     }
 
@@ -1018,7 +967,7 @@ mod tests {
         let rows = screen(&mut app, 80, 24);
         assert!(rows[1].contains("╭─╮         capy  v0.1.0"), "{rows:#?}");
         assert!(rows[2].contains("deepseek-flash"));
-        assert!(rows[5].contains("↑↓ history  ⇧Tab permission mode  /model switch model"));
+        assert!(rows[5].contains("↑↓ history  /model switch model"));
         // The header spans the full width, like the mockup: the drawing starts at column 3
         assert!(rows[3].starts_with("   ╭──────╯"));
     }
@@ -1183,8 +1132,8 @@ mod tests {
         let mut app = App::new().unwrap();
         let row = bottom_row(&mut app, 80);
         assert!(row.starts_with("╰─ deepseek/deepseek-flash ─"), "{row}");
-        // The badge keeps its place on the right
-        assert!(row.ends_with("─ always ask ─╯"), "{row}");
+        // The rest of the border is plain: no permission badge any more
+        assert!(row.ends_with("──────╯"), "{row}");
     }
 
     #[test]
@@ -1201,41 +1150,29 @@ mod tests {
     }
 
     #[test]
-    fn model_label_shortens_then_hides_and_never_meets_the_badge() {
+    fn model_label_shortens_then_hides_with_the_whole_border() {
         let mut app = App::new().unwrap();
         use_model(&mut app, "anthropic/claude-opus-5-5");
-        assert!(bottom_row(&mut app, 50).starts_with("╰─ claude-opus-5-5 · high ─"));
-        assert!(bottom_row(&mut app, 34).starts_with("╰─ claude-opus-5-5 ─"));
-        assert!(bottom_row(&mut app, 30).starts_with("╰─ claude-opu… ─"));
-        assert!(bottom_row(&mut app, 24).starts_with("╰─ clau… ─ always ask ─╯"));
-        // No room left of the badge for 4 characters and the ellipsis: just the border
-        assert_eq!(bottom_row(&mut app, 23), "╰──────── always ask ─╯");
+        // 2 corner cells on each side; the full label is 34 cells
+        assert!(bottom_row(&mut app, 38).starts_with("╰─ anthropic/claude-opus-5-5 · high ─╯"));
+        assert!(bottom_row(&mut app, 37).starts_with("╰─ claude-opus-5-5 · high ─"));
+        assert!(bottom_row(&mut app, 27).starts_with("╰─ claude-opus-5-5 ─"));
+        let row = bottom_row(&mut app, 18);
+        assert_eq!(row, "╰─ claude-opus… ─╯");
+        assert_eq!(bottom_row(&mut app, 11), "╰─ clau… ─╯");
+        // No room for 4 characters and the ellipsis: just the border
+        assert_eq!(bottom_row(&mut app, 10), "╰────────╯");
         for width in 4..=80 {
             let row = bottom_row(&mut app, width);
             let cells: Vec<char> = row.chars().collect();
             assert_eq!(cells[0], '╰', "{width}: {row}");
             assert_eq!(cells[cells.len() - 1], '╯', "{width}: {row}");
-            // The badge, when it fits, is always whole; the label always ends at least one border cell before it
-            // 2 corner cells on each side + " always ask "
-            if width >= 16 {
-                assert!(row.ends_with("─ always ask ─╯"), "{width}: {row}");
-                let badge = row.find(" always ask ").unwrap();
-                if let Some(end) = row.find("5 ").or_else(|| row.find("… ")) {
-                    assert!(end + 2 < badge, "{width}: {row}");
-                }
-            }
             // Shortened, but never more than 4 characters and an ellipsis
             assert!(
                 !row.contains("cla… ") && !row.contains("cl… "),
                 "{width}: {row}"
             );
         }
-        // The long badge wins too
-        let tx = start_turn(&mut app);
-        let _answer = ask(&mut app, &tx, "edit_file");
-        app.answer(Choice::AllowTurn);
-        let row = bottom_row(&mut app, 50);
-        assert!(row.starts_with("╰─ claude-opu… ─ file changes"), "{row}");
     }
 
     #[test]
@@ -1310,8 +1247,7 @@ mod tests {
             "{rows:#?}"
         );
         assert!(rows[23].contains("↑↓ choose · Enter switch · Esc cancel · type to filter"));
-        // Neither the label nor the badge is on screen, nor reachable by the mouse
-        assert!(!rows[23].contains("always ask"));
+        // The label isn't on screen, nor reachable by the mouse
         assert!(!app.model_label.contains(Position::new(5, 23)));
         // Nothing went into the conversation: no list, no "/model" message
         assert!(!rows.iter().any(|row| row.contains("Available models")));

@@ -6,6 +6,7 @@
 //! The agent runs in a tokio background task and only knows llm's unified types, not which vendor is behind them;
 //! it doesn't know the UI's components either, and only tells the UI what happens (AgentEvent) through a channel
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, bail};
@@ -24,10 +25,11 @@ pub enum AgentEvent {
     Stream(StreamEvent),
     /// The model replied with a message. The UI stores it in its history for the next turn
     Reply(AssistantMessage),
-    /// About to run a tool that changes files or runs commands; ask the user to approve.
+    /// About to run a call that is hard to undo (tools::risk); ask the user to approve. reason says why it asks.
     /// The UI answers through reply: true allows, false denies. oneshot is a channel that sends exactly once, just right for asking one question
     Approve {
         call: ToolCall,
+        reason: &'static str,
         reply: oneshot::Sender<bool>,
     },
     /// A tool finished running. Also goes into the history
@@ -38,14 +40,16 @@ pub enum AgentEvent {
     Done,
 }
 
-/// Run one turn. The last entry of history is the message the user just sent
+/// Run one turn. The last entry of history is the message the user just sent.
+/// project_root is where file edits may go without asking (the git top-level, or the working directory)
 pub async fn run_turn(
     model: &'static Model,
     system: String,
     history: Vec<Message>,
+    project_root: PathBuf,
     events: Sender<AgentEvent>,
 ) {
-    if let Err(e) = turn(model, system, history, &events).await {
+    if let Err(e) = turn(model, system, history, &project_root, &events).await {
         // {:#} prints the whole cause chain of an anyhow error
         let _ = events.send(AgentEvent::Error(format!("{e:#}")));
     }
@@ -56,6 +60,7 @@ async fn turn(
     model: &'static Model,
     system: String,
     history: Vec<Message>,
+    project_root: &Path,
     events: &Sender<AgentEvent>,
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
@@ -78,7 +83,15 @@ async fn turn(
                 None => bail!("the connection closed before the reply was complete"),
             }
         };
-        if !handle_reply(reply, &mut ctx.messages, events, &mut recoveries).await? {
+        if !handle_reply(
+            reply,
+            &mut ctx.messages,
+            project_root,
+            events,
+            &mut recoveries,
+        )
+        .await?
+        {
             return Ok(());
         }
     }
@@ -88,6 +101,7 @@ async fn turn(
 async fn handle_reply(
     reply: AssistantMessage,
     messages: &mut Vec<Message>,
+    project_root: &Path,
     events: &Sender<AgentEvent>,
     recoveries: &mut u8,
 ) -> anyhow::Result<bool> {
@@ -113,7 +127,7 @@ async fn handle_reply(
         }
         _ => {
             *recoveries = 0;
-            return run_calls(&calls, messages, events).await;
+            return run_calls(&calls, messages, project_root, events).await;
         }
     };
     // Even on the last attempt, every call needs a result for the next user turn.
@@ -136,11 +150,12 @@ async fn handle_reply(
     Ok(true)
 }
 
-/// Execute one reply's tool calls in order. Returns `Ok(false)` when the user denies an action and
-/// the turn should stop early.
+/// Execute one reply's tool calls in order. Most run straight away; only the risky ones (tools::risk) wait for
+/// the user. Returns `Ok(false)` when the user denies an action and the turn should stop early.
 async fn run_calls(
     calls: &[ToolCall],
     messages: &mut Vec<Message>,
+    project_root: &Path,
     events: &Sender<AgentEvent>,
 ) -> anyhow::Result<bool> {
     for (i, call) in calls.iter().enumerate() {
@@ -150,7 +165,10 @@ async fn run_calls(
             emit(events, AgentEvent::ToolResult(result))?;
             continue;
         }
-        if tools::needs_approval(&call.name) && !ask(events, call).await? {
+        let risk = tools::risk(call, project_root);
+        if let Some(risk) = risk
+            && !ask(events, call, risk.reason).await?
+        {
             // The user denied: don't run this one or the rest, end the turn and wait for the user to say what next.
             // Every tool call must have a result or the next API request fails, so the skipped ones get one too
             for (j, skipped) in calls[i..].iter().enumerate() {
@@ -176,12 +194,17 @@ async fn run_calls(
 }
 
 /// Ask the user whether to run this tool call. If the UI closes without answering, treat it as denied
-async fn ask(events: &Sender<AgentEvent>, call: &ToolCall) -> anyhow::Result<bool> {
+async fn ask(
+    events: &Sender<AgentEvent>,
+    call: &ToolCall,
+    reason: &'static str,
+) -> anyhow::Result<bool> {
     let (reply, answer) = oneshot::channel();
     emit(
         events,
         AgentEvent::Approve {
             call: call.clone(),
+            reason,
             reply,
         },
     )?;
@@ -222,7 +245,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut messages = Vec::new();
         let reply = tool_reply(StopReason::MaxTokens);
-        let retry = handle_reply(reply, &mut messages, &tx, &mut 0)
+        let retry = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut 0)
             .await
             .unwrap();
         assert!(retry);
@@ -250,13 +273,13 @@ mod tests {
         let mut recoveries = 0;
         for _ in 0..2 {
             let reply = tool_reply(StopReason::MaxTokens);
-            let retry = handle_reply(reply, &mut messages, &tx, &mut recoveries)
+            let retry = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut recoveries)
                 .await
                 .unwrap();
             assert!(retry);
         }
         let reply = tool_reply(StopReason::MaxTokens);
-        let error = handle_reply(reply, &mut messages, &tx, &mut recoveries)
+        let error = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut recoveries)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("kept hitting the output limit"));
@@ -277,7 +300,7 @@ mod tests {
         let mut recoveries = 2;
         let mut reply = tool_reply(StopReason::ToolUse);
         reply.content.pop(); // Just the complete read_file call.
-        let keep_going = handle_reply(reply, &mut messages, &tx, &mut recoveries)
+        let keep_going = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut recoveries)
             .await
             .unwrap();
         assert!(keep_going);
@@ -291,7 +314,7 @@ mod tests {
             stop: StopReason::MaxTokens,
             content: vec![AssistantContent::Text("half writ".into())],
         };
-        let retry = handle_reply(reply, &mut Vec::new(), &tx, &mut 0)
+        let retry = handle_reply(reply, &mut Vec::new(), Path::new("."), &tx, &mut 0)
             .await
             .unwrap();
         assert!(!retry);
@@ -304,7 +327,7 @@ mod tests {
     async fn refusal_skips_calls_and_stops_without_retrying() {
         let (tx, rx) = std::sync::mpsc::channel();
         let reply = tool_reply(StopReason::Refusal);
-        let retry = handle_reply(reply, &mut Vec::new(), &tx, &mut 0)
+        let retry = handle_reply(reply, &mut Vec::new(), Path::new("."), &tx, &mut 0)
             .await
             .unwrap();
         assert!(!retry);
@@ -329,7 +352,9 @@ mod tests {
         let mut messages = Vec::new();
         let (tx, rx) = std::sync::mpsc::channel();
 
-        let keep_going = run_calls(&[call], &mut messages, &tx).await.unwrap();
+        let keep_going = run_calls(&[call], &mut messages, Path::new("."), &tx)
+            .await
+            .unwrap();
         assert!(keep_going);
 
         let events: Vec<_> = rx.try_iter().collect();
@@ -353,6 +378,145 @@ mod tests {
         }
     }
 
+    fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_calls_and_project_edits_run_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        let path = file.to_str().unwrap();
+        let calls = [
+            call(
+                "echo",
+                "bash",
+                json!({"command": "echo hi && git status --short >/dev/null; true"}),
+            ),
+            call(
+                "edit",
+                "edit_file",
+                json!({"path": path, "edits": [{"old_string": "old", "new_string": "new"}]}),
+            ),
+            call(
+                "write",
+                "write_file",
+                json!({"path": dir.path().join("b/c.txt"), "content": "x"}),
+            ),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut messages = Vec::new();
+        let keep_going = run_calls(&calls, &mut messages, dir.path(), &tx)
+            .await
+            .unwrap();
+        assert!(keep_going);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 3);
+        for (event, id) in events.iter().zip(["echo", "edit", "write"]) {
+            match event {
+                AgentEvent::ToolResult(r) => {
+                    assert_eq!(r.call_id, id);
+                    assert!(!r.is_error, "{id}: {}", r.content);
+                }
+                AgentEvent::Approve { .. } => panic!("{id} shouldn't ask"),
+                _ => panic!("unexpected event"),
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
+        assert!(dir.path().join("b/c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_risky_call_asks_with_its_reason_and_a_denial_ends_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        // Harmless even if it ran: the directory doesn't exist
+        let target = dir.path().join("nothing-here");
+        let command = format!("rm -rf {}", target.display());
+        let calls = vec![
+            call("risky", "bash", json!({"command": command})),
+            call("after", "bash", json!({"command": "echo after"})),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            let mut messages = Vec::new();
+            run_calls(&calls, &mut messages, &root, &tx).await.unwrap()
+        });
+        // The agent waits for the answer; the UI side answers from here
+        let (asked, reason, reply) = loop {
+            match rx.try_recv() {
+                Ok(AgentEvent::Approve {
+                    call,
+                    reason,
+                    reply,
+                }) => break (call, reason, reply),
+                Ok(_) => panic!("the risky call should ask first"),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        };
+        assert_eq!(asked.id, "risky");
+        assert_eq!(reason, "deletes files recursively");
+        reply.send(false).unwrap();
+        assert!(!task.await.unwrap());
+        let results: Vec<_> = rx
+            .try_iter()
+            .map(|event| match event {
+                AgentEvent::ToolResult(r) => (r.call_id, r.content),
+                _ => panic!("only results after the denial"),
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                (
+                    "risky".to_string(),
+                    "The user denied this action".to_string()
+                ),
+                (
+                    "after".to_string(),
+                    "Not run: the user denied an earlier action".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_outside_the_project_asks() {
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = elsewhere.path().join("x.txt");
+        let calls = vec![call(
+            "w",
+            "write_file",
+            json!({"path": path, "content": "x"}),
+        )];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = project.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            let mut messages = Vec::new();
+            run_calls(&calls, &mut messages, &root, &tx).await.unwrap()
+        });
+        let reply = loop {
+            match rx.try_recv() {
+                Ok(AgentEvent::Approve { reason, reply, .. }) => {
+                    assert_eq!(reason, "writes outside the project");
+                    break reply;
+                }
+                Ok(_) => panic!("the write should ask first"),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        };
+        // Allowed: it runs
+        reply.send(true).unwrap();
+        assert!(task.await.unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
+    }
+
     /// Really calls DeepSeek: needs the network and DEEPSEEK_API_KEY, and costs money, so it doesn't run normally.
     /// Run it by hand: cargo test live -- --ignored --nocapture
     #[tokio::test]
@@ -363,7 +527,8 @@ mod tests {
         let question = "Read Cargo.toml and tell me the package name. Answer with just the name.";
         let history = vec![Message::User(vec![UserContent::Text(question.to_string())])];
         let (tx, rx) = std::sync::mpsc::channel();
-        run_turn(model, system, history, tx).await;
+        let root = std::env::current_dir().unwrap();
+        run_turn(model, system, history, root, tx).await;
 
         let mut used_tool = false;
         let mut answer = String::new();

@@ -1,7 +1,8 @@
 //! The tools the agent can use.
 //!
 //! One file per tool, each providing spec() (tells the model what it does and what its arguments look like) and run();
-//! tools that need approval also have preview() (shows the user what will happen before approving).
+//! tools that change things also have preview() (shows the user what will happen when a call stops for approval).
+//! Which calls stop for approval is decided in risk.rs.
 //! Dispatch here is a match on the name rather than trait + dyn: there are only a few tools,
 //! so you can see them all at a glance; and run is an async fn, which would hit the "async fn can't be dyn" problem in a dyn trait
 
@@ -11,6 +12,7 @@ mod glob;
 mod grep;
 mod ls;
 mod read_file;
+mod risk;
 mod write_file;
 
 use anyhow::{Context as _, bail};
@@ -19,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::llm::{ToolCall, ToolResult, ToolSpec};
+pub use risk::risk;
 
 /// The tool list sent to the model
 pub fn specs() -> Vec<ToolSpec> {
@@ -35,11 +38,6 @@ pub fn specs() -> Vec<ToolSpec> {
 
 /// Show at most this many lines in the approval preview
 const PREVIEW_LINES: usize = 8;
-
-/// Tools that change files or run commands need the user's go-ahead first
-pub fn needs_approval(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "bash")
-}
 
 /// Pre-flight dry run before asking the user for approval. Returns `Some(error ToolResult)` when a
 /// call is guaranteed to fail so the user isn't prompted for a broken edit.
@@ -446,12 +444,12 @@ mod tests {
             ("ls", json!({"path": "src"}), "src/tools/"),
             ("glob", json!({"pattern": "**/*.rs"}), "./src/tools/ls.rs"),
         ] {
-            assert!(!needs_approval(name));
             let call = ToolCall {
                 id: String::new(),
                 name: name.into(),
                 arguments,
             };
+            assert_eq!(risk(&call, std::path::Path::new("/nowhere")), None);
             let result = run(&call).await;
             assert!(!result.is_error, "{}", result.content);
             assert!(result.content.lines().any(|line| line == expected));

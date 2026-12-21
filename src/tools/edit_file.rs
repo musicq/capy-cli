@@ -1,4 +1,4 @@
-//! edit_file: replace one or more pieces of text in an existing file. Needs the user's approval.
+//! edit_file: replace one or more pieces of text in an existing file. Asks first only when the file is outside the project.
 //!
 //! It matches exact text rather than line numbers: line numbers shift as edits happen, while text
 //! that no longer matches fails loudly instead of editing the wrong place. Every edit in a call is

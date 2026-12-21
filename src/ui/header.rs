@@ -10,7 +10,7 @@
 //!           ╭───╯ ╰────╮    claude-opus-5-5
 //!    ╭──────╯       •  │    ~/github/musicq/capy
 //! ┄╌─╯                 ╰─●────────────────────────────────────────────────╌╌╌╌┄┄┄┄
-//!                           ↑↓ history  ⇧Tab permission mode  /model switch model
+//!                           ↑↓ history  /model switch model
 //! ```
 //! (80 columns; row 0, above the ear, is empty)
 //!
@@ -41,17 +41,13 @@ pub const LAST_FRAME: u8 = FRAMES - 1;
 pub const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 
 /// The hint line, as (key, what it does). The keys match the real bindings: Up/Down recall earlier inputs,
-/// Shift+Tab switches the permission mode, /model lists and switches models
-const HINTS_FULL: &[(&str, &str)] = &[
-    ("↑↓", "history"),
-    ("⇧Tab", "permission mode"),
-    ("/model", "switch model"),
-];
-/// Shorter hints for terminals narrower than 80 columns
-const HINTS_SHORT: &[(&str, &str)] = &[("↑↓", "history"), ("⇧Tab", "mode"), ("/model", "")];
+/// /model opens the model picker
+const HINTS_FULL: &[(&str, &str)] = &[("↑↓", "history"), ("/model", "switch model")];
+/// Shorter hints for terminals narrower than 58 columns
+const HINTS_SHORT: &[(&str, &str)] = &[("↑↓", "history"), ("/model", "")];
 /// Display width of HINTS_FULL and HINTS_SHORT laid out (keys, labels and the 2-space gaps between them)
-const HINTS_FULL_WIDTH: i32 = 53;
-const HINTS_SHORT_WIDTH: i32 = 29;
+const HINTS_FULL_WIDTH: i32 = 31;
+const HINTS_SHORT_WIDTH: i32 = 18;
 
 /// The outline, in cells relative to the capybara's own corner: x = column, y = row, y = 0 is the tip of the ear.
 /// Walking along it: up the back of the back (x 0), along the back, up to the head (x 7), the ear (x 11-13), along the top
@@ -198,7 +194,7 @@ pub fn frame_at(elapsed: Duration) -> u8 {
 // ===================== layout =====================
 
 /// Where everything goes at a given width. Two arrangements:
-/// - 44 columns and up: the capybara on the left, text from column 26, hints under the water (shorter below 80, none below 56)
+/// - 44 columns and up: the capybara on the left, text from column 26, hints under the water (shorter below 58, none below 45)
 /// - narrower: the capybara ducks under and only its ear pokes out of the line near the right edge; text on the left
 struct Layout {
     width: i32,
@@ -763,7 +759,7 @@ pub(crate) mod tests {
         "          ╭───╯ ╰────╮    claude-opus-5-5",
         "   ╭──────╯       •  │    ~/github/musicq/capy",
         "┄╌─╯                 ╰─●────────────────────────────────────────────────╌╌╌╌┄┄┄┄",
-        "                          ↑↓ history  ⇧Tab permission mode  /model switch model",
+        "                          ↑↓ history  /model switch model",
     ];
 
     fn header(frame: u8) -> Header {
@@ -802,7 +798,12 @@ pub(crate) mod tests {
 
     #[test]
     fn narrower_headers() {
-        // From 56 columns the hints get shorter
+        // The full hints fit down to 58 columns
+        assert_eq!(
+            show(LAST_FRAME, 58)[5],
+            "                          ↑↓ history  /model switch model"
+        );
+        // Below that they get shorter
         assert_eq!(
             show(LAST_FRAME, 56),
             [
@@ -811,11 +812,13 @@ pub(crate) mod tests {
                 "          ╭───╯ ╰────╮    claude-opus-5-5",
                 "   ╭──────╯       •  │    ~/github/musicq/capy",
                 "┄╌─╯                 ╰─●────────────────────────────╌╌┄┄",
-                "                          ↑↓ history  ⇧Tab mode  /model",
+                "                          ↑↓ history  /model",
             ]
         );
-        // 55: no hints at all
-        assert_eq!(show(LAST_FRAME, 55)[5], "");
+        assert_eq!(
+            show(LAST_FRAME, 45)[5],
+            "                          ↑↓ history  /model"
+        );
         // From 44: still the full drawing; the directory is cut from the left
         assert_eq!(
             show(LAST_FRAME, 44),
@@ -863,12 +866,8 @@ pub(crate) mod tests {
         assert_eq!(find(4, "╯").fg, Some(CAPY));
         assert_eq!(find(4, "┄╌─").fg, Some(WATER));
         assert_eq!(find(2, "╭───╯").fg, Some(CAPY));
-        assert_eq!(find(5, "⇧Tab").fg, Some(WATER));
-        assert!(
-            find(5, "permission mode")
-                .add_modifier
-                .contains(Modifier::DIM)
-        );
+        assert_eq!(find(5, "/model").fg, Some(WATER));
+        assert!(find(5, "switch model").add_modifier.contains(Modifier::DIM));
     }
 
     #[test]
@@ -936,7 +935,7 @@ pub(crate) mod tests {
         assert_eq!(falling[2], "          ╭───╯ ╰────╮ ●  claude-opus-5-5");
         assert_eq!(
             falling[5],
-            "                          ↑↓ history  ⇧Tab permiss"
+            "                          ↑↓ history  /model switc"
         );
         // 25-26: the blink; from 27 it's the finished header, and the last frame is exactly the static one
         assert_eq!(
