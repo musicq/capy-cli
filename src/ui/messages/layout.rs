@@ -13,10 +13,12 @@ use unicode_width::UnicodeWidthStr;
 
 use super::markdown;
 use super::{Message, Role};
+use crate::ui::highlight::{self, Palette};
 use crate::ui::theme::{
     ACCENT, DETAIL_TEXT, DIFF_ADD, DIFF_DEL, ERROR, MUTED, TOOL, TOOL_DIM, TOOL_DONE, TOOL_NAME,
     TOOL_OK, USER_TEXT,
 };
+use syntect::parsing::SyntaxReference;
 
 /// Role markers and continuation indents both take 2 cells
 const PREFIX_WIDTH: usize = 2;
@@ -256,6 +258,11 @@ fn render_tool(builder: &mut MessageBuilder, msg: &Message, nested: bool) {
     if let Some(detail) = msg.detail.as_ref().filter(|_| msg.expanded) {
         let kind = match name {
             "edit_file" | "write_file" => DetailKind::Diff,
+            // The title shows the file's path; its extension picks the language
+            "read_file" => match highlight::syntax_for_path(args.trim()) {
+                Some(syntax) => DetailKind::Code(syntax),
+                None => DetailKind::Output,
+            },
             _ => DetailKind::Output,
         };
         // One level deeper than the call's text: group → call → output
@@ -312,27 +319,39 @@ fn render_fold(builder: &mut MessageBuilder, run: &[Message], expanded: bool) {
 enum DetailKind {
     /// A tool's output. Lines shaped "number<tab>text" (read_file) get the number dimmed
     Output,
+    /// read_file output of a file in a known language: numbered lines as in Output, their text syntax highlighted
+    Code(&'static SyntaxReference),
     /// An edit's hunks or a write's preview: "+ " lines green, "- " lines red, the rest as context
     Diff,
 }
 
-/// One source line of expanded content as styled runs. Tabs have no fixed width in a terminal, so they become spaces
-fn detail_runs(line: &str, kind: DetailKind) -> Runs {
+/// A "number<tab>text" line of read_file output, split in two
+fn numbered(line: &str) -> Option<(&str, &str)> {
+    let (number, rest) = line.split_once('\t')?;
+    let digits = number.trim();
+    (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then_some((number, rest))
+}
+
+/// One source line of expanded content as styled runs. Tabs have no fixed width in a terminal, so they become spaces.
+/// code = this line's highlighted text, for a numbered line of DetailKind::Code
+fn detail_runs(line: &str, kind: DetailKind, code: Option<&Runs>) -> Runs {
     let text = Style::new().fg(DETAIL_TEXT);
     match kind {
-        DetailKind::Output => match line.split_once('\t') {
-            Some((number, rest))
-                if !number.trim().is_empty()
-                    && number.trim().chars().all(|c| c.is_ascii_digit()) =>
-            {
+        DetailKind::Output | DetailKind::Code(_) => match numbered(line) {
+            Some((number, rest)) => {
                 // DIM fades toward the background on light and dark terminals alike, which no fixed colour can do
                 let number_style = text.add_modifier(Modifier::DIM);
-                vec![
-                    (number.to_string(), number_style),
-                    (format!("  {}", rest.replace('\t', "  ")), text),
-                ]
+                let mut runs = vec![(number.to_string(), number_style), ("  ".to_string(), text)];
+                match code {
+                    Some(code) => runs.extend(
+                        code.iter()
+                            .map(|(piece, style)| (piece.replace('\t', "  "), *style)),
+                    ),
+                    None => runs.push((rest.replace('\t', "  "), text)),
+                }
+                runs
             }
-            _ => vec![(line.replace('\t', "  "), text)],
+            None => vec![(line.replace('\t', "  "), text)],
         },
         DetailKind::Diff => {
             let color = if line.starts_with("+ ") {
@@ -365,8 +384,23 @@ fn render_detail(
     let width = builder.width.saturating_sub(indent + 4);
     // Each screen row: its styled text, and whether it starts a new source line (wrapped continuations get no newline when copied)
     let mut rows: Vec<(Runs, bool)> = Vec::new();
-    for line in detail.trim_end().lines() {
-        let runs = detail_runs(line, kind);
+    let lines: Vec<&str> = detail.trim_end().lines().collect();
+    // The text of all numbered lines goes through the highlighter as one block, so state that spans lines
+    // (block comments, multi-line strings) carries across them; notes like "(file has only N lines)" stay plain
+    let code = match kind {
+        DetailKind::Code(syntax) => {
+            let text: Vec<&str> = lines
+                .iter()
+                .filter_map(|line| numbered(line).map(|(_, rest)| rest))
+                .collect();
+            highlight::highlight(&text.join("\n"), syntax, Palette::Detail)
+        }
+        _ => None,
+    };
+    let mut code_lines = code.iter().flat_map(|lines| lines.iter());
+    for line in lines {
+        let line_code = numbered(line).and_then(|_| code_lines.next());
+        let runs = detail_runs(line, kind, line_code);
         let joined: String = runs.iter().map(|(text, _)| text.as_str()).collect();
         for (i, range) in wrap(&joined, width).into_iter().enumerate() {
             rows.push((slice_runs(&runs, range), i == 0));
@@ -643,6 +677,7 @@ pub fn wrap(text: &str, width: usize) -> Vec<Range<usize>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ui::theme::{SYN_COMMENT, SYN_FUNCTION, SYN_KEYWORD};
 
     fn rows(text: &str, width: usize) -> Vec<&str> {
         wrap(text, width).into_iter().map(|r| &text[r]).collect()
@@ -769,8 +804,8 @@ pub(crate) mod tests {
                 .collect()
         };
         let grey = Style::new().fg(DETAIL_TEXT);
-        // read_file output: the line number dimmer than the text
-        let mut read = tool("read_file  a.rs\n2 lines", true);
+        // read_file output of a file in no known language: the line number dimmer than the text
+        let mut read = tool("read_file  a.txt\n2 lines", true);
         read.detail = Some("1\tfn main() {\n2\t}".to_string());
         read.expanded = true;
         let doc = Document::build(&[read], 40);
@@ -779,13 +814,14 @@ pub(crate) mod tests {
             content(&doc.lines[1]),
             [
                 ("1".to_string(), grey.add_modifier(Modifier::DIM)),
-                ("  fn main() {".to_string(), grey),
+                ("  ".to_string(), grey),
+                ("fn main() {".to_string(), grey),
             ]
         );
         // Line numbers aren't lost in the copy, only the tab becomes spaces
         assert_eq!(
             doc.texts[0],
-            "read_file  a.rs  · 2 lines\n1  fn main() {\n2  }"
+            "read_file  a.txt  · 2 lines\n1  fn main() {\n2  }"
         );
         // An edit: added lines green, removed red, context grey, the header neutral
         let mut edit = tool("edit_file  a.rs\nedited", true);
@@ -811,6 +847,50 @@ pub(crate) mod tests {
         bash.expanded = true;
         let doc = Document::build(&[bash], 40);
         assert_eq!(doc.lines[1].pieces.last().unwrap().style, grey);
+    }
+
+    #[test]
+    fn read_file_detail_is_highlighted() {
+        let mut read = tool("read_file  src/a.rs\n3 lines", true);
+        read.detail =
+            Some("1\t/* a\n2\tb */ fn main() {\n3\t}\n(file has only 3 lines)".to_string());
+        read.expanded = true;
+        let doc = Document::build(&[read], 60);
+        // Line numbers kept, dimmed as before
+        assert_eq!(text(&doc)[2], "      2  b */ fn main() {");
+        let row = &doc.lines[2].pieces;
+        assert_eq!(row[2].text, "2");
+        assert_eq!(
+            row[2].style,
+            Style::new().fg(DETAIL_TEXT).add_modifier(Modifier::DIM)
+        );
+        // The comment opened on line 1 is still a comment on line 2: the lines went through as one block
+        let fg = |text: &str| {
+            row.iter()
+                .find(|p| p.text.contains(text))
+                .and_then(|p| p.style.fg)
+        };
+        assert_eq!(fg("b "), Some(SYN_COMMENT));
+        assert_eq!(fg("*/"), Some(SYN_COMMENT));
+        assert_eq!(fg("fn"), Some(SYN_KEYWORD));
+        assert_eq!(fg("main"), Some(SYN_FUNCTION));
+        // The note after the file isn't code
+        assert_eq!(
+            doc.lines[4].pieces.last().unwrap().style,
+            Style::new().fg(DETAIL_TEXT)
+        );
+        // Copy: the numbers and the code, as shown
+        assert!(doc.texts[0].ends_with("\n2  b */ fn main() {\n3  }\n(file has only 3 lines)"));
+
+        // An unknown extension stays plain grey
+        let mut plain = tool("read_file  notes.txt\n1 line", true);
+        plain.detail = Some("1\tfn main".to_string());
+        plain.expanded = true;
+        let doc = Document::build(&[plain], 60);
+        assert_eq!(
+            doc.lines[1].pieces.last().unwrap().style,
+            Style::new().fg(DETAIL_TEXT)
+        );
     }
 
     #[test]

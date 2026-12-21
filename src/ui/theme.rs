@@ -48,3 +48,23 @@ pub const LINK: Color = Color::Rgb(97, 175, 239);
 
 /// Text inside block quotes
 pub const QUOTE: Color = Color::Gray;
+
+/// Syntax highlighting. Markdown code blocks use this bundled syntect theme: it's dark and was made for a background
+/// close to CODE_BG, and only its foregrounds are used
+pub const CODE_THEME: &str = "base16-ocean.dark";
+
+// Code in tool output (read_file) has no background of its own and the terminal may be light or dark, so instead of a
+// syntect theme it gets these few mid-tone colours, one per kind of token; everything else is DETAIL_TEXT.
+
+/// Keywords, storage modifiers, language constants (fn, let, if, true)
+pub const SYN_KEYWORD: Color = Color::Rgb(170, 90, 180);
+/// String and character literals
+pub const SYN_STRING: Color = Color::Rgb(75, 150, 75);
+/// Comments (also italic)
+pub const SYN_COMMENT: Color = Color::Rgb(120, 135, 120);
+/// Number literals
+pub const SYN_NUMBER: Color = Color::Rgb(200, 120, 50);
+/// Type and class names, built-in types
+pub const SYN_TYPE: Color = Color::Rgb(40, 145, 160);
+/// Function names at definition and call
+pub const SYN_FUNCTION: Color = Color::Rgb(65, 120, 205);

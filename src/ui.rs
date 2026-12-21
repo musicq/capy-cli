@@ -1,5 +1,6 @@
 mod approval;
 mod clipboard;
+mod highlight;
 mod input;
 mod messages;
 mod permission;

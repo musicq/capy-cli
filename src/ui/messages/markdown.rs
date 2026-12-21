@@ -13,6 +13,7 @@ use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use super::layout::{MessageBuilder, Part, Runs, parts_width, slice_runs, wrap};
+use crate::ui::highlight::{self, Palette};
 use crate::ui::theme::{ACCENT, CODE_BG, CODE_FG, LINK, MUTED, QUOTE};
 
 /// Render one markdown message
@@ -320,6 +321,7 @@ impl Renderer<'_> {
     }
 
     /// Code block: a grey language name on the line above, the code on a solid background, no word wrapping (hard wrap when too long).
+    /// A known language is syntax highlighted (foregrounds only, on our CODE_BG); otherwise the code is CODE_FG.
     /// Only the code itself is copied, not the padding spaces for the background
     fn render_code(&mut self, code: CodeBlock) {
         let (first, rest) = self.prefixes(true);
@@ -335,17 +337,37 @@ impl Renderer<'_> {
         // One cell of background on each side as padding
         let inner = width.saturating_sub(2).max(1);
         let text = code.text.strip_suffix('\n').unwrap_or(&code.text);
+        let highlighted = highlight::syntax_for_token(&code.lang)
+            .and_then(|syntax| highlight::highlight(text, syntax, Palette::CodeBlock));
+        let plain = Style::new().fg(CODE_FG).bg(CODE_BG);
         for (i, line) in text.split('\n').enumerate() {
+            // Highlighted runs hold exactly the line's characters; anything else (no language, past the guardrails) is plain
+            let runs: Runs = match highlighted.as_ref().and_then(|lines| lines.get(i)) {
+                Some(runs) => runs
+                    .iter()
+                    .map(|(text, style)| (text.clone(), style.bg(CODE_BG)))
+                    .collect(),
+                None => vec![(line.to_string(), plain)],
+            };
             for (j, row) in hard_wrap(line, inner).into_iter().enumerate() {
-                let segment = &line[row];
+                let segment = slice_runs(&runs, row);
                 let mut parts = if i == 0 && j == 0 && code.lang.is_empty() {
                     first.clone()
                 } else {
                     rest.clone()
                 };
-                let pad = inner.saturating_sub(segment.width()) + 1;
+                let width: usize = segment.iter().map(|(text, _)| text.width()).sum();
+                let pad = inner.saturating_sub(width) + 1;
                 parts.push(Part::Decor(" ".to_string(), bg));
-                parts.push(Part::Text(segment.to_string(), bg));
+                if segment.is_empty() {
+                    // An empty line still gets a piece of content, so a click on it lands in the code
+                    parts.push(Part::Text(String::new(), plain));
+                }
+                parts.extend(
+                    segment
+                        .into_iter()
+                        .map(|(text, style)| Part::Text(text, style)),
+                );
                 parts.push(Part::Decor(" ".repeat(pad), bg));
                 self.builder.push_line(parts, j == 0);
             }
@@ -488,8 +510,10 @@ fn hard_wrap(line: &str, width: usize) -> Vec<std::ops::Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::highlight;
     use crate::ui::messages::layout::Document;
     use crate::ui::messages::{Message, Role};
+    use crate::ui::theme::{CODE_BG, CODE_FG};
 
     /// Render some markdown, return (each screen line, the copyable text)
     fn render(source: &str, width: u16) -> (Vec<String>, String) {
@@ -539,5 +563,68 @@ mod tests {
         assert_eq!(lines[0], "● rust");
         assert_eq!(lines[1], "   let x = 1;       ");
         assert_eq!(text, "let x = 1;");
+    }
+
+    /// The foreground colours of the code pieces (content, not padding) on a line
+    fn code_colours(doc: &Document, line: usize) -> Vec<Option<ratatui::style::Color>> {
+        doc.lines[line]
+            .pieces
+            .iter()
+            .filter(|p| p.source.is_some() && !p.text.trim().is_empty())
+            .map(|p| p.style.fg)
+            .collect()
+    }
+
+    #[test]
+    fn known_language_is_highlighted() {
+        let code = "fn main() {\n    let s = \"hi\"; // greet\n}";
+        let messages = vec![Message::new(
+            Role::Assistant,
+            format!("```rust\n{code}\n```"),
+        )];
+        let doc = Document::build(&messages, 60);
+        let mut colours = code_colours(&doc, 1);
+        colours.extend(code_colours(&doc, 2));
+        colours.sort_by_key(|c| format!("{c:?}"));
+        colours.dedup();
+        assert!(colours.len() > 1, "{colours:?}");
+        // Still on the code block background, and the copy is exactly the code
+        assert!(
+            doc.lines[1]
+                .pieces
+                .iter()
+                .skip(1)
+                .all(|p| p.style.bg == Some(CODE_BG))
+        );
+        assert_eq!(doc.texts[0], code);
+        // Same screen text as before highlighting
+        let (lines, _) = render(&format!("```rust\n{code}\n```"), 60);
+        assert_eq!(lines[1].trim_end(), "   fn main() {");
+    }
+
+    #[test]
+    fn unknown_language_stays_plain() {
+        let messages = vec![Message::new(Role::Assistant, "```toml\na = 1\n```")];
+        let doc = Document::build(&messages, 40);
+        assert_eq!(code_colours(&doc, 1), [Some(CODE_FG)]);
+        assert_eq!(doc.texts[0], "a = 1");
+    }
+
+    #[test]
+    fn highlighting_is_cached_across_layouts() {
+        // The second block is still open, as while it's streaming in
+        let source = "```rust\nfn a() {}\n```\n\ntext\n\n```py\nx = 1";
+        let messages = vec![Message::new(Role::Assistant, source)];
+        let before = highlight::cache_misses();
+        Document::build(&messages, 40);
+        assert_eq!(highlight::cache_misses() - before, 2);
+        // A second layout (the next streamed chunk, a resize) highlights nothing again
+        Document::build(&messages, 40);
+        Document::build(&messages, 30);
+        assert_eq!(highlight::cache_misses() - before, 2);
+        // A growing last block costs one more, the finished first block none
+        let grown = vec![Message::new(Role::Assistant, format!("{source}\ny = 2"))];
+        Document::build(&grown, 40);
+        assert_eq!(highlight::cache_misses() - before, 3);
     }
 }
