@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 use crate::agent::{self, AgentEvent};
 use crate::attachment::{self, Attachment};
 use crate::llm::{self, Message, Model, ToolResult, UserContent};
+use crate::prompt::SessionPrompt;
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
 use input::{InputBox, Submission};
@@ -89,6 +90,8 @@ struct App {
     /// The conversation history sent to the model. Kept apart from messages (what's on screen):
     /// the screen may show error notices, the /md demo and other things that shouldn't go to the model
     history: Vec<Message>,
+    /// Frozen session-start environment and project guidance; re-rendered only for the active model
+    prompt: SessionPrompt,
     /// The current model. Switching models only changes this; no other code needs to change
     model: &'static Model,
     /// Whether to ask the user before changing files or running commands
@@ -137,6 +140,7 @@ impl App {
             toast: Toast::default(),
             exit: false,
             history: Vec::new(),
+            prompt: SessionPrompt::capture(),
             model: llm::find(llm::DEFAULT_MODEL)
                 .expect("the default model should be in the model table"),
             permission: PermissionMode::default(),
@@ -414,9 +418,13 @@ impl App {
         // The background task needs its own copy of the data ('static): clone the history and give it the Sender.
         // model is &'static, so it can just be passed in
         let (events_tx, events) = mpsc::channel();
-        let handle =
-            self.runtime
-                .spawn(agent::run_turn(self.model, self.history.clone(), events_tx));
+        let system = self.prompt.render(self.model);
+        let handle = self.runtime.spawn(agent::run_turn(
+            self.model,
+            system,
+            self.history.clone(),
+            events_tx,
+        ));
         self.running = Some(RunningTurn {
             events,
             handle,

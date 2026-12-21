@@ -39,8 +39,13 @@ pub enum AgentEvent {
 }
 
 /// Run one turn. The last entry of history is the message the user just sent
-pub async fn run_turn(model: &'static Model, history: Vec<Message>, events: Sender<AgentEvent>) {
-    if let Err(e) = turn(model, history, &events).await {
+pub async fn run_turn(
+    model: &'static Model,
+    system: String,
+    history: Vec<Message>,
+    events: Sender<AgentEvent>,
+) {
+    if let Err(e) = turn(model, system, history, &events).await {
         // {:#} prints the whole cause chain of an anyhow error
         let _ = events.send(AgentEvent::Error(format!("{e:#}")));
     }
@@ -49,12 +54,13 @@ pub async fn run_turn(model: &'static Model, history: Vec<Message>, events: Send
 
 async fn turn(
     model: &'static Model,
+    system: String,
     history: Vec<Message>,
     events: &Sender<AgentEvent>,
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
     let mut ctx = Context {
-        system: system_prompt(),
+        system,
         messages: history,
         tools: tools::specs(),
     };
@@ -157,20 +163,6 @@ fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> anyhow::Result<()> {
     events.send(event).map_err(|_| anyhow!("the UI is closed"))
 }
 
-fn system_prompt() -> String {
-    let cwd = std::env::current_dir()
-        .map(|dir| dir.display().to_string())
-        .unwrap_or_default();
-    format!(
-        "You are wren, a coding agent running in the user's terminal.\n\
-         Working directory: {cwd}\n\
-         Use the tools to look at the actual files instead of guessing. \
-         Read a file before editing it, and prefer edit_file for changes to existing files. \
-         Relative paths are relative to the working directory. \
-         Keep answers concise, and reply in the same language as the user."
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,10 +212,11 @@ mod tests {
     #[ignore]
     async fn live_tool_loop() {
         let model = llm::find(llm::DEFAULT_MODEL).unwrap();
+        let system = crate::prompt::SessionPrompt::capture().render(model);
         let question = "Read Cargo.toml and tell me the package name. Answer with just the name.";
         let history = vec![Message::User(vec![UserContent::Text(question.to_string())])];
         let (tx, rx) = std::sync::mpsc::channel();
-        run_turn(model, history, tx).await;
+        run_turn(model, system, history, tx).await;
 
         let mut used_tool = false;
         let mut answer = String::new();

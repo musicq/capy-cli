@@ -19,10 +19,14 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "bash".to_string(),
         description: format!(
-            "Run a shell command with `bash -c` in the working directory and return its \
-             stdout, stderr and exit code. No input can be given (stdin is closed), so don't \
-             run interactive programs. Times out after {DEFAULT_TIMEOUT_SECS} seconds unless \
-             timeout_secs is set (at most {MAX_TIMEOUT_SECS})."
+            "Run a command with `bash -c` in the working directory and return its stdout, stderr \
+             and exit code (as [exit code N] when non-zero). Each call is a new shell: cd and \
+             variables don't carry over. stdin is closed, so interactive programs fail. Commands \
+             that don't exit (servers, watchers, also when started with &) block until the \
+             timeout, and a command that times out returns no output. Output longer than \
+             {MAX_OUTPUT_CHARS} characters keeps only the end. Times out after \
+             {DEFAULT_TIMEOUT_SECS} seconds unless timeout_secs is set (at most \
+             {MAX_TIMEOUT_SECS})."
         ),
         parameters: json!({
             "type": "object",

@@ -1,6 +1,7 @@
 mod agent;
 mod attachment;
 mod llm;
+mod prompt;
 mod tools;
 mod ui;
 
