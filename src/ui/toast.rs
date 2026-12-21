@@ -69,6 +69,13 @@ impl Toast {
         });
     }
 
+    /// The text being shown, while it's shown. Tests use it: right after show the card is still off screen
+    #[cfg(test)]
+    pub fn text(&self) -> Option<&str> {
+        self.visible()?;
+        self.current.as_ref().map(|notice| notice.text.as_str())
+    }
+
     /// How long until the next redraw is needed. None = no notification (or it's finished), no need to wake on a timer
     pub fn next_frame(&self) -> Option<Duration> {
         let elapsed = self.current.as_ref()?.shown_at.elapsed();

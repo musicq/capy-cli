@@ -6,6 +6,7 @@ mod history;
 mod input;
 mod messages;
 mod model_label;
+mod model_picker;
 mod permission;
 mod pointer;
 mod theme;
@@ -43,6 +44,7 @@ use history::History;
 use input::{InputBox, Submission};
 use messages::{MessageList, MouseResult, Role};
 use model_label::{ModelLabel, ModelName};
+use model_picker::{KeyStatus, ModelPicker, PickerAction, PickerRow};
 use permission::{PermissionBadge, PermissionMode};
 use pointer::Pointer;
 use theme::{ACCENT, MUTED};
@@ -108,8 +110,10 @@ struct App {
     permission: PermissionMode,
     /// The permission badge on the input box's bottom border: click to switch modes, hover for the shortcut
     permission_badge: PermissionBadge,
-    /// The current model on the input box's bottom border, left of the badge: click to list the models
+    /// The current model on the input box's bottom border, left of the badge: click to open the model picker
     model_label: ModelLabel,
+    /// The model picker, shown in place of the input box after /model or a click on the model label. None = closed
+    picker: Option<ModelPicker>,
     /// tokio runtime: network requests are async and run on it.
     /// The UI loop itself stays synchronous and just hands requests to it to run on background threads
     runtime: tokio::runtime::Runtime,
@@ -193,6 +197,7 @@ impl App {
             permission: PermissionMode::default(),
             permission_badge: PermissionBadge::default(),
             model_label: ModelLabel::default(),
+            picker: None,
             runtime: tokio::runtime::Runtime::new()?,
             running: None,
             turn: TurnView::default(),
@@ -295,6 +300,12 @@ impl App {
                     self.answer(choice);
                 }
             }
+            // While the model picker is open, keys go to it; the input box keeps its text for when it closes
+            _ if self.picker.is_some() => {
+                if let Some(action) = self.picker.as_mut().and_then(|p| p.handle_key(key)) {
+                    self.picked(action);
+                }
+            }
             // Ctrl+V pastes an image. ⌘V, handled by the terminal itself, only sends the clipboard's text;
             // when the clipboard holds an image the terminal sends nothing, so we ask the system clipboard ourselves
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -330,9 +341,9 @@ impl App {
         if self.permission_badge.handle_mouse(mouse) {
             self.set_permission(self.permission.toggle());
         }
-        // The model label next to it: a click lists the models, like typing /model
+        // The model label next to it: a click opens the model picker, like typing /model
         if self.model_label.handle_mouse(mouse) {
-            self.list_models();
+            self.open_picker();
         }
         // Both components need to see every mouse event (each updates its own hover state), so call them separately,
         // not as a || b, because then b isn't called when a returns true
@@ -345,6 +356,15 @@ impl App {
                 self.answer(choice);
             }
             false
+        } else if let Some(picker) = &mut self.picker {
+            // The model picker covers the input box's place in the same way. The wheel over it scrolls its list,
+            // not the message area
+            let action = picker.handle_mouse(mouse);
+            let over = picker.contains(Position::new(mouse.column, mouse.row));
+            if let Some(action) = action {
+                self.picked(action);
+            }
+            over
         } else {
             self.input.handle_mouse(mouse)
         };
@@ -377,14 +397,22 @@ impl App {
 
     /// Pick the pointer shape from the mouse position and drag state. Dragging wins, and holds even when the mouse leaves the area
     fn update_pointer(&mut self, pos: Position) -> io::Result<()> {
-        let over_prompt = self
-            .running
-            .as_ref()
-            .and_then(|r| r.approval.as_ref())
-            .map(|a| a.prompt.contains(pos));
-        let wanted = if let Some(over_prompt) = over_prompt {
-            // While the approval panel is shown the input box isn't on screen, so ignore its border; the panel gets the normal arrow
-            if over_prompt || self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
+        // (over the panel, over a row that can be clicked) while the approval panel or the model picker is shown.
+        // Approval wins if both were somehow up, as it does for drawing and keys
+        let approval = self.running.as_ref().and_then(|r| r.approval.as_ref());
+        let panel = match (approval, &self.picker) {
+            (Some(approval), _) => Some((approval.prompt.contains(pos), false)),
+            (None, Some(picker)) => Some((picker.contains(pos), picker.on_row(pos))),
+            (None, None) => None,
+        };
+        let wanted = if let Some((over_panel, on_row)) = panel {
+            // While a panel is shown the input box isn't on screen, so ignore its border; the panel gets the normal arrow,
+            // except the picker's rows, which can be clicked
+            if self.messages.is_dragging() {
+                Pointer::Arrow
+            } else if on_row {
+                Pointer::Hand
+            } else if over_panel || self.messages.on_scrollbar(pos) {
                 Pointer::Arrow
             } else if self.messages.on_toggle(pos) {
                 Pointer::Hand
@@ -423,6 +451,11 @@ impl App {
     /// copied in Finder), read them as image attachments; otherwise paste it into the input box as text
     fn on_paste(&mut self, text: String) {
         self.splash.skip();
+        // While the model picker is open, pasted text goes into its filter
+        if let Some(picker) = &mut self.picker {
+            picker.paste(&text);
+            return;
+        }
         let paths = attachment::image_paths(&text);
         if paths.is_empty() {
             self.input.paste(&text);
@@ -474,9 +507,14 @@ impl App {
         if images.is_empty() {
             let mut words = text.split_whitespace();
             if words.next() == Some("/model") {
-                let name = words.next().unwrap_or("");
-                self.messages.push(Role::User, text.clone());
-                self.switch_model(name);
+                // Without a name: open the picker, and nothing goes into the conversation
+                match words.next() {
+                    None => self.open_picker(),
+                    Some(name) => {
+                        self.messages.push(Role::User, text.clone());
+                        self.switch_model(name);
+                    }
+                }
                 return;
             }
             if text.trim() == "/config" {
@@ -534,42 +572,66 @@ impl App {
         self.running = Some(RunningTurn::new(events, handle));
     }
 
-    /// The model label was clicked: the same as sending /model, refused the same way while a reply is running
-    fn list_models(&mut self) {
+    /// Open the model picker in place of the input box (/model, or a click on the model label).
+    /// Refused while a reply is running, which also covers the approval panel: approval only happens during a reply
+    fn open_picker(&mut self) {
         if self.running.is_some() {
             self.toast
                 .show(ToastKind::Error, "Wait until this reply finishes");
             return;
         }
-        self.switch_model("");
+        let rows = self
+            .registry
+            .models
+            .iter()
+            .map(|model| PickerRow {
+                provider: model.provider.clone(),
+                id: model.id.clone(),
+                effort: model.effort.map(String::from),
+                vision: model.vision,
+                key: key_status(model),
+            })
+            .collect();
+        let current = self
+            .registry
+            .models
+            .iter()
+            .position(|model| std::ptr::eq(model, self.model))
+            .unwrap_or(0);
+        self.picker = Some(ModelPicker::new(rows, current));
     }
 
-    /// Without a name: list all models. With a name: switch to that model and carry on with the same conversation
+    /// The user is done with the picker: close it, and switch if they chose another model.
+    /// No message goes into the conversation; the label and header show the new model, and a toast says so
+    fn picked(&mut self, action: PickerAction) {
+        self.picker = None;
+        let PickerAction::Switch(index) = action else {
+            return;
+        };
+        let model = &self.registry.models[index];
+        if std::ptr::eq(model, self.model) {
+            return;
+        }
+        self.model = model;
+        // Say it now if there's no key, rather than when the first request fails
+        let key = match key_status(model) {
+            KeyStatus::Found => "",
+            KeyStatus::AntLogin => " (no key: will try ant login)",
+            KeyStatus::Missing => " (no key)",
+        };
+        self.toast.show(
+            ToastKind::Success,
+            format!("Switched to {}{key}", model.name()),
+        );
+    }
+
+    /// /model provider/id: switch to that model and carry on with the same conversation
     fn switch_model(&mut self, name: &str) {
-        let reply = if name.is_empty() {
-            let mut list = String::from("Available models (`/model name` to switch):\n");
-            for model in &self.registry.models {
-                let full = model.name();
-                let current = if std::ptr::eq(model, self.model) {
-                    " (current)"
-                } else {
-                    ""
-                };
-                // Before pasting an image you need to know which models can see images
-                let vision = if model.vision { " (vision)" } else { "" };
-                let key = match model.key_source() {
-                    Some(_) => "",
-                    None if model.can_use_ant() => " (no key: will try ant login)",
-                    None => " (no key)",
-                };
-                list.push_str(&format!("\n- `{full}`{current}{vision}{key}"));
-            }
-            list
-        } else if let Some(model) = self.registry.find(name) {
+        let reply = if let Some(model) = self.registry.find(name) {
             self.model = model;
             format!("Switched to `{name}`")
         } else {
-            format!("⚠ No model named `{name}`; type /model to see them all")
+            format!("⚠ No model named `{name}`; type /model to choose one")
         };
         self.messages.push(Role::Assistant, reply);
     }
@@ -697,12 +759,17 @@ impl App {
 
     // &mut self: the message area fixes its own scroll position while drawing
     fn render(&mut self, frame: &mut Frame) {
-        // At the bottom is the input box, or the approval panel while waiting for approval. The height follows the content, but the message area keeps at least 3 rows
+        // At the bottom is the input box, the approval panel while waiting for approval, or the model picker. The height follows the content, but the message area keeps at least 3 rows
         let screen = frame.area();
         let max_height = screen.height.saturating_sub(3);
-        let bottom_height = match self.running.as_ref().and_then(|r| r.approval.as_ref()) {
-            Some(approval) => approval.prompt.height().min(max_height),
-            None => self.input.height(screen.width, max_height),
+        let bottom_height = match (
+            self.running.as_ref().and_then(|r| r.approval.as_ref()),
+            &self.picker,
+        ) {
+            (Some(approval), _) => approval.prompt.height().min(max_height),
+            // The picker always keeps its title, one row and its keys, even if the message area gets less than 3 rows
+            (None, Some(picker)) => picker.height().min(max_height).max(3).min(screen.height),
+            (None, None) => self.input.height(screen.width, max_height),
         };
         let [messages_area, bottom_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(bottom_height)])
@@ -716,13 +783,17 @@ impl App {
 
         frame.render_widget(&mut self.messages, messages_area);
         // While the approval panel is up the permission badge isn't on screen; clear its area so an invisible badge can't be hovered or clicked
-        if self.is_asking() {
+        // The same goes for the model label, and for the model picker
+        if self.is_asking() || self.picker.is_some() {
             self.permission_badge.hide();
             self.model_label.hide();
         }
         if let Some(approval) = self.approval_mut() {
             // No cursor during approval: typing doesn't go into the input box then
             frame.render_widget(&mut approval.prompt, bottom_area);
+        } else if let Some(picker) = &mut self.picker {
+            // No cursor in the picker either: typing goes into its filter
+            frame.render_widget(picker, bottom_area);
         } else {
             frame.render_widget(&mut self.input, bottom_area);
             // The permission mode goes on the input box's bottom border, right-aligned, 2 cells in from each side to stay clear of the rounded corners
@@ -784,6 +855,16 @@ fn draw(terminal: &mut DefaultTerminal, render: impl FnOnce(&mut Frame)) -> io::
     let result = terminal.draw(render).map(|_| ());
     execute!(io::stdout(), EndSynchronizedUpdate)?;
     result
+}
+
+/// Whether a model has a key, as the picker and its toast show it. key_source looks at the config and env vars only;
+/// whether ant login works isn't known until a request tries it
+fn key_status(model: &Model) -> KeyStatus {
+    match model.key_source() {
+        Some(_) => KeyStatus::Found,
+        None if model.can_use_ant() => KeyStatus::AntLogin,
+        None => KeyStatus::Missing,
+    }
 }
 
 /// The markdown rendering demo, shown when you send /md
@@ -966,7 +1047,7 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         let rows = screen(&mut app, 80, 40);
         assert!(
-            rows.iter().any(|row| row.contains("Available models")),
+            rows.iter().any(|row| row.contains("Switch model")),
             "{rows:#?}"
         );
     }
@@ -1020,17 +1101,18 @@ mod tests {
         let registry = Box::leak(Box::new(llm::Registry::load(Some(&path))));
         let mut app = App::with_registry(registry).unwrap();
         assert_eq!(app.model.name(), "custom/extra/model");
-        for command in ["/model", "/model anthropic/claude-haiku-5-5", "/config"] {
-            app.send(Submission {
-                text: command.into(),
-                images: vec![],
-            });
-        }
+        send(&mut app, "/model");
         let text = screen(&mut app, 140, 50).join("\n");
+        assert!(text.contains("› ● custom     extra/model"), "{text}");
         assert!(
-            text.contains("custom/extra/model (current) (vision) (no key)"),
+            text.contains("extra/model                vision  no key"),
             "{text}"
         );
+        key(&mut app, KeyCode::Esc);
+        for command in ["/model anthropic/claude-haiku-5-5", "/config"] {
+            send(&mut app, command);
+        }
+        let text = screen(&mut app, 140, 50).join("\n");
         assert!(text.contains("Startup model custom/extra/model"), "{text}");
         assert!(text.contains("https://custom.example"));
         assert_eq!(app.model.id, "claude-haiku-5-5");
@@ -1168,27 +1250,266 @@ mod tests {
         assert!(!app.model_label.contains(Position::new(5, 23)));
     }
 
+    fn send(app: &mut App, text: &str) {
+        app.send(Submission {
+            text: text.into(),
+            images: vec![],
+        });
+        app.update_header();
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        let event = MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(event).unwrap();
+        app.update_header();
+    }
+
+    fn click(app: &mut App, column: u16, row: u16) {
+        mouse(
+            app,
+            MouseEventKind::Down(event::MouseButton::Left),
+            column,
+            row,
+        );
+        mouse(
+            app,
+            MouseEventKind::Up(event::MouseButton::Left),
+            column,
+            row,
+        );
+    }
+
+    /// Type /model and press Enter, as the user does
+    fn open_with_keys(app: &mut App) {
+        for c in "/model".chars() {
+            key(app, KeyCode::Char(c));
+        }
+        key(app, KeyCode::Enter);
+    }
+
+    /// The row of the screen that contains text
+    fn row_of(rows: &[String], text: &str) -> u16 {
+        rows.iter().position(|row| row.contains(text)).unwrap() as u16
+    }
+
     #[test]
-    fn clicking_the_model_label_lists_the_models() {
+    fn slash_model_opens_the_picker_on_the_current_model() {
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        assert!(app.picker.is_some());
+        let rows = screen(&mut app, 80, 24);
+        // 6 models: 2 border rows + 6, at the bottom in place of the input box
+        assert!(rows[16].starts_with("╭ Switch model ─"), "{rows:#?}");
+        assert!(
+            rows[17].starts_with("│ › ● deepseek   deepseek-flash"),
+            "{rows:#?}"
+        );
+        assert!(rows[23].contains("↑↓ choose · Enter switch · Esc cancel · type to filter"));
+        // Neither the label nor the badge is on screen, nor reachable by the mouse
+        assert!(!rows[23].contains("always ask"));
+        assert!(!app.model_label.contains(Position::new(5, 23)));
+        // Nothing went into the conversation: no list, no "/model" message
+        assert!(!rows.iter().any(|row| row.contains("Available models")));
+        assert!(
+            !rows[..16]
+                .iter()
+                .any(|row| row.starts_with("> /model") || row.contains("│ /model"))
+        );
+        assert!(app.history.is_empty() && app.running.is_none());
+    }
+
+    #[test]
+    fn picker_keys_wrap_and_enter_switches_quietly() {
+        let mut app = App::new().unwrap();
+        let before = screen(&mut app, 80, 24);
+        open_with_keys(&mut app);
+        // Up from the first model wraps to the last one
+        key(&mut app, KeyCode::Up);
+        let rows = screen(&mut app, 80, 24);
+        assert!(
+            rows[22].contains("› ") && rows[22].contains("claude-haiku-5-5"),
+            "{rows:#?}"
+        );
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_none());
+        assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
+        let toast = app.toast.text().unwrap();
+        assert!(
+            toast.starts_with("Switched to anthropic/claude-haiku-5-5"),
+            "{toast}"
+        );
+        let rows = screen(&mut app, 80, 24);
+        // The label and the header show the new model; the input box is back
+        assert!(
+            rows[23].starts_with("╰─ anthropic/claude-haiku-5-5 · medium ─"),
+            "{rows:#?}"
+        );
+        assert!(rows[2].contains("claude-haiku-5-5"), "{rows:#?}");
+        // and nothing was added to the conversation: below the header, the message area looks as it did
+        assert_eq!(rows[6..19], before[6..19]);
+        // Focus is back in the input box
+        key(&mut app, KeyCode::Char('x'));
+        assert!(screen(&mut app, 80, 24)[20].starts_with("│ x"));
+    }
+
+    #[test]
+    fn esc_or_the_current_model_changes_nothing() {
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Esc);
+        assert!(app.picker.is_none());
+        assert_eq!(app.model.name(), "deepseek/deepseek-flash");
+        assert!(app.toast.text().is_none());
+        // Enter on the current model just closes it
+        open_with_keys(&mut app);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_none());
+        assert!(app.toast.text().is_none());
+    }
+
+    #[test]
+    fn the_picker_filters_and_handles_no_match() {
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        for c in "OPUS".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[16].contains("filter OPUS"), "{rows:#?}");
+        assert!(
+            rows[17].contains("› ") && rows[17].contains("anthropic  claude-opus-5-5"),
+            "{rows:#?}"
+        );
+        assert!(!rows[18].contains("claude"));
+        for c in "zz".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[17].contains("no matching model"), "{rows:#?}");
+        // Enter does nothing: still open, same model
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_some());
+        assert_eq!(app.model.name(), "deepseek/deepseek-flash");
+        key(&mut app, KeyCode::Backspace);
+        key(&mut app, KeyCode::Backspace);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
+    }
+
+    #[test]
+    fn clicking_a_picker_row_switches_and_shows_the_hand() {
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        let rows = screen(&mut app, 80, 24);
+        let sonnet = row_of(&rows, "claude-sonnet-5-5");
+        mouse(&mut app, MouseEventKind::Moved, 20, sonnet);
+        assert_eq!(app.pointer, Pointer::Hand);
+        // Hovering moves the highlight there
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[sonnet as usize].contains("› "), "{rows:#?}");
+        // The panel's border gets the arrow
+        mouse(&mut app, MouseEventKind::Moved, 20, 16);
+        assert_eq!(app.pointer, Pointer::Arrow);
+        click(&mut app, 20, sonnet);
+        assert!(app.picker.is_none());
+        assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn the_picker_wont_open_during_a_reply_or_approval() {
+        let mut app = App::new().unwrap();
+        bottom_row(&mut app, 80);
+        let tx = start_turn(&mut app);
+        open_with_keys(&mut app);
+        assert!(app.picker.is_none());
+        assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
+        // The typed /model is back in the input box, as with any refused send
+        assert!(screen(&mut app, 80, 24)[20].starts_with("│ /model"));
+        // The label click is refused the same way
+        app.toast = Toast::default();
+        click(&mut app, 5, 23);
+        assert!(app.picker.is_none());
+        assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
+        // During approval the label is gone and opening is refused; approval keeps the bottom
+        let _answer = ask(&mut app, &tx, "bash");
+        app.open_picker();
+        assert!(app.picker.is_none());
+        let rows = screen(&mut app, 80, 24);
+        assert!(
+            rows.iter().any(|row| row.contains("Approval needed")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn clicking_the_model_label_opens_the_picker() {
         let mut app = App::new().unwrap();
         bottom_row(&mut app, 80);
         assert!(app.model_label.contains(Position::new(5, 23)));
-        let mouse = |kind| MouseEvent {
-            kind,
-            column: 5,
-            row: 23,
-            modifiers: KeyModifiers::NONE,
-        };
-        app.on_mouse(mouse(MouseEventKind::Moved)).unwrap();
+        mouse(&mut app, MouseEventKind::Moved, 5, 23);
         assert_eq!(app.pointer, Pointer::Hand);
-        app.on_mouse(mouse(MouseEventKind::Down(event::MouseButton::Left)))
-            .unwrap();
-        app.on_mouse(mouse(MouseEventKind::Up(event::MouseButton::Left)))
-            .unwrap();
-        let rows = screen(&mut app, 80, 40);
+        click(&mut app, 5, 23);
+        assert!(app.picker.is_some());
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[16].starts_with("╭ Switch model ─"), "{rows:#?}");
+        // The release that opened it didn't also pick the row now under the mouse
+        assert!(app.picker.is_some());
+        assert_eq!(app.model.name(), "deepseek/deepseek-flash");
+    }
+
+    #[test]
+    fn a_short_terminal_still_shows_the_title_a_row_and_the_keys() {
+        for height in [3, 5, 8] {
+            let mut app = App::new().unwrap();
+            open_with_keys(&mut app);
+            let rows = screen(&mut app, 80, height);
+            let title = row_of(&rows, "Switch model") as usize;
+            assert!(
+                rows[title + 1].contains("› ● deepseek"),
+                "{height}: {rows:#?}"
+            );
+            assert!(
+                rows[height as usize - 1].contains("Enter switch"),
+                "{height}: {rows:#?}"
+            );
+            // The panel gets what's left above the message area's 3 rows, but never less than 3 rows itself
+            assert_eq!(
+                title,
+                height as usize - (height as usize - 3).max(3),
+                "{height}: {rows:#?}"
+            );
+            // Moving the cursor keeps it in view, even with a single row
+            key(&mut app, KeyCode::Down);
+            let rows = screen(&mut app, 80, height);
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains("› ") && row.contains("deepseek-v4-pro")),
+                "{height}: {rows:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_model_with_a_name_still_switches_directly() {
+        let mut app = App::new().unwrap();
+        send(&mut app, "/model anthropic/claude-opus-5-5");
+        assert!(app.picker.is_none());
+        assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
+        let text = screen(&mut app, 80, 24).join("\n");
         assert!(
-            rows.iter().any(|row| row.contains("Available models")),
-            "{rows:#?}"
+            text.contains("Switched to anthropic/claude-opus-5-5"),
+            "{text}"
         );
+        send(&mut app, "/model nope/nope");
+        let text = screen(&mut app, 80, 24).join("\n");
+        assert!(text.contains("type /model to choose one"), "{text}");
     }
 }
