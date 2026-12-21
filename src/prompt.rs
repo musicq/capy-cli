@@ -122,6 +122,16 @@ impl SessionPrompt {
         Self::capture_in(cwd)
     }
 
+    /// The directory that identifies this project (input history is kept per project): the git top-level
+    /// directory if there is one, otherwise the working directory, canonicalized so every spelling of it matches.
+    pub fn project_dir(&self) -> PathBuf {
+        let dir = self
+            .git
+            .as_ref()
+            .map_or_else(|| self.cwd.clone(), |git| PathBuf::from(&git.root));
+        dir.canonicalize().unwrap_or(dir)
+    }
+
     /// Capture the session snapshot rooted at `cwd`.
     pub fn capture_in(cwd: PathBuf) -> Self {
         let bash_version = detect_bash_version();

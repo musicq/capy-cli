@@ -1,6 +1,7 @@
 mod approval;
 mod clipboard;
 mod highlight;
+mod history;
 mod input;
 mod messages;
 mod permission;
@@ -35,6 +36,7 @@ use crate::llm::{self, Message, Model, ToolResult, UserContent};
 use crate::prompt::SessionPrompt;
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
+use history::History;
 use input::{InputBox, Submission};
 use messages::{MessageList, MouseResult, Role};
 use permission::{PermissionBadge, PermissionMode};
@@ -93,6 +95,8 @@ struct App {
     history: Vec<Message>,
     /// Frozen session-start environment and project guidance; re-rendered only for the active model
     prompt: SessionPrompt,
+    /// What the user sent before in this project, for Up/Down in the input box. Not the conversation (that's history)
+    inputs: History,
     /// The current model. Switching models only changes this; no other code needs to change
     model: &'static Model,
     /// Whether to ask the user before changing files or running commands
@@ -146,6 +150,14 @@ struct Approval {
 
 impl App {
     fn new() -> io::Result<Self> {
+        let prompt = SessionPrompt::capture();
+        // Tests build whole Apps; they must never read or write the real ~/.wren
+        let path = if cfg!(test) {
+            None
+        } else {
+            History::default_path()
+        };
+        let inputs = History::load(path, &prompt.project_dir());
         Ok(App {
             messages: MessageList::default(),
             input: InputBox::default(),
@@ -154,7 +166,8 @@ impl App {
             toast: Toast::default(),
             exit: false,
             history: Vec::new(),
-            prompt: SessionPrompt::capture(),
+            prompt,
+            inputs,
             model: llm::find(llm::DEFAULT_MODEL)
                 .expect("the default model should be in the model table"),
             permission: PermissionMode::default(),
@@ -240,9 +253,17 @@ impl App {
             // Page the message area. TextArea also uses PageUp/PageDown to scroll itself by default, so intercept them here
             KeyCode::PageUp => self.messages.page_up(),
             KeyCode::PageDown => self.messages.page_down(),
+            // Plain Up/Down go through earlier inputs when the box is empty or showing one; otherwise they move the cursor
+            KeyCode::Up | KeyCode::Down
+                if key.modifiers.is_empty()
+                    && self
+                        .input
+                        .recall(key.code == KeyCode::Up, self.inputs.entries()) => {}
             // All other keys go to the input box
             _ => {
                 if let Some(submission) = self.input.handle_key(key) {
+                    // Recorded when sent, even if send then refuses it (a reply still running): it was typed and sent
+                    self.inputs.record(&submission.text);
                     self.send(submission);
                 }
             }

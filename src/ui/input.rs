@@ -37,6 +37,17 @@ pub struct InputBox {
     resizing: bool,
     /// Images attached to the input box. The N in a [image N] placeholder in the text is the Nth image here (counting from 1)
     images: Vec<Attachment>,
+    /// Up/Down is going through earlier inputs; see recall
+    browsing: Option<Browsing>,
+}
+
+/// The earlier input shown in the box while going through the history with Up/Down
+struct Browsing {
+    /// Which entry (an index into the history, oldest first)
+    index: usize,
+    /// The text that was put in. Browsing lasts only while the box still holds exactly this: any edit (typing, deleting,
+    /// pasting, attaching an image) changes the text and so ends it, without every editing path having to say so
+    text: String,
 }
 
 /// A message sent with Enter: the text without placeholders, plus the images they reference
@@ -54,6 +65,7 @@ impl Default for InputBox {
             top_hover: false,
             resizing: false,
             images: Vec::new(),
+            browsing: None,
         }
     }
 }
@@ -106,6 +118,57 @@ impl InputBox {
         };
         self.images = submission.images;
         self.paste(&text);
+    }
+
+    /// Plain Up/Down with the input history (oldest first). Returns true when the key was used for the history;
+    /// false means it's an ordinary cursor key, for handle_key.
+    ///
+    /// From an empty box, Up shows the newest entry. While an entry is shown and unedited, Up goes to an older one
+    /// only from its first line and Down to a newer one only from its last line, so a multi-line entry can still be
+    /// moved around in; Down past the newest entry empties the box again
+    pub fn recall(&mut self, up: bool, history: &[String]) -> bool {
+        let current = self.textarea.lines().join("\n");
+        let browsing = self
+            .browsing
+            .as_ref()
+            .filter(|b| b.text == current && b.index < history.len());
+        let next = match browsing {
+            // Not browsing: only Up in an empty box starts it
+            None => {
+                self.browsing = None;
+                if !up || !current.is_empty() || history.is_empty() {
+                    return false;
+                }
+                Some(history.len() - 1)
+            }
+            Some(b) => {
+                let DataCursor(row, _) = self.textarea.cursor();
+                let last_row = self.textarea.lines().len() - 1;
+                match up {
+                    true if row != 0 => return false,
+                    false if row != last_row => return false,
+                    // Already the oldest: nothing further back
+                    true if b.index == 0 => return true,
+                    true => Some(b.index - 1),
+                    false => (b.index + 1 < history.len()).then_some(b.index + 1),
+                }
+            }
+        };
+        // Recalled text never brings images back; whatever was attached belonged to the (empty or recalled) box
+        self.images.clear();
+        self.textarea = new_textarea();
+        match next {
+            Some(index) => {
+                // insert_str leaves the cursor at the end of the text
+                self.textarea.insert_str(&history[index]);
+                self.browsing = Some(Browsing {
+                    index,
+                    text: history[index].clone(),
+                });
+            }
+            None => self.browsing = None,
+        }
+        true
     }
 
     /// Handle a key. Returns what to send when Enter sends, otherwise None
@@ -198,6 +261,7 @@ impl InputBox {
             return None;
         }
         // mem::replace: put in a new empty TextArea and take out the old one whole (taking ownership)
+        self.browsing = None;
         let old = std::mem::replace(&mut self.textarea, new_textarea());
         let raw = old.into_lines().join("\n");
         Some(parse_submission(raw, std::mem::take(&mut self.images)))
@@ -584,5 +648,121 @@ mod tests {
         assert_eq!(again.text, "look");
         let widths: Vec<_> = again.images.iter().map(|i| i.width).collect();
         assert_eq!(widths, vec![100, 200]);
+    }
+
+    fn entries(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Up/Down the way App does it: the history first, the input box's own handling if the history didn't want it
+    fn arrow(input: &mut InputBox, history: &[String], up: bool) {
+        if !input.recall(up, history) {
+            input.handle_key(key(if up { KeyCode::Up } else { KeyCode::Down }));
+        }
+    }
+
+    #[test]
+    fn up_and_down_go_through_history() {
+        let history = entries(&["one", "two", "three"]);
+        let mut input = InputBox::default();
+        // Down in an empty box isn't history
+        assert!(!input.recall(false, &history));
+        arrow(&mut input, &history, true);
+        assert_eq!(text(&input), "three");
+        // The cursor goes to the end
+        assert_eq!(cursor(&input), (0, 5));
+        arrow(&mut input, &history, true);
+        arrow(&mut input, &history, true);
+        assert_eq!(text(&input), "one");
+        // Nothing older: stays on the oldest
+        arrow(&mut input, &history, true);
+        assert_eq!(text(&input), "one");
+        arrow(&mut input, &history, false);
+        assert_eq!(text(&input), "two");
+        arrow(&mut input, &history, false);
+        assert_eq!(text(&input), "three");
+        // Past the newest: back to an empty box
+        arrow(&mut input, &history, false);
+        assert_eq!(text(&input), "");
+        assert!(!input.recall(false, &history));
+        // An empty history leaves Up alone
+        let mut input = InputBox::default();
+        assert!(!input.recall(true, &[]));
+    }
+
+    #[test]
+    fn multi_line_entries_move_the_cursor_first() {
+        let history = entries(&["older", "a\nb\nc"]);
+        let mut input = InputBox::default();
+        arrow(&mut input, &history, true);
+        assert_eq!(text(&input), "a\nb\nc");
+        assert_eq!(cursor(&input), (2, 1));
+        // Up moves within the entry until the first line, then goes to the older entry
+        arrow(&mut input, &history, true);
+        assert_eq!(cursor(&input).0, 1);
+        arrow(&mut input, &history, true);
+        assert_eq!(cursor(&input).0, 0);
+        assert_eq!(text(&input), "a\nb\nc");
+        arrow(&mut input, &history, true);
+        assert_eq!(text(&input), "older");
+        // Down to the multi-line one lands at its end (last line), so the next Down leaves it
+        arrow(&mut input, &history, false);
+        assert_eq!(cursor(&input), (2, 1));
+        // From the first line, Down moves the cursor down instead
+        input.textarea.move_cursor(CursorMove::Top);
+        arrow(&mut input, &history, false);
+        assert_eq!((text(&input).as_str(), cursor(&input).0), ("a\nb\nc", 1));
+        arrow(&mut input, &history, false);
+        arrow(&mut input, &history, false);
+        assert_eq!(text(&input), "");
+    }
+
+    #[test]
+    fn editing_ends_browsing() {
+        let history = entries(&["one", "two"]);
+        let mut input = InputBox::default();
+        arrow(&mut input, &history, true);
+        input.handle_key(key(KeyCode::Char('!')));
+        assert_eq!(text(&input), "two!");
+        // Edited: Up and Down are ordinary cursor keys now
+        assert!(!input.recall(true, &history));
+        assert!(!input.recall(false, &history));
+        assert_eq!(text(&input), "two!");
+        // Pasting and attaching count as edits too
+        let mut input = InputBox::default();
+        arrow(&mut input, &history, true);
+        input.paste(" more");
+        assert!(!input.recall(true, &history));
+        let mut input = InputBox::default();
+        arrow(&mut input, &history, true);
+        input.attach(image(100));
+        assert!(!input.recall(true, &history));
+        // Cleared by hand: Up starts again from the newest
+        let mut input = InputBox::default();
+        arrow(&mut input, &history, true);
+        arrow(&mut input, &history, true);
+        assert_eq!(text(&input), "one");
+        input.handle_key(key(KeyCode::Backspace));
+        input.handle_key(key(KeyCode::Backspace));
+        input.handle_key(key(KeyCode::Backspace));
+        assert_eq!(text(&input), "");
+        arrow(&mut input, &history, true);
+        assert_eq!(text(&input), "two");
+    }
+
+    #[test]
+    fn recalled_text_sends_without_images() {
+        let history = entries(&["look"]);
+        let mut input = InputBox::default();
+        // An image attached and its placeholder deleted again: the box is empty, the image is gone with the recall
+        input.attach(image(100));
+        input.handle_key(key(KeyCode::Backspace));
+        arrow(&mut input, &history, true);
+        let submission = input.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(submission.text, "look");
+        assert!(submission.images.is_empty());
+        // Sent: no longer browsing, Up from the empty box starts over
+        arrow(&mut input, &history, true);
+        assert_eq!(text(&input), "look");
     }
 }
