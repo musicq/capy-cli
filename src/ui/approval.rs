@@ -200,7 +200,10 @@ mod tests {
         ApprovalPrompt::new(&ToolCall {
             id: "1".to_string(),
             name: "edit_file".to_string(),
-            arguments: json!({"path": "a.rs", "old_string": "x", "new_string": "y"}),
+            arguments: json!({
+                "path": "a.rs",
+                "edits": [{"old_string": "x", "new_string": "y"}],
+            }),
         })
     }
 

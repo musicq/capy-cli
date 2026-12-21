@@ -94,30 +94,49 @@ async fn turn(
         }
 
         // Run them one by one, add every result to the history, then request again with the results
-        for (i, call) in calls.iter().enumerate() {
-            if tools::needs_approval(&call.name) && !ask(events, call).await? {
-                // The user denied: don't run this one or the rest, end the turn and wait for the user to say what next.
-                // Every tool call must have a result or the next API request fails, so the skipped ones get one too
-                for (j, skipped) in calls[i..].iter().enumerate() {
-                    let content = if j == 0 {
-                        "The user denied this action"
-                    } else {
-                        "Not run: the user denied an earlier action"
-                    };
-                    let result = ToolResult {
-                        call_id: skipped.id.clone(),
-                        content: content.to_string(),
-                        is_error: true,
-                    };
-                    emit(events, AgentEvent::ToolResult(result))?;
-                }
-                return Ok(());
-            }
-            let result = tools::run(call).await;
-            ctx.messages.push(Message::ToolResult(result.clone()));
-            emit(events, AgentEvent::ToolResult(result))?;
+        if !run_calls(&calls, &mut ctx.messages, events).await? {
+            return Ok(());
         }
     }
+}
+
+/// Execute one reply's tool calls in order. Returns `Ok(false)` when the user denies an action and
+/// the turn should stop early.
+async fn run_calls(
+    calls: &[ToolCall],
+    messages: &mut Vec<Message>,
+    events: &Sender<AgentEvent>,
+) -> anyhow::Result<bool> {
+    for (i, call) in calls.iter().enumerate() {
+        // Dry-run before approval so the user isn't prompted for an edit that is doomed to fail.
+        if let Some(result) = tools::check(call).await {
+            messages.push(Message::ToolResult(result.clone()));
+            emit(events, AgentEvent::ToolResult(result))?;
+            continue;
+        }
+        if tools::needs_approval(&call.name) && !ask(events, call).await? {
+            // The user denied: don't run this one or the rest, end the turn and wait for the user to say what next.
+            // Every tool call must have a result or the next API request fails, so the skipped ones get one too
+            for (j, skipped) in calls[i..].iter().enumerate() {
+                let content = if j == 0 {
+                    "The user denied this action"
+                } else {
+                    "Not run: the user denied an earlier action"
+                };
+                let result = ToolResult {
+                    call_id: skipped.id.clone(),
+                    content: content.to_string(),
+                    is_error: true,
+                };
+                emit(events, AgentEvent::ToolResult(result))?;
+            }
+            return Ok(false);
+        }
+        let result = tools::run(call).await;
+        messages.push(Message::ToolResult(result.clone()));
+        emit(events, AgentEvent::ToolResult(result))?;
+    }
+    Ok(true)
 }
 
 /// Ask the user whether to run this tool call. If the UI closes without answering, treat it as denied
@@ -156,6 +175,44 @@ fn system_prompt() -> String {
 mod tests {
     use super::*;
     use crate::llm::UserContent;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn dry_run_failure_skips_approval() {
+        let call = ToolCall {
+            id: "call_1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: json!({
+                "path": "no/such/wren-test-file.rs",
+                "edits": [{"old_string": "a", "new_string": "b"}],
+            }),
+        };
+        let mut messages = Vec::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let keep_going = run_calls(&[call], &mut messages, &tx).await.unwrap();
+        assert!(keep_going);
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentEvent::ToolResult(result) => {
+                assert_eq!(result.call_id, "call_1");
+                assert!(result.is_error);
+                assert!(result.content.starts_with("Error: file not found:"));
+            }
+            AgentEvent::Approve { .. } => panic!("failed dry run should not ask for approval"),
+            _ => panic!("unexpected event"),
+        }
+        assert_eq!(messages.len(), 1);
+        match &messages[0] {
+            Message::ToolResult(result) => {
+                assert_eq!(result.call_id, "call_1");
+                assert!(result.is_error);
+            }
+            _ => panic!("expected ToolResult pushed into ctx.messages"),
+        }
+    }
 
     /// Really calls DeepSeek: needs the network and DEEPSEEK_API_KEY, and costs money, so it doesn't run normally.
     /// Run it by hand: cargo test live -- --ignored --nocapture

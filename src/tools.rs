@@ -41,6 +41,20 @@ pub fn needs_approval(name: &str) -> bool {
     matches!(name, "write_file" | "edit_file" | "bash")
 }
 
+/// Pre-flight dry run before asking the user for approval. Returns `Some(error ToolResult)` when a
+/// call is guaranteed to fail so the user isn't prompted for a broken edit.
+pub async fn check(call: &ToolCall) -> Option<ToolResult> {
+    let result = match call.name.as_str() {
+        "edit_file" => edit_file::check(&call.arguments).await,
+        _ => return None,
+    };
+    result.err().map(|e| ToolResult {
+        call_id: call.id.clone(),
+        content: format!("Error: {e:#}"),
+        is_error: true,
+    })
+}
+
 /// What to show the user when asking for approval
 pub fn preview(call: &ToolCall) -> String {
     match call.name.as_str() {
@@ -97,9 +111,11 @@ pub fn describe(call: &ToolCall) -> String {
     };
     let path = call.arguments.get("path").and_then(Value::as_str);
     match call.name.as_str() {
-        "read_file" | "edit_file" | "write_file" => {
-            format!("{}  {}", call.name, path.unwrap_or(""))
-        }
+        "read_file" | "write_file" => format!("{}  {}", call.name, path.unwrap_or("")),
+        "edit_file" => match edit_file::edit_count(&call.arguments) {
+            Some(n) if n > 1 => format!("edit_file  {} ({n} edits)", path.unwrap_or("")),
+            _ => format!("edit_file  {}", path.unwrap_or("")),
+        },
         "ls" => format!("ls  {}", path.unwrap_or(".")),
         "grep" | "glob" => match path {
             Some(path) => format!("{}  {}  in {path}", call.name, arg("pattern")),
@@ -129,7 +145,7 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
             format!("read {} lines", lines.count())
         }
         "ls" | "glob" | "grep" => summarize_search(&call.name, &result.content),
-        "edit_file" => "edited".to_string(),
+        "edit_file" => edit_file::summarize(&result.content),
         "write_file" => "written".to_string(),
         // Command output only says how many lines; expand to see the content
         "bash" => match result.content.trim_end().lines().count() {
@@ -162,10 +178,11 @@ fn summarize_search(name: &str, content: &str) -> String {
 }
 
 /// Detailed content that is folded away and shown when expanded.
-/// File edits show what changed (the same as the approval preview), everything else shows the tool's full output
+/// File edits show the full changed hunks, write_file shows its preview, and everything else shows the tool's output
 pub fn detail(call: &ToolCall, result: &ToolResult) -> Option<String> {
     let detail = match call.name.as_str() {
-        "edit_file" | "write_file" if !result.is_error => preview(call),
+        "edit_file" if !result.is_error => edit_file::detail(&call.arguments),
+        "write_file" if !result.is_error => preview(call),
         _ => result.content.clone(),
     };
     (!detail.trim().is_empty()).then_some(detail)
@@ -415,5 +432,51 @@ mod tests {
                 assert!(!result.content.contains("src/tools/ls.rs"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn edit_file_check_and_ui_hooks() {
+        let tree = Tree::new("edit-check");
+        let file = tree.0.join("sample.rs");
+        fs::write(&file, "let a = 1;\nlet b = 2;\n").unwrap();
+
+        let bad = ToolCall {
+            id: "c1".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": file,
+                "edits": [{"old_string": "missing", "new_string": "x"}]
+            }),
+        };
+        let checked = check(&bad).await.expect("bad edit should fail dry run");
+        let actual = run(&bad).await;
+        assert!(checked.is_error);
+        assert_eq!(checked.content, actual.content);
+        assert_eq!(checked.call_id, "c1");
+
+        let multi = ToolCall {
+            id: "c2".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": file,
+                "edits": [
+                    {"old_string": "let a = 1;", "new_string": "let a = 10;"},
+                    {"old_string": "let b = 2;", "new_string": "let b = 20;"},
+                ]
+            }),
+        };
+        assert!(check(&multi).await.is_none());
+        // Dry run must not modify the file.
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "let a = 1;\nlet b = 2;\n"
+        );
+        assert!(describe(&multi).ends_with(" (2 edits)"));
+
+        let res = run(&multi).await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(summarize(&multi, &res), "edited (2 replacements)");
+        let det = detail(&multi, &res).unwrap();
+        assert!(det.contains("── edit 1/2 ──") && det.contains("── edit 2/2 ──"));
     }
 }
