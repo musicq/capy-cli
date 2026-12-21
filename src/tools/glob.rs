@@ -26,7 +26,7 @@ pub fn spec() -> ToolSpec {
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "Glob relative to the search directory, e.g. \"src/**/*.rs\" or \"*.toml\""},
-                "path": {"type": "string", "description": "Directory to search. Default: the working directory"},
+                "path": {"type": "string", "description": "Directory to search. Default: the workspace root"},
                 "hidden": {"type": "boolean", "description": "Include hidden files and directories. Default false"},
             },
             "required": ["pattern"],
@@ -48,7 +48,7 @@ pub async fn run(arguments: &Value) -> anyhow::Result<String> {
 }
 
 fn search(args: &Args) -> anyhow::Result<String> {
-    let root = args.path.as_deref().unwrap_or(".");
+    let root = args.path.as_deref().unwrap_or(super::WORKSPACE_DIR);
     let mut walker = listing_walk(root, args.hidden)?;
     // A leading slash anchors even a bare basename and makes leading ! and # literal.
     let pattern = args

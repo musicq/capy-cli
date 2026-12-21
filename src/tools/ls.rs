@@ -20,7 +20,7 @@ pub fn spec() -> ToolSpec {
         parameters: json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Directory to list. Default: the working directory"},
+                "path": {"type": "string", "description": "Directory to list. Default: the workspace root"},
                 "hidden": {"type": "boolean", "description": "Include hidden entries. Default false"},
             },
             "required": [],
@@ -41,7 +41,7 @@ pub async fn run(arguments: &Value) -> anyhow::Result<String> {
 }
 
 fn list(args: &Args) -> anyhow::Result<String> {
-    let root = args.path.as_deref().unwrap_or(".");
+    let root = args.path.as_deref().unwrap_or(super::WORKSPACE_DIR);
     let mut walker = listing_walk(root, args.hidden)?;
     let mut entries = Vec::new();
     let mut skipped = 0;

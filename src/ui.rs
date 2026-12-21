@@ -178,16 +178,16 @@ impl App {
     }
 
     fn with_registry(registry: &'static llm::Registry) -> io::Result<Self> {
-        let prompt = SessionPrompt::capture();
+        let prompt = SessionPrompt::capture()?;
         // Tests build whole Apps; they must never read or write the real ~/.capy
         let path = if cfg!(test) {
             None
         } else {
             History::default_path()
         };
-        let inputs = History::load(path, &prompt.project_dir());
+        let inputs = History::load(path, &prompt.history_dir());
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let header_dir = header::shown_dir(prompt.cwd(), home.as_deref());
+        let header_dir = header::shown_dir(prompt.workspace_root(), home.as_deref());
         // No splash in tests (they look at the finished header), nor with CAPY_NO_SPLASH set to anything
         let splash =
             Splash::new(!cfg!(test) && header::splash_wanted(std::env::var_os("CAPY_NO_SPLASH")));
@@ -636,7 +636,7 @@ impl App {
             self.effort_for(self.model),
             system,
             self.history.clone(),
-            self.prompt.project_dir(),
+            self.prompt.workspace_root().to_path_buf(),
             events_tx,
         ));
         self.running = Some(RunningTurn::new(self.model, events, handle));

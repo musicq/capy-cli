@@ -1,7 +1,7 @@
 //! Which tool calls stop for the user's approval.
 //!
-//! Most calls run without asking: reads, file edits inside the project (git can undo them) and ordinary commands.
-//! Only calls that are hard to undo ask first: writes outside the project, and bash commands that match a short
+//! Most calls run without asking: reads, file edits inside the workspace and ordinary commands.
+//! Only calls that are hard to undo ask first: writes outside the workspace, and bash commands that match a short
 //! built-in list (recursive deletes, git that loses work or reaches a remote, sudo, publishing, ...).
 //!
 //! The bash check reads the command roughly the way the shell would: it splits it into simple commands on ; && || | &
@@ -22,23 +22,23 @@ pub struct Risk {
     pub reason: &'static str,
 }
 
-/// None = run without asking. project_root is the git top-level, or the working directory outside a repository
-pub fn risk(call: &ToolCall, project_root: &Path) -> Option<Risk> {
+/// None = run without asking. workspace_root is the canonical directory capy started in
+pub fn risk(call: &ToolCall, workspace_root: &Path) -> Option<Risk> {
     // Tools resolve relative paths against the process's working directory, so the check does too
-    let cwd = std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf());
-    risk_in(call, project_root, &cwd)
+    let cwd = std::env::current_dir().unwrap_or_else(|_| workspace_root.to_path_buf());
+    risk_in(call, workspace_root, &cwd)
 }
 
 /// risk with the working directory passed in, for tests
-fn risk_in(call: &ToolCall, project_root: &Path, cwd: &Path) -> Option<Risk> {
+fn risk_in(call: &ToolCall, workspace_root: &Path, cwd: &Path) -> Option<Risk> {
     let reason = match call.name.as_str() {
         "write_file" | "edit_file" => {
             // A call without a path fails before it touches anything
             let path = call.arguments.get("path").and_then(Value::as_str)?;
-            if inside(path, project_root, cwd) {
+            if inside(path, workspace_root, cwd) {
                 return None;
             }
-            "writes outside the project"
+            "writes outside the workspace"
         }
         "bash" => {
             let command = call.arguments.get("command").and_then(Value::as_str)?;
@@ -51,11 +51,11 @@ fn risk_in(call: &ToolCall, project_root: &Path, cwd: &Path) -> Option<Risk> {
 
 // ===================== files =====================
 
-/// Whether path, resolved the way the write will resolve it, lands inside the project root
-fn inside(path: &str, project_root: &Path, cwd: &Path) -> bool {
-    let root = project_root
+/// Whether path, resolved the way the write will resolve it, lands inside the workspace root
+fn inside(path: &str, workspace_root: &Path, cwd: &Path) -> bool {
+    let root = workspace_root
         .canonicalize()
-        .unwrap_or_else(|_| project_root.to_path_buf());
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
     match resolve(&cwd.join(path)) {
         Some(target) => target.starts_with(&root),
         // A broken symlink on the way: we can't tell where the write goes, so ask
@@ -922,7 +922,34 @@ mod tests {
     }
 
     #[test]
-    fn file_edits_ask_only_outside_the_project() {
+    fn workspace_in_a_repo_excludes_sibling_packages() {
+        let repo = tempfile::tempdir().unwrap();
+        let app = repo.path().join("packages/app");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(repo.path().join("packages/lib")).unwrap();
+        let session = crate::prompt::SessionPrompt::capture_in(app.clone()).unwrap();
+        let root = session.workspace_root();
+        assert_eq!(root, app.canonicalize().unwrap());
+        assert_eq!(session.history_dir(), repo.path().canonicalize().unwrap());
+        for name in ["write_file", "edit_file"] {
+            assert_eq!(file(name, "src/main.rs", root, &app), None);
+            assert_eq!(
+                file(name, "../lib/main.rs", root, &app),
+                Some("writes outside the workspace")
+            );
+        }
+    }
+
+    #[test]
+    fn file_edits_ask_only_outside_the_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         let outside = dir.path().join("elsewhere");
@@ -930,7 +957,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(root.join("src/main.rs"), "").unwrap();
         let sub = root.join("src");
-        let out = Some("writes outside the project");
+        let out = Some("writes outside the workspace");
         for name in ["write_file", "edit_file"] {
             for (path, cwd, expected) in [
                 // Inside: relative, absolute, new files and directories, .. that stays inside
@@ -976,17 +1003,17 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("real.txt"), "").unwrap();
-        // A link inside the project to a directory outside it, and to a file outside it
+        // A link inside the workspace to a directory outside it, and to a file outside it
         symlink(&outside, root.join("out-dir")).unwrap();
         symlink(outside.join("real.txt"), root.join("out-file")).unwrap();
-        // A link outside the project that points back in
+        // A link outside the workspace that points back in
         symlink(&root, outside.join("back-in")).unwrap();
         // A link to nowhere: where the write goes depends on a path that doesn't exist yet
         symlink(outside.join("missing.txt"), root.join("dangling")).unwrap();
-        // The project root itself reached through a symlink
+        // The workspace root itself reached through a symlink
         let alias = dir.path().join("alias");
         symlink(&root, &alias).unwrap();
-        let out = Some("writes outside the project");
+        let out = Some("writes outside the workspace");
         for (path, expected) in [
             ("out-dir/a.txt", out),
             ("out-dir/new/a.txt", out),

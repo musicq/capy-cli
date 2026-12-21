@@ -316,11 +316,11 @@ mod tests {
                 name: "write_file".into(),
                 arguments: json!({"path": "/tmp/capy-elsewhere.txt", "content": "y"}),
             },
-            "writes outside the project",
+            "writes outside the workspace",
         );
         let rows = draw(&mut p);
         assert!(
-            rows[2].contains("asks because: writes outside the project"),
+            rows[2].contains("asks because: writes outside the workspace"),
             "{rows:#?}"
         );
         assert!(

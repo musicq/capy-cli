@@ -43,13 +43,13 @@ pub enum AgentEvent {
 }
 
 /// Run one turn. The last entry of history is the message the user just sent.
-/// project_root is where file edits may go without asking (the git top-level, or the working directory)
+/// workspace_root is the directory capy started in, where file edits may go without asking
 pub async fn run_turn(
     model: &'static Model,
     effort: Option<&'static str>,
     system: String,
     history: Vec<Message>,
-    project_root: PathBuf,
+    workspace_root: PathBuf,
     events: Sender<AgentEvent>,
 ) {
     let ctx = Context {
@@ -59,7 +59,7 @@ pub async fn run_turn(
         tools: tools::specs(llm::REGISTRY.web.is_some()),
     };
 
-    if let Err(e) = turn(model, ctx, &project_root, &events).await {
+    if let Err(e) = turn(model, ctx, &workspace_root, &events).await {
         // {:#} prints the whole cause chain of an anyhow error
         let _ = events.send(AgentEvent::Error(format!("{e:#}")));
     }
@@ -69,7 +69,7 @@ pub async fn run_turn(
 async fn turn(
     model: &'static Model,
     mut ctx: Context,
-    project_root: &Path,
+    workspace_root: &Path,
     events: &Sender<AgentEvent>,
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
@@ -89,7 +89,7 @@ async fn turn(
         if !handle_reply(
             reply,
             &mut ctx.messages,
-            project_root,
+            workspace_root,
             events,
             &mut recoveries,
         )
@@ -104,7 +104,7 @@ async fn turn(
 async fn handle_reply(
     reply: AssistantMessage,
     messages: &mut Vec<Message>,
-    project_root: &Path,
+    workspace_root: &Path,
     events: &Sender<AgentEvent>,
     recoveries: &mut u8,
 ) -> anyhow::Result<bool> {
@@ -130,7 +130,7 @@ async fn handle_reply(
         }
         _ => {
             *recoveries = 0;
-            return run_calls(&calls, messages, project_root, events).await;
+            return run_calls(&calls, messages, workspace_root, events).await;
         }
     };
     // Even on the last attempt, every call needs a result for the next user turn.
@@ -158,7 +158,7 @@ async fn handle_reply(
 async fn run_calls(
     calls: &[ToolCall],
     messages: &mut Vec<Message>,
-    project_root: &Path,
+    workspace_root: &Path,
     events: &Sender<AgentEvent>,
 ) -> anyhow::Result<bool> {
     for (i, call) in calls.iter().enumerate() {
@@ -168,7 +168,7 @@ async fn run_calls(
             emit(events, AgentEvent::ToolResult(result))?;
             continue;
         }
-        let risk = tools::risk(call, project_root);
+        let risk = tools::risk(call, workspace_root);
         if let Some(risk) = risk
             && !ask(events, call, risk.reason).await?
         {
@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_edit_outside_the_project_asks() {
+    async fn an_edit_outside_the_workspace_asks() {
         let project = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("x.txt");
@@ -510,7 +510,7 @@ mod tests {
         let reply = loop {
             match rx.try_recv() {
                 Ok(AgentEvent::Approve { reason, reply, .. }) => {
-                    assert_eq!(reason, "writes outside the project");
+                    assert_eq!(reason, "writes outside the workspace");
                     break reply;
                 }
                 Ok(_) => panic!("the write should ask first"),
@@ -529,7 +529,9 @@ mod tests {
     #[ignore]
     async fn live_tool_loop() {
         let model = llm::find(llm::DEFAULT_MODEL).unwrap();
-        let system = crate::prompt::SessionPrompt::capture().render(model);
+        let system = crate::prompt::SessionPrompt::capture()
+            .unwrap()
+            .render(model);
         let question = "Read Cargo.toml and tell me the package name. Answer with just the name.";
         let history = vec![Message::User(vec![UserContent::Text(question.to_string())])];
         let (tx, rx) = std::sync::mpsc::channel();

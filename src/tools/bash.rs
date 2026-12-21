@@ -1,4 +1,4 @@
-//! bash: run a shell command in the working directory and return its output. Asks the user first only when
+//! bash: run a shell command in the workspace root and return its output. Asks the user first only when
 //! risk.rs finds the command hard to undo.
 
 use std::process::Stdio;
@@ -20,7 +20,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "bash".to_string(),
         description: format!(
-            "Run a command with `bash -c` in the working directory and return its stdout, stderr \
+            "Run a command with `bash -c` in the workspace root and return its stdout, stderr \
              and exit code (as [exit code N] when non-zero). Each call is a new shell: cd and \
              variables don't carry over. stdin is closed, so interactive programs fail. Commands \
              that don't exit (servers, watchers, also when started with &) block until the \
@@ -55,6 +55,7 @@ pub async fn run(arguments: &Value) -> anyhow::Result<String> {
 
     let mut command = tokio::process::Command::new("bash");
     command
+        .current_dir(super::WORKSPACE_DIR)
         .arg("-c")
         .arg(&args.command)
         .stdin(Stdio::null())

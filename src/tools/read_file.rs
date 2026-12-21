@@ -23,7 +23,7 @@ pub fn spec() -> ToolSpec {
         parameters: json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path, relative to the working directory or absolute"},
+                "path": {"type": "string", "description": "File path, relative to the workspace root or absolute"},
                 "offset": {"type": "integer", "description": "First line to read, starting at 1. Default 1"},
                 "limit": {"type": "integer", "description": "How many lines to read"},
             },

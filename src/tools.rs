@@ -26,6 +26,9 @@ use serde_json::Value;
 use crate::llm::{REGISTRY, ToolCall, ToolResult, ToolSpec};
 pub use risk::risk;
 
+/// The process stays in the launch directory. Use "." to keep tool output workspace-relative.
+const WORKSPACE_DIR: &str = ".";
+
 /// The tool list sent to the model
 pub fn specs(web_enabled: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
@@ -145,7 +148,7 @@ pub fn describe(call: &ToolCall) -> String {
             Some(n) if n > 1 => format!("edit_file  {} ({n} edits)", path.unwrap_or("")),
             _ => format!("edit_file  {}", path.unwrap_or("")),
         },
-        "ls" => format!("ls  {}", path.unwrap_or(".")),
+        "ls" => format!("ls  {}", path.unwrap_or(WORKSPACE_DIR)),
         "grep" | "glob" => match path {
             Some(path) => format!("{}  {}  in {path}", call.name, arg("pattern")),
             None => format!("{}  {}", call.name, arg("pattern")),

@@ -30,7 +30,7 @@ pub fn spec() -> ToolSpec {
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "Regular expression to search for"},
-                "path": {"type": "string", "description": "File or directory to search. Default: the working directory"},
+                "path": {"type": "string", "description": "File or directory to search. Default: the workspace root"},
                 "glob": {"type": "string", "description": "Only search files matching this glob, e.g. \"*.rs\""},
                 "ignore_case": {"type": "boolean", "description": "Case-insensitive search. Default false"},
             },
@@ -59,7 +59,7 @@ fn search(args: &Args) -> anyhow::Result<String> {
         .case_insensitive(args.ignore_case)
         .build()
         .context("invalid regex")?;
-    let root = args.path.as_deref().unwrap_or(".");
+    let root = args.path.as_deref().unwrap_or(super::WORKSPACE_DIR);
     let metadata = std::fs::metadata(root).with_context(|| format!("cannot access {root}"))?;
     if metadata.is_dir() {
         check_readable_directory(root)?;

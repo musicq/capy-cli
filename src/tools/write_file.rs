@@ -1,4 +1,4 @@
-//! write_file: create a file or overwrite it completely. Asks first only when the file is outside the project.
+//! write_file: create a file or overwrite it completely. Asks first only when the file is outside the workspace.
 
 use anyhow::Context as _;
 use serde::Deserialize;
@@ -17,7 +17,7 @@ pub fn spec() -> ToolSpec {
         parameters: json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path, relative to the working directory or absolute"},
+                "path": {"type": "string", "description": "File path, relative to the workspace root or absolute"},
                 "content": {"type": "string", "description": "The full content of the file"},
             },
             "required": ["path", "content"],
