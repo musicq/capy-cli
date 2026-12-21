@@ -1,0 +1,126 @@
+# Headless mode: `capy -p`
+
+`capy -p "task"` runs one task to completion without the TUI and prints the
+result, so scripts and other agents can drive Capy. It uses the same system
+prompt, tools and models as the TUI. It does not write input history or the
+config file, and it never puts the terminal into raw mode.
+
+```sh
+capy -p "what files are in src? answer in one line"
+cat build.log | capy -p "why did this fail?"
+capy -p < task.txt
+capy -C ~/code/app -p "fix the failing test" -m anthropic/claude-opus-5-5 --effort high
+capy -p "summarise the last commit" --output-format json | jq -r .result
+```
+
+## Flags
+
+| Flag | Meaning |
+| --- | --- |
+| `-p`, `--print [PROMPT]` | Run headless. Without PROMPT, or with `-`, the prompt is read from stdin. With a PROMPT and piped stdin, stdin is appended to the prompt inside a `<stdin>` … `</stdin>` block. |
+| `-m`, `--model <provider/id>` | Model for this run. It is not saved. An unknown name is an error that lists the valid ones. |
+| `--effort <level>` | Thinking effort. It must be a level the model offers. The default is the config's `effort` when the run uses the config's model, otherwise the model's default. |
+| `--output-format text\|json\|stream-json` | What goes to stdout (see below). The default is `text`. |
+| `-C`, `--cd <dir>` | Change into `dir` before anything else. It becomes the working directory and the project. This also works without `-p`. |
+| `--allow-risky` | Run actions that would ask for approval in the TUI. |
+| `--max-turns <n>` | Stop with an error before model request `n + 1`. |
+| `--verbose` | In text mode, print progress on stderr: tool calls as one-liners, their result summaries, and text the model writes alongside tool calls. |
+| `-V`, `--version`, `-h`, `--help` | |
+
+The headless flags need `-p`. Without it, `capy --model x` is a usage error.
+
+When stdin is not a terminal and a prompt is given, Capy reads stdin to the
+end before starting. If the caller's stdin is a pipe that never closes, pass
+`< /dev/null`.
+
+## Approvals
+
+No one can answer an approval question in a headless run. So every call that
+would ask in the TUI is **denied**, unless you pass `--allow-risky`. This
+covers risky commands such as `git push` and `rm -rf`, and edits outside the
+project. stderr gets a note:
+
+```
+capy: denied bash: pushes to a remote (use --allow-risky)
+```
+
+In the TUI, a denial ends the turn so you can say what to do instead. Here
+the run continues instead. The model is told that the action can't be
+approved in this run, so it can try another way or finish by explaining what
+you need to run yourself. After 8 denials the run stops with an error.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Model, API or runtime error, including a missing API key and `--max-turns` being reached |
+| 2 | Usage error: bad flags, unknown model or effort, empty prompt, `-C` not a directory |
+| 130 | Interrupted with Ctrl+C. The running turn is cancelled and a running bash command is killed, as with Esc in the TUI. |
+
+Errors and config warnings go to stderr as `capy: …`. In text mode, stdout
+holds only the final answer, and nothing on failure.
+
+## Output formats
+
+### `text`
+
+The text of the model's last reply, followed by a newline. Thinking is never
+printed.
+
+### `json`
+
+One object at the end, on a single line:
+
+```json
+{
+  "type": "result",
+  "result": "src has agent.rs, main.rs, tools.rs, ui.rs …",
+  "model": "deepseek/deepseek-flash",
+  "effort": "high",
+  "turns": 2,
+  "tool_calls": 1,
+  "usage": { "input": 812, "output": 95, "cache_read": 10240, "cache_write": 0 },
+  "cost_usd": 0.000419,
+  "duration_ms": 5123,
+  "is_error": false
+}
+```
+
+- `turns` counts model requests. `tool_calls` counts the tool calls the model made, including denied ones.
+- `usage` is in tokens, summed over the run.
+- `cost_usd` is an estimate from list prices. It is left out when the model's prices don't cover every token type used.
+- `effort` is `null` for models without effort levels.
+- When `is_error` is `true`, `error` holds the message, e.g. `"stopped: reached --max-turns 3"` or `"interrupted"`. `result` is still the last reply text.
+
+The object is printed for failed runs too, and the exit code is still 1 or 130.
+
+### `stream-json`
+
+One JSON object per line, written as each event happens. The last line is the
+result object above.
+
+```json
+{"type":"start","model":"deepseek/deepseek-flash","effort":"high","cwd":"/work/app","allow_risky":false}
+{"type":"request","turn":1}
+{"type":"assistant","text":"Let me look.","stop":"tool_use"}
+{"type":"tool_call","id":"call_0","name":"bash","arguments":{"command":"git push"}}
+{"type":"approval","id":"call_0","name":"bash","reason":"pushes to a remote","decision":"denied"}
+{"type":"tool_result","id":"call_0","name":"bash","is_error":true,"summary":"✗ Denied: capy is running non-interactively …"}
+{"type":"request","turn":2}
+{"type":"assistant","text":"I can't push from here; run `git push` yourself.","stop":"end_turn"}
+{"type":"result","result":"I can't push from here; run `git push` yourself.","model":"deepseek/deepseek-flash", …}
+```
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `start` | `model`, `effort`, `cwd`, `allow_risky` | Once, first |
+| `request` | `turn` (1-based) | A model request starts |
+| `assistant` | `text`, `stop` (`end_turn`, `tool_use`, `max_tokens`, `refusal`, or the raw reason) | A reply with text arrives. Replies with only tool calls have none. |
+| `tool_call` | `id`, `name`, `arguments` (the tool's JSON arguments) | For each call in a reply |
+| `approval` | `id`, `name`, `reason`, `decision` (`allowed` or `denied`) | A call needed approval |
+| `tool_result` | `id`, `name`, `is_error`, `summary` (the TUI's one-line summary, e.g. `12 lines`, `✗ <first error line>`) | A call finished, failed or was skipped |
+| `result` | as in `json` | Once, last |
+
+The full tool output goes to the model but not to the stream. New event types
+or fields may be added, so ignore ones you don't know.

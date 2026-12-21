@@ -13,7 +13,7 @@ mod pointer;
 mod theme;
 mod toast;
 mod turn;
-mod usage_meter;
+pub(crate) mod usage_meter;
 
 use std::collections::HashMap;
 use std::io;

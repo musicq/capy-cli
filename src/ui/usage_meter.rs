@@ -17,7 +17,7 @@ use crate::llm::{Price, Usage};
 
 /// Blank cells between columns in the hover breakdown card
 const GAP: &str = "  ";
-const WEB_REQUEST_USD: f64 = 0.00075;
+pub const WEB_REQUEST_USD: f64 = 0.00075;
 /// Cap long custom model names in the breakdown card so the columns stay compact
 const MAX_MODEL_WIDTH: usize = 26;
 

@@ -1,0 +1,375 @@
+//! The command line. `capy` alone opens the TUI; `capy -p` runs one task headless (see headless.rs).
+//!
+//! Parsing is clap's derive API: the struct below is the whole interface, and clap generates `--help`,
+//! `--version` and the usage errors (exit code 2) from it. The flags that only make sense for a headless run
+//! `requires = "print"`, so `capy --model x` without `-p` is a usage error instead of being silently ignored.
+//! The rest of this file turns the raw strings into checked values; it takes the registry and stdin as
+//! arguments so tests can drive it without a config file or a real terminal
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use clap::{Parser, ValueEnum};
+
+use crate::llm::{Model, Registry};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "capy",
+    version,
+    about = "A coding agent in your terminal",
+    after_help = "Without -p, capy opens the interactive TUI."
+)]
+pub struct Cli {
+    /// Run one task without the TUI, print the result and exit
+    #[arg(short = 'p', long = "print")]
+    pub print: bool,
+
+    /// The task for -p. Omit it or pass `-` to read it from stdin. When stdin is piped and a
+    /// prompt is given too, stdin is appended to the prompt
+    #[arg(value_name = "PROMPT", requires = "print")]
+    pub prompt: Option<String>,
+
+    /// Model for this run, e.g. anthropic/claude-opus-5-5 (not saved to the config)
+    #[arg(short = 'm', long, value_name = "PROVIDER/ID", requires = "print")]
+    pub model: Option<String>,
+
+    /// Thinking effort for this run; must be a level the model offers
+    #[arg(long, value_name = "LEVEL", requires = "print")]
+    pub effort: Option<String>,
+
+    /// What -p prints on stdout
+    #[arg(
+        long,
+        value_enum,
+        value_name = "FORMAT",
+        default_value_t = OutputFormat::Text,
+        requires = "print"
+    )]
+    pub output_format: OutputFormat,
+
+    /// Change to DIR before anything else; it becomes the working directory and project
+    #[arg(short = 'C', long = "cd", value_name = "DIR")]
+    pub cd: Option<PathBuf>,
+
+    /// Run actions that would ask for approval in the TUI (by default -p denies them)
+    #[arg(long, requires = "print")]
+    pub allow_risky: bool,
+
+    /// Stop with an error after N model requests
+    #[arg(long, value_name = "N", requires = "print", value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_turns: Option<u32>,
+
+    /// With -p in text mode, report tool calls and approvals on stderr as they happen
+    #[arg(long, requires = "print")]
+    pub verbose: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Only the final assistant text
+    Text,
+    /// One JSON object when the run ends
+    Json,
+    /// One JSON event per line as things happen, ending with the result object
+    StreamJson,
+}
+
+/// Change into `-C <dir>`. Must run before anything reads the working directory (the prompt snapshot, git, tools)
+pub fn enter(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("--cd: not a directory: {}", dir.display()));
+    }
+    std::env::set_current_dir(dir).map_err(|e| format!("--cd {}: {e}", dir.display()))
+}
+
+/// Work out the task text from the PROMPT argument and stdin.
+///
+/// - no PROMPT or `-`: the whole of stdin is the prompt (refused when stdin is a terminal: nobody would know to type)
+/// - PROMPT with stdin piped: stdin is appended inside a `<stdin>` block, like `cat log | capy -p "explain"`
+/// - PROMPT with stdin a terminal: just PROMPT
+///
+/// Blank results are usage errors. Invalid UTF-8 on stdin is replaced rather than refused: logs often have some
+pub fn read_prompt(
+    arg: Option<&str>,
+    stdin_is_terminal: bool,
+    stdin: &mut dyn Read,
+) -> Result<String, String> {
+    let read = |stdin: &mut dyn Read| -> Result<String, String> {
+        let mut bytes = Vec::new();
+        stdin
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("couldn't read stdin: {e}"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let prompt = match arg {
+        None | Some("-") => {
+            if stdin_is_terminal {
+                return Err("no prompt: pass one after -p or pipe it on stdin".into());
+            }
+            read(stdin)?.trim().to_string()
+        }
+        Some(arg) => {
+            let piped = if stdin_is_terminal {
+                String::new()
+            } else {
+                read(stdin)?
+            };
+            let (arg, piped) = (arg.trim(), piped.trim_end());
+            match (arg.is_empty(), piped.trim().is_empty()) {
+                (_, true) => arg.to_string(),
+                (true, false) => piped.to_string(),
+                (false, false) => format!("{arg}\n\n<stdin>\n{piped}\n</stdin>"),
+            }
+        }
+    };
+    if prompt.is_empty() {
+        return Err("empty prompt".into());
+    }
+    Ok(prompt)
+}
+
+/// Pick the model and effort for a headless run. Without `-m` it's the startup model from the config; without
+/// `--effort`, the config's effort when that's the model in use, else the model's own default
+pub fn choose_model(
+    registry: &'static Registry,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(&'static Model, Option<&'static str>), String> {
+    let startup = registry.startup();
+    let model = match model {
+        None => startup,
+        Some(name) => registry.find(name).ok_or_else(|| {
+            let names: Vec<_> = registry.models.iter().map(Model::name).collect();
+            format!("unknown model `{name}`; valid models: {}", names.join(", "))
+        })?,
+    };
+    let effort = match effort {
+        Some(level) => Some(
+            model
+                .efforts
+                .iter()
+                .copied()
+                .find(|&offered| offered == level)
+                .ok_or_else(|| match model.efforts {
+                    [] => format!("{} has no effort levels", model.name()),
+                    offered => format!(
+                        "{} has no effort `{level}`; it offers {}",
+                        model.name(),
+                        offered.join(", ")
+                    ),
+                })?,
+        ),
+        None if std::ptr::eq(model, startup) => registry.startup_effort().or(model.effort),
+        None => model.effort,
+    };
+    Ok((model, effort))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("capy").chain(args.iter().copied()))
+    }
+
+    fn registry() -> &'static Registry {
+        // 'static like the real REGISTRY; leaking one small table per test is fine
+        Box::leak(Box::new(Registry::load(None)))
+    }
+
+    #[test]
+    fn no_arguments_is_the_tui() {
+        let cli = parse(&[]).unwrap();
+        assert!(!cli.print);
+        assert!(cli.prompt.is_none());
+        assert_eq!(cli.output_format, OutputFormat::Text);
+    }
+
+    #[test]
+    fn every_flag_parses() {
+        let cli = parse(&[
+            "-C",
+            "/tmp",
+            "-p",
+            "fix it",
+            "-m",
+            "anthropic/claude-opus-5-5",
+            "--effort",
+            "max",
+            "--output-format",
+            "stream-json",
+            "--allow-risky",
+            "--max-turns",
+            "3",
+            "--verbose",
+        ])
+        .unwrap();
+        assert!(cli.print);
+        assert_eq!(cli.prompt.as_deref(), Some("fix it"));
+        assert_eq!(cli.model.as_deref(), Some("anthropic/claude-opus-5-5"));
+        assert_eq!(cli.effort.as_deref(), Some("max"));
+        assert_eq!(cli.output_format, OutputFormat::StreamJson);
+        assert_eq!(cli.cd.as_deref(), Some(Path::new("/tmp")));
+        assert!(cli.allow_risky);
+        assert_eq!(cli.max_turns, Some(3));
+        assert!(cli.verbose);
+
+        let cli = parse(&[
+            "--print",
+            "--model=deepseek/deepseek-flash",
+            "--output-format=json",
+        ])
+        .unwrap();
+        assert!(cli.print && cli.prompt.is_none());
+        assert_eq!(cli.output_format, OutputFormat::Json);
+        // The prompt can come after the flags, and `-` is a prompt (stdin), not a flag
+        assert_eq!(
+            parse(&["-p", "--verbose", "-"]).unwrap().prompt.as_deref(),
+            Some("-")
+        );
+        // -C alone is fine for the TUI
+        assert!(!parse(&["--cd", "/tmp"]).unwrap().print);
+    }
+
+    #[test]
+    fn headless_flags_need_print_and_bad_values_are_usage_errors() {
+        for args in [
+            &["hello"][..],
+            &["-m", "deepseek/deepseek-flash"],
+            &["--effort", "high"],
+            &["--output-format", "json"],
+            &["--allow-risky"],
+            &["--max-turns", "2"],
+            &["--verbose"],
+        ] {
+            let error = parse(args).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{args:?}");
+            assert_eq!(error.exit_code(), 2);
+        }
+        for args in [
+            &["-p", "--output-format", "yaml"][..],
+            &["-p", "--max-turns", "0"],
+            &["-p", "--max-turns", "lots"],
+            &["--nope"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn help_and_version_exit_zero() {
+        for (args, kind) in [
+            (&["--help"][..], ErrorKind::DisplayHelp),
+            (&["-h"], ErrorKind::DisplayHelp),
+            (&["--version"], ErrorKind::DisplayVersion),
+            (&["-V"], ErrorKind::DisplayVersion),
+        ] {
+            let error = parse(args).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn prompt_from_argument_stdin_or_both() {
+        let read = |arg, terminal, input: &str| read_prompt(arg, terminal, &mut input.as_bytes());
+        // Argument with a terminal: stdin isn't touched
+        assert_eq!(read(Some("hi"), true, "ignored").unwrap(), "hi");
+        // Argument with nothing piped (e.g. < /dev/null)
+        assert_eq!(read(Some(" hi \n"), false, "").unwrap(), "hi");
+        // Only stdin
+        assert_eq!(read(None, false, "  task\n").unwrap(), "task");
+        assert_eq!(read(Some("-"), false, "task").unwrap(), "task");
+        // Both: stdin goes after the prompt in its own block, its indentation kept
+        assert_eq!(
+            read(Some("explain"), false, "  line 1\nline 2\n").unwrap(),
+            "explain\n\n<stdin>\n  line 1\nline 2\n</stdin>"
+        );
+        // A blank argument with piped stdin uses stdin
+        assert_eq!(read(Some(""), false, "task").unwrap(), "task");
+    }
+
+    #[test]
+    fn missing_or_empty_prompts_are_refused() {
+        let read = |arg, terminal, input: &str| read_prompt(arg, terminal, &mut input.as_bytes());
+        assert!(read(None, true, "").unwrap_err().contains("no prompt"));
+        assert!(read(Some("-"), true, "").unwrap_err().contains("no prompt"));
+        assert_eq!(read(None, false, " \n\t").unwrap_err(), "empty prompt");
+        assert_eq!(read(Some("  "), true, "").unwrap_err(), "empty prompt");
+        assert_eq!(read(Some(""), false, "\n").unwrap_err(), "empty prompt");
+    }
+
+    #[test]
+    fn invalid_utf8_on_stdin_is_replaced() {
+        let mut input: &[u8] = b"bad \xff byte";
+        assert_eq!(
+            read_prompt(None, false, &mut input).unwrap(),
+            "bad \u{fffd} byte"
+        );
+    }
+
+    #[test]
+    fn model_and_effort_are_checked() {
+        let registry = registry();
+        // Defaults: the startup model at its default effort
+        let (model, effort) = choose_model(registry, None, None).unwrap();
+        assert_eq!(model.name(), crate::llm::DEFAULT_MODEL);
+        assert_eq!(effort, model.effort);
+
+        let (model, effort) =
+            choose_model(registry, Some("anthropic/claude-haiku-5-5"), None).unwrap();
+        assert_eq!(model.id, "claude-haiku-5-5");
+        assert_eq!(effort, Some("medium"));
+
+        let (model, effort) =
+            choose_model(registry, Some("anthropic/claude-opus-5-5"), Some("max")).unwrap();
+        assert_eq!(model.id, "claude-opus-5-5");
+        assert_eq!(effort, Some("max"));
+
+        let error = choose_model(registry, Some("nope/model"), None)
+            .err()
+            .unwrap();
+        assert!(error.starts_with("unknown model `nope/model`; valid models: "));
+        assert!(error.contains("deepseek/deepseek-flash"));
+        assert!(error.contains("anthropic/claude-opus-5-5"));
+
+        let error = choose_model(registry, None, Some("xhigh")).err().unwrap();
+        assert_eq!(
+            error,
+            "deepseek/deepseek-flash has no effort `xhigh`; it offers none, low, high, max"
+        );
+    }
+
+    #[test]
+    fn the_configured_effort_only_applies_to_the_configured_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = 'deepseek/deepseek-flash'\neffort = 'low'\n").unwrap();
+        let registry: &'static Registry = Box::leak(Box::new(Registry::load(Some(&path))));
+        assert_eq!(choose_model(registry, None, None).unwrap().1, Some("low"));
+        let named = Some("deepseek/deepseek-flash");
+        assert_eq!(choose_model(registry, named, None).unwrap().1, Some("low"));
+        let other = Some("deepseek/deepseek-v4-pro");
+        assert_eq!(choose_model(registry, other, None).unwrap().1, Some("high"));
+        assert_eq!(
+            choose_model(registry, None, Some("none")).unwrap().1,
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn cd_must_be_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "").unwrap();
+        assert!(enter(&file).unwrap_err().contains("not a directory"));
+        assert!(
+            enter(&dir.path().join("missing"))
+                .unwrap_err()
+                .contains("not a directory")
+        );
+    }
+}

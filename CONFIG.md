@@ -6,6 +6,9 @@ a model, or `/model anthropic/claude-opus-5-5` to switch by name.
 `/config` shows the file status, startup model, endpoints and credential
 sources. Neither command runs `ant`.
 
+For one-off runs, `capy -p` takes `-m provider/id` and `--effort level`.
+They are not saved. See [HEADLESS.md](HEADLESS.md).
+
 When you switch model or effort, Capy saves the choice for the next start by
 setting the top-level `model` and `effort` lines in this file. It creates the
 file if needed and leaves everything else as it is, comments included. It
