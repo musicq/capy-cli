@@ -99,6 +99,7 @@ struct App {
     prompt: SessionPrompt,
     /// What the user sent before in this project, for Up/Down in the input box. Not the conversation (that's history)
     inputs: History,
+    registry: &'static llm::Registry,
     /// The current model. Switching models only changes this; no other code needs to change
     model: &'static Model,
     /// Whether to ask the user before changing files or running commands
@@ -156,6 +157,10 @@ struct Approval {
 
 impl App {
     fn new() -> io::Result<Self> {
+        Self::with_registry(&llm::REGISTRY)
+    }
+
+    fn with_registry(registry: &'static llm::Registry) -> io::Result<Self> {
         let prompt = SessionPrompt::capture();
         // Tests build whole Apps; they must never read or write the real ~/.capy
         let path = if cfg!(test) {
@@ -179,8 +184,8 @@ impl App {
             history: Vec::new(),
             prompt,
             inputs,
-            model: llm::find(llm::DEFAULT_MODEL)
-                .expect("the default model should be in the model table"),
+            registry,
+            model: registry.startup(),
             permission: PermissionMode::default(),
             permission_badge: PermissionBadge::default(),
             runtime: tokio::runtime::Runtime::new()?,
@@ -190,6 +195,9 @@ impl App {
             splash,
             header_dir,
         };
+        if let Some(warning) = &registry.warning {
+            app.messages.push(Role::Assistant, warning.clone());
+        }
         app.update_header();
         Ok(app)
     }
@@ -449,20 +457,8 @@ impl App {
                 .show(ToastKind::Error, "Wait until this reply finishes");
             return;
         }
-        // The model can't understand images: stop here instead of waiting for a confusing API error
-        if !submission.images.is_empty() && !self.model.vision {
-            self.input.restore(submission);
-            self.toast.show(
-                ToastKind::Error,
-                format!(
-                    "{} can't see images; use /model to switch to a model with vision",
-                    self.model.id
-                ),
-            );
-            return;
-        }
         let Submission { text, images } = submission;
-        // /model, /md: show or switch models, show the markdown demo. Local commands, not sent to the model
+        // Local commands stay out of the conversation sent to the model.
         if images.is_empty() {
             let mut words = text.split_whitespace();
             if words.next() == Some("/model") {
@@ -471,12 +467,33 @@ impl App {
                 self.switch_model(name);
                 return;
             }
+            if text.trim() == "/config" {
+                self.messages.push(Role::User, text);
+                self.messages
+                    .push(Role::Assistant, self.registry.describe());
+                return;
+            }
             if text.trim() == "/md" {
                 self.messages.push(Role::User, text);
                 self.messages
                     .push(Role::Assistant, MARKDOWN_DEMO.to_string());
                 return;
             }
+        }
+
+        // A switch can also leave images in the conversation sent on the next turn.
+        if !self.model.vision && (!images.is_empty() || self.history.iter().any(|message| {
+            matches!(message, Message::User(content) if content.iter().any(|part| matches!(part, UserContent::Image { .. })))
+        })) {
+            self.input.restore(Submission { text, images });
+            self.toast.show(
+                ToastKind::Error,
+                format!(
+                    "{} can't see images; use /model to switch to a model with vision",
+                    self.model.id
+                ),
+            );
+            return;
         }
 
         // The text shown on screen: images are replaced by a one-line label; the real images go into the history for the model
@@ -509,8 +526,8 @@ impl App {
     fn switch_model(&mut self, name: &str) {
         let reply = if name.is_empty() {
             let mut list = String::from("Available models (`/model name` to switch):\n");
-            for model in llm::MODELS {
-                let full = format!("{}/{}", model.provider, model.id);
+            for model in &self.registry.models {
+                let full = model.name();
                 let current = if std::ptr::eq(model, self.model) {
                     " (current)"
                 } else {
@@ -518,10 +535,15 @@ impl App {
                 };
                 // Before pasting an image you need to know which models can see images
                 let vision = if model.vision { " (vision)" } else { "" };
-                list.push_str(&format!("\n- `{full}`{current}{vision}"));
+                let key = match model.key_source() {
+                    Some(_) => "",
+                    None if model.can_use_ant() => " (no key: will try ant login)",
+                    None => " (no key)",
+                };
+                list.push_str(&format!("\n- `{full}`{current}{vision}{key}"));
             }
             list
-        } else if let Some(model) = llm::find(name) {
+        } else if let Some(model) = self.registry.find(name) {
             self.model = model;
             format!("Switched to `{name}`")
         } else {
@@ -946,15 +968,86 @@ mod tests {
     }
 
     #[test]
+    fn config_and_model_commands_are_local_and_session_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = r#"
+            model = "custom/extra/model"
+            [[models]]
+            provider = "custom"
+            id = "extra/model"
+            api = "anthropic"
+            base_url = "https://custom.example"
+            api_key_env = "CAPY_TEST_UNSET_E9366AFD1E41"
+            vision = true
+        "#;
+        std::fs::write(&path, config).unwrap();
+        let registry = Box::leak(Box::new(llm::Registry::load(Some(&path))));
+        let mut app = App::with_registry(registry).unwrap();
+        assert_eq!(app.model.name(), "custom/extra/model");
+        for command in ["/model", "/model anthropic/claude-haiku-5-5", "/config"] {
+            app.send(Submission {
+                text: command.into(),
+                images: vec![],
+            });
+        }
+        let text = screen(&mut app, 140, 50).join("\n");
+        assert!(
+            text.contains("custom/extra/model (current) (vision) (no key)"),
+            "{text}"
+        );
+        assert!(text.contains("Startup model custom/extra/model"), "{text}");
+        assert!(text.contains("https://custom.example"));
+        assert_eq!(app.model.id, "claude-haiku-5-5");
+        assert!(app.history.is_empty() && app.running.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), config);
+    }
+
+    #[test]
+    fn text_only_model_does_not_receive_images_from_history() {
+        let mut app = App::new().unwrap();
+        app.history.push(Message::User(vec![UserContent::Image {
+            mime: "image/png".into(),
+            data: "AA".into(),
+        }]));
+        app.switch_model("deepseek/deepseek-v4-pro");
+        app.send(Submission {
+            text: "follow up".into(),
+            images: vec![],
+        });
+        assert!(app.running.is_none());
+        assert_eq!(app.history.len(), 1);
+        app.send(Submission {
+            text: "/model anthropic/claude-opus-5-5".into(),
+            images: vec![],
+        });
+        assert!(app.model.vision);
+    }
+
+    #[test]
+    fn startup_warning_stays_out_of_model_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = false").unwrap();
+        let registry = Box::leak(Box::new(llm::Registry::load(Some(&path))));
+        let mut app = App::with_registry(registry).unwrap();
+        assert_eq!(app.model.name(), llm::DEFAULT_MODEL);
+        let text = screen(&mut app, 140, 30).join("\n");
+        assert_eq!(text.matches("config.toml").count(), 1);
+        assert!(text.contains("line 1"));
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
     fn header_follows_the_model() {
         let mut app = App::new().unwrap();
-        let start = app.model.id;
+        let start = app.model.id.as_str();
         assert!(screen(&mut app, 80, 24)[2].contains(start));
-        let other = llm::MODELS.iter().find(|m| m.id != start).unwrap();
+        let other = app.registry.models.iter().find(|m| m.id != start).unwrap();
         app.switch_model(&format!("{}/{}", other.provider, other.id));
         app.update_header();
         let rows = screen(&mut app, 80, 24);
-        assert!(rows[2].contains(other.id), "{rows:#?}");
+        assert!(rows[2].contains(&other.id), "{rows:#?}");
         assert!(!rows[2].contains(start));
     }
 }

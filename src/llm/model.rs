@@ -1,120 +1,161 @@
-//! The model table: which protocol each model uses, where requests go, which environment variable holds the key.
+//! The model table tells the adapters which protocol to use, where to send requests
+//! and how to find the key. Models that speak the same protocol can differ in the
+//! extra fields they accept, so those choices live here too.
 //!
-//! Hard-coded for now: enough, and easiest to follow; a config file can come when users need custom models.
-//! Context length, prices and so on get added from the official docs when we first need them
+//! The session registry owns the strings for both built-ins and user-defined models
+//! so background tasks can borrow either for as long as a request takes.
 
-/// Protocol. One adapter per protocol
-#[derive(Debug, Clone, Copy, PartialEq)]
+use serde::Deserialize;
+
+/// One adapter per protocol so compatible providers can share the same request and stream handling.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub enum Api {
-    /// OpenAI Chat Completions and the compatible APIs of other vendors
+    /// OpenAI Chat Completions and compatible APIs such as DeepSeek.
+    #[serde(rename = "openai")]
     OpenAiCompletions,
-    /// Anthropic Messages (Claude)
+    /// Anthropic Messages, where Claude returns a series of typed content blocks.
+    #[serde(rename = "anthropic")]
     AnthropicMessages,
 }
 
-/// Differences in detail between vendors and models on the same protocol go here,
-/// and the adapter adjusts to them, instead of `if provider == "deepseek"` everywhere
-#[derive(Debug)]
+/// Keep vendor differences out of the adapters. A compatible endpoint may reject
+/// extra fields, so custom models start with all extensions off.
+#[derive(Default)]
 pub struct Compat {
-    /// OpenAI-compatible: which field of the assistant message holds the thinking. DeepSeek uses reasoning_content
+    /// Where to read and replay assistant thinking. DeepSeek expects it back in reasoning_content.
     pub reasoning_field: Option<&'static str>,
-    /// Anthropic: when a safety policy refuses, let the server switch to another model and carry on (fallbacks: "default")
+    /// Ask Claude to choose how much to think and return summaries with signed thinking blocks.
+    pub adaptive_thinking: bool,
+    /// Let Anthropic cache the repeated prefix since every turn sends the whole conversation.
+    pub prompt_caching: bool,
+    /// Let the server retry a refusal on its recommended model. Only send the beta header when enabled.
     pub refusal_fallbacks: bool,
 }
 
-#[derive(Debug)]
+/// Everything an adapter needs after applying the config. Avoid Debug because a model can hold a key.
 pub struct Model {
-    /// Vendor; together with id it makes "deepseek/deepseek-flash"
-    pub provider: &'static str,
-    /// Model name sent to the API
-    pub id: &'static str,
+    /// Groups models that share settings and distinguishes the same id on different services.
+    pub provider: String,
+    /// The name the API expects, without capy's provider prefix. It may contain more slashes.
+    pub id: String,
+    /// Select the adapter independently of the provider so custom services can reuse it.
     pub api: Api,
-    pub base_url: &'static str,
-    /// Which environment variable holds the API key
-    pub api_key_env: &'static str,
-    /// Output limit per request. None = not sent, use the server default (Anthropic requires it)
+    /// The endpoint before the adapter appends its protocol's request path.
+    pub base_url: String,
+    /// The provider's inline key takes precedence over every environment variable.
+    pub(super) api_key: Option<String>,
+    /// Without an inline key, try this variable first, then the provider's built-in variables.
+    /// Anthropic Messages can still try `ant auth login` credentials if none have a key.
+    pub(super) api_key_env: Option<String>,
+    /// Output limit per request. Leave it out for the server default unless the API requires a limit.
     pub max_tokens: Option<u32>,
-    /// Thinking effort. None = not sent, use the server default
+    /// Thinking effort. None leaves the choice to the server and avoids unsupported parameters.
     pub effort: Option<&'static str>,
-    /// Whether it understands images. If not, images are stopped before sending instead of waiting for a confusing API error
+    /// Stop images in the UI when the model can't see them, before the API rejects the request.
     pub vision: bool,
+    /// Only enable the protocol extensions this particular model understands.
     pub compat: Compat,
 }
 
-// Both models allow 384K tokens per reply, well above the default in thinking mode.
-// https://api-docs.deepseek.com/api/create-chat-completion/ (max_tokens)
-const DEEPSEEK_MAX_TOKENS: u32 = 393_216;
-
-const DEEPSEEK_COMPAT: Compat = Compat {
-    reasoning_field: Some("reasoning_content"),
-    refusal_fallbacks: false,
-};
-
-/// Static data that lives for the whole program: pass &'static Model everywhere, no clone, no lifetimes to manage
-pub static MODELS: &[Model] = &[
-    Model {
-        provider: "deepseek",
-        id: "deepseek-flash",
-        api: Api::OpenAiCompletions,
-        base_url: "https://api.deepseek.com",
-        api_key_env: "DEEPSEEK_API_KEY",
-        max_tokens: Some(DEEPSEEK_MAX_TOKENS),
-        // DeepSeek thinks by default, at effort high
-        effort: None,
-        // Flash can see images (api-docs.deepseek.com/guides/vision): an image_url block in the user message,
-        // whose url is a data URL like data:image/png;base64,..., exactly what openai.rs builds
-        vision: true,
-        compat: DEEPSEEK_COMPAT,
-    },
-    Model {
-        provider: "deepseek",
-        // The docs only say Flash supports images, so treat Pro as not supporting them for now
-        id: "deepseek-v4-pro",
-        api: Api::OpenAiCompletions,
-        base_url: "https://api.deepseek.com",
-        api_key_env: "DEEPSEEK_API_KEY",
-        max_tokens: Some(DEEPSEEK_MAX_TOKENS),
-        // DeepSeek thinks by default, at effort high
-        effort: None,
-        vision: false,
-        compat: DEEPSEEK_COMPAT,
-    },
-    Model {
-        provider: "anthropic",
-        id: "claude-opus-5-5",
-        api: Api::AnthropicMessages,
-        base_url: "https://api.anthropic.com",
-        // If it's not set, the adapter tries the account logged in with `ant auth login`
-        api_key_env: "ANTHROPIC_API_KEY",
-        max_tokens: Some(64_000),
-        // This model defaults to medium; high is safer for writing code
-        effort: Some("high"),
-        vision: true,
-        compat: Compat {
-            reasoning_field: None,
-            refusal_fallbacks: true,
-        },
-    },
-];
-
+/// Start here when the config omits the model or names one we can't find.
 pub const DEFAULT_MODEL: &str = "deepseek/deepseek-flash";
 
-/// Find a model by "vendor/model name"
-pub fn find(name: &str) -> Option<&'static Model> {
-    let (provider, id) = name.split_once('/')?;
-    MODELS
-        .iter()
-        .find(|model| model.provider == provider && model.id == id)
+impl Model {
+    /// Start with the known provider URL and no optional features. A new provider
+    /// must supply its own URL before the registry can accept the model.
+    pub(super) fn new(provider: &str, id: &str, api: Api) -> Self {
+        Self {
+            provider: provider.into(),
+            id: id.into(),
+            api,
+            base_url: match provider {
+                "deepseek" => "https://api.deepseek.com",
+                "anthropic" => "https://api.anthropic.com",
+                _ => "",
+            }
+            .into(),
+            api_key: None,
+            api_key_env: None,
+            max_tokens: None,
+            effort: None,
+            vision: false,
+            compat: Compat::default(),
+        }
+    }
+
+    /// Use the same unambiguous name in the config and in `/model`, e.g. deepseek/deepseek-flash.
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.provider, self.id)
+    }
+
+    /// Share the lookup order with the missing-key error. A configured variable can
+    /// move a built-in name to the front without listing it twice.
+    pub(super) fn env_names(&self) -> impl Iterator<Item = &str> {
+        let defaults: &[&str] = match self.provider.as_str() {
+            "deepseek" => &["DEEPSEEK_API_KEY"],
+            "anthropic" => &["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
+            _ => &[],
+        };
+        let configured = self.api_key_env.as_deref();
+        configured.into_iter().chain(
+            defaults
+                .iter()
+                .copied()
+                .filter(move |name| Some(*name) != configured),
+        )
+    }
+
+    /// Only the Anthropic provider can use the signed-in account. Other services
+    /// that speak Messages shouldn't receive the user's ant login token.
+    pub fn can_use_ant(&self) -> bool {
+        self.provider == "anthropic" && self.api == Api::AnthropicMessages
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Give each registry a fresh table so config overrides leave the defaults intact.
+pub(super) fn builtins() -> Vec<Model> {
+    // Both models allow 384K tokens per reply, well above the default in thinking mode.
+    // https://api-docs.deepseek.com/api/create-chat-completion/ (max_tokens)
+    // DeepSeek already thinks at high effort by default.
+    let deepseek = |id, vision| Model {
+        max_tokens: Some(393_216),
+        vision,
+        compat: Compat {
+            reasoning_field: Some("reasoning_content"),
+            ..Compat::default()
+        },
+        ..Model::new("deepseek", id, Api::OpenAiCompletions)
+    };
 
-    #[test]
-    fn find_by_full_name() {
-        assert_eq!(find(DEFAULT_MODEL).unwrap().id, "deepseek-flash");
-        assert!(find("deepseek-flash").is_none());
-        assert!(find("openai/deepseek-flash").is_none());
-    }
+    // All four: vision, 128K standard output, adaptive thinking and five effort levels.
+    // https://platform.claude.com/docs/en/models/overview
+    // https://platform.claude.com/docs/en/build-with-claude/thinking/adaptive
+    // https://platform.claude.com/docs/en/build-with-claude/extended-thinking
+    // https://platform.claude.com/docs/en/build-with-claude/effort
+    // Haiku only supports client-side retry. Don't send fallbacks or the beta header.
+    // https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback
+    let claude = |id, effort, refusal_fallbacks| Model {
+        max_tokens: Some(128_000),
+        effort: Some(effort),
+        vision: true,
+        compat: Compat {
+            adaptive_thinking: true,
+            prompt_caching: true,
+            refusal_fallbacks,
+            ..Compat::default()
+        },
+        ..Model::new("anthropic", id, Api::AnthropicMessages)
+    };
+    vec![
+        // Flash accepts the image_url blocks with base64 data URLs that openai.rs builds.
+        // https://api-docs.deepseek.com/guides/vision
+        deepseek("deepseek-flash", true),
+        // Only Flash has documented image support, so treat Pro as text-only for now.
+        deepseek("deepseek-v4-pro", false),
+        claude("claude-fable-5-2", "high", true),
+        // Opus defaults to medium. Use high to give it more room to reason about code.
+        claude("claude-opus-5-5", "high", true),
+        claude("claude-sonnet-5-5", "high", true),
+        claude("claude-haiku-5-5", "medium", false),
+    ]
 }

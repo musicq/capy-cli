@@ -1,0 +1,79 @@
+# Models and credentials
+
+Capy reads `~/.capy/config.toml` once at startup. The file is optional and
+Capy never creates or updates it. Without it, Capy starts with
+`deepseek/deepseek-flash`. Use `/model` to list available models and
+`/model anthropic/claude-opus-5-5` to switch for this session.
+`/config` shows the file status, startup model, endpoints and credential
+sources. Neither command runs `ant`.
+
+```toml
+model = "anthropic/claude-opus-5-5"
+
+[providers.anthropic]
+api_key_env = "CLAUDE_API_KEY"
+# api_key = "replace-with-your-key"
+# base_url = "https://api.anthropic.com"
+
+[providers.deepseek]
+api_key_env = "DEEPSEEK_API_KEY"
+
+[[models]]
+provider = "openrouter"
+id = "some/model"
+api = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+max_tokens = 32000
+vision = false
+```
+
+Replace `some/model` with the endpoint's model ID. Capy splits names at
+the first slash, so the example is selected with `/model openrouter/some/model`.
+
+## Key lookup
+
+1. The provider's inline `api_key` takes priority.
+2. Capy checks the variable named by `api_key_env`.
+3. DeepSeek checks `DEEPSEEK_API_KEY`. Anthropic checks `ANTHROPIC_API_KEY`
+   and then `CLAUDE_API_KEY`. Either works without a config file.
+4. For the Anthropic provider using the Messages API, Capy then tries the
+   account signed in with `ant auth login` when sending a request.
+
+Use only trusted endpoints. Overriding a built-in provider's `base_url`
+directs its credentials and conversation to that URL. To use independent
+credentials for a compatible service, give it a separate provider name.
+
+## Custom models
+
+Each `[[models]]` entry requires `provider`, `id` and `api`. Set `api` to
+`"openai"` for Chat Completions (Capy appends `/chat/completions`) or
+`"anthropic"` for Messages (Capy appends `/v1/messages`). A new provider
+needs a `base_url` and a key source. You can share settings under
+`[providers.NAME]`. An entry's `base_url` and `api_key_env` override the
+corresponding provider settings.
+
+A matching provider and ID replaces the entire model definition. Custom
+entries default to text only, with no reasoning extensions or server-side
+fallbacks. If `max_tokens` is omitted, Capy uses the Chat Completions
+server default or sends 16,000 for Messages, which requires a limit.
+
+Invalid configuration triggers a startup warning and restores the built-ins.
+An unknown startup model falls back to `deepseek/deepseek-flash` while
+keeping valid provider settings and model definitions.
+
+## Built-in Claude models
+
+All four support [vision and 128,000 output tokens](https://platform.claude.com/docs/en/models/overview).
+Capy uses [adaptive thinking](https://platform.claude.com/docs/en/build-with-claude/thinking/adaptive)
+without a [fixed thinking budget](https://platform.claude.com/docs/en/build-with-claude/extended-thinking).
+All four accept [effort](https://platform.claude.com/docs/en/build-with-claude/effort).
+Capy retains high effort for Opus coding tasks and follows the documented
+defaults for the others.
+
+| Anthropic model ID | Capy effort | [Server-side refusal fallback](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback) |
+| --- | --- | --- |
+| `claude-fable-5-2` | high | default |
+| `claude-opus-5-5` | high | default |
+| `claude-sonnet-5-5` | high | default |
+| `claude-haiku-5-5` | medium | unsupported |

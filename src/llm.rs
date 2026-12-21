@@ -6,6 +6,7 @@
 //! and differ only in their entry in the model table (URL, key, small quirks); Claude speaks the Anthropic Messages protocol.
 
 mod anthropic;
+mod config;
 mod http;
 mod model;
 mod openai;
@@ -13,9 +14,17 @@ mod sse;
 mod stream;
 mod types;
 
-pub use model::{Api, DEFAULT_MODEL, MODELS, Model, find};
+pub use config::{REGISTRY, Registry};
+#[cfg(test)]
+pub use model::DEFAULT_MODEL;
+pub use model::{Api, Model};
 pub use stream::{EventStream, StreamEvent};
 pub use types::*;
+
+#[cfg(test)]
+pub fn find(name: &str) -> Option<&'static Model> {
+    REGISTRY.find(name)
+}
 
 /// The adapter for one protocol: turns the unified types into that protocol's request, and the response back into unified events.
 ///

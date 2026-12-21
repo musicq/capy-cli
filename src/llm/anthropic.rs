@@ -55,13 +55,7 @@ async fn run(
     body: &Value,
     tx: &EventSender,
 ) -> anyhow::Result<()> {
-    let mut request = http
-        .post(format!("{}/v1/messages", model.base_url))
-        .header("anthropic-version", API_VERSION)
-        .json(body);
-    if model.compat.refusal_fallbacks {
-        request = request.header("anthropic-beta", FALLBACK_BETA);
-    }
+    let request = request_builder(http, model, body);
     let request = authorize(request, model).await?;
     let mut response = http::send(request, model).await?;
 
@@ -83,29 +77,40 @@ async fn run(
     tx.send(StreamEvent::Done(partial.finish())).await
 }
 
+fn request_builder(http: &reqwest::Client, model: &Model, body: &Value) -> reqwest::RequestBuilder {
+    let mut request = http
+        .post(format!("{}/v1/messages", model.base_url))
+        .header("anthropic-version", API_VERSION)
+        .json(body);
+    if model.compat.refusal_fallbacks {
+        request = request.header("anthropic-beta", FALLBACK_BETA);
+    }
+    request
+}
+
 /// Use the API key if there is one (x-api-key header); otherwise try the account logged in with `ant auth login`,
 /// asking ant for a temporary access token (Authorization: Bearer header)
 async fn authorize(
     request: reqwest::RequestBuilder,
     model: &Model,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
-    if let Ok(key) = http::api_key(model) {
-        return Ok(request.header("x-api-key", key));
-    }
+    let missing = match http::api_key(model) {
+        Ok(key) => return Ok(request.header("x-api-key", key)),
+        Err(error) if model.can_use_ant() => error,
+        Err(error) => return Err(error),
+    };
     let output = tokio::process::Command::new("ant")
         .args(["auth", "print-credentials", "--access-token"])
         .output()
         .await;
-    match output {
-        Ok(output) if output.status.success() => {
-            let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            Ok(request.bearer_auth(token))
-        }
-        _ => bail!(
-            "no Claude credentials: run `ant auth login` to log in, or set the environment variable {}",
-            model.api_key_env
-        ),
+    if let Ok(output) = output
+        && output.status.success()
+        && let Ok(token) = String::from_utf8(output.stdout)
+        && !token.trim().is_empty()
+    {
+        return Ok(request.bearer_auth(token.trim()));
     }
+    bail!("{missing}. No ant credentials available. Run `ant auth login`.")
 }
 
 // ---- Unified types -> request JSON ----
@@ -130,7 +135,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
                 push_message(&mut messages, "user", blocks);
             }
             Message::Assistant(reply) => {
-                let blocks = assistant_blocks(reply);
+                let blocks = assistant_blocks(model, reply);
                 // The API rejects empty replies, skip them
                 if !blocks.is_empty() {
                     push_message(&mut messages, "assistant", blocks);
@@ -159,11 +164,13 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
         "max_tokens": model.max_tokens.unwrap_or(16_000),
         "stream": true,
         "messages": messages,
-        // Send back summaries of the thinking too, so the UI has something to show (empty by default)
-        "thinking": {"type": "adaptive", "display": "summarized"},
-        // Automatic caching: every agent request carries the whole history, and the cached part is much cheaper
-        "cache_control": {"type": "ephemeral"},
     });
+    if model.compat.adaptive_thinking {
+        body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+    }
+    if model.compat.prompt_caching {
+        body["cache_control"] = json!({"type": "ephemeral"});
+    }
     if !ctx.system.is_empty() {
         body["system"] = ctx.system.clone().into();
     }
@@ -192,7 +199,7 @@ fn push_message(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     messages.push(json!({"role": role, "content": blocks}));
 }
 
-fn assistant_blocks(reply: &AssistantMessage) -> Vec<Value> {
+fn assistant_blocks(model: &Model, reply: &AssistantMessage) -> Vec<Value> {
     reply
         .content
         .iter()
@@ -205,7 +212,9 @@ fn assistant_blocks(reply: &AssistantMessage) -> Vec<Value> {
             AssistantContent::Thinking {
                 text,
                 signature: Some(signature),
-            } => Some(json!({"type": "thinking", "thinking": text, "signature": signature})),
+            } if model.compat.adaptive_thinking => {
+                Some(json!({"type": "thinking", "thinking": text, "signature": signature}))
+            }
             AssistantContent::Thinking { .. } => None,
             AssistantContent::ToolCall(call) => {
                 // When the arguments are bad JSON (stored as a string), all we can send is an empty object; the tool result explains what went wrong
@@ -224,7 +233,11 @@ fn assistant_blocks(reply: &AssistantMessage) -> Vec<Value> {
             AssistantContent::Opaque {
                 api: Api::AnthropicMessages,
                 block,
-            } => Some(block.clone()),
+            } if model.compat.refusal_fallbacks
+                || (model.compat.adaptive_thinking && block["type"] != "fallback") =>
+            {
+                Some(block.clone())
+            }
             AssistantContent::Opaque { .. } => None,
         })
         .collect()
@@ -417,6 +430,65 @@ mod tests {
         find("anthropic/claude-opus-5-5").unwrap()
     }
 
+    #[test]
+    fn claude_capabilities_match_the_wire_request() {
+        let client = reqwest::Client::new();
+        for (id, effort, fallback) in [
+            ("claude-fable-5-2", "high", true),
+            ("claude-opus-5-5", "high", true),
+            ("claude-sonnet-5-5", "high", true),
+            ("claude-haiku-5-5", "medium", false),
+        ] {
+            let model = find(&format!("anthropic/{id}")).unwrap();
+            assert!(model.vision);
+            let body = request_body(model, &Context::default());
+            assert_eq!(body["model"], id);
+            assert_eq!(body["max_tokens"], 128_000);
+            assert_eq!(body["thinking"]["type"], "adaptive");
+            assert_eq!(body["output_config"]["effort"], effort);
+            assert_eq!(body.get("fallbacks"), fallback.then_some(&json!("default")));
+            let request = request_builder(&client, model, &body).build().unwrap();
+            assert_eq!(
+                request
+                    .headers()
+                    .get("anthropic-beta")
+                    .map(|h| h.to_str().unwrap()),
+                fallback.then_some(FALLBACK_BETA)
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_endpoints_get_no_optional_claude_extensions() {
+        let model = Model::new("compatible", "custom", Api::AnthropicMessages);
+        let ctx = Context {
+            messages: vec![Message::Assistant(AssistantMessage {
+                content: vec![
+                    AssistantContent::Thinking {
+                        text: "private".into(),
+                        signature: Some("sig".into()),
+                    },
+                    AssistantContent::Opaque {
+                        api: Api::AnthropicMessages,
+                        block: json!({"type": "fallback"}),
+                    },
+                    AssistantContent::Text("answer".into()),
+                ],
+                stop: StopReason::EndTurn,
+            })],
+            ..Context::default()
+        };
+        let body = request_body(&model, &ctx);
+        assert_eq!(
+            body,
+            json!({
+                "model": "custom", "max_tokens": 16000, "stream": true,
+                "messages": [{"role":"assistant","content":[{"type":"text","text":"answer"}]}]
+            })
+        );
+        assert!(!model.can_use_ant());
+    }
+
     fn replay(sse_text: &str) -> (Vec<StreamEvent>, AssistantMessage) {
         let mut parser = SseParser::default();
         let mut partial = Partial::default();
@@ -537,7 +609,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
         let (_, reply) = replay(sse);
         assert_eq!(reply.tool_calls().count(), 0);
         assert_eq!(
-            assistant_blocks(&reply),
+            assistant_blocks(claude(), &reply),
             vec![
                 json!({"type": "text", "text": "start"}),
                 json!({"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"}}),
@@ -564,7 +636,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
             stop: StopReason::ToolUse,
         };
         assert_eq!(
-            assistant_blocks(&reply),
+            assistant_blocks(claude(), &reply),
             vec![json!({"type": "tool_use", "id": "call_1", "name": "read_file", "input": {}})]
         );
     }
