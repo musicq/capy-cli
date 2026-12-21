@@ -118,6 +118,19 @@ struct RunningTurn {
     handle: JoinHandle<()>,
     /// The agent is waiting for the user's approval
     approval: Option<Approval>,
+    /// Keep the grant across model requests, but drop it with the turn on completion or cancellation.
+    allow_file_changes: bool,
+}
+
+impl RunningTurn {
+    fn new(events: Receiver<AgentEvent>, handle: JoinHandle<()>) -> Self {
+        Self {
+            events,
+            handle,
+            approval: None,
+            allow_file_changes: false,
+        }
+    }
 }
 
 /// An approval waiting for the user's answer
@@ -425,11 +438,7 @@ impl App {
             self.history.clone(),
             events_tx,
         ));
-        self.running = Some(RunningTurn {
-            events,
-            handle,
-            approval: None,
-        });
+        self.running = Some(RunningTurn::new(events, handle));
     }
 
     /// Without a name: list all models. With a name: switch to that model and carry on with the same conversation
@@ -477,8 +486,11 @@ impl App {
                     // The history keeps the full reply (including thinking); the next request must send it back unchanged
                     self.history.push(Message::Assistant(reply));
                 }
-                // full access: no panel, answer "allow" for the user right away
-                AgentEvent::Approve { call, reply } if full_access => {
+                // Both grants skip the panel and show the call as running right away.
+                AgentEvent::Approve { call, reply }
+                    if full_access
+                        || (running.allow_file_changes && approval::is_file_change(&call)) =>
+                {
                     self.turn.answered(messages, &call.id, true);
                     let _ = reply.send(true);
                 }
@@ -521,6 +533,10 @@ impl App {
         self.permission = mode;
         let message = match mode {
             PermissionMode::AlwaysAsk => {
+                // Explicitly switching back to asking should restore prompts for files too.
+                if let Some(running) = &mut self.running {
+                    running.allow_file_changes = false;
+                }
                 "always ask: you'll be asked before file changes and commands"
             }
             PermissionMode::FullAccess => {
@@ -544,6 +560,9 @@ impl App {
         if let Some(running) = &mut self.running
             && let Some(approval) = running.approval.take()
         {
+            if choice == Choice::AllowTurn {
+                running.allow_file_changes = true;
+            }
             self.turn
                 .answered(&mut self.messages, &approval.call_id, allowed);
             // If the agent is already gone (e.g. it ended with an error), sending fails; ignore it
@@ -598,8 +617,13 @@ impl App {
                 bottom_area.width.saturating_sub(4),
                 1,
             );
-            self.permission_badge
-                .render(self.permission, border, frame.buffer_mut());
+            let allow_file_changes = self.running.as_ref().is_some_and(|r| r.allow_file_changes);
+            self.permission_badge.render(
+                self.permission,
+                allow_file_changes,
+                border,
+                frame.buffer_mut(),
+            );
             // Waiting for a reply or thinking: "thinking" and the seconds on the left of the input box's top border
             self.drawn_thinking = self.turn.thinking_seconds();
             if let Some(seconds) = self.drawn_thinking {
@@ -660,4 +684,107 @@ fn shown_text(text: &str, images: &[Attachment]) -> String {
         shown.push_str(&image.label());
     }
     shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    /// Drive the UI through the agent's channel without making model requests or running tools.
+    fn start_turn(app: &mut App) -> mpsc::Sender<AgentEvent> {
+        assert!(app.running.is_none());
+        let (tx, events) = mpsc::channel();
+        app.running = Some(RunningTurn::new(events, app.runtime.spawn(async {})));
+        tx
+    }
+
+    fn ask(app: &mut App, tx: &mpsc::Sender<AgentEvent>, name: &str) -> oneshot::Receiver<bool> {
+        let call = llm::ToolCall {
+            id: name.into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+        let (reply, answer) = oneshot::channel();
+        tx.send(AgentEvent::Approve { call, reply }).unwrap();
+        assert!(app.receive_events());
+        answer
+    }
+
+    fn badge_row(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let frame = terminal.draw(|frame| app.render(frame)).unwrap();
+        (0..80).map(|x| frame.buffer[(x, 23)].symbol()).collect()
+    }
+
+    #[test]
+    fn turn_approval_only_covers_file_changes() {
+        let mut app = App::new().unwrap();
+        let tx = start_turn(&mut app);
+        let mut first = ask(&mut app, &tx, "edit_file");
+        assert!(app.is_asking());
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(first.try_recv().unwrap());
+        assert_eq!(app.permission, PermissionMode::AlwaysAsk);
+        assert!(badge_row(&mut app).contains("file changes allowed this turn"));
+
+        tx.send(AgentEvent::RequestStart).unwrap();
+        for name in ["write_file", "edit_file"] {
+            assert!(ask(&mut app, &tx, name).try_recv().unwrap());
+            assert!(!app.is_asking());
+        }
+        let mut command = ask(&mut app, &tx, "bash");
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(app.is_asking());
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!command.try_recv().unwrap());
+
+        tx.send(AgentEvent::Done).unwrap();
+        app.receive_events();
+        assert!(badge_row(&mut app).contains("always ask"));
+        let tx = start_turn(&mut app);
+        let _answer = ask(&mut app, &tx, "write_file");
+        assert!(app.is_asking());
+    }
+
+    #[test]
+    fn switching_back_to_always_ask_restores_file_prompts() {
+        let mut app = App::new().unwrap();
+        let tx = start_turn(&mut app);
+        let mut file = ask(&mut app, &tx, "write_file");
+        app.answer(Choice::AllowTurn);
+        assert!(file.try_recv().unwrap());
+        let mut command = ask(&mut app, &tx, "bash");
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(command.try_recv().unwrap());
+        assert!(badge_row(&mut app).contains("full access"));
+        assert!(ask(&mut app, &tx, "bash").try_recv().unwrap());
+
+        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.permission, PermissionMode::AlwaysAsk);
+        let _answer = ask(&mut app, &tx, "edit_file");
+        assert!(app.is_asking());
+    }
+
+    #[test]
+    fn errors_and_cancellation_drop_turn_approval() {
+        let mut app = App::new().unwrap();
+        for cancel in [false, true] {
+            let tx = start_turn(&mut app);
+            let mut first = ask(&mut app, &tx, "write_file");
+            assert!(app.is_asking());
+            app.on_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+            assert!(first.try_recv().unwrap());
+            if cancel {
+                app.cancel();
+            } else {
+                tx.send(AgentEvent::Error("failed".into())).unwrap();
+                tx.send(AgentEvent::Done).unwrap();
+                app.receive_events();
+            }
+            assert!(app.running.is_none());
+            assert_eq!(app.permission, PermissionMode::AlwaysAsk);
+        }
+    }
 }

@@ -88,9 +88,20 @@ impl PermissionBadge {
     }
 
     /// Draw on the input box's bottom border row, right-aligned. area is the drawable range, already without the rounded corners
-    pub fn render(&mut self, mode: PermissionMode, area: Rect, buf: &mut Buffer) {
+    pub fn render(
+        &mut self,
+        mode: PermissionMode,
+        allow_file_changes: bool,
+        area: Rect,
+        buf: &mut Buffer,
+    ) {
+        // Full access takes precedence because it covers commands too.
+        let label = match mode {
+            PermissionMode::AlwaysAsk if allow_file_changes => "file changes allowed this turn",
+            _ => mode.name(),
+        };
         // One blank cell on each side, so it's easier to hit
-        let text = format!(" {} ", mode.name());
+        let text = format!(" {label} ");
         let width = text.width() as u16;
         // If it doesn't fit on the line, don't draw it and don't react to the mouse
         if width > area.width {
@@ -100,12 +111,11 @@ impl PermissionBadge {
         let style = if self.hovered {
             // Hover highlight always uses the accent colour, telling the user it's clickable
             Style::new().fg(ACCENT).bold()
+        } else if mode == PermissionMode::FullAccess || allow_file_changes {
+            // Make it visible when tools can run without asking.
+            Style::new().fg(TOOL).bold()
         } else {
-            // full access uses a loud colour, a reminder that nothing will be asked now
-            match mode {
-                PermissionMode::AlwaysAsk => Style::new().fg(MUTED),
-                PermissionMode::FullAccess => Style::new().fg(TOOL).bold(),
-            }
+            Style::new().fg(MUTED)
         };
         self.area = Rect::new(area.right() - width, area.y, width, 1);
         Line::from(Span::styled(text, style))
@@ -193,7 +203,7 @@ mod tests {
     fn draw() -> PermissionBadge {
         let mut badge = PermissionBadge::default();
         let mut buf = Buffer::empty(SCREEN);
-        badge.render(PermissionMode::FullAccess, BORDER, &mut buf);
+        badge.render(PermissionMode::FullAccess, false, BORDER, &mut buf);
         badge
     }
 
