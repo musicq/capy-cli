@@ -10,7 +10,7 @@ use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::parse_args;
+use super::{check_readable_directory, parse_args, with_skipped};
 use crate::llm::ToolSpec;
 
 /// Return at most this many matches; the model can't take in more anyway
@@ -60,6 +60,10 @@ fn search(args: &Args) -> anyhow::Result<String> {
         .build()
         .context("invalid regex")?;
     let root = args.path.as_deref().unwrap_or(".");
+    let metadata = std::fs::metadata(root).with_context(|| format!("cannot access {root}"))?;
+    if metadata.is_dir() {
+        check_readable_directory(root)?;
+    }
     let mut walker = WalkBuilder::new(root);
     if let Some(glob) = &args.glob {
         let overrides = OverrideBuilder::new(root)
@@ -71,14 +75,23 @@ fn search(args: &Args) -> anyhow::Result<String> {
 
     let mut out = String::new();
     let mut count = 0;
-    for entry in walker.build() {
-        let entry = entry?;
+    let mut skipped = 0;
+    'walk: for entry in walker.build() {
+        let Ok(entry) = entry else {
+            skipped += 1;
+            continue;
+        };
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
         // Files that aren't UTF-8 text (images, binaries) are skipped
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
+        let text = match std::fs::read_to_string(entry.path()) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         };
         for (i, line) in text.lines().enumerate() {
             if !regex.is_match(line) {
@@ -88,7 +101,7 @@ fn search(args: &Args) -> anyhow::Result<String> {
                 out.push_str(&format!(
                     "... (stopped at {MAX_MATCHES} matches; narrow the pattern or path)\n"
                 ));
-                return Ok(out);
+                break 'walk;
             }
             let line: String = line.chars().take(MAX_LINE_CHARS).collect();
             out.push_str(&format!("{}:{}: {line}\n", entry.path().display(), i + 1));
@@ -98,7 +111,7 @@ fn search(args: &Args) -> anyhow::Result<String> {
     if count == 0 {
         out.push_str("No matches.");
     }
-    Ok(out)
+    Ok(with_skipped(out, skipped))
 }
 
 #[cfg(test)]

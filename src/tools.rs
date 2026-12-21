@@ -7,11 +7,14 @@
 
 mod bash;
 mod edit_file;
+mod glob;
 mod grep;
+mod ls;
 mod read_file;
 mod write_file;
 
 use anyhow::{Context as _, bail};
+use ignore::WalkBuilder;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -21,6 +24,8 @@ use crate::llm::{ToolCall, ToolResult, ToolSpec};
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         read_file::spec(),
+        ls::spec(),
+        glob::spec(),
         grep::spec(),
         edit_file::spec(),
         write_file::spec(),
@@ -60,6 +65,8 @@ pub fn preview(call: &ToolCall) -> String {
 pub async fn run(call: &ToolCall) -> ToolResult {
     let result = match call.name.as_str() {
         "read_file" => read_file::run(&call.arguments).await,
+        "ls" => ls::run(&call.arguments).await,
+        "glob" => glob::run(&call.arguments).await,
         "grep" => grep::run(&call.arguments).await,
         "edit_file" => edit_file::run(&call.arguments).await,
         "write_file" => write_file::run(&call.arguments).await,
@@ -88,15 +95,16 @@ pub fn describe(call: &ToolCall) -> String {
             .and_then(Value::as_str)
             .unwrap_or("")
     };
+    let path = call.arguments.get("path").and_then(Value::as_str);
     match call.name.as_str() {
-        "read_file" | "edit_file" | "write_file" => format!("{}  {}", call.name, arg("path")),
-        "grep" => {
-            let path = call.arguments.get("path").and_then(Value::as_str);
-            match path {
-                Some(path) => format!("grep  {}  in {path}", arg("pattern")),
-                None => format!("grep  {}", arg("pattern")),
-            }
+        "read_file" | "edit_file" | "write_file" => {
+            format!("{}  {}", call.name, path.unwrap_or(""))
         }
+        "ls" => format!("ls  {}", path.unwrap_or(".")),
+        "grep" | "glob" => match path {
+            Some(path) => format!("{}  {}  in {path}", call.name, arg("pattern")),
+            None => format!("{}  {}", call.name, arg("pattern")),
+        },
         // Multi-line commands show only the first line, long ones are cut
         "bash" => {
             let first = arg("command").lines().next().unwrap_or("");
@@ -120,8 +128,7 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
             let lines = result.content.lines().filter(|line| line.contains('\t'));
             format!("read {} lines", lines.count())
         }
-        "grep" if result.content == "No matches." => "no matches".to_string(),
-        "grep" => format!("{} matches", result.content.lines().count()),
+        "ls" | "glob" | "grep" => summarize_search(&call.name, &result.content),
         "edit_file" => "edited".to_string(),
         "write_file" => "written".to_string(),
         // Command output only says how many lines; expand to see the content
@@ -130,6 +137,27 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
             n => format!("{n} lines of output"),
         },
         _ => String::new(),
+    }
+}
+
+/// A skipped-path note can follow either a full result or a truncation note.
+fn summarize_search(name: &str, content: &str) -> String {
+    let mut lines = content.lines().rev().peekable();
+    lines.next_if(|line| line.starts_with("(skipped "));
+    let (singular, plural) = match name {
+        "ls" if content.starts_with(ls::EMPTY) => return "0 entries".to_string(),
+        "glob" if content.starts_with(glob::EMPTY) => return "no files".to_string(),
+        "grep" if content.starts_with("No matches.") => return "no matches".to_string(),
+        "ls" => ("entry", "entries"),
+        "glob" => ("file", "files"),
+        _ => ("match", "matches"),
+    };
+    let truncated = lines
+        .next_if(|line| line.starts_with("... (showing ") || line.starts_with("... (stopped at "));
+    match (lines.count(), truncated) {
+        (n, Some(_)) => format!("{n}+ {plural}"),
+        (1, None) => format!("1 {singular}"),
+        (n, None) => format!("{n} {plural}"),
     }
 }
 
@@ -150,4 +178,242 @@ fn parse_args<T: DeserializeOwned>(arguments: &Value) -> anyhow::Result<T> {
         bail!("arguments are not valid JSON: {raw}");
     }
     serde_json::from_value(arguments.clone()).context("wrong argument format")
+}
+
+/// An unreadable root invalidates the whole search. Only errors below it can yield partial results.
+fn check_readable_directory(root: &str) -> anyhow::Result<()> {
+    std::fs::read_dir(root).with_context(|| format!("cannot read directory {root}"))?;
+    Ok(())
+}
+
+/// The walker's entry filter doesn't apply to its root, which may itself alias a .git directory.
+fn listing_walk(root: &str, hidden: bool) -> anyhow::Result<WalkBuilder> {
+    let metadata = std::fs::metadata(root).with_context(|| format!("cannot access {root}"))?;
+    if !metadata.is_dir() {
+        bail!("{root} is not a directory");
+    }
+    let resolved = std::fs::canonicalize(root).with_context(|| format!("cannot resolve {root}"))?;
+    if std::path::Path::new(root)
+        .iter()
+        .chain(resolved.iter())
+        .any(|part| part.eq_ignore_ascii_case(".git"))
+    {
+        bail!("cannot list paths inside .git");
+    }
+    check_readable_directory(root)?;
+    let mut walker = WalkBuilder::new(root);
+    walker
+        .hidden(!hidden)
+        .filter_entry(|entry| !entry.file_name().eq_ignore_ascii_case(".git"));
+    Ok(walker)
+}
+
+fn empty_listing(message: &str, hidden: bool) -> String {
+    let mut out = format!("{message} Skipped .git and entries ignored by .gitignore.");
+    if !hidden {
+        out.push_str(" Hidden entries were also skipped. Set hidden: true to include them.");
+    }
+    out
+}
+
+/// Keep partial results useful while telling the model when the search was incomplete.
+fn with_skipped(mut out: String, skipped: usize) -> String {
+    if skipped > 0 {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let noun = if skipped == 1 { "path" } else { "paths" };
+        out.push_str(&format!("(skipped {skipped} unreadable {noun})\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{fs, path::PathBuf};
+
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("wren-{name}-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        async fn output(&self, name: &str, mut args: Value) -> String {
+            args["path"] = json!(self.0);
+            let call = ToolCall {
+                id: String::new(),
+                name: name.into(),
+                arguments: args,
+            };
+            let result = run(&call).await;
+            assert!(!result.is_error, "{}", result.content);
+            result
+                .content
+                .replace(&format!("{}/", self.0.display()), "")
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn globs_are_relative_and_bang_is_literal() {
+        let tree = Tree::new("patterns");
+        fs::create_dir_all(tree.0.join("a/b")).unwrap();
+        for file in ["top.toml", "a/b/z.toml", "!draft"] {
+            fs::write(tree.0.join(file), "").unwrap();
+        }
+        for pattern in ["*.toml", "/*.toml", "./*.toml"] {
+            assert_eq!(
+                tree.output("glob", json!({"pattern": pattern})).await,
+                "top.toml\n"
+            );
+        }
+        for pattern in ["**/*.toml", "/**/*.toml"] {
+            let out = tree.output("glob", json!({"pattern": pattern})).await;
+            assert!(out.lines().any(|line| line == "top.toml"));
+            assert!(out.lines().any(|line| line == "a/b/z.toml"));
+        }
+        assert_eq!(
+            tree.output("glob", json!({"pattern": "!draft"})).await,
+            "!draft\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn hidden_is_opt_in_and_keeps_ignore_rules() {
+        let tree = Tree::new("hidden");
+        fs::create_dir_all(tree.0.join(".git/objects")).unwrap();
+        fs::create_dir(tree.0.join(".config")).unwrap();
+        fs::write(tree.0.join(".gitignore"), "ignored.txt\n").unwrap();
+        for file in ["ignored.txt", ".git/objects/private", ".config/item"] {
+            fs::write(tree.0.join(file), "").unwrap();
+        }
+        let ls = tree.output("ls", json!({})).await;
+        let glob = tree.output("glob", json!({"pattern": ".gitignore"})).await;
+        for out in [&ls, &glob] {
+            assert!(out.contains("hidden: true") && out.contains(".gitignore"));
+        }
+        assert_eq!(summarize_search("ls", &ls), "0 entries");
+        assert_eq!(summarize_search("glob", &glob), "no files");
+        assert_eq!(
+            tree.output("ls", json!({"hidden": true})).await,
+            ".config/\n.gitignore\n"
+        );
+        assert_eq!(
+            tree.output("glob", json!({"pattern": ".gitignore", "hidden": true}))
+                .await,
+            ".gitignore\n"
+        );
+        let files = tree
+            .output("glob", json!({"pattern": "**/*", "hidden": true}))
+            .await;
+        assert_eq!(files.lines().count(), 2);
+        assert!(files.contains(".config/item") && files.contains(".gitignore"));
+        let inside = tree.0.join(".git/objects");
+        assert!(listing_walk(inside.to_str().unwrap(), true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn classifies_links_without_recursing() {
+        use std::os::unix::fs::symlink;
+        let tree = Tree::new("links");
+        fs::create_dir(tree.0.join("dir")).unwrap();
+        fs::write(tree.0.join("dir/file"), "").unwrap();
+        symlink("dir/file", tree.0.join("link")).unwrap();
+        symlink("dir", tree.0.join("alias")).unwrap();
+        symlink("missing", tree.0.join("broken")).unwrap();
+        let ls = tree.output("ls", json!({})).await;
+        assert_eq!(ls, "alias/\ndir/\nlink\n(skipped 1 unreadable path)\n");
+        let glob = tree.output("glob", json!({"pattern": "**/*"})).await;
+        assert_eq!(glob, "dir/file\nlink\n(skipped 1 unreadable path)\n");
+        assert_eq!(summarize_search("glob", &glob), "2 files");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_directory_preserves_other_results() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = Tree::new("permissions");
+        let locked = tree.0.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(tree.0.join("ok.txt"), "needle").unwrap();
+        let original = fs::metadata(&locked).unwrap().permissions();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged test runners may still be able to read a mode-000 directory.
+        let restricted = fs::read_dir(&locked).is_err();
+        let files = tree.output("glob", json!({"pattern": "**/*.txt"})).await;
+        let matches = tree.output("grep", json!({"pattern": "needle"})).await;
+        fs::set_permissions(&locked, original).unwrap();
+        if restricted {
+            assert_eq!(files, "ok.txt\n(skipped 1 unreadable path)\n");
+            assert_eq!(matches, "ok.txt:1: needle\n(skipped 1 unreadable path)\n");
+            assert_eq!(summarize_search("grep", &matches), "1 match");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_root_is_a_tool_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = Tree::new("unreadable-root");
+        let root = &tree.0;
+        let original = fs::metadata(root).unwrap().permissions();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read_dir(root).err();
+        let mut results = Vec::new();
+        for (name, arguments) in [
+            ("ls", json!({"path": root})),
+            ("glob", json!({"path": root, "pattern": "**/*"})),
+            ("grep", json!({"path": root, "pattern": "needle"})),
+        ] {
+            let call = ToolCall {
+                id: String::new(),
+                name: name.into(),
+                arguments,
+            };
+            results.push((name, run(&call).await));
+        }
+        fs::set_permissions(root, original).unwrap();
+        // Some privileged runners can still open the directory.
+        if let Some(error) = denied {
+            let expected = format!("Error: cannot read directory {}: {error}", root.display());
+            for (name, result) in results {
+                assert!(result.is_error, "{name}: {}", result.content);
+                assert_eq!(result.content, expected, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_and_finds_files_without_approval() {
+        for (name, arguments, expected) in [
+            ("ls", json!({}), "./src/"),
+            ("ls", json!({"path": "src"}), "src/tools/"),
+            ("glob", json!({"pattern": "**/*.rs"}), "./src/tools/ls.rs"),
+        ] {
+            assert!(!needs_approval(name));
+            let call = ToolCall {
+                id: String::new(),
+                name: name.into(),
+                arguments,
+            };
+            let result = run(&call).await;
+            assert!(!result.is_error, "{}", result.content);
+            assert!(result.content.lines().any(|line| line == expected));
+            assert!(!result.content.contains("./target/"));
+            if name == "ls" {
+                assert!(!result.content.contains("src/tools/ls.rs"));
+            }
+        }
+    }
 }
