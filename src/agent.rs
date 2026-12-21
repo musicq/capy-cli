@@ -65,6 +65,7 @@ async fn turn(
         tools: tools::specs(),
     };
 
+    let mut recoveries = 0;
     loop {
         emit(events, AgentEvent::RequestStart)?;
         // Forward the deltas to the UI as they arrive; Done is the complete reply
@@ -77,33 +78,62 @@ async fn turn(
                 None => bail!("the connection closed before the reply was complete"),
             }
         };
-        ctx.messages.push(Message::Assistant(reply.clone()));
-        emit(events, AgentEvent::Reply(reply.clone()))?;
-
-        let calls: Vec<_> = reply.tool_calls().cloned().collect();
-        if calls.is_empty() {
-            return Ok(());
-        }
-        // When the output was cut off, the last tool call's arguments may be half-written; when refused, the reply shouldn't go on at all.
-        // Neither runs, and the turn ends here. Every tool call must have a result (or the next API request fails),
-        // so each call gets an explanation
-        if matches!(reply.stop, StopReason::MaxTokens | StopReason::Refusal) {
-            for call in &calls {
-                let result = ToolResult {
-                    call_id: call.id.clone(),
-                    content: "Not run: the reply was cut off or refused, so the tool call may be incomplete".to_string(),
-                    is_error: true,
-                };
-                emit(events, AgentEvent::ToolResult(result))?;
-            }
-            return Ok(());
-        }
-
-        // Run them one by one, add every result to the history, then request again with the results
-        if !run_calls(&calls, &mut ctx.messages, events).await? {
+        if !handle_reply(reply, &mut ctx.messages, events, &mut recoveries).await? {
             return Ok(());
         }
     }
+}
+
+/// Record the reply and its results. Return true when the model should get another request.
+async fn handle_reply(
+    reply: AssistantMessage,
+    messages: &mut Vec<Message>,
+    events: &Sender<AgentEvent>,
+    recoveries: &mut u8,
+) -> anyhow::Result<bool> {
+    let calls: Vec<_> = reply.tool_calls().cloned().collect();
+    let stop = reply.stop.clone();
+    messages.push(Message::Assistant(reply.clone()));
+    // The UI uses the stop reason in Reply to show a cutoff notice even for text alone.
+    emit(events, AgentEvent::Reply(reply))?;
+    if calls.is_empty() {
+        return Ok(false);
+    }
+
+    // A cutoff can leave the last call half-written. Skip the whole batch so the model
+    // can safely retry it in smaller steps without repeating any side effects.
+    let explanation = match stop {
+        StopReason::MaxTokens => {
+            "Not run: the reply hit the output limit, so none of its tool calls ran.\n\
+             Retry with fewer calls per reply. For a large file, use write_file for the first part \
+             and edit_file to append the rest in smaller steps."
+        }
+        StopReason::Refusal => {
+            "Not run: the reply was cut off or refused, so the tool call may be incomplete"
+        }
+        _ => {
+            *recoveries = 0;
+            return run_calls(&calls, messages, events).await;
+        }
+    };
+    // Even on the last attempt, every call needs a result for the next user turn.
+    for call in calls {
+        let result = ToolResult {
+            call_id: call.id,
+            content: explanation.to_string(),
+            is_error: true,
+        };
+        messages.push(Message::ToolResult(result.clone()));
+        emit(events, AgentEvent::ToolResult(result))?;
+    }
+    if stop == StopReason::Refusal {
+        return Ok(false);
+    }
+    if *recoveries >= 2 {
+        bail!("the model kept hitting the output limit after two retries");
+    }
+    *recoveries += 1;
+    Ok(true)
 }
 
 /// Execute one reply's tool calls in order. Returns `Ok(false)` when the user denies an action and
@@ -166,8 +196,125 @@ fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::UserContent;
+    use crate::llm::{AssistantContent, UserContent};
     use serde_json::json;
+
+    fn tool_reply(stop: StopReason) -> AssistantMessage {
+        AssistantMessage {
+            stop,
+            content: vec![
+                AssistantContent::ToolCall(ToolCall {
+                    id: "read".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "Cargo.toml"}),
+                }),
+                AssistantContent::ToolCall(ToolCall {
+                    id: "write".into(),
+                    name: "write_file".into(),
+                    arguments: json!("{\"path\":"),
+                }),
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn cutoff_skips_the_whole_batch_and_retries_with_results() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut messages = Vec::new();
+        let reply = tool_reply(StopReason::MaxTokens);
+        let retry = handle_reply(reply, &mut messages, &tx, &mut 0)
+            .await
+            .unwrap();
+        assert!(retry);
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(messages[0], Message::Assistant(_)));
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Reply(_))));
+        for (id, message) in ["read", "write"].into_iter().zip(&messages[1..]) {
+            let Message::ToolResult(result) = message else {
+                panic!("missing result for {id}");
+            };
+            assert_eq!(result.call_id, id);
+            assert!(result.is_error);
+            assert!(result.content.contains("output limit"));
+            assert!(result.content.contains("Retry with fewer calls"));
+            assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolResult(r))
+                if r.call_id == id && r.is_error && r.content == result.content));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn only_two_consecutive_cutoffs_are_retried() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut messages = Vec::new();
+        let mut recoveries = 0;
+        for _ in 0..2 {
+            let reply = tool_reply(StopReason::MaxTokens);
+            let retry = handle_reply(reply, &mut messages, &tx, &mut recoveries)
+                .await
+                .unwrap();
+            assert!(retry);
+        }
+        let reply = tool_reply(StopReason::MaxTokens);
+        let error = handle_reply(reply, &mut messages, &tx, &mut recoveries)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("kept hitting the output limit"));
+        // The last reply still needs results in both histories.
+        assert_eq!(messages.len(), 9);
+        assert_eq!(
+            rx.try_iter()
+                .filter(|e| matches!(e, AgentEvent::ToolResult(_)))
+                .count(),
+            6
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_tool_reply_resets_cutoff_count() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut messages = Vec::new();
+        let mut recoveries = 2;
+        let mut reply = tool_reply(StopReason::ToolUse);
+        reply.content.pop(); // Just the complete read_file call.
+        let keep_going = handle_reply(reply, &mut messages, &tx, &mut recoveries)
+            .await
+            .unwrap();
+        assert!(keep_going);
+        assert_eq!(recoveries, 0);
+    }
+
+    #[tokio::test]
+    async fn text_cutoff_sends_the_ui_notice_and_stops() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply = AssistantMessage {
+            stop: StopReason::MaxTokens,
+            content: vec![AssistantContent::Text("half writ".into())],
+        };
+        let retry = handle_reply(reply, &mut Vec::new(), &tx, &mut 0)
+            .await
+            .unwrap();
+        assert!(!retry);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Reply(r))
+            if r.stop == StopReason::MaxTokens && r.text() == "half writ"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn refusal_skips_calls_and_stops_without_retrying() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply = tool_reply(StopReason::Refusal);
+        let retry = handle_reply(reply, &mut Vec::new(), &tx, &mut 0)
+            .await
+            .unwrap();
+        assert!(!retry);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Reply(_))));
+        for id in ["read", "write"] {
+            assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolResult(r))
+                if r.call_id == id && r.is_error && r.content.contains("refused")));
+        }
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn dry_run_failure_skips_approval() {

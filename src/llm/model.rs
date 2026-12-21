@@ -41,6 +41,10 @@ pub struct Model {
     pub compat: Compat,
 }
 
+// Both models allow 384K tokens per reply, well above the default in thinking mode.
+// https://api-docs.deepseek.com/api/create-chat-completion/ (max_tokens)
+const DEEPSEEK_MAX_TOKENS: u32 = 393_216;
+
 const DEEPSEEK_COMPAT: Compat = Compat {
     reasoning_field: Some("reasoning_content"),
     refusal_fallbacks: false,
@@ -54,7 +58,7 @@ pub static MODELS: &[Model] = &[
         api: Api::OpenAiCompletions,
         base_url: "https://api.deepseek.com",
         api_key_env: "DEEPSEEK_API_KEY",
-        max_tokens: None,
+        max_tokens: Some(DEEPSEEK_MAX_TOKENS),
         // DeepSeek thinks by default, at effort high
         effort: None,
         // Flash can see images (api-docs.deepseek.com/guides/vision): an image_url block in the user message,
@@ -69,7 +73,7 @@ pub static MODELS: &[Model] = &[
         api: Api::OpenAiCompletions,
         base_url: "https://api.deepseek.com",
         api_key_env: "DEEPSEEK_API_KEY",
-        max_tokens: None,
+        max_tokens: Some(DEEPSEEK_MAX_TOKENS),
         // DeepSeek thinks by default, at effort high
         effort: None,
         vision: false,

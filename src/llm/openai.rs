@@ -169,7 +169,9 @@ fn assistant_json(model: &Model, reply: &AssistantMessage) -> Value {
             AssistantContent::Text(t) => text.push_str(t),
             // Thinking from other vendors' models (e.g. Claude) is sent as thinking too; this protocol has no use for the signature
             AssistantContent::Thinking { text: t, .. } => thinking.push_str(t),
-            AssistantContent::ToolCall(call) => tool_calls.push(tool_call_json(call)),
+            AssistantContent::ToolCall(call) => {
+                tool_calls.push(tool_call_json(call, reply.stop == StopReason::MaxTokens));
+            }
             // Blocks specific to other protocols are no use here
             AssistantContent::Opaque { .. } => {}
         }
@@ -194,9 +196,11 @@ fn assistant_json(model: &Model, reply: &AssistantMessage) -> Value {
 }
 
 /// {"id", "type": "function", "function": {"name", "arguments": "a JSON string"}}
-fn tool_call_json(call: &ToolCall) -> Value {
-    // In this protocol arguments is a string holding JSON. A raw string kept because parsing failed is sent back as is
+fn tool_call_json(call: &ToolCall, cut_off: bool) -> Value {
+    // Keep the call id for its result, but don't replay a potentially huge half-written
+    // JSON object on every retry. The result explains why the call didn't run.
     let arguments = match &call.arguments {
+        Value::String(_) if cut_off => "{}".to_string(),
         Value::String(raw) => raw.clone(),
         other => other.to_string(),
     };
@@ -402,14 +406,18 @@ mod tests {
             messages: vec![user("hi")],
             ..Context::default()
         };
-        assert_eq!(
-            request_body(deepseek(), &ctx),
-            json!({
-                "model": "deepseek-flash",
-                "messages": [{"role": "user", "content": "hi"}],
-                "stream": true,
-            })
-        );
+        for id in ["deepseek-flash", "deepseek-v4-pro"] {
+            let model = find(&format!("deepseek/{id}")).unwrap();
+            assert_eq!(
+                request_body(model, &ctx),
+                json!({
+                    "model": id,
+                    "max_tokens": 393_216,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": true,
+                })
+            );
+        }
     }
 
     #[test]
@@ -542,6 +550,7 @@ mod tests {
             request_body(deepseek(), &ctx),
             json!({
                 "model": "deepseek-flash",
+                "max_tokens": 393_216,
                 "stream": true,
                 "messages": [
                     {"role": "assistant", "content": null, "tool_calls": [
@@ -557,6 +566,20 @@ mod tests {
                 }}],
             })
         );
+    }
+
+    #[test]
+    fn cutoff_replays_thinking_and_call_id_without_partial_json() {
+        let sse = r#"data: {"choices":[{"delta":{"reasoning_content":"planning"}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"write_file","arguments":"{\"path\":"}}]},"finish_reason":"length"}]}
+
+"#;
+        let (_, reply) = replay(sse);
+        let message = assistant_json(deepseek(), &reply);
+        assert_eq!(message["reasoning_content"], "planning");
+        assert_eq!(message["tool_calls"][0]["id"], "call_1");
+        assert_eq!(message["tool_calls"][0]["function"]["arguments"], "{}");
     }
 
     #[test]
