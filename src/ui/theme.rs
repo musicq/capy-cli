@@ -68,3 +68,15 @@ pub const SYN_NUMBER: Color = Color::Rgb(200, 120, 50);
 pub const SYN_TYPE: Color = Color::Rgb(40, 145, 160);
 /// Function names at definition and call
 pub const SYN_FUNCTION: Color = Color::Rgb(65, 120, 205);
+
+// The capy header at the top of the message area (see header.rs). Mid-tones again, for light and dark terminals;
+// the header's text uses the terminal's own foreground, with DIM for the quieter parts.
+
+/// Caramel: the capybara's outline and eye, and the name "capy". The same colour as TOOL_DONE
+pub const CAPY: Color = Color::Rgb(176, 116, 60);
+/// Muted teal: the waterline, its ripples, and the keys in the hint line
+pub const WATER: Color = Color::Rgb(75, 143, 157);
+/// The yuzu floating on the water: the header's one accent
+pub const YUZU: Color = Color::Rgb(216, 150, 42);
+/// Mid grey: the bubbles that rise before the capybara surfaces (splash only)
+pub const BUBBLE: Color = Color::Rgb(139, 147, 158);

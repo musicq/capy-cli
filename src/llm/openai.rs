@@ -433,14 +433,14 @@ mod tests {
             stop: StopReason::EndTurn,
         };
         let ctx = Context {
-            system: "you are wren".to_string(),
+            system: "you are capy".to_string(),
             messages: vec![user("hi"), Message::Assistant(reply), user("bye")],
             tools: Vec::new(),
         };
         assert_eq!(
             request_body(deepseek(), &ctx)["messages"],
             json!([
-                {"role": "system", "content": "you are wren"},
+                {"role": "system", "content": "you are capy"},
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "content": "hi!", "reasoning_content": "let me think"},
                 {"role": "user", "content": "bye"},

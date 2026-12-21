@@ -150,7 +150,7 @@ mod tests {
 
     /// A file in the temp directory; the name includes the process id so tests don't collide
     fn temp_file(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("wren-attachment-{}-{name}", std::process::id()))
+        std::env::temp_dir().join(format!("capy-attachment-{}-{name}", std::process::id()))
     }
 
     fn png_bytes(width: u32, height: u32) -> Vec<u8> {
@@ -214,7 +214,7 @@ mod tests {
     #[test]
     fn pasted_paths_are_recognized() {
         let dir = std::env::temp_dir();
-        let with_space = dir.join(format!("wren attachment {}.png", std::process::id()));
+        let with_space = dir.join(format!("capy attachment {}.png", std::process::id()));
         let plain = temp_file("paste.png");
         let text_file = temp_file("paste.txt");
         std::fs::write(&with_space, png_bytes(1, 1)).unwrap();

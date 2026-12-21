@@ -482,7 +482,7 @@ data: {"type":"message_stop"}
 
         // Sent back: thinking with its signature, tool_use input as an object, the tool result and the following user input merged into one user message
         let ctx = Context {
-            system: "you are wren".to_string(),
+            system: "you are capy".to_string(),
             messages: vec![
                 Message::User(vec![UserContent::Text("look at a.rs".to_string())]),
                 Message::Assistant(reply),
@@ -496,7 +496,7 @@ data: {"type":"message_stop"}
             tools: Vec::new(),
         };
         let body = request_body(claude(), &ctx);
-        assert_eq!(body["system"], "you are wren");
+        assert_eq!(body["system"], "you are capy");
         assert_eq!(body["fallbacks"], "default");
         assert_eq!(
             body["messages"],

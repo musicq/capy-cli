@@ -13,6 +13,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::widgets::Widget;
 
+use super::header::Header;
 use layout::{Document, Toggle, VisualLine};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
 use selection::{ClickCounter, Hit, Selection};
@@ -112,9 +113,22 @@ pub struct MessageList {
     pressed_toggle: Option<(usize, Toggle)>,
     /// The top position to keep on the next render after expanding/collapsing
     keep_top: Option<u16>,
+    /// The capy header, drawn above the first message and scrolling away with the conversation
+    header: Option<Header>,
 }
 
 impl MessageList {
+    /// Set what the header shows (a splash frame, the model after /model). Returns whether it changed;
+    /// only then is the layout redone
+    pub fn set_header(&mut self, header: Header) -> bool {
+        if self.header.as_ref() == Some(&header) {
+            return false;
+        }
+        self.header = Some(header);
+        self.layout = None;
+        true
+    }
+
     /// Add a message and return its index, so it can be changed later with set_text
     pub fn push(&mut self, role: Role, text: String) -> usize {
         self.messages.push(Message::new(role, text));
@@ -435,6 +449,8 @@ impl MessageList {
 /// Implemented for &mut: render updates the layout cache, fixes scroll_up and records the visible height
 impl Widget for &mut MessageList {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        // The header is laid out for the whole width, scrollbar column included (see VisualLine::bleed)
+        let full = area;
         // The rightmost column is for the scrollbar. Kept even without a scrollbar, so text doesn't re-wrap and jump when one appears
         let [text_area, scrollbar_area] =
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
@@ -443,8 +459,13 @@ impl Widget for &mut MessageList {
         self.text_area = area;
 
         // Width changed (or never laid out): redo the layout
+        // The text width follows from the full width, so it's enough as the cache key for the header too
         if self.layout.as_ref().is_none_or(|(w, _)| *w != area.width) {
-            self.layout = Some((area.width, Document::build(&self.messages, area.width)));
+            let mut doc = Document::build(&self.messages, area.width);
+            if let Some(header) = &self.header {
+                doc.prepend_header(header.lines(full.width));
+            }
+            self.layout = Some((area.width, doc));
         }
         let Some((_, doc)) = &self.layout else {
             return;
@@ -463,7 +484,12 @@ impl Widget for &mut MessageList {
         // The selected part gets its highlight in to_line
         for (y, line) in (area.y..area.bottom()).zip(doc.lines.iter().skip(usize::from(top))) {
             let selected = self.selection.as_ref().and_then(|s| s.range_in(line.msg));
-            buf.set_line(area.x, y, &line.to_line(selected), area.width);
+            let (x, width) = if line.bleed {
+                (full.x, full.width)
+            } else {
+                (area.x, area.width)
+            };
+            buf.set_line(x, y, &line.to_line(selected), width);
         }
 
         self.scrollbar
@@ -688,5 +714,57 @@ mod tests {
         let shown = lines(&list);
         println!("run with a failed call, expanded:\n{}\n", shown.join("\n"));
         assert_eq!(shown[4], "  ◆ bash  cargo build  · ✗ exit status 101");
+    }
+
+    fn draw(list: &mut MessageList, height: u16) -> Vec<String> {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, height));
+        list.render(buf.area, &mut buf);
+        (0..height)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn header_scrolls_away_and_is_not_copyable() {
+        let mut list = MessageList::default();
+        let header = Header {
+            model: "claude-opus-5-5".to_string(),
+            dir: "~/p".to_string(),
+            frame: crate::ui::header::LAST_FRAME,
+        };
+        assert!(list.set_header(header.clone()));
+        assert!(!list.set_header(header));
+        list.push(Role::User, "hi".to_string());
+        let rows = draw(&mut list, 30);
+        // The header comes first, across the full width; then an empty line, then the conversation
+        assert!(rows[1].starts_with("              ╭─╮         capy  v0.1.0"));
+        assert!(rows[4].starts_with("┄╌─╯"));
+        assert_eq!(rows[7].trim_end(), " ▎ hi");
+
+        // Drag from inside the drawing down past the message: only the message's text is copied
+        list.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 2));
+        list.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 70, 7));
+        match list.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 70, 7)) {
+            MouseResult::Copy(text) => assert_eq!(text, "hi"),
+            _ => panic!("expected a copy"),
+        }
+
+        // A long conversation pushes the header off the top; scrolling back up brings it back
+        for i in 0..30 {
+            list.push(Role::User, format!("message {i}"));
+        }
+        let rows = draw(&mut list, 20);
+        assert!(!rows.iter().any(|row| row.contains("capy")));
+        list.scroll_up_by(1000);
+        assert!(draw(&mut list, 20)[1].contains("capy  v0.1.0"));
     }
 }

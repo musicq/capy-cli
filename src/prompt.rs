@@ -16,7 +16,7 @@ use crate::llm::Model;
 
 /// Byte-identical static instructions sent at the top of every session's system prompt.
 pub const STATIC_PROMPT: &str = "\
-You are wren, a coding agent working in the user's terminal.
+You are capy, a coding agent working in the user's terminal.
 
 # How to work
 - Look before you act. read_file, grep, glob and ls never need approval, so use them rather than bash to explore and read code.
@@ -120,6 +120,11 @@ impl SessionPrompt {
     pub fn capture() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self::capture_in(cwd)
+    }
+
+    /// The working directory capy was started in
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
     }
 
     /// The directory that identifies this project (input history is kept per project): the git top-level
@@ -582,7 +587,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let root = std::env::temp_dir()
-                .join(format!("wren-prompt-{name}-{}-{id}", std::process::id()));
+                .join(format!("capy-prompt-{name}-{}-{id}", std::process::id()));
             fs::create_dir_all(&root).unwrap();
             Self(root)
         }
@@ -628,7 +633,7 @@ mod tests {
         assert!(!STATIC_PROMPT.contains("BSD tools"));
         assert!(
             STATIC_PROMPT
-                .starts_with("You are wren, a coding agent working in the user's terminal.")
+                .starts_with("You are capy, a coding agent working in the user's terminal.")
         );
     }
 

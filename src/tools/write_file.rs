@@ -77,7 +77,7 @@ mod tests {
 
     #[tokio::test]
     async fn writes_and_creates_dirs() {
-        let dir = std::env::temp_dir().join(format!("wren-write-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("capy-write-{}", std::process::id()));
         let path = dir.join("a/b.txt");
         let path = path.to_str().unwrap();
         let out = run(&json!({"path": path, "content": "x\ny\n"}))

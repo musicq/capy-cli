@@ -1,8 +1,9 @@
 //! Input history: what the user sent before, recalled with Up/Down in the input box, kept across sessions per project.
 //!
-//! One file for all projects, ~/.wren/history.jsonl, one JSON object per line: {"project", "text", "ts"}.
+//! One file for all projects, ~/.capy/history.jsonl, one JSON object per line: {"project", "text", "ts"}.
+//! Before the rename from wren it was ~/.wren/history.jsonl; the first start of capy moves it over (migrate_from_wren).
 //! JSON Lines because appending is just writing one more line: no need to read, change and rewrite the whole file,
-//! and several wren sessions can append at the same time (each line goes out in a single write on a file opened in
+//! and several capy sessions can append at the same time (each line goes out in a single write on a file opened in
 //! append mode, which the OS keeps from interleaving).
 //!
 //! History is a convenience: when the file can't be read or written (no HOME, permissions, a full disk),
@@ -39,10 +40,11 @@ pub struct History {
 }
 
 impl History {
-    /// ~/.wren/history.jsonl. None when HOME isn't set
+    /// ~/.capy/history.jsonl, after moving over an older ~/.wren/history.jsonl. None when HOME isn't set
     pub fn default_path() -> Option<PathBuf> {
-        let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-        Some(PathBuf::from(home).join(".wren").join("history.jsonl"))
+        let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty())?);
+        migrate_from_wren(&home);
+        Some(path_in(&home))
     }
 
     /// Read the file once at startup: keep this project's last MAX_ENTRIES entries, trim the file if it grew too long.
@@ -98,6 +100,39 @@ impl History {
     }
 }
 
+/// Where the history file lives under a home directory
+fn path_in(home: &Path) -> PathBuf {
+    home.join(".capy").join("history.jsonl")
+}
+
+/// capy used to be called wren and kept its history in ~/.wren/history.jsonl. If capy has no history file yet but
+/// wren left one, move it over: rename, or copy when rename fails (another filesystem). Only that one file moves;
+/// whatever else is in ~/.wren stays. An existing ~/.capy/history.jsonl is never replaced, and errors are ignored:
+/// at worst the old history doesn't show up. The home is a parameter so tests can use a temp directory
+fn migrate_from_wren(home: &Path) {
+    let new = path_in(home);
+    let old = home.join(".wren").join("history.jsonl");
+    // symlink_metadata rather than exists(): a dangling symlink at the new path still counts as "there", so nothing is written through it
+    if new.symlink_metadata().is_ok() || !old.is_file() {
+        return;
+    }
+    if let Some(dir) = new.parent()
+        && fs::create_dir_all(dir).is_err()
+    {
+        return;
+    }
+    if fs::rename(&old, &new).is_err() {
+        let _ = copy_new(&old, &new);
+    }
+}
+
+/// Copy into a file that must not exist yet (create_new), so a file another session created a moment ago is never overwritten
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let mut target = OpenOptions::new().write(true).create_new(true).open(to)?;
+    std::io::copy(&mut source, &mut target).map(|_| ())
+}
+
 /// Append one entry. The whole line, newline included, goes out in one write call: in append mode each write
 /// lands at the end of the file as a unit, so lines from sessions appending at the same time don't mix
 fn append(path: &Path, project: &str, text: &str) -> std::io::Result<()> {
@@ -136,7 +171,7 @@ mod tests {
 
     /// A fresh temp directory per test; the real home is never touched
     fn temp_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("wren-history-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("capy-history-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join("nested").join("history.jsonl")
     }
@@ -257,6 +292,62 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap().lines().count(),
             TRIM_ABOVE
+        );
+    }
+
+    /// A fake home with an old ~/.wren history (plus another file that must stay put)
+    fn wren_home(name: &str) -> PathBuf {
+        let home = temp_file(name).parent().unwrap().to_path_buf();
+        fs::create_dir_all(home.join(".wren")).unwrap();
+        fs::write(home.join(".wren").join("history.jsonl"), line("/p", "old")).unwrap();
+        fs::write(home.join(".wren").join("other"), "keep").unwrap();
+        home
+    }
+
+    #[test]
+    fn moves_wren_history_over() {
+        let home = wren_home("migrate");
+        migrate_from_wren(&home);
+        let history = History::load(Some(path_in(&home)), Path::new("/p"));
+        assert_eq!(history.entries(), ["old"]);
+        assert!(!home.join(".wren").join("history.jsonl").exists());
+        // The rest of ~/.wren is left alone
+        assert_eq!(
+            fs::read_to_string(home.join(".wren").join("other")).unwrap(),
+            "keep"
+        );
+        // Running again (every later start) changes nothing
+        migrate_from_wren(&home);
+        assert_eq!(
+            History::load(Some(path_in(&home)), Path::new("/p")).entries(),
+            ["old"]
+        );
+    }
+
+    #[test]
+    fn never_overwrites_capy_history() {
+        let home = wren_home("migrate-existing");
+        fs::create_dir_all(home.join(".capy")).unwrap();
+        fs::write(path_in(&home), line("/p", "new")).unwrap();
+        migrate_from_wren(&home);
+        assert_eq!(
+            History::load(Some(path_in(&home)), Path::new("/p")).entries(),
+            ["new"]
+        );
+        // The old file stays where it was
+        assert!(home.join(".wren").join("history.jsonl").exists());
+
+        // No old history at all: nothing is created
+        let empty = temp_file("migrate-none").parent().unwrap().to_path_buf();
+        fs::create_dir_all(&empty).unwrap();
+        migrate_from_wren(&empty);
+        assert!(!empty.join(".capy").exists());
+
+        // copy_new refuses to replace a file
+        assert!(copy_new(&home.join(".wren").join("history.jsonl"), &path_in(&home)).is_err());
+        assert_eq!(
+            History::load(Some(path_in(&home)), Path::new("/p")).entries(),
+            ["new"]
         );
     }
 

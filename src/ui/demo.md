@@ -19,7 +19,7 @@ And a link: [ratatui](https://ratatui.rs).
 
 ```rust
 fn main() {
-    println!("hello wren");
+    println!("hello capy");
 }
 ```
 

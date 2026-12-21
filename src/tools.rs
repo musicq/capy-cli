@@ -283,7 +283,7 @@ mod tests {
 
     impl Tree {
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("wren-{name}-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("capy-{name}-{}", std::process::id()));
             fs::create_dir(&root).unwrap();
             Self(root)
         }
@@ -531,21 +531,21 @@ mod tests {
 
     #[test]
     fn titles_show_paths_relative_to_cwd() {
-        let cwd = std::path::Path::new("/home/me/wren");
+        let cwd = std::path::Path::new("/home/me/capy");
         assert_eq!(
-            display_path("/home/me/wren/src/agent.rs", cwd),
+            display_path("/home/me/capy/src/agent.rs", cwd),
             "src/agent.rs"
         );
-        assert_eq!(display_path("/home/me/wren", cwd), ".");
-        assert_eq!(display_path("/home/me/wren/", cwd), ".");
+        assert_eq!(display_path("/home/me/capy", cwd), ".");
+        assert_eq!(display_path("/home/me/capy/", cwd), ".");
         // Outside, or only a name prefix in common, or already relative: unchanged
         assert_eq!(
             display_path("/home/me/other/a.rs", cwd),
             "/home/me/other/a.rs"
         );
         assert_eq!(
-            display_path("/home/me/wrenx/a.rs", cwd),
-            "/home/me/wrenx/a.rs"
+            display_path("/home/me/capyx/a.rs", cwd),
+            "/home/me/capyx/a.rs"
         );
         assert_eq!(display_path("src/a.rs", cwd), "src/a.rs");
 

@@ -322,7 +322,7 @@ mod tests {
             id: "call_1".to_string(),
             name: "edit_file".to_string(),
             arguments: json!({
-                "path": "no/such/wren-test-file.rs",
+                "path": "no/such/capy-test-file.rs",
                 "edits": [{"old_string": "a", "new_string": "b"}],
             }),
         };
@@ -392,6 +392,6 @@ mod tests {
         }
         println!("answer: {answer}");
         assert!(used_tool, "the model should read the file first");
-        assert!(answer.contains("wren"));
+        assert!(answer.contains("capy"));
     }
 }

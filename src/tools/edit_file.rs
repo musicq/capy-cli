@@ -760,7 +760,7 @@ mod tests {
     fn temp_path(name: &str) -> std::path::PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("wren-edit-{name}-{}-{id}", std::process::id()))
+        std::env::temp_dir().join(format!("capy-edit-{name}-{}-{id}", std::process::id()))
     }
 
     #[test]

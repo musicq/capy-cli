@@ -1,7 +1,12 @@
 [package]
-name = "wren"
+name = "capy-cli"
 version = "0.1.0"
 edition = "2024"
+
+# The command is `capy`; the package is capy-cli
+[[bin]]
+name = "capy"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"

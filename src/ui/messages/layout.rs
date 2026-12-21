@@ -57,6 +57,9 @@ pub struct VisualLine {
     pub toggle: Option<Toggle>,
     /// This line is expanded tool content that scrolls on its own: the furthest it can scroll. None = not scrollable
     pub scroll_max: Option<usize>,
+    /// Drawn across the whole message area, margins and scrollbar column included, instead of inside the text margins.
+    /// Only the header's lines: its drawing is laid out for the terminal's full width
+    pub bleed: bool,
 }
 
 impl VisualLine {
@@ -168,10 +171,46 @@ impl Document {
                 pieces: Vec::new(),
                 toggle: None,
                 scroll_max: None,
+                bleed: false,
             });
             msg_index = next;
         }
         doc
+    }
+}
+
+impl Document {
+    /// Put the header's lines in front of the messages, followed by the usual empty line. They are all decoration
+    /// (no source), so the header scrolls with the conversation but can't be selected or copied, like the empty
+    /// lines between messages. They are tagged with message 0, which is harmless: lines without content never take part in selection
+    pub fn prepend_header(&mut self, header: Vec<Line<'static>>) {
+        let blank = VisualLine {
+            msg: 0,
+            pieces: Vec::new(),
+            toggle: None,
+            scroll_max: None,
+            bleed: false,
+        };
+        let lines: Vec<VisualLine> = header
+            .into_iter()
+            .map(|line| VisualLine {
+                msg: 0,
+                pieces: line
+                    .spans
+                    .into_iter()
+                    .map(|span| Piece {
+                        text: span.content.into_owned(),
+                        style: span.style,
+                        source: None,
+                    })
+                    .collect(),
+                toggle: None,
+                scroll_max: None,
+                bleed: true,
+            })
+            .chain(std::iter::once(blank))
+            .collect();
+        self.lines.splice(0..0, lines);
     }
 }
 
@@ -561,6 +600,7 @@ impl MessageBuilder {
             pieces,
             toggle: None,
             scroll_max: None,
+            bleed: false,
         });
     }
 

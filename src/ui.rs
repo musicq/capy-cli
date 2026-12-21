@@ -1,5 +1,6 @@
 mod approval;
 mod clipboard;
+mod header;
 mod highlight;
 mod history;
 mod input;
@@ -36,6 +37,7 @@ use crate::llm::{self, Message, Model, ToolResult, UserContent};
 use crate::prompt::SessionPrompt;
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
+use header::{Header, Splash};
 use history::History;
 use input::{InputBox, Submission};
 use messages::{MessageList, MouseResult, Role};
@@ -112,6 +114,10 @@ struct App {
     turn: TurnView,
     /// The thinking seconds drawn last time; only redraw when it changes
     drawn_thinking: Option<u64>,
+    /// The startup animation that draws the header at the top of the message area
+    splash: Splash,
+    /// The working directory as the header shows it (home as ~). Fixed for the session
+    header_dir: String,
 }
 
 /// An agent turn running in the background
@@ -151,14 +157,19 @@ struct Approval {
 impl App {
     fn new() -> io::Result<Self> {
         let prompt = SessionPrompt::capture();
-        // Tests build whole Apps; they must never read or write the real ~/.wren
+        // Tests build whole Apps; they must never read or write the real ~/.capy
         let path = if cfg!(test) {
             None
         } else {
             History::default_path()
         };
         let inputs = History::load(path, &prompt.project_dir());
-        Ok(App {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let header_dir = header::shown_dir(prompt.cwd(), home.as_deref());
+        // No splash in tests (they look at the finished header), nor with CAPY_NO_SPLASH set to anything
+        let splash =
+            Splash::new(!cfg!(test) && header::splash_wanted(std::env::var_os("CAPY_NO_SPLASH")));
+        let mut app = App {
             messages: MessageList::default(),
             input: InputBox::default(),
             pointer: Pointer::default(),
@@ -176,18 +187,29 @@ impl App {
             running: None,
             turn: TurnView::default(),
             drawn_thinking: None,
-        })
+            splash,
+            header_dir,
+        };
+        app.update_header();
+        Ok(app)
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         // Whether to redraw this round. While waiting for a reply we wake every 50ms; if nothing arrived, don't draw:
         // every draw makes ratatui show and move the cursor again, and drawing too often makes the cursor flicker
         let mut redraw = true;
+        // The splash's clock starts now, right before the first draw
+        self.splash.start();
         while !self.exit {
             // Auto-scroll while drag-selecting at the edge runs on time: check every round whether it's due.
             // It's here rather than only on "event wait timed out", because with the mouse moving events keep coming and the timeout never happens
             self.messages.on_tick();
             if self.receive_events() {
+                redraw = true;
+            }
+            // A new splash frame is due, or the model changed: the header changed, draw it.
+            // Waking on a timeout for a splash frame comes back here, so the frame is picked up before drawing
+            if self.update_header() {
                 redraw = true;
             }
             if redraw {
@@ -224,13 +246,30 @@ impl App {
         // While waiting for a reply, wake every 50ms to check the channel.
         // That's the simplest approach; switching to tokio's select! later would wake us as soon as a reply arrives
         let waiting = self.running.is_some().then_some(Duration::from_millis(50));
-        [self.toast.next_frame(), self.messages.next_tick(), waiting]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.toast.next_frame(),
+            self.messages.next_tick(),
+            waiting,
+            self.splash.next_frame(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Bring the header up to date: the splash frame due now, the current model. Returns whether it changed
+    fn update_header(&mut self) -> bool {
+        let header = Header {
+            model: self.model.id.to_string(),
+            dir: self.header_dir.clone(),
+            frame: self.splash.frame(),
+        };
+        self.messages.set_header(header)
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        // Any key ends the splash, and is then handled as usual: a typed character still lands in the input box
+        self.splash.skip();
         match key.code {
             // In raw mode the terminal doesn't turn Ctrl+C into an interrupt signal; it's an ordinary key: c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
@@ -271,6 +310,8 @@ impl App {
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) -> io::Result<()> {
+        // Like a key, any mouse event ends the splash before it's handled
+        self.splash.skip();
         // The permission badge sits on the input box's bottom border: click to switch modes, hover for the shortcut.
         // While the approval panel is up the badge isn't shown, its area is empty and it gets no clicks
         if self.permission_badge.handle_mouse(mouse) {
@@ -361,6 +402,7 @@ impl App {
     /// Pasted text. If the whole thing is a few image file paths (files dragged into the terminal,
     /// copied in Finder), read them as image attachments; otherwise paste it into the input box as text
     fn on_paste(&mut self, text: String) {
+        self.splash.skip();
         let paths = attachment::image_paths(&text);
         if paths.is_empty() {
             self.input.paste(&text);
@@ -621,6 +663,12 @@ impl App {
         let [messages_area, bottom_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(bottom_height)])
                 .areas(screen);
+        // Too short to show the whole header above the input box: don't animate a picture that can't be seen,
+        // show the finished header straight away and let the message area show what fits
+        if self.splash.is_playing() && messages_area.height < header::height(messages_area.width) {
+            self.splash.skip();
+            self.update_header();
+        }
 
         frame.render_widget(&mut self.messages, messages_area);
         // While the approval panel is up the permission badge isn't on screen; clear its area so an invisible badge can't be hovered or clicked
@@ -808,5 +856,105 @@ mod tests {
             assert!(app.running.is_none());
             assert_eq!(app.permission, PermissionMode::AlwaysAsk);
         }
+    }
+
+    /// The whole screen as text, one string per row
+    fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let frame = terminal.draw(|frame| app.render(frame)).unwrap();
+        (0..height)
+            .map(|y| (0..width).map(|x| frame.buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        // The event loop brings the header up to date at the top of every round
+        app.update_header();
+    }
+
+    #[test]
+    fn header_is_at_the_top_without_a_splash_in_tests() {
+        let mut app = App::new().unwrap();
+        assert!(!app.splash.is_playing());
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[1].contains("╭─╮         capy  v0.1.0"), "{rows:#?}");
+        assert!(rows[2].contains("deepseek-flash"));
+        assert!(rows[5].contains("↑↓ history  ⇧Tab permission mode  /model switch model"));
+        // The header spans the full width, like the mockup: the drawing starts at column 3
+        assert!(rows[3].starts_with("   ╭──────╯"));
+    }
+
+    #[test]
+    fn a_key_skips_the_splash_and_still_counts() {
+        let mut app = App::new().unwrap();
+        app.splash = Splash::new(true);
+        app.update_header();
+        assert!(app.splash.is_playing());
+        // Frame 0: only the start of the waterline, no name yet
+        let rows = screen(&mut app, 80, 24);
+        assert!(!rows.iter().any(|row| row.contains("capy")));
+
+        key(&mut app, KeyCode::Char('/'));
+        assert!(!app.splash.is_playing());
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[1].contains("capy  v0.1.0"));
+        // The key that skipped it is in the input box
+        assert!(rows.iter().any(|row| row.starts_with("│ / ")), "{rows:#?}");
+
+        // The rest of the typing works as usual, and Enter sends
+        for c in "model".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        key(&mut app, KeyCode::Enter);
+        let rows = screen(&mut app, 80, 40);
+        assert!(
+            rows.iter().any(|row| row.contains("Available models")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_mouse_event_skips_the_splash() {
+        let mut app = App::new().unwrap();
+        app.splash = Splash::new(true);
+        app.update_header();
+        let moved = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(moved).unwrap();
+        assert!(!app.splash.is_playing());
+    }
+
+    #[test]
+    fn short_terminal_skips_the_splash() {
+        let mut app = App::new().unwrap();
+        app.splash = Splash::new(true);
+        app.update_header();
+        // 9 rows: the input box takes 5, leaving 4 for a 6-row header
+        screen(&mut app, 80, 9);
+        assert!(!app.splash.is_playing());
+        // Tall enough: it keeps playing
+        let mut app = App::new().unwrap();
+        app.splash = Splash::new(true);
+        app.update_header();
+        screen(&mut app, 80, 24);
+        assert!(app.splash.is_playing());
+    }
+
+    #[test]
+    fn header_follows_the_model() {
+        let mut app = App::new().unwrap();
+        let start = app.model.id;
+        assert!(screen(&mut app, 80, 24)[2].contains(start));
+        let other = llm::MODELS.iter().find(|m| m.id != start).unwrap();
+        app.switch_model(&format!("{}/{}", other.provider, other.id));
+        app.update_header();
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[2].contains(other.id), "{rows:#?}");
+        assert!(!rows[2].contains(start));
     }
 }

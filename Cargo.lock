@@ -200,6 +200,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "capy-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "base64 0.22.1",
+ "ignore",
+ "image",
+ "pulldown-cmark",
+ "ratatui",
+ "ratatui-textarea",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "syntect",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3430,28 +3452,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
-name = "wren"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "base64 0.22.1",
- "ignore",
- "image",
- "pulldown-cmark",
- "ratatui",
- "ratatui-textarea",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "syntect",
- "tokio",
- "unicode-segmentation",
- "unicode-width",
-]
 
 [[package]]
 name = "writeable"
