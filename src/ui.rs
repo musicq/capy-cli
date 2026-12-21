@@ -892,7 +892,7 @@ impl App {
                 effort: self.effort_for(self.model),
             };
             self.model_label.render(&model, border, frame.buffer_mut());
-            // Waiting for a reply or thinking: "thinking" and the seconds on the left of the input box's top border
+            // The request status and elapsed seconds sit on the left of the top border.
             let top_border = Rect::new(
                 bottom_area.x + 2,
                 bottom_area.y,
@@ -901,7 +901,7 @@ impl App {
             );
             self.drawn_thinking = self.turn.thinking_seconds();
             let meter_border = if let Some(seconds) = self.drawn_thinking {
-                let title = thinking_title(seconds);
+                let title = request_title(seconds, self.effort_for(self.model));
                 let used = (title.width() as u16).saturating_add(1);
                 frame.render_widget(title, top_border);
                 Rect::new(
@@ -974,11 +974,16 @@ fn key_status(model: &Model) -> KeyStatus {
 /// The markdown rendering demo, shown when you send /md
 const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
 
-/// "✻ thinking 3s · esc to cancel" above the input box
-fn thinking_title(seconds: u64) -> Line<'static> {
+/// Show the elapsed time until the first text or tool call, even with thinking disabled.
+fn request_title(seconds: u64, effort: Option<&str>) -> Line<'static> {
+    let status = if effort == Some("none") {
+        "waiting"
+    } else {
+        "thinking"
+    };
     Line::from(vec![
         Span::styled(" ✻ ", Style::new().fg(ACCENT)),
-        Span::styled("thinking", Style::new().fg(ACCENT).italic()),
+        Span::styled(status, Style::new().fg(ACCENT).italic()),
         Span::styled(
             format!(" {seconds}s · esc to cancel "),
             Style::new().fg(MUTED),
@@ -1155,7 +1160,7 @@ mod tests {
             }
             assert!(app.running.is_none());
             assert!(!app.is_asking());
-            assert!(bottom_row(&mut app, 80).starts_with("╰─ deepseek/deepseek-flash ─"));
+            assert!(bottom_row(&mut app, 80).starts_with("╰─ deepseek/deepseek-flash · high ─"));
         }
     }
 
@@ -1345,7 +1350,10 @@ mod tests {
     fn model_label_sits_bottom_left() {
         let mut app = App::new().unwrap();
         let row = bottom_row(&mut app, 80);
-        assert!(row.starts_with("╰─ deepseek/deepseek-flash ─"), "{row}");
+        assert!(
+            row.starts_with("╰─ deepseek/deepseek-flash · high ─"),
+            "{row}"
+        );
         // The rest of the border is plain: no permission badge any more
         assert!(row.ends_with("──────╯"), "{row}");
     }
@@ -1460,7 +1468,9 @@ mod tests {
             rows[17].starts_with("│ › ● deepseek   deepseek-flash"),
             "{rows:#?}"
         );
-        assert!(rows[23].contains("↑↓ choose · Enter switch · Esc cancel · type to filter"));
+        assert!(
+            rows[23].contains("↑↓ choose · ←→ effort · Enter next · Esc cancel · type to filter")
+        );
         // The label isn't on screen, nor reachable by the mouse
         assert!(!app.model_label.contains(Position::new(5, 23)));
         // Nothing went into the conversation: no list, no "/model" message
@@ -1521,7 +1531,7 @@ mod tests {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Right);
-        assert!(!screen(&mut app, 80, 24)[23].contains("←→ effort"));
+        assert!(screen(&mut app, 80, 24)[17].contains("‹ max ›"));
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Left);
         let rows = screen(&mut app, 80, 24);
@@ -1623,16 +1633,31 @@ mod tests {
         assert!(app.history.is_empty() && app.running.is_none());
     }
 
+    fn app_with_plain_model() -> App {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+            model = "deepseek/plain"
+            [[models]]
+            provider = "deepseek"
+            id = "plain"
+            api = "openai"
+        "#,
+        )
+        .unwrap();
+        let registry = Box::leak(Box::new(llm::Registry::load(Some(&path))));
+        App::with_registry(registry).unwrap()
+    }
+
     #[test]
     fn effort_rejects_unsupported_invalid_and_busy_changes() {
-        let mut app = App::new().unwrap();
+        let mut app = app_with_plain_model();
         assert!(app.effort_levels().is_empty());
         for command in ["/effort", "/effort max"] {
             send(&mut app, command);
-            assert_eq!(
-                app.toast.text(),
-                Some("deepseek-flash has no effort setting")
-            );
+            assert_eq!(app.toast.text(), Some("plain has no effort setting"));
             assert!(app.picker.is_none());
         }
         use_model(&mut app, "anthropic/claude-opus-5-5");
@@ -1656,8 +1681,9 @@ mod tests {
         assert!(app.picker.is_none());
         assert_eq!(app.model.name(), "deepseek/deepseek-flash");
         assert!(app.toast.text().is_none());
-        // Enter on the current model just closes it
+        // Confirm the current model and its current effort.
         open_with_keys(&mut app);
+        key(&mut app, KeyCode::Enter);
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_none());
         assert!(app.toast.text().is_none());
@@ -1687,8 +1713,8 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_effort_closes_quietly_and_deepseek_switches_directly() {
-        let mut app = App::new().unwrap();
+    fn unchanged_effort_closes_quietly_and_plain_model_switches_directly() {
+        let mut app = app_with_plain_model();
         use_model(&mut app, "anthropic/claude-opus-5-5");
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Enter);
@@ -1698,11 +1724,70 @@ mod tests {
         assert!(app.toast.text().is_none());
 
         open_with_keys(&mut app);
-        app.on_paste("flash".into());
+        app.on_paste("plain".into());
+        key(&mut app, KeyCode::Right);
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[23].contains("Enter switch") && !rows[23].contains("←→ effort"));
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_none());
-        assert_eq!(app.model.id, "deepseek-flash");
+        assert_eq!(app.model.id, "plain");
         assert_eq!(app.effort_for(app.model), None);
+    }
+
+    #[test]
+    fn deepseek_picker_offers_four_levels_on_both_models() {
+        let mut app = App::new().unwrap();
+        for id in ["deepseek-v4-pro", "deepseek-flash"] {
+            open_with_keys(&mut app);
+            app.on_paste(id.into());
+            key(&mut app, KeyCode::Enter);
+            let rows = screen(&mut app, 80, 24);
+            assert!(rows[18].contains(&format!("Effort for {id}")));
+            assert!(rows[19].starts_with("│     none "));
+            assert!(rows[20].starts_with("│     low "));
+            assert!(rows[21].starts_with("│ › ● high "));
+            assert!(rows[22].starts_with("│     max "));
+            key(&mut app, KeyCode::Down);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(app.model.id, id);
+            assert_eq!(app.effort_for(app.model), Some("max"));
+        }
+    }
+
+    #[test]
+    fn effort_none_shows_waiting_then_only_the_text_reply() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/effort ");
+        let levels = popup_rows(&mut app);
+        assert_eq!(levels.len(), 4);
+        assert!(levels[2].contains("› ● high"));
+        typed(&mut app, "none");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.toast.text(), Some("Effort: none"));
+        assert!(bottom_row(&mut app, 80).starts_with("╰─ deepseek/deepseek-flash · none ─"));
+        assert!(app.history.is_empty());
+
+        let tx = start_turn(&mut app);
+        tx.send(AgentEvent::RequestStart).unwrap();
+        app.receive_events();
+        assert!(input_top_row(&mut app, 80).contains("waiting"));
+        tx.send(AgentEvent::Stream(StreamEvent::TextDelta("hello".into())))
+            .unwrap();
+        tx.send(AgentEvent::Reply(llm::AssistantMessage {
+            content: vec![llm::AssistantContent::Text("hello".into())],
+            stop: llm::StopReason::EndTurn,
+        }))
+        .unwrap();
+        tx.send(AgentEvent::Done).unwrap();
+        app.receive_events();
+        let rows = screen(&mut app, 80, 24);
+        let body: Vec<_> = rows[6..19]
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(body.len(), 1, "{rows:#?}");
+        assert!(body[0].contains("hello"));
+        assert!(!rows[19].contains("waiting") && !rows[19].contains("thinking"));
     }
 
     #[test]
@@ -1824,7 +1909,7 @@ mod tests {
                 "{height}: {rows:#?}"
             );
             assert!(
-                rows[height as usize - 1].contains("Enter switch"),
+                rows[height as usize - 1].contains("Enter next"),
                 "{height}: {rows:#?}"
             );
             // The panel gets what's left above the message area's 3 rows, but never less than 3 rows itself
@@ -1987,14 +2072,11 @@ mod tests {
 
     #[test]
     fn effort_popup_uses_supported_levels_and_the_session_choice() {
-        let mut app = App::new().unwrap();
+        let mut app = app_with_plain_model();
         typed(&mut app, "/effort ");
         assert!(popup_rows(&mut app).is_empty());
         key(&mut app, KeyCode::Enter);
-        assert_eq!(
-            app.toast.text(),
-            Some("deepseek-flash has no effort setting")
-        );
+        assert_eq!(app.toast.text(), Some("plain has no effort setting"));
         assert!(app.picker.is_none());
 
         use_model(&mut app, "anthropic/claude-opus-5-5");

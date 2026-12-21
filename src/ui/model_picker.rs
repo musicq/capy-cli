@@ -556,61 +556,35 @@ fn fit(text: &str, width: usize) -> String {
 mod tests {
     use super::*;
 
-    fn row(
-        provider: &str,
-        id: &str,
-        effort: Option<&'static str>,
-        vision: bool,
-        key: KeyStatus,
-    ) -> PickerRow {
+    fn row(provider: &str, id: &str, vision: bool, key: KeyStatus) -> PickerRow {
         PickerRow {
             provider: provider.into(),
             id: id.into(),
-            effort,
-            efforts: if effort.is_some() {
-                &["low", "medium", "high", "xhigh", "max"]
-            } else {
-                &[]
-            },
+            effort: None,
+            efforts: &[],
             vision,
             key,
         }
     }
 
-    /// The built-in table, in registry order
+    /// Use the real capabilities but keep key availability independent of the environment.
     fn builtins() -> Vec<PickerRow> {
-        vec![
-            row("deepseek", "deepseek-flash", None, true, KeyStatus::Found),
-            row("deepseek", "deepseek-v4-pro", None, false, KeyStatus::Found),
-            row(
-                "anthropic",
-                "claude-fable-5-2",
-                Some("high"),
-                true,
-                KeyStatus::AntLogin,
-            ),
-            row(
-                "anthropic",
-                "claude-opus-5-5",
-                Some("high"),
-                true,
-                KeyStatus::AntLogin,
-            ),
-            row(
-                "anthropic",
-                "claude-sonnet-5-5",
-                Some("high"),
-                true,
-                KeyStatus::AntLogin,
-            ),
-            row(
-                "anthropic",
-                "claude-haiku-5-5",
-                Some("medium"),
-                true,
-                KeyStatus::AntLogin,
-            ),
-        ]
+        crate::llm::REGISTRY
+            .models
+            .iter()
+            .map(|model| PickerRow {
+                provider: model.provider.clone(),
+                id: model.id.clone(),
+                effort: model.effort,
+                efforts: model.efforts,
+                vision: model.vision,
+                key: if model.can_use_ant() {
+                    KeyStatus::AntLogin
+                } else {
+                    KeyStatus::Found
+                },
+            })
+            .collect()
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -681,7 +655,7 @@ mod tests {
         assert_eq!(rows.len(), 8);
         assert!(rows[0].starts_with("╭ Switch model ─"), "{rows:#?}");
         assert!(
-            rows[1].starts_with("│ › ● deepseek   deepseek-flash                 vision"),
+            rows[1].starts_with("│ › ● deepseek   deepseek-flash     ‹ high ›    vision"),
             "{rows:#?}"
         );
         // The provider only on the first row of its group
@@ -698,7 +672,9 @@ mod tests {
             rows[6].contains("claude-haiku-5-5     medium    vision"),
             "{rows:#?}"
         );
-        assert!(rows[7].contains("↑↓ choose · Enter switch · Esc cancel · type to filter"));
+        assert!(
+            rows[7].contains("↑↓ choose · ←→ effort · Enter next · Esc cancel · type to filter")
+        );
         // Everything fits: no position on the border
         assert!(!rows[7].contains("/6"));
     }
@@ -706,13 +682,7 @@ mod tests {
     #[test]
     fn rows_are_grouped_by_provider_in_registry_order() {
         let mut rows = builtins();
-        rows.push(row(
-            "deepseek",
-            "deepseek-extra",
-            None,
-            false,
-            KeyStatus::Missing,
-        ));
+        rows.push(row("deepseek", "deepseek-extra", false, KeyStatus::Missing));
         let mut p = ModelPicker::new(rows, 0);
         assert_eq!(p.matches, [0, 1, 6, 2, 3, 4, 5]);
         let text = draw_full(&mut p);
@@ -833,15 +803,7 @@ mod tests {
 
     fn many(n: usize) -> Vec<PickerRow> {
         (0..n)
-            .map(|i| {
-                row(
-                    "custom",
-                    &format!("model-{i:02}"),
-                    None,
-                    false,
-                    KeyStatus::Found,
-                )
-            })
+            .map(|i| row("custom", &format!("model-{i:02}"), false, KeyStatus::Found))
             .collect()
     }
 
@@ -914,7 +876,7 @@ mod tests {
     #[test]
     fn long_ids_are_cut() {
         let long = "x".repeat(50);
-        let mut p = ModelPicker::new(vec![row("r", &long, None, true, KeyStatus::Missing)], 0);
+        let mut p = ModelPicker::new(vec![row("r", &long, true, KeyStatus::Missing)], 0);
         let rows = draw_full(&mut p);
         assert!(
             rows[1].contains(&format!("{}…  vision  no key", "x".repeat(35))),

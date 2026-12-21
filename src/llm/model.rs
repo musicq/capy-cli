@@ -103,6 +103,13 @@ impl Model {
         }
     }
 
+    /// Use a session override only when this model accepts it.
+    pub(super) fn request_effort(&self, selected: Option<&'static str>) -> Option<&'static str> {
+        selected
+            .filter(|level| self.efforts.contains(level))
+            .or(self.effort)
+    }
+
     /// Use the same unambiguous name in the config and in `/model`, e.g. deepseek/deepseek-flash.
     pub fn name(&self) -> String {
         format!("{}/{}", self.provider, self.id)
@@ -135,14 +142,17 @@ impl Model {
 /// Give each registry a fresh table so config overrides leave the defaults intact.
 pub(super) fn builtins() -> Vec<Model> {
     // Both models allow 384K tokens per reply, well above the default in thinking mode.
-    // https://api-docs.deepseek.com/api/create-chat-completion/ (max_tokens)
-    // DeepSeek already thinks at high effort by default.
+    // Use reasoning_effort alone: "none" disables thinking, "high" is the default.
+    // https://api-docs.deepseek.com/api/create-chat-completion/
+    // https://api-docs.deepseek.com/guides/thinking_mode
     // List prices (USD per 1M tokens) use peak rates; off-peak (outside 01:00–04:00 &
     // 06:00–10:00 UTC Mon–Fri, plus weekends and Chinese public holidays) is 50% of peak.
     // DeepSeek caches automatically on disk with no separate cache-write charge.
     // https://api-docs.deepseek.com/quick_start/pricing/
     let deepseek = |id, vision, input, output, cache_read| Model {
         max_tokens: Some(393_216),
+        effort: Some("high"),
+        efforts: &["none", "low", "high", "max"],
         vision,
         price: Price {
             input: Some(input),

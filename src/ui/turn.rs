@@ -1,7 +1,7 @@
 //! Turns the agent's events into what the message area shows.
 //!
 //! A model request grows on screen like this:
-//! while waiting and thinking, the input box's top border shows "thinking Ns" and the thinking stays out of the message area
+//! the input box shows elapsed time until the first text or tool call. Thinking stays out of the message area
 //! -> reply text (shown as it arrives) -> one entry per tool call (the result is filled in when it comes back)
 
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use crate::tools;
 #[derive(Default)]
 pub struct TurnView {
     /// The request was sent and nothing visible has come out yet (waiting, or thinking): since when.
-    /// During this time "thinking" is shown above the input box
+    /// The input border shows "waiting" when thinking is disabled and "thinking" otherwise.
     thinking_since: Option<Instant>,
     /// Reply text being streamed: (message index, text received)
     text: Option<(usize, String)>,
@@ -33,7 +33,7 @@ impl TurnView {
         self.started_tools.clear();
     }
 
-    /// The status to show above the input box: seconds spent thinking so far. None = not thinking now
+    /// Elapsed seconds before the first visible output. None hides the status.
     pub fn thinking_seconds(&self) -> Option<u64> {
         Some(self.thinking_since?.elapsed().as_secs())
     }

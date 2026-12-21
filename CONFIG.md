@@ -76,6 +76,10 @@ model, use `/effort` to choose a level or set it directly with
 `/effort xhigh`. Capy remembers each model's choice for this session.
 Changing effort mid-conversation restarts the Anthropic prompt cache once.
 
+Both built-in DeepSeek models offer [`none`, `low`, `high` and `max`](https://api-docs.deepseek.com/api/create-chat-completion/).
+They start at `high`. Use `/effort none` to turn thinking off. Custom
+`[[models]]` entries with `api = "openai"` must omit `effort`.
+
 The built-in Claude models support `low`, `medium`, `high`, `xhigh` and `max`.
 Custom `[[models]]` entries with `api = "anthropic"` can opt into these five
 levels by setting a default, for example `effort = "medium"`. Omit it for

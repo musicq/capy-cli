@@ -177,11 +177,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     if !ctx.tools.is_empty() {
         body["tools"] = ctx.tools.iter().map(tool_json).collect();
     }
-    if let Some(effort) = ctx
-        .effort
-        .filter(|level| model.efforts.contains(level))
-        .or(model.effort)
-    {
+    if let Some(effort) = model.request_effort(ctx.effort) {
         body["output_config"] = json!({"effort": effort});
     }
     if model.compat.refusal_fallbacks {

@@ -242,7 +242,7 @@ impl Config {
             if let Some(level) = entry.effort {
                 ensure!(
                     model.api == Api::AnthropicMessages,
-                    "effort requires the anthropic API"
+                    "omit effort from custom models with api = \"openai\""
                 );
                 model.efforts = model::CLAUDE_EFFORTS;
                 model.effort = model.efforts.iter().copied().find(|&value| value == level);

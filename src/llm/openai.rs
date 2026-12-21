@@ -118,7 +118,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     if let Some(max_tokens) = model.max_tokens {
         body["max_tokens"] = max_tokens.into();
     }
-    if let Some(effort) = model.effort {
+    if let Some(effort) = model.request_effort(ctx.effort) {
         body["reasoning_effort"] = effort.into();
     }
     body
@@ -454,24 +454,46 @@ mod tests {
     }
 
     #[test]
-    fn request_json() {
-        let ctx = Context {
-            messages: vec![user("hi")],
-            ..Context::default()
-        };
+    fn deepseek_request_uses_supported_session_effort_or_high_by_default() {
         for id in ["deepseek-flash", "deepseek-v4-pro"] {
             let model = find(&format!("deepseek/{id}")).unwrap();
-            assert_eq!(
-                request_body(model, &ctx),
-                json!({
-                    "model": id,
-                    "max_tokens": 393_216,
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "stream": true,
-                    "stream_options": {"include_usage": true},
-                })
-            );
+            assert_eq!(model.efforts, ["none", "low", "high", "max"]);
+            for (effort, expected) in [
+                (None, "high"),
+                (Some("none"), "none"),
+                (Some("low"), "low"),
+                (Some("high"), "high"),
+                (Some("max"), "max"),
+                (Some("xhigh"), "high"),
+            ] {
+                let ctx = Context {
+                    effort,
+                    messages: vec![user("hi")],
+                    ..Context::default()
+                };
+                assert_eq!(
+                    request_body(model, &ctx),
+                    json!({
+                        "model": id,
+                        "max_tokens": 393_216,
+                        "reasoning_effort": expected,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                    })
+                );
+            }
         }
+    }
+
+    #[test]
+    fn unsupported_model_omits_effort_even_with_an_override() {
+        let model = Model::new("custom", "plain", crate::llm::Api::OpenAiCompletions);
+        let ctx = Context {
+            effort: Some("high"),
+            ..Context::default()
+        };
+        assert!(request_body(&model, &ctx).get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -536,6 +558,25 @@ mod tests {
         assert_eq!(
             request_body(deepseek(), &only_image)["messages"][0]["content"],
             json!([{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA"}}])
+        );
+    }
+
+    #[test]
+    fn text_only_stream_has_no_empty_thinking_block() {
+        let (events, reply) = replay(
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":null}}]}
+
+data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#,
+        );
+        assert!(matches!(events.as_slice(), [StreamEvent::TextDelta(t)] if t == "hello"));
+        assert!(matches!(reply.content.as_slice(), [AssistantContent::Text(t)] if t == "hello"));
+        assert_eq!(
+            assistant_json(deepseek(), &reply),
+            json!({"role":"assistant","content":"hello"})
         );
     }
 
@@ -614,6 +655,7 @@ mod tests {
             json!({
                 "model": "deepseek-flash",
                 "max_tokens": 393_216,
+                "reasoning_effort": "high",
                 "stream": true,
                 "stream_options": {"include_usage": true},
                 "messages": [
