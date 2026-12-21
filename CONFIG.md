@@ -1,14 +1,20 @@
 # Models and credentials
 
-Capy reads `~/.capy/config.toml` once at startup. The file is optional and
-Capy never creates or updates it. Without it, Capy starts with
-`deepseek/deepseek-flash`. Use `/model` to list available models and
-`/model anthropic/claude-opus-5-5` to switch for this session.
+Capy reads `~/.capy/config.toml` once at startup. The file is optional.
+Without it, Capy starts with `deepseek/deepseek-flash`. Use `/model` to pick
+a model, or `/model anthropic/claude-opus-5-5` to switch by name.
 `/config` shows the file status, startup model, endpoints and credential
 sources. Neither command runs `ant`.
 
+When you switch model or effort, Capy saves the choice for the next start by
+setting the top-level `model` and `effort` lines in this file. It creates the
+file if needed and leaves everything else as it is, comments included. It
+only writes `effort` when it differs from the model's default. If the file
+isn't valid TOML, Capy leaves it alone and shows an error instead.
+
 ```toml
 model = "anthropic/claude-opus-5-5"
+# effort = "xhigh"  # optional; must be a level the startup model offers
 
 [providers.anthropic]
 api_key_env = "CLAUDE_API_KEY"
@@ -69,12 +75,12 @@ keeping valid provider settings and model definitions.
 
 ## Thinking effort
 
-In `/model`, select a supported model to choose its effort. Press Enter to
-apply both or Esc to return to the model list. Use ← or → in the model
-list to preview a level before opening the effort picker. For the current
-model, use `/effort` to choose a level or set it directly with
-`/effort xhigh`. Capy remembers each model's choice for this session.
-Changing effort mid-conversation restarts the Anthropic prompt cache once.
+In `/model`, use ← or → on a model's row to change its effort, then press
+Enter to switch to that model at that level. For the current model, use
+`/effort` to choose a level or set it directly with `/effort xhigh`. During
+a session Capy remembers each model's level; the model you end on and its
+level are saved for the next start. Changing effort mid-conversation
+restarts the Anthropic prompt cache once.
 
 Both built-in DeepSeek models offer [`none`, `low`, `high` and `max`](https://api-docs.deepseek.com/api/create-chat-completion/).
 They start at `high`. Use `/effort none` to turn thinking off. Custom

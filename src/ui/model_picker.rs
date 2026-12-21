@@ -1,8 +1,8 @@
 //! The model picker: `/model` (or a click on the model label) opens it in place of the input box, like the approval panel.
 //!
 //! ↑↓ (or Ctrl+P / Ctrl+N) move the cursor, typing filters, and Enter or a click chooses a row.
-//! For adjustable models, ←→ preview the effort and choosing a row opens a second step to confirm it.
-//! Esc goes back one step. Standalone `/effort` uses the same effort list without a model step.
+//! For adjustable models, ←→ change the row's effort, and choosing the row switches with it.
+//! Standalone `/effort` uses the same panel with a list of effort levels.
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -72,8 +72,6 @@ enum Rows {
 
 pub struct ModelPicker {
     rows: Rows,
-    /// Retain the whole model list during the effort step so Esc restores its filter, scroll and previews.
-    back: Option<Box<ModelPicker>>,
     /// The active model or effort level gets the "●" mark and the cursor starts on it
     current: usize,
     /// Indices into rows grouped by provider: providers in the order they first appear, models in registry order
@@ -142,7 +140,6 @@ impl ModelPicker {
             .unwrap_or(0);
         let mut picker = ModelPicker {
             rows,
-            back: None,
             current,
             order,
             filter: String::new(),
@@ -175,10 +172,7 @@ impl ModelPicker {
             KeyCode::PageUp => self.page(-1),
             KeyCode::PageDown => self.page(1),
             KeyCode::Enter => return self.choose(),
-            KeyCode::Esc => match self.back.take() {
-                Some(models) => *self = *models,
-                None => return Some(PickerAction::Cancel),
-            },
+            KeyCode::Esc => return Some(PickerAction::Cancel),
             KeyCode::Backspace => {
                 if self.filter.pop().is_some() {
                     self.refilter();
@@ -260,28 +254,14 @@ impl ModelPicker {
         self.matches.get(self.cursor).copied()
     }
 
-    /// Only return a decision after the last step. A filter with no matches leaves the panel open.
+    /// The highlighted row decides: a model switches with the effort its row shows. A filter with no matches
+    /// leaves the panel open
     fn choose(&mut self) -> Option<PickerAction> {
         let index = self.selected()?;
-        match &self.rows {
-            Rows::Models(rows) => {
-                let row = &rows[index];
-                let Some(level) = row.effort.filter(|_| !row.efforts.is_empty()) else {
-                    return Some(PickerAction::Switch(index, row.effort));
-                };
-                let next = Self::efforts(row.efforts, level);
-                let models = std::mem::replace(self, next);
-                self.back = Some(Box::new(models));
-                None
-            }
-            Rows::Efforts(levels) => {
-                let level = levels[index];
-                Some(match &self.back {
-                    Some(models) => PickerAction::Switch(models.selected()?, Some(level)),
-                    None => PickerAction::Effort(level),
-                })
-            }
-        }
+        Some(match &self.rows {
+            Rows::Models(rows) => PickerAction::Switch(index, rows[index].effort),
+            Rows::Efforts(levels) => PickerAction::Effort(levels[index]),
+        })
     }
 
     fn adjustable(&self) -> Option<&PickerRow> {
@@ -461,18 +441,10 @@ impl Widget for &mut ModelPicker {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let (title, empty) = match &self.rows {
             Rows::Models(_) => (" Switch model ".to_owned(), "    no matching model"),
-            Rows::Efforts(_) => {
-                let title = match self.back.as_ref().and_then(|models| models.adjustable()) {
-                    Some(row) => format!(" Effort for {} ", row.id),
-                    None => " Thinking effort ".to_owned(),
-                };
-                (title, "    no matching effort")
-            }
+            Rows::Efforts(_) => (" Thinking effort ".to_owned(), "    no matching effort"),
         };
-        let keys = if self.back.is_some() {
-            " ↑↓ choose · Enter switch · Esc back · type to filter "
-        } else if self.adjustable().is_some() {
-            " ↑↓ choose · ←→ effort · Enter next · Esc cancel · type to filter "
+        let keys = if self.adjustable().is_some() {
+            " ↑↓ choose · ←→ effort · Enter switch · Esc cancel · type to filter "
         } else {
             " ↑↓ choose · Enter switch · Esc cancel · type to filter "
         };
@@ -641,10 +613,11 @@ mod tests {
         assert_eq!(p.selected(), Some(5));
         // Ctrl+P / Ctrl+N are keys, not filter text
         assert!(p.filter.is_empty());
-        assert_eq!(p.handle_key(key(KeyCode::Enter)), None);
-        assert_eq!(p.selected(), Some(1)); // Haiku starts at medium
-        assert_eq!(p.handle_key(key(KeyCode::Esc)), None);
-        assert_eq!(p.selected(), Some(5));
+        // Enter switches right away, with the effort the row shows (Haiku starts at medium)
+        assert_eq!(
+            p.handle_key(key(KeyCode::Enter)),
+            Some(PickerAction::Switch(5, Some("medium")))
+        );
         assert_eq!(p.handle_key(key(KeyCode::Esc)), Some(PickerAction::Cancel));
     }
 
@@ -673,7 +646,7 @@ mod tests {
             "{rows:#?}"
         );
         assert!(
-            rows[7].contains("↑↓ choose · ←→ effort · Enter next · Esc cancel · type to filter")
+            rows[7].contains("↑↓ choose · ←→ effort · Enter switch · Esc cancel · type to filter")
         );
         // Everything fits: no position on the border
         assert!(!rows[7].contains("/6"));
@@ -780,12 +753,6 @@ mod tests {
         );
         assert_eq!(
             p.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 14)),
-            None
-        );
-        assert!(draw_full(&mut p)[0].contains("Effort for claude-opus-5-5"));
-        p.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 13));
-        assert_eq!(
-            p.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 13)),
             Some(PickerAction::Switch(3, Some("high")))
         );
         // Press on one row, release on another: not a click

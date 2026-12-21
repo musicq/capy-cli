@@ -1,4 +1,5 @@
-//! Read the optional global configuration once. Never write the file, even on error.
+//! Read the optional global configuration once. Loading never writes the file, even on error; the only write is
+//! `Registry::save_choice`, which updates the `model` and `effort` lines when the user picks in `/model` or `/effort`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,6 +10,7 @@ use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
 use super::model::{self, Api, DEFAULT_MODEL, Model, Price};
+use toml_edit::DocumentMut;
 
 /// Own the entire table for the lifetime of the process. The UI and spawned tasks
 /// can borrow &'static Model without leaking each string or locking on lookups.
@@ -30,10 +32,14 @@ pub struct Registry {
     pub models: Vec<Model>,
     /// Combine startup problems into one UI message that stays out of the model's history.
     pub warning: Option<String>,
-    /// Remember the initial choice separately because `/model` only changes the current session.
+    /// The model this session started with. A later pick is saved to the file for the next start, not here.
     startup: String,
+    /// The startup model's effort from the file, already checked against the levels it offers.
+    startup_effort: Option<&'static str>,
     /// Show where capy looked even when the user hasn't created the file yet.
     path: String,
+    /// The file itself, for save_choice. None when there's no HOME (and in tests): nothing is saved
+    file: Option<PathBuf>,
     /// Distinguish a missing file from one we found but couldn't use.
     status: &'static str,
 }
@@ -42,8 +48,10 @@ pub struct Registry {
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
-    /// The initial provider/id. Omit it to keep capy's default.
+    /// The initial provider/id. Omit it to keep capy's default. `/model` rewrites it.
     model: Option<String>,
+    /// The initial model's thinking effort. Omit it to use the model's default. `/model` and `/effort` rewrite it.
+    effort: Option<String>,
     /// Share a service's credentials and endpoint across all its models.
     providers: BTreeMap<String, Provider>,
     /// Apply additions and replacements in file order so the last definition of a name wins.
@@ -95,7 +103,9 @@ impl Registry {
             models: model::builtins(),
             warning: None,
             startup: DEFAULT_MODEL.into(),
+            startup_effort: None,
             path: path.map_or_else(|| "~/.capy/config.toml".into(), |p| p.display().to_string()),
+            file: path.map(Path::to_path_buf),
             status: "no HOME, not loaded",
         };
         let Some(path) = path else { return registry };
@@ -117,7 +127,7 @@ impl Registry {
         let parsed = parse(&text);
         let mut warnings = Vec::new();
         match parsed.and_then(Config::build) {
-            Ok((models, startup)) => {
+            Ok((models, startup, effort)) => {
                 registry.models = models;
                 registry.status = "exists, loaded";
                 if let Some(name) = startup {
@@ -125,6 +135,16 @@ impl Registry {
                         registry.startup = name;
                     } else {
                         warnings.push(format!("unknown model `{name}`, using `{DEFAULT_MODEL}`"));
+                    }
+                }
+                if let Some(level) = effort {
+                    let model = registry.startup();
+                    match model.efforts.iter().copied().find(|&value| value == level) {
+                        Some(level) => registry.startup_effort = Some(level),
+                        None => warnings.push(format!(
+                            "`{}` has no effort `{level}`, using its default",
+                            model.name()
+                        )),
                     }
                 }
             }
@@ -152,11 +172,31 @@ impl Registry {
         self.find(&self.startup).expect("validated startup model")
     }
 
+    /// The effort the file sets for the startup model. None = the model's default
+    pub fn startup_effort(&self) -> Option<&'static str> {
+        self.startup_effort
+    }
+
+    /// Remember a pick for the next start: set `model`, and `effort` when it differs from the model's default
+    /// (otherwise remove it, so a later change to the default applies). The rest of the file, comments and
+    /// formatting included, stays as it is. Without a file path (no HOME, tests) nothing is written
+    pub fn save_choice(&self, model: &Model, effort: Option<&str>) -> Result<()> {
+        let Some(path) = &self.file else {
+            return Ok(());
+        };
+        let effort = effort.filter(|&level| Some(level) != model.effort);
+        save_to(path, &model.name(), effort)
+    }
+
     /// Group models that share an endpoint and key source to keep `/config` short.
     /// Show where credentials come from without printing keys or checking the ant session.
     pub fn describe(&self) -> String {
+        let effort = self
+            .startup_effort
+            .map(|level| format!(" · {level}"))
+            .unwrap_or_default();
         let mut text = format!(
-            "Config file `{}` ({})\n\nStartup model `{}`\n",
+            "Config file `{}` ({})\n\nStartup model `{}`{effort}\n",
             self.path, self.status, self.startup
         );
         // A provider may have different endpoints or key sources on individual models.
@@ -182,6 +222,78 @@ impl Registry {
             ));
         }
         text
+    }
+}
+
+/// Rewrite the `model` and `effort` lines in place. A file that isn't valid TOML is left alone, as is one whose
+/// `model` or `effort` isn't a string: replacing it could lose what the user wrote. The new text goes to a
+/// temporary file next to the real one (through a symlink, to its target), with the same permissions, then
+/// replaces it, so a crash can't leave half a file
+fn save_to(path: &Path, model: &str, effort: Option<&str>) -> Result<()> {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => bail!("cannot read {} ({e})", path.display()),
+    };
+    // Like parse: say where, but never quote the file, which can hold a key
+    let Ok(mut doc) = text.parse::<DocumentMut>() else {
+        bail!("{} isn't valid TOML, left unchanged", path.display());
+    };
+    for key in ["model", "effort"] {
+        ensure!(
+            doc.get(key).is_none_or(|item| item.as_str().is_some()),
+            "`{key}` in {} isn't a string, left unchanged",
+            path.display()
+        );
+    }
+    // The file had only tables: the new lines go above the first one. Put a blank line between, so a comment
+    // over that table (where toml_edit keeps it) still reads as the table's, not the new lines'
+    let had_values = doc.iter().any(|(_, item)| item.is_value());
+    doc["model"] = toml_edit::value(model);
+    match effort {
+        Some(level) => doc["effort"] = toml_edit::value(level),
+        None => {
+            doc.remove("effort");
+        }
+    }
+    if !had_values && let Some(decor) = doc.iter_mut().find_map(|(_, item)| first_header(item)) {
+        let prefix = decor
+            .prefix()
+            .and_then(|raw| raw.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if !prefix.starts_with('\n') {
+            decor.set_prefix(format!("\n{prefix}"));
+        }
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension("toml.tmp");
+    fs::write(&temp, doc.to_string())?;
+    if let Ok(meta) = fs::metadata(&path) {
+        fs::set_permissions(&temp, meta.permissions())?;
+    }
+    fs::rename(&temp, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })?;
+    Ok(())
+}
+
+/// Where the first `[header]` under item keeps its comments. "[providers.deepseek]" has no "[providers]" line:
+/// that table is implicit, and the header (with the comment over it) is its first subtable's
+fn first_header(item: &mut toml_edit::Item) -> Option<&mut toml_edit::Decor> {
+    match item {
+        toml_edit::Item::Table(table) => {
+            if table.is_implicit() {
+                table.iter_mut().find_map(|(_, item)| first_header(item))
+            } else {
+                Some(table.decor_mut())
+            }
+        }
+        toml_edit::Item::ArrayOfTables(tables) => tables.get_mut(0).map(|t| t.decor_mut()),
+        _ => None,
     }
 }
 
@@ -221,7 +333,7 @@ impl Config {
     }
 
     /// Merge entries before checking the startup name so a custom model can be the default.
-    fn build(self) -> Result<(Vec<Model>, Option<String>)> {
+    fn build(self) -> Result<(Vec<Model>, Option<String>, Option<String>)> {
         let mut models = model::builtins();
         for model in &mut models {
             Self::apply_provider(&self.providers, model);
@@ -274,7 +386,7 @@ impl Config {
         for model in &mut models {
             validate(model)?;
         }
-        Ok((models, self.model))
+        Ok((models, self.model, self.effort))
     }
 }
 
@@ -368,7 +480,7 @@ mod tests {
             ))
             .unwrap()
             .build()
-            .map(|(mut models, _)| models.pop().unwrap())
+            .map(|(mut models, ..)| models.pop().unwrap())
         };
         assert!(build("anthropic", "").unwrap().efforts.is_empty());
         assert!(build("openai", "effort='high'").is_err());
@@ -389,7 +501,7 @@ mod tests {
             .split_once("```")
             .unwrap()
             .0;
-        let (models, startup) = parse(example).unwrap().build().unwrap();
+        let (models, startup, _) = parse(example).unwrap().build().unwrap();
         assert_eq!(startup.as_deref(), Some("anthropic/claude-opus-5-5"));
         let custom = models
             .iter()
@@ -513,5 +625,146 @@ mod tests {
         assert_eq!(warning.matches('⚠').count(), 1);
         assert!(warning.contains("unknown model"));
         assert!(!warning.contains("SECRET"));
+    }
+
+    #[test]
+    fn saving_creates_the_file_and_keeps_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".capy/config.toml");
+        let registry = Registry::load(Some(&path));
+        let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+        registry.save_choice(opus, Some("max")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "model = \"anthropic/claude-opus-5-5\"\neffort = \"max\"\n"
+        );
+        // The model's own default isn't written, and an old effort line goes
+        registry.save_choice(opus, opus.effort).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "model = \"anthropic/claude-opus-5-5\"\n"
+        );
+
+        let text = "# keep me\nmodel = 'deepseek/deepseek-flash' # old\n\n[providers.deepseek]\napi_key = 'SECRET'\n";
+        fs::write(&path, text).unwrap();
+        registry.save_choice(opus, Some("low")).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.starts_with("# keep me\nmodel = \"anthropic/claude-opus-5-5\""),
+            "{saved}"
+        );
+        assert!(
+            saved.contains("[providers.deepseek]\napi_key = 'SECRET'"),
+            "{saved}"
+        );
+        // effort is a top-level key: before the first table, so it doesn't land inside [providers.deepseek]
+        let reloaded = Registry::load(Some(&path));
+        assert!(reloaded.warning.is_none(), "{:?}", reloaded.warning);
+        assert_eq!(reloaded.startup().name(), "anthropic/claude-opus-5-5");
+        assert_eq!(reloaded.startup_effort(), Some("low"));
+        assert!(
+            reloaded
+                .describe()
+                .contains("Startup model `anthropic/claude-opus-5-5` · low")
+        );
+        assert!(!dir.path().join(".capy/config.toml.tmp").exists());
+    }
+
+    #[test]
+    fn saving_into_a_file_of_tables_keeps_their_comments_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let registry = Registry::load(Some(&path));
+        let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+        for (text, tail) in [
+            (
+                "# mine\n[providers.deepseek]\napi_key_env = 'DS'\n",
+                "\n# mine\n[providers.deepseek]",
+            ),
+            (
+                "[[models]]\nprovider = 'x'\nid = 'y'\napi = 'openai'\n",
+                "\n[[models]]",
+            ),
+        ] {
+            fs::write(&path, text).unwrap();
+            registry.save_choice(opus, None).unwrap();
+            let saved = fs::read_to_string(&path).unwrap();
+            assert!(
+                saved.starts_with(&format!("model = \"anthropic/claude-opus-5-5\"\n{tail}")),
+                "{saved}"
+            );
+            // Saving again doesn't add more blank lines
+            registry.save_choice(opus, None).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn saving_leaves_a_file_it_cant_edit_safely_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let registry = Registry::load(Some(&path));
+        let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+        for text in [
+            "model = [oops\napi_key = 'SECRET'",
+            "[model]\nid = 'x'\n",
+            "effort = { a = 1 }\n",
+        ] {
+            fs::write(&path, text).unwrap();
+            let error = registry
+                .save_choice(opus, Some("max"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("left unchanged"), "{error}");
+            assert!(!error.contains("SECRET"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        // No file path (no HOME, or tests): nothing to do
+        assert!(Registry::load(None).save_choice(opus, None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles.toml");
+        fs::write(&real, "[providers.deepseek]\napi_key = 'SECRET'\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let registry = Registry::load(Some(&link));
+        let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+        registry.save_choice(opus, None).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::read_to_string(&real)
+                .unwrap()
+                .contains("model = \"anthropic/claude-opus-5-5\"")
+        );
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn an_effort_the_startup_model_lacks_warns_and_uses_its_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "model = 'deepseek/deepseek-flash'\neffort = 'xhigh'\n",
+        )
+        .unwrap();
+        let registry = Registry::load(Some(&path));
+        assert_eq!(registry.startup().name(), "deepseek/deepseek-flash");
+        assert_eq!(registry.startup_effort(), None);
+        assert!(registry.warning.unwrap().contains("has no effort `xhigh`"));
     }
 }

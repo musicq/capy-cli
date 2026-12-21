@@ -216,6 +216,10 @@ impl App {
             splash,
             header_dir,
         };
+        // The effort saved with the startup model last time
+        if let Some(level) = registry.startup_effort() {
+            app.set_effort(level);
+        }
         if let Some(warning) = &registry.warning {
             app.messages.push(Role::Assistant, warning.clone());
         }
@@ -659,6 +663,19 @@ impl App {
         self.set_effort(level);
         self.toast
             .show(ToastKind::Success, format!("Effort: {level}"));
+        self.save_choice();
+    }
+
+    /// Save the model and effort in use to the config file, for the next start. A failure only costs the next
+    /// start its default, so it's a toast, over the one saying what changed
+    fn save_choice(&mut self) {
+        if let Err(e) = self
+            .registry
+            .save_choice(self.model, self.effort_for(self.model))
+        {
+            self.toast
+                .show(ToastKind::Error, format!("Couldn't save the choice: {e}"));
+        }
     }
 
     /// Open the model picker in place of the input box (/model, or a click on the model label).
@@ -721,12 +738,14 @@ impl App {
             ToastKind::Success,
             format!("Switched to {}{suffix}{key}", model.name()),
         );
+        self.save_choice();
     }
 
     /// /model provider/id: switch to that model and carry on with the same conversation
     fn switch_model(&mut self, name: &str) {
         let reply = if let Some(model) = self.registry.find(name) {
             self.model = model;
+            self.save_choice();
             format!("Switched to `{name}`")
         } else {
             format!("⚠ No model named `{name}`; type /model to choose one")
@@ -1245,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn config_and_model_commands_are_local_and_session_only() {
+    fn config_and_model_commands_stay_out_of_the_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let config = r#"
@@ -1278,7 +1297,11 @@ mod tests {
         assert!(text.contains("https://custom.example"));
         assert_eq!(app.model.id, "claude-haiku-5-5");
         assert!(app.history.is_empty() && app.running.is_none());
-        assert_eq!(std::fs::read_to_string(path).unwrap(), config);
+        // /config shows how this session started; the switch is saved for the next one, the rest of the file kept
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            config.replacen("custom/extra/model", "anthropic/claude-haiku-5-5", 1)
+        );
     }
 
     #[test]
@@ -1462,7 +1485,7 @@ mod tests {
             "{rows:#?}"
         );
         assert!(
-            rows[23].contains("↑↓ choose · ←→ effort · Enter next · Esc cancel · type to filter")
+            rows[23].contains("↑↓ choose · ←→ effort · Enter switch · Esc cancel · type to filter")
         );
         // The label isn't on screen, nor reachable by the mouse
         assert!(!app.model_label.contains(Position::new(5, 23)));
@@ -1490,13 +1513,6 @@ mod tests {
         );
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Up);
-        key(&mut app, KeyCode::Enter);
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[17].contains("Effort for claude-haiku-5-5"));
-        assert!(rows[19].contains("› ● medium"));
-        assert!(rows[23].contains("Enter switch · Esc back"));
-        assert_eq!(app.model.id, "deepseek-flash");
-        assert!(app.toast.text().is_none());
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_none());
         assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
@@ -1529,12 +1545,10 @@ mod tests {
         key(&mut app, KeyCode::Left);
         let rows = screen(&mut app, 80, 24);
         assert!(rows[22].contains("‹ low ›"));
-        assert!(rows[23].contains("←→ effort · Enter next · Esc cancel"));
+        assert!(rows[23].contains("←→ effort · Enter switch · Esc cancel"));
         key(&mut app, KeyCode::Left);
         assert!(screen(&mut app, 80, 24)[22].contains("‹ max ›"));
         key(&mut app, KeyCode::Right);
-        key(&mut app, KeyCode::Enter);
-        assert!(screen(&mut app, 80, 24)[18].contains("› ● low"));
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.id, "claude-haiku-5-5");
         assert!(bottom_row(&mut app, 80).contains("claude-haiku-5-5 · low"));
@@ -1545,7 +1559,6 @@ mod tests {
         assert_eq!(app.effort_for(app.model), Some("low"));
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Left);
-        key(&mut app, KeyCode::Enter);
         key(&mut app, KeyCode::Enter);
         assert!(
             app.toast
@@ -1620,13 +1633,13 @@ mod tests {
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
-        assert!(screen(&mut app, 80, 24)[18].contains("› ● low"));
-        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.model.id, "claude-haiku-5-5");
         assert_eq!(app.effort_for(app.model), Some("low"));
         assert!(app.history.is_empty() && app.running.is_none());
     }
 
-    fn app_with_plain_model() -> App {
+    /// The App and the directory of its config file. Keep the directory alive for the test: picks save into it
+    fn app_with_plain_model() -> (App, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -1641,12 +1654,12 @@ mod tests {
         )
         .unwrap();
         let registry = Box::leak(Box::new(llm::Registry::load(Some(&path))));
-        App::with_registry(registry).unwrap()
+        (App::with_registry(registry).unwrap(), dir)
     }
 
     #[test]
     fn effort_rejects_unsupported_invalid_and_busy_changes() {
-        let mut app = app_with_plain_model();
+        let (mut app, _dir) = app_with_plain_model();
         assert!(app.effort_levels().is_empty());
         for command in ["/effort", "/effort max"] {
             send(&mut app, command);
@@ -1683,35 +1696,74 @@ mod tests {
     }
 
     #[test]
-    fn back_restores_the_filtered_model_list_and_preview() {
+    fn picks_are_saved_to_the_config_file_and_used_on_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# my settings\n[providers.deepseek]\napi_key_env = \"DS\"\n",
+        )
+        .unwrap();
+        let start = || {
+            let registry = Box::leak(Box::new(llm::Registry::load(Some(&path))));
+            App::with_registry(registry).unwrap()
+        };
+        let mut app = start();
+        assert_eq!(app.model.name(), "deepseek/deepseek-flash");
+        // A pick in the picker: Sonnet at xhigh
+        open_with_keys(&mut app);
+        app.on_paste("sonnet".into());
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        // New top-level keys go before the first table; the comment stays with the table it sat above
+        assert!(
+            text.contains("# my settings\n[providers.deepseek]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("model = \"anthropic/claude-sonnet-5-5\""),
+            "{text}"
+        );
+        assert!(text.contains("effort = \"xhigh\""), "{text}");
+        assert!(text.contains("api_key_env = \"DS\""), "{text}");
+
+        let mut app = start();
+        assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
+        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        assert!(bottom_row(&mut app, 80).contains("claude-sonnet-5-5 · xhigh"));
+        assert!(app.registry.warning.is_none());
+        // /effort back to the default drops the line; /model by name saves too
+        send(&mut app, "/effort high");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("effort"));
+        send(&mut app, "/model anthropic/claude-haiku-5-5");
+        let app = start();
+        assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
+        assert_eq!(app.effort_for(app.model), Some("medium"));
+    }
+
+    #[test]
+    fn enter_switches_with_the_effort_shown_on_a_filtered_row() {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
         app.on_paste("claude".into());
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Right);
-        let models = screen(&mut app, 80, 24);
-        assert!(models[18].contains("claude-opus-5-5") && models[18].contains("‹ xhigh ›"));
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[18].contains("claude-opus-5-5") && rows[18].contains("‹ xhigh ›"));
         key(&mut app, KeyCode::Enter);
-        assert!(screen(&mut app, 80, 24)[21].contains("› ● xhigh"));
-        key(&mut app, KeyCode::Char('m'));
-        key(&mut app, KeyCode::Down);
-        assert!(screen(&mut app, 80, 24)[19].contains("›   max"));
-        key(&mut app, KeyCode::Esc);
-        assert_eq!(screen(&mut app, 80, 24)[16..], models[16..]);
-        key(&mut app, KeyCode::Esc);
         assert!(app.picker.is_none());
-        assert_eq!(app.model.id, "deepseek-flash");
-        assert!(app.efforts.is_empty());
-        assert!(app.toast.text().is_none());
+        assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
+        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        assert!(bottom_row(&mut app, 80).contains("claude-opus-5-5 · xhigh"));
     }
 
     #[test]
     fn unchanged_effort_closes_quietly_and_plain_model_switches_directly() {
-        let mut app = app_with_plain_model();
+        let (mut app, _dir) = app_with_plain_model();
         use_model(&mut app, "anthropic/claude-opus-5-5");
         open_with_keys(&mut app);
-        key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_some());
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_none());
         assert!(app.toast.text().is_none());
@@ -1733,14 +1785,21 @@ mod tests {
         for id in ["deepseek-v4-pro", "deepseek-flash"] {
             open_with_keys(&mut app);
             app.on_paste(id.into());
-            key(&mut app, KeyCode::Enter);
-            let rows = screen(&mut app, 80, 24);
-            assert!(rows[18].contains(&format!("Effort for {id}")));
-            assert!(rows[19].starts_with("│     none "));
-            assert!(rows[20].starts_with("│     low "));
-            assert!(rows[21].starts_with("│ › ● high "));
-            assert!(rows[22].starts_with("│     max "));
-            key(&mut app, KeyCode::Down);
+            let row = |app: &mut App| {
+                // The model's row, not the title's "filter <id>"
+                let rows = screen(app, 80, 24);
+                rows.into_iter()
+                    .find(|row| row.contains(id) && row.contains('‹'))
+                    .unwrap()
+            };
+            assert!(row(&mut app).contains("‹ high ›"));
+            // ←→ go through none, low, high, max, wrapping around
+            key(&mut app, KeyCode::Left);
+            assert!(row(&mut app).contains("‹ low ›"));
+            key(&mut app, KeyCode::Left);
+            assert!(row(&mut app).contains("‹ none ›"));
+            key(&mut app, KeyCode::Left);
+            assert!(row(&mut app).contains("‹ max ›"));
             key(&mut app, KeyCode::Enter);
             assert_eq!(app.model.id, id);
             assert_eq!(app.effort_for(app.model), Some("max"));
@@ -1803,11 +1862,7 @@ mod tests {
         assert_eq!(app.model.name(), "deepseek/deepseek-flash");
         key(&mut app, KeyCode::Backspace);
         key(&mut app, KeyCode::Backspace);
-        key(&mut app, KeyCode::Enter);
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[17].contains("Effort for claude-opus-5-5"));
-        assert!(rows[20].contains("› ● high"));
-        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
         assert_eq!(app.effort_for(app.model), Some("xhigh"));
@@ -1834,13 +1889,9 @@ mod tests {
         mouse(&mut app, MouseEventKind::Moved, 20, 16);
         assert_eq!(app.pointer, Pointer::Arrow);
         click(&mut app, 20, sonnet);
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[17].contains("Effort for claude-sonnet-5-5"));
-        assert_eq!(app.model.id, "deepseek-flash");
-        click(&mut app, 7, row_of(&rows, "xhigh"));
         assert!(app.picker.is_none());
         assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
-        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        assert_eq!(app.effort_for(app.model), Some("high"));
     }
 
     #[test]
@@ -1897,7 +1948,7 @@ mod tests {
                 "{height}: {rows:#?}"
             );
             assert!(
-                rows[height as usize - 1].contains("Enter next"),
+                rows[height as usize - 1].contains("Enter switch"),
                 "{height}: {rows:#?}"
             );
             // The panel gets what's left above the message area's 3 rows, but never less than 3 rows itself
@@ -2055,7 +2106,7 @@ mod tests {
 
     #[test]
     fn effort_popup_uses_supported_levels_and_the_session_choice() {
-        let mut app = app_with_plain_model();
+        let (mut app, _dir) = app_with_plain_model();
         typed(&mut app, "/effort");
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.text(), Some("plain has no effort setting"));
