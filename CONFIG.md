@@ -26,6 +26,7 @@ base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 max_tokens = 32000
 vision = false
+price = { input = 1.0, output = 5.0, cache_read = 0.1, cache_write = 1.25 }
 ```
 
 Replace `some/model` with the endpoint's model ID. Capy splits names at
@@ -57,6 +58,10 @@ A matching provider and ID replaces the entire model definition. Custom
 entries default to text only, with no reasoning extensions or server-side
 fallbacks. If `max_tokens` is omitted, Capy uses the Chat Completions
 server default or sends 16,000 for Messages, which requires a limit.
+
+Optional `price` sets list prices in USD per million tokens for the session
+cost estimate (`input`, `output`, `cache_read`, `cache_write`, all optional
+and non-negative). Models without prices show `—` for their cost.
 
 Invalid configuration triggers a startup warning and restores the built-ins.
 An unknown startup model falls back to `deepseek/deepseek-flash` while

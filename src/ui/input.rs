@@ -306,6 +306,11 @@ impl InputBox {
         self.resizing
     }
 
+    /// Clear top-border hover when a control sitting on the border (the usage meter) owns the pointer
+    pub fn clear_top_hover(&mut self) {
+        self.top_hover = false;
+    }
+
     /// Handle the mouse: hover highlights the top border, dragging the top border resizes. Returns true when the event was used
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
         let pos = Position::new(mouse.column, mouse.row);

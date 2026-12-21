@@ -17,7 +17,7 @@ mod types;
 pub use config::{REGISTRY, Registry};
 #[cfg(test)]
 pub use model::DEFAULT_MODEL;
-pub use model::{Api, Model};
+pub use model::{Api, Model, Price};
 pub use stream::{EventStream, StreamEvent};
 pub use types::*;
 

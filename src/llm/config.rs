@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
-use super::model::{self, Api, DEFAULT_MODEL, Model};
+use super::model::{self, Api, DEFAULT_MODEL, Model, Price};
 
 /// Own the entire table for the lifetime of the process. The UI and spawned tasks
 /// can borrow &'static Model without leaking each string or locking on lookups.
@@ -83,6 +83,8 @@ struct Entry {
     effort: Option<String>,
     /// Require an explicit opt-in before sending images to an unfamiliar model.
     vision: Option<bool>,
+    /// Optional list prices in USD per million tokens, for the session cost estimate.
+    price: Option<Price>,
 }
 
 impl Registry {
@@ -252,6 +254,7 @@ impl Config {
             }
             model.max_tokens = entry.max_tokens;
             model.vision = entry.vision.unwrap_or_default();
+            model.price = entry.price.unwrap_or_default();
             Self::apply_provider(&self.providers, &mut model);
             if entry.api_key_env.is_some() {
                 model.api_key_env = entry.api_key_env;
@@ -300,6 +303,21 @@ fn validate(model: &mut Model) -> Result<()> {
         "{} needs positive max_tokens",
         model.name()
     );
+    for rate in [
+        model.price.input,
+        model.price.output,
+        model.price.cache_read,
+        model.price.cache_write,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(
+            rate.is_finite() && rate >= 0.0,
+            "{} needs non-negative finite prices",
+            model.name()
+        );
+    }
     ensure!(
         model
             .api_key
@@ -400,6 +418,7 @@ mod tests {
             api = "openai"
             max_tokens = 32000
             vision = true
+            price = { input = 1.0, output = 5.0, cache_read = 0.1, cache_write = 1.25 }
             [[models]]
             provider = "anthropic"
             id = "claude-opus-5-5"
@@ -419,8 +438,18 @@ mod tests {
         assert_eq!(custom.api_key_env.as_deref(), Some("ROUTER_KEY"));
         assert_eq!(custom.max_tokens, Some(32000));
         assert!(custom.vision);
+        assert_eq!(
+            custom.price,
+            Price {
+                input: Some(1.0),
+                output: Some(5.0),
+                cache_read: Some(0.1),
+                cache_write: Some(1.25),
+            }
+        );
         assert!(custom.compat.reasoning_field.is_none());
         let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+        assert_eq!(opus.price, Price::default());
         assert_eq!(opus.base_url, "https://other.example");
         assert_eq!(opus.api_key_env.as_deref(), Some("OPUS_KEY"));
         assert!(!opus.compat.refusal_fallbacks);
@@ -447,6 +476,12 @@ mod tests {
             format!("{model}base_url='https://user:SECRET@example.org'\napi_key_env='MY_KEY'"),
             format!("{model}vision='SECRET'"),
             format!("{model}max_tokens=-1"),
+            format!(
+                "{model}base_url='https://example.org'\napi_key_env='MY_KEY'\nprice={{ input = -1.0 }}"
+            ),
+            format!(
+                "{model}base_url='https://example.org'\napi_key_env='MY_KEY'\nprice={{ unknown = 1.0 }}"
+            ),
         ] {
             fs::write(&path, bad).unwrap();
             let registry = Registry::load(Some(&path));

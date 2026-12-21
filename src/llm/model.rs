@@ -34,6 +34,18 @@ pub struct Compat {
 
 pub(super) const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+/// Optional list prices in USD per million tokens. Any omitted component has an unknown cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    /// Base input tokens (cache misses on DeepSeek)
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    /// Prompt tokens read from the cache (cache hits)
+    pub cache_read: Option<f64>,
+    /// Prompt tokens written to the cache (5-minute TTL on Anthropic)
+    pub cache_write: Option<f64>,
+}
 /// Everything an adapter needs after applying the config. Avoid Debug because a model can hold a key.
 pub struct Model {
     /// Groups models that share settings and distinguishes the same id on different services.
@@ -57,6 +69,8 @@ pub struct Model {
     pub efforts: &'static [&'static str],
     /// Stop images in the UI when the model can't see them, before the API rejects the request.
     pub vision: bool,
+    /// Optional list prices (USD per million tokens) for the UI's cost estimate.
+    pub price: Price,
     /// Only enable the protocol extensions this particular model understands.
     pub compat: Compat,
 }
@@ -84,6 +98,7 @@ impl Model {
             effort: None,
             efforts: &[],
             vision: false,
+            price: Price::default(),
             compat: Compat::default(),
         }
     }
@@ -122,9 +137,19 @@ pub(super) fn builtins() -> Vec<Model> {
     // Both models allow 384K tokens per reply, well above the default in thinking mode.
     // https://api-docs.deepseek.com/api/create-chat-completion/ (max_tokens)
     // DeepSeek already thinks at high effort by default.
-    let deepseek = |id, vision| Model {
+    // List prices (USD per 1M tokens) use peak rates; off-peak (outside 01:00–04:00 &
+    // 06:00–10:00 UTC Mon–Fri, plus weekends and Chinese public holidays) is 50% of peak.
+    // DeepSeek caches automatically on disk with no separate cache-write charge.
+    // https://api-docs.deepseek.com/quick_start/pricing/
+    let deepseek = |id, vision, input, output, cache_read| Model {
         max_tokens: Some(393_216),
         vision,
+        price: Price {
+            input: Some(input),
+            output: Some(output),
+            cache_read: Some(cache_read),
+            cache_write: None,
+        },
         compat: Compat {
             reasoning_field: Some("reasoning_content"),
             ..Compat::default()
@@ -139,11 +164,20 @@ pub(super) fn builtins() -> Vec<Model> {
     // https://platform.claude.com/docs/en/build-with-claude/effort
     // Haiku only supports client-side retry. Don't send fallbacks or the beta header.
     // https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback
-    let claude = |id, effort, refusal_fallbacks| Model {
+    // List prices (USD per 1M tokens) include cache hits/refreshes and 5-minute cache writes
+    // (matching the ephemeral cache_control that anthropic.rs sends).
+    // https://platform.claude.com/docs/en/about-claude/pricing
+    let claude = |id, effort, refusal_fallbacks, input, output, cache_read, cache_write| Model {
         max_tokens: Some(128_000),
         effort: Some(effort),
         efforts: CLAUDE_EFFORTS,
         vision: true,
+        price: Price {
+            input: Some(input),
+            output: Some(output),
+            cache_read: Some(cache_read),
+            cache_write: Some(cache_write),
+        },
         compat: Compat {
             adaptive_thinking: true,
             prompt_caching: true,
@@ -155,13 +189,20 @@ pub(super) fn builtins() -> Vec<Model> {
     vec![
         // Flash accepts the image_url blocks with base64 data URLs that openai.rs builds.
         // https://api-docs.deepseek.com/guides/vision
-        deepseek("deepseek-flash", true),
+        // Peak: $0.30 input (miss), $1.20 output, $0.006 cache hit (off-peak is half).
+        deepseek("deepseek-flash", true, 0.30, 1.20, 0.006),
         // Only Flash has documented image support, so treat Pro as text-only for now.
-        deepseek("deepseek-v4-pro", false),
-        claude("claude-fable-5-2", "high", true),
+        // Peak: $1.32 input (miss), $3.96 output, $0.044 cache hit (off-peak is half).
+        deepseek("deepseek-v4-pro", false, 1.32, 3.96, 0.044),
+        // $8 input, $40 output, $0.20 cache read (0.025x), $10 5m cache write.
+        claude("claude-fable-5-2", "high", true, 8.0, 40.0, 0.20, 10.0),
         // Opus defaults to medium. Use high to give it more room to reason about code.
-        claude("claude-opus-5-5", "high", true),
-        claude("claude-sonnet-5-5", "high", true),
-        claude("claude-haiku-5-5", "medium", false),
+        // $4 input, $20 output, $0.20 cache read (0.05x), $5 5m cache write.
+        claude("claude-opus-5-5", "high", true, 4.0, 20.0, 0.20, 5.0),
+        // $2 input, $10 output, $0.10 cache read (0.05x), $2.50 5m cache write.
+        claude("claude-sonnet-5-5", "high", true, 2.0, 10.0, 0.10, 2.50),
+        // Simplification: uses the <=100K prompt tier ($0.10/$0.50/$0.01/$0.125);
+        // prompts over 100K tokens are billed at 5x ($0.50/$2.50/$0.05/$0.625).
+        claude("claude-haiku-5-5", "medium", false, 0.10, 0.50, 0.01, 0.125),
     ]
 }

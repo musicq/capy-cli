@@ -1,6 +1,6 @@
 //! The unified data types: modelled on what actually happens in a conversation, not copied from any vendor's JSON.
 //!
-//! Types are added when first needed: streaming deltas came in step 3, usage statistics will come when we show them
+//! Types are added when first needed: streaming deltas came in step 3, usage statistics when the meter arrived
 
 use serde_json::Value;
 
@@ -126,4 +126,50 @@ pub struct Context {
     pub system: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+}
+
+/// Token counts reported by one model request. Adapters emit deltas as they arrive
+/// (Anthropic sends input/cache counts in message_start and output in message_delta;
+/// OpenAI-compatible streams report everything on the final chunk)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Non-cached input tokens (cache misses on DeepSeek; tokens after the last breakpoint on Anthropic)
+    pub input: u64,
+    pub output: u64,
+    /// Prompt tokens read from the cache (cache hits)
+    pub cache_read: u64,
+    /// Prompt tokens written to the cache (Anthropic cache creation; 0 for DeepSeek)
+    pub cache_write: u64,
+}
+
+impl Usage {
+    /// Total tokens across all four categories
+    pub fn total(self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.total() == 0
+    }
+
+    /// Add another delta into this running total
+    pub fn add(&mut self, other: Usage) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+    }
+
+    /// Turn a cumulative count into the new delta since an earlier cumulative report
+    pub fn saturating_sub(self, earlier: Usage) -> Usage {
+        Usage {
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            cache_read: self.cache_read.saturating_sub(earlier.cache_read),
+            cache_write: self.cache_write.saturating_sub(earlier.cache_write),
+        }
+    }
 }

@@ -15,7 +15,7 @@ use super::sse::SseParser;
 use super::stream::{EventSender, EventStream, StreamEvent};
 use super::types::{
     AssistantContent, AssistantMessage, Context, Message, StopReason, ToolCall, ToolResult,
-    ToolSpec, UserContent,
+    ToolSpec, Usage, UserContent,
 };
 
 /// One adapter shared by the whole program. LazyLock: created on first use, reused after that
@@ -104,8 +104,14 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
         }
     }
 
-    // stream: true -> the server sends the reply piece by piece over SSE
-    let mut body = json!({"model": model.id, "messages": messages, "stream": true});
+    // stream: true -> the server sends the reply piece by piece over SSE;
+    // include_usage asks DeepSeek and other OpenAI-compatible servers to attach usage on the final chunk
+    let mut body = json!({
+        "model": model.id,
+        "messages": messages,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
     if !ctx.tools.is_empty() {
         body["tools"] = ctx.tools.iter().map(tool_json).collect();
     }
@@ -229,6 +235,25 @@ struct Chunk {
     /// Some services send a final event with empty choices that only carries usage
     #[serde(default)]
     choices: Vec<ChunkChoice>,
+    /// Token usage attached to the final chunk (null on earlier chunks when include_usage is true)
+    usage: Option<ChunkUsage>,
+}
+
+/// DeepSeek reports prompt_cache_hit_tokens and prompt_cache_miss_tokens (whose sum is prompt_tokens);
+/// standard OpenAI-compatible servers report prompt_tokens and prompt_tokens_details.cached_tokens.
+/// https://api-docs.deepseek.com/api/create-chat-completion/
+#[derive(Deserialize)]
+struct ChunkUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    prompt_cache_hit_tokens: Option<u64>,
+    prompt_cache_miss_tokens: Option<u64>,
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokensDetails {
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -269,6 +294,8 @@ struct Partial {
     text: String,
     tools: Vec<PartialTool>,
     finish_reason: Option<String>,
+    /// Cumulative usage already forwarded for this reply
+    reported_usage: Usage,
 }
 
 #[derive(Default)]
@@ -320,6 +347,32 @@ impl Partial {
             }
             if choice.finish_reason.is_some() {
                 self.finish_reason = choice.finish_reason;
+            }
+        }
+        if let Some(usage) = chunk.usage {
+            let cache_read = usage
+                .prompt_cache_hit_tokens
+                .or_else(|| {
+                    usage
+                        .prompt_tokens_details
+                        .as_ref()
+                        .and_then(|details| details.cached_tokens)
+                })
+                .unwrap_or(0);
+            let input = usage
+                .prompt_cache_miss_tokens
+                .unwrap_or_else(|| usage.prompt_tokens.unwrap_or(0).saturating_sub(cache_read));
+            let output = usage.completion_tokens.unwrap_or(0);
+            let cumulative = Usage {
+                input: self.reported_usage.input.max(input),
+                output: self.reported_usage.output.max(output),
+                cache_read: self.reported_usage.cache_read.max(cache_read),
+                cache_write: self.reported_usage.cache_write,
+            };
+            let delta = cumulative.saturating_sub(self.reported_usage);
+            self.reported_usage = cumulative;
+            if !delta.is_empty() {
+                events.push(StreamEvent::Usage(delta));
             }
         }
         events
@@ -415,6 +468,7 @@ mod tests {
                     "max_tokens": 393_216,
                     "messages": [{"role": "user", "content": "hi"}],
                     "stream": true,
+                    "stream_options": {"include_usage": true},
                 })
             );
         }
@@ -499,7 +553,16 @@ mod tests {
         let (events, reply) = replay(sse);
         assert!(matches!(&events[0], StreamEvent::ThinkingDelta(t) if t == "let me"));
         assert!(matches!(&events[2], StreamEvent::TextDelta(t) if t == "hi"));
-        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            events[4],
+            StreamEvent::Usage(Usage {
+                input: 5,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+            })
+        ));
+        assert_eq!(events.len(), 5);
         assert_eq!(reply.text(), "hi!");
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert!(matches!(
@@ -552,6 +615,7 @@ mod tests {
                 "model": "deepseek-flash",
                 "max_tokens": 393_216,
                 "stream": true,
+                "stream_options": {"include_usage": true},
                 "messages": [
                     {"role": "assistant", "content": null, "tool_calls": [
                         {"id": "call_1", "type": "function",
@@ -588,5 +652,61 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"
         let (_, reply) = replay(sse);
         assert_eq!(reply.stop, StopReason::MaxTokens);
         assert_eq!(reply.content.len(), 1);
+    }
+
+    #[test]
+    fn deepseek_stream_maps_cache_hit_and_miss_tokens() {
+        // DeepSeek sends usage: null on intermediate chunks and attaches usage to the final chunk with finish_reason
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1024,\"completion_tokens\":150,\"total_tokens\":1174,\"prompt_cache_hit_tokens\":1000,\"prompt_cache_miss_tokens\":24,\"prompt_tokens_details\":{\"cached_tokens\":1000}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (events, reply) = replay(sse);
+        assert_eq!(reply.text(), "ok");
+        assert_eq!(reply.stop, StopReason::EndTurn);
+        let usages: Vec<Usage> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                StreamEvent::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            usages,
+            vec![Usage {
+                input: 24,
+                output: 150,
+                cache_read: 1000,
+                cache_write: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn openai_cached_tokens_fallback() {
+        // Standard OpenAI-compatible servers report cached_tokens under prompt_tokens_details without hit/miss fields
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (events, _) = replay(sse);
+        let usages: Vec<Usage> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                StreamEvent::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            usages,
+            vec![Usage {
+                input: 200,
+                output: 50,
+                cache_read: 800,
+                cache_write: 0,
+            }]
+        );
     }
 }

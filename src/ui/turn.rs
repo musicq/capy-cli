@@ -61,6 +61,8 @@ impl TurnView {
                 let index = messages.push(Role::Tool, format!("{name} …"));
                 self.started_tools.push((index, name));
             }
+            // Usage is accumulated by App before events reach TurnView
+            StreamEvent::Usage(_) => {}
             // Done never reaches the UI: when the agent gets it, it sends Reply
             StreamEvent::Done(_) => {}
         }

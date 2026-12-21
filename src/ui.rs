@@ -13,6 +13,7 @@ mod pointer;
 mod theme;
 mod toast;
 mod turn;
+mod usage_meter;
 
 use std::collections::HashMap;
 use std::io;
@@ -37,7 +38,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::{self, AgentEvent};
 use crate::attachment::{self, Attachment};
-use crate::llm::{self, Message, Model, ToolResult, UserContent};
+use crate::llm::{self, Message, Model, StreamEvent, ToolResult, Usage, UserContent};
 use crate::prompt::SessionPrompt;
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
@@ -53,6 +54,7 @@ use pointer::Pointer;
 use theme::{ACCENT, MUTED};
 use toast::{Toast, ToastKind};
 use turn::TurnView;
+use usage_meter::{ModelUsage, UsageMeter};
 
 /// The only function the ui module exposes
 pub fn run() -> io::Result<()> {
@@ -117,6 +119,10 @@ struct App {
     picker: Option<ModelPicker>,
     /// The slash-command popup above the input box. Its rows follow the input box's text; this keeps the selection
     command_popup: CommandPopup,
+    /// Token totals accumulated this session, one entry per model in order of first use
+    usage: Vec<(&'static Model, Usage)>,
+    /// The usage meter on the input box's top border: click to toggle tokens/cost, hover for the breakdown
+    usage_meter: UsageMeter,
     /// tokio runtime: network requests are async and run on it.
     /// The UI loop itself stays synchronous and just hands requests to it to run on background threads
     runtime: tokio::runtime::Runtime,
@@ -134,6 +140,8 @@ struct App {
 
 /// An agent turn running in the background
 struct RunningTurn {
+    /// The model serving this turn, so streamed usage is attributed to the right model
+    model: &'static Model,
     /// The agent tells the UI loop what happens through this. A new channel per turn:
     /// on cancel it's dropped, so whatever the cancelled task still sends goes nowhere and can't mix with the next turn
     events: Receiver<AgentEvent>,
@@ -144,8 +152,9 @@ struct RunningTurn {
 }
 
 impl RunningTurn {
-    fn new(events: Receiver<AgentEvent>, handle: JoinHandle<()>) -> Self {
+    fn new(model: &'static Model, events: Receiver<AgentEvent>, handle: JoinHandle<()>) -> Self {
         Self {
+            model,
             events,
             handle,
             approval: None,
@@ -198,6 +207,8 @@ impl App {
             model_label: ModelLabel::default(),
             picker: None,
             command_popup: CommandPopup::default(),
+            usage: Vec::new(),
+            usage_meter: UsageMeter::default(),
             runtime: tokio::runtime::Runtime::new()?,
             running: None,
             turn: TurnView::default(),
@@ -404,6 +415,13 @@ impl App {
                 self.input.replace_first_line(&item.completion);
             }
         }
+        // The usage meter sits on the input box's top border. Keep it out of the way while dragging to resize;
+        // otherwise it handles its own hover/click before the input box's top-border resize sees the event
+        let over_meter = !self.input.is_resizing()
+            && (self.usage_meter.contains(pos) || self.usage_meter.is_pressed());
+        if !self.input.is_resizing() {
+            self.usage_meter.handle_mouse(mouse);
+        }
         // The approval panel covers the input box's place; then the mouse belongs to the panel and the input box ignores it
         let used_by_input = if self.is_asking() {
             let choice = self
@@ -422,6 +440,12 @@ impl App {
                 self.picked(action);
             }
             over
+        } else if over_meter {
+            self.input.clear_top_hover();
+            !matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
         } else {
             self.input.handle_mouse(mouse)
         };
@@ -479,7 +503,11 @@ impl App {
             } else {
                 Pointer::Text
             }
-        } else if self.input.is_resizing() || self.input.on_top_border(pos) {
+        } else if self.input.is_resizing() {
+            Pointer::ResizeVertical
+        } else if self.usage_meter.contains(pos) {
+            Pointer::Hand
+        } else if self.input.on_top_border(pos) {
             Pointer::ResizeVertical
         } else if self.messages.is_dragging() {
             Pointer::Arrow
@@ -614,7 +642,7 @@ impl App {
             self.prompt.project_dir(),
             events_tx,
         ));
-        self.running = Some(RunningTurn::new(events, handle));
+        self.running = Some(RunningTurn::new(self.model, events, handle));
     }
 
     /// Levels offered by /effort and command completion, in cycling order.
@@ -726,6 +754,9 @@ impl App {
             let messages = &mut self.messages;
             match event {
                 AgentEvent::RequestStart => self.turn.request_start(),
+                AgentEvent::Stream(StreamEvent::Usage(usage)) => {
+                    record_usage(&mut self.usage, running.model, usage);
+                }
                 AgentEvent::Stream(event) => self.turn.stream(messages, event),
                 AgentEvent::Reply(reply) => {
                     self.turn.reply(messages, &reply);
@@ -791,6 +822,12 @@ impl App {
         // abort makes the background task stop at its next await. Everything it holds gets dropped:
         // the network reply being read, a running bash process (kill_on_drop)
         running.handle.abort();
+        // Count any usage already sent before the cancel took effect
+        while let Ok(event) = running.events.try_recv() {
+            if let AgentEvent::Stream(StreamEvent::Usage(usage)) = event {
+                record_usage(&mut self.usage, running.model, usage);
+            }
+        }
         for call_id in self.turn.cancel(&mut self.messages) {
             self.history.push(Message::ToolResult(ToolResult {
                 call_id,
@@ -829,6 +866,7 @@ impl App {
         // invisible label can't be hovered or clicked
         if self.is_asking() || self.picker.is_some() {
             self.model_label.hide();
+            self.usage_meter.hide();
         }
         // With the approval panel or the picker up, the popup isn't drawn: this also forgets where it was, for the mouse
         self.sync_popup();
@@ -855,20 +893,53 @@ impl App {
             };
             self.model_label.render(&model, border, frame.buffer_mut());
             // Waiting for a reply or thinking: "thinking" and the seconds on the left of the input box's top border
+            let top_border = Rect::new(
+                bottom_area.x + 2,
+                bottom_area.y,
+                bottom_area.width.saturating_sub(4),
+                1,
+            );
             self.drawn_thinking = self.turn.thinking_seconds();
-            if let Some(seconds) = self.drawn_thinking {
-                let title = Rect::new(
-                    bottom_area.x + 2,
-                    bottom_area.y,
-                    bottom_area.width.saturating_sub(4),
+            let meter_border = if let Some(seconds) = self.drawn_thinking {
+                let title = thinking_title(seconds);
+                let used = (title.width() as u16).saturating_add(1);
+                frame.render_widget(title, top_border);
+                Rect::new(
+                    top_border.x.saturating_add(used),
+                    top_border.y,
+                    top_border.width.saturating_sub(used),
                     1,
-                );
-                frame.render_widget(thinking_title(seconds), title);
-            }
+                )
+            } else {
+                top_border
+            };
+            // Session usage meter on the right of the top border, clear of any thinking status on the left
+            let usage_names = usage_display_names(&self.usage);
+            let usage_rows: Vec<ModelUsage<'_>> = self
+                .usage
+                .iter()
+                .zip(&usage_names)
+                .map(|((model, usage), name)| ModelUsage {
+                    name: name.as_str(),
+                    usage: *usage,
+                    price: model.price,
+                })
+                .collect();
+            self.usage_meter
+                .render(&usage_rows, meter_border, frame.buffer_mut());
             // The command popup goes above the input box, over the message area
             let items = self.sync_popup();
             self.command_popup
                 .render(&items, bottom_area, screen, frame.buffer_mut());
+            // While hovering the usage meter, show its breakdown card above the input box unless the command popup is open (popup wins)
+            if items.is_empty() {
+                self.usage_meter.render_tooltip(
+                    &usage_rows,
+                    screen,
+                    bottom_area.y,
+                    frame.buffer_mut(),
+                );
+            }
             // The real cursor can only be set through Frame: the input box computes the position, and it's placed here
             if let Some(pos) = self.input.cursor_position(bottom_area) {
                 frame.set_cursor_position(pos);
@@ -915,6 +986,40 @@ fn thinking_title(seconds: u64) -> Line<'static> {
     ])
 }
 
+/// Accumulate a usage delta into the session's per-model table, keeping order of first use
+fn record_usage(totals: &mut Vec<(&'static Model, Usage)>, model: &'static Model, delta: Usage) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Some((_, usage)) = totals
+        .iter_mut()
+        .find(|(existing, _)| std::ptr::eq(*existing, model))
+    {
+        usage.add(delta);
+    } else {
+        totals.push((model, delta));
+    }
+}
+
+/// Short model names for the usage tooltip: use the model id unless two used models share an id
+fn usage_display_names(totals: &[(&'static Model, Usage)]) -> Vec<String> {
+    totals
+        .iter()
+        .map(|(model, _)| {
+            let duplicate_id = totals
+                .iter()
+                .filter(|(other, _)| other.id == model.id)
+                .count()
+                > 1;
+            if duplicate_id {
+                model.name()
+            } else {
+                model.id.clone()
+            }
+        })
+        .collect()
+}
+
 /// The text of a user message shown on screen: the original text followed by a label per image
 fn shown_text(text: &str, images: &[Attachment]) -> String {
     let mut shown = text.to_string();
@@ -937,7 +1042,11 @@ mod tests {
     fn start_turn(app: &mut App) -> mpsc::Sender<AgentEvent> {
         assert!(app.running.is_none());
         let (tx, events) = mpsc::channel();
-        app.running = Some(RunningTurn::new(events, app.runtime.spawn(async {})));
+        app.running = Some(RunningTurn::new(
+            app.model,
+            events,
+            app.runtime.spawn(async {}),
+        ));
         tx
     }
 
@@ -2048,5 +2157,296 @@ mod tests {
         let haiku = popup_row_of(&rows, "claude-haiku-5-5");
         click(&mut app, 10, haiku);
         assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
+    }
+
+    fn send_usage(tx: &mpsc::Sender<AgentEvent>, usage: Usage) {
+        tx.send(AgentEvent::Stream(StreamEvent::Usage(usage)))
+            .unwrap();
+    }
+
+    /// Top border row of the input box (24 rows tall, 5-row input box -> row 19)
+    fn input_top_row(app: &mut App, width: u16) -> String {
+        screen(app, width, 24)[19].clone()
+    }
+
+    #[test]
+    fn usage_accumulates_across_requests_turns_cancels_and_models() {
+        let mut app = App::new().unwrap();
+        // Empty session shows nothing on the top border
+        assert_eq!(input_top_row(&mut app, 80), format!("╭{}╮", "─".repeat(78)));
+
+        // Turn 1 on Opus: two requests (initial + tool loop), updating live before Done
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        let tx = start_turn(&mut app);
+        tx.send(AgentEvent::RequestStart).unwrap();
+        send_usage(
+            &tx,
+            Usage {
+                input: 1_000,
+                cache_write: 10_000,
+                cache_read: 0,
+                output: 1,
+            },
+        );
+        assert!(app.receive_events());
+        // Live update while thinking is still shown on the left
+        let row = input_top_row(&mut app, 80);
+        assert!(row.contains("thinking"), "{row}");
+        assert!(row.ends_with("─ 11.0k tokens ─╮"), "{row}");
+
+        // Output delta arrives, then a second request in the same turn
+        send_usage(
+            &tx,
+            Usage {
+                output: 999,
+                ..Usage::default()
+            },
+        );
+        tx.send(AgentEvent::RequestStart).unwrap();
+        send_usage(
+            &tx,
+            Usage {
+                input: 200,
+                cache_read: 35_000,
+                output: 1_000,
+                ..Usage::default()
+            },
+        );
+        tx.send(AgentEvent::Done).unwrap();
+        assert!(app.receive_events());
+        assert_eq!(app.usage.len(), 1);
+        assert_eq!(
+            app.usage[0].1,
+            Usage {
+                input: 1_200,
+                output: 2_000,
+                cache_read: 35_000,
+                cache_write: 10_000,
+            }
+        );
+        assert!(input_top_row(&mut app, 80).ends_with("─ 48.2k tokens ─╮"));
+
+        // Turn 2 on DeepSeek Flash, cancelled after usage arrived: still counted
+        use_model(&mut app, "deepseek/deepseek-flash");
+        let tx = start_turn(&mut app);
+        tx.send(AgentEvent::RequestStart).unwrap();
+        send_usage(
+            &tx,
+            Usage {
+                input: 500,
+                cache_read: 1_000,
+                output: 300,
+                cache_write: 0,
+            },
+        );
+        // Cancel before receive_events(): cancel drains pending usage from the channel
+        app.cancel();
+        assert_eq!(app.usage.len(), 2);
+        assert_eq!(app.usage[1].0.id, "deepseek-flash");
+        assert_eq!(
+            app.usage[1].1,
+            Usage {
+                input: 500,
+                output: 300,
+                cache_read: 1_000,
+                cache_write: 0,
+            }
+        );
+        // 48,200 + 1,800 = 50,000 -> 50.0k tokens
+        assert!(input_top_row(&mut app, 80).ends_with("─ 50.0k tokens ─╮"));
+    }
+
+    #[test]
+    fn usage_meter_click_hover_pointer_and_hiding() {
+        let mut app = App::new().unwrap();
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        let tx = start_turn(&mut app);
+        send_usage(
+            &tx,
+            Usage {
+                input: 10_000,
+                cache_write: 20_000,
+                cache_read: 50_000,
+                output: 13_500,
+            },
+        );
+        tx.send(AgentEvent::Done).unwrap();
+        app.receive_events();
+
+        // Tokens view on top-right of the input box (row 19)
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[19].ends_with("─ 93.5k tokens ─╮"), "{}", rows[19]);
+        let meter_col = rows[19][..rows[19].find("93.5k").unwrap()].chars().count() as u16;
+
+        // Hover over the meter shows the hand pointer (not vertical resize) and the tooltip
+        mouse(&mut app, MouseEventKind::Moved, meter_col, 19);
+        assert_eq!(app.pointer, Pointer::Hand);
+        let hovered = screen(&mut app, 80, 24);
+        let joined = hovered.join("\n");
+        assert!(joined.contains("Session usage"), "{joined}");
+        assert!(joined.contains("input"), "{joined}");
+        assert!(joined.contains("cache write"), "{joined}");
+        assert!(joined.contains("cache read"), "{joined}");
+        assert!(joined.contains("output"), "{joined}");
+        assert!(joined.contains("estimated from list prices"), "{joined}");
+        assert!(joined.contains("$0.42"), "{joined}");
+
+        // Hovering elsewhere on the top border switches back to vertical resize and hides the tooltip
+        mouse(&mut app, MouseEventKind::Moved, 10, 19);
+        assert_eq!(app.pointer, Pointer::ResizeVertical);
+        let unhovered = screen(&mut app, 80, 24).join("\n");
+        assert!(!unhovered.contains("Session usage"), "{unhovered}");
+
+        // Click on the meter toggles to cost view and does not start resizing
+        click(&mut app, meter_col, 19);
+        assert!(!app.input.is_resizing());
+        let cost_rows = screen(&mut app, 80, 24);
+        assert!(cost_rows[19].ends_with("─ $0.42 ─╮"), "{}", cost_rows[19]);
+
+        // Approval hides the meter (and clears mouse hit area); ending approval keeps cost view
+        let tx = start_turn(&mut app);
+        let _answer = ask(&mut app, &tx, "bash");
+        let approval_screen = screen(&mut app, 80, 24).join("\n");
+        assert!(!approval_screen.contains("$0.42"), "{approval_screen}");
+        assert!(!app.usage_meter.contains(Position::new(74, 19)));
+        app.answer(Choice::Deny);
+        tx.send(AgentEvent::Done).unwrap();
+        app.receive_events();
+        assert!(input_top_row(&mut app, 80).ends_with("─ $0.42 ─╮"));
+    }
+
+    #[test]
+    fn usage_meter_hides_at_narrow_widths_without_overlapping_thinking() {
+        let mut app = App::new().unwrap();
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        let tx = start_turn(&mut app);
+        tx.send(AgentEvent::RequestStart).unwrap();
+        send_usage(
+            &tx,
+            Usage {
+                input: 48_200,
+                ..Usage::default()
+            },
+        );
+        app.receive_events();
+
+        // Wide enough for both "thinking" and the meter with at least one border cell between them
+        let wide = input_top_row(&mut app, 80);
+        assert!(wide.contains("thinking"), "{wide}");
+        assert!(wide.ends_with("─ 48.2k tokens ─╮"), "{wide}");
+
+        // Narrower than thinking + gap + meter: thinking stays, meter hides cleanly
+        let narrow = input_top_row(&mut app, 45);
+        assert!(narrow.contains("thinking"), "{narrow}");
+        assert!(!narrow.contains("48.2k"), "{narrow}");
+        assert!(narrow.starts_with('╭') && narrow.ends_with('╮'), "{narrow}");
+
+        // Sweep all narrow widths with and without thinking: corners never break and labels never touch
+        for width in 4..=80 {
+            let row = input_top_row(&mut app, width);
+            let chars: Vec<char> = row.chars().collect();
+            assert_eq!(chars[0], '╭', "{width}: {row}");
+            assert_eq!(chars[chars.len() - 1], '╮', "{width}: {row}");
+            if let (Some(cancel), Some(meter)) = (row.find("cancel "), row.find(" 48.2k")) {
+                assert!(cancel + "cancel ".len() < meter, "{width}: {row}");
+            }
+        }
+        tx.send(AgentEvent::Done).unwrap();
+        app.receive_events();
+        // Without thinking, " 48.2k tokens " (14 cells) needs 18 columns (2 corners + 2 dashes + 14)
+        assert!(!input_top_row(&mut app, 17).contains("48.2k"));
+        assert_eq!(input_top_row(&mut app, 18), "╭─ 48.2k tokens ─╮");
+    }
+
+    #[test]
+    fn capture_80_col_views() {
+        let mut app = App::new().unwrap();
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        let tx = start_turn(&mut app);
+        send_usage(
+            &tx,
+            Usage {
+                input: 10_000,
+                cache_write: 20_000,
+                cache_read: 50_000,
+                output: 13_500,
+            },
+        );
+        tx.send(AgentEvent::Done).unwrap();
+        app.receive_events();
+
+        let tokens_screen = screen(&mut app, 80, 24);
+        assert!(tokens_screen[19].ends_with("─ 93.5k tokens ─╮"));
+
+        let meter_col = tokens_screen[19][..tokens_screen[19].find("93.5k").unwrap()]
+            .chars()
+            .count() as u16;
+        mouse(&mut app, MouseEventKind::Moved, meter_col, 19);
+        let tooltip_screen = screen(&mut app, 80, 24);
+        assert!(tooltip_screen.iter().any(|r| r.contains("Session usage")));
+
+        // Move off, click to switch to cost view
+        click(&mut app, meter_col, 19);
+        mouse(&mut app, MouseEventKind::Moved, 5, 5);
+        let cost_screen = screen(&mut app, 80, 24);
+        assert!(cost_screen[19].ends_with("─ $0.42 ─╮"));
+
+        if std::env::var_os("CAPY_PRINT_CAPTURES").is_some() {
+            println!("=== TOKENS VIEW (80x24) ===");
+            for row in &tokens_screen[17..] {
+                println!("{row}");
+            }
+            println!("=== COST VIEW (80x24) ===");
+            for row in &cost_screen[17..] {
+                println!("{row}");
+            }
+            println!("=== TOOLTIP VIEW (80x24) ===");
+            for row in &tooltip_screen[8..] {
+                println!("{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn command_popup_wins_over_usage_tooltip() {
+        let mut app = App::new().unwrap();
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        let tx = start_turn(&mut app);
+        send_usage(
+            &tx,
+            Usage {
+                input: 10_000,
+                output: 2_000,
+                ..Usage::default()
+            },
+        );
+        tx.send(AgentEvent::Done).unwrap();
+        app.receive_events();
+
+        // Hover the usage meter so its tooltip shows
+        let rows = screen(&mut app, 80, 24);
+        let meter_col = rows[19][..rows[19].find("12.0k").unwrap()].chars().count() as u16;
+        mouse(&mut app, MouseEventKind::Moved, meter_col, 19);
+        assert!(
+            screen(&mut app, 80, 24)
+                .join("\n")
+                .contains("Session usage")
+        );
+
+        // Opening the slash-command popup suppresses the usage tooltip while keeping the meter on the border
+        typed(&mut app, "/");
+        let with_popup = screen(&mut app, 80, 24);
+        let text = with_popup.join("\n");
+        assert!(text.contains("Tab complete"), "{text}");
+        assert!(!text.contains("Session usage"), "{text}");
+        assert!(with_popup[19].ends_with("─ 12.0k tokens ─╮"), "{text}");
+
+        // Dismissing the popup lets the hovered tooltip show again
+        key(&mut app, KeyCode::Esc);
+        assert!(
+            screen(&mut app, 80, 24)
+                .join("\n")
+                .contains("Session usage")
+        );
     }
 }

@@ -92,3 +92,13 @@ pub const WATER: Color = Color::Rgb(75, 143, 157);
 pub const YUZU: Color = Color::Rgb(216, 150, 42);
 /// Mid grey: the bubbles that rise before the capybara surfaces (splash only)
 pub const BUBBLE: Color = Color::Rgb(139, 147, 158);
+
+// The session usage meter on the input box's top border and its hover breakdown card (see usage_meter.rs).
+// Mid-tones again, readable on light and dark terminals alike; counts use the terminal's own foreground.
+
+/// Quiet mid grey for the border label in tokens view, matching MODEL_LABEL
+pub const USAGE_METER: Color = Color::Rgb(128, 128, 128);
+/// Muted teal for USD cost values and the breakdown card's title, matching WATER / PICKER
+pub const USAGE_COST: Color = Color::Rgb(75, 143, 157);
+/// Neutral mid grey for breakdown labels, unpriced dashes and the footnote
+pub const USAGE_DIM: Color = Color::Rgb(128, 128, 128);

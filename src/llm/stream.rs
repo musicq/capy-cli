@@ -3,7 +3,7 @@
 use anyhow::anyhow;
 use tokio::sync::mpsc;
 
-use super::types::AssistantMessage;
+use super::types::{AssistantMessage, Usage};
 
 /// Events sent by an adapter. The delta events are only for live display in the UI;
 /// there is always a final Done carrying the assembled reply, which the agent stores in the history, so nobody has to assemble deltas
@@ -19,6 +19,8 @@ pub enum StreamEvent {
     ),
     /// A tool call has started (its arguments are still on the way, and can be long when writing a file)
     ToolCallStart { name: String },
+    /// Token usage delta for the current request, emitted as soon as the server reports it
+    Usage(Usage),
     /// The last event, carrying the assembled reply
     Done(AssistantMessage),
 }

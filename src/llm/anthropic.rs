@@ -18,7 +18,7 @@ use super::model::{Api, Model};
 use super::sse::SseParser;
 use super::stream::{EventSender, EventStream, StreamEvent};
 use super::types::{
-    AssistantContent, AssistantMessage, Context, Message, StopReason, ToolCall, ToolSpec,
+    AssistantContent, AssistantMessage, Context, Message, StopReason, ToolCall, ToolSpec, Usage,
     UserContent,
 };
 
@@ -295,14 +295,45 @@ enum Block {
 struct Partial {
     blocks: Vec<Option<Block>>,
     stop_reason: Option<String>,
+    /// Cumulative usage already forwarded for this reply, so later message_delta events emit only the increase
+    reported_usage: Usage,
 }
 
 impl Partial {
+    /// Anthropic's message_start and message_delta carry cumulative counts for this reply.
+    /// Merge whichever fields are present and emit only the delta since the last report
+    fn apply_usage(&mut self, usage: &Value, events: &mut Vec<StreamEvent>) {
+        if !usage.is_object() {
+            return;
+        }
+        let mut cumulative = self.reported_usage;
+        if let Some(n) = usage["input_tokens"].as_u64() {
+            cumulative.input = cumulative.input.max(n);
+        }
+        if let Some(n) = usage["output_tokens"].as_u64() {
+            cumulative.output = cumulative.output.max(n);
+        }
+        if let Some(n) = usage["cache_read_input_tokens"].as_u64() {
+            cumulative.cache_read = cumulative.cache_read.max(n);
+        }
+        if let Some(n) = usage["cache_creation_input_tokens"].as_u64() {
+            cumulative.cache_write = cumulative.cache_write.max(n);
+        }
+        let delta = cumulative.saturating_sub(self.reported_usage);
+        self.reported_usage = cumulative;
+        if !delta.is_empty() {
+            events.push(StreamEvent::Usage(delta));
+        }
+    }
+
     /// The JSON of the events varies a lot, so fields are read directly instead of defining a struct per event
     fn apply(&mut self, event: &Value) -> anyhow::Result<Vec<StreamEvent>> {
         let mut events = Vec::new();
         let index = event["index"].as_u64().unwrap_or(0) as usize;
         match event["type"].as_str().unwrap_or("") {
+            "message_start" => {
+                self.apply_usage(&event["message"]["usage"], &mut events);
+            }
             "content_block_start" => {
                 let block = &event["content_block"];
                 let block = match block["type"].as_str().unwrap_or("") {
@@ -363,6 +394,7 @@ impl Partial {
                 if let Some(reason) = event["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_string());
                 }
+                self.apply_usage(&event["usage"], &mut events);
             }
             "error" => {
                 let message = event["error"]["message"]
@@ -370,7 +402,7 @@ impl Partial {
                     .unwrap_or("unknown error");
                 return Err(anyhow!("Anthropic returned an error: {message}"));
             }
-            // message_start, content_block_stop, message_stop, ping: nothing to do
+            // content_block_stop, message_stop, ping: nothing to do
             _ => {}
         }
         Ok(events)
@@ -563,7 +595,16 @@ data: {"type":"message_stop"}
 
 "#;
         let (events, reply) = replay(sse);
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            events[3],
+            StreamEvent::Usage(Usage {
+                input: 0,
+                output: 9,
+                cache_read: 0,
+                cache_write: 0,
+            })
+        ));
         assert_eq!(reply.stop, StopReason::ToolUse);
         assert_eq!(reply.text(), "let me look");
         assert!(matches!(
@@ -696,5 +737,73 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
         let mut partial = Partial::default();
         let event = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
         assert!(partial.apply(&event).is_err());
+    }
+
+    #[test]
+    fn stream_usage_from_message_start_and_cumulative_message_delta() {
+        let sse = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":120,"cache_creation_input_tokens":500,"cache_read_input_tokens":10000,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":10}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+        let (events, _) = replay(sse);
+        let usages: Vec<Usage> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                StreamEvent::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        // message_start reports input/cache early; later cumulative message_delta events emit only the delta
+        assert_eq!(
+            usages,
+            vec![
+                Usage {
+                    input: 120,
+                    output: 1,
+                    cache_read: 10_000,
+                    cache_write: 500,
+                },
+                Usage {
+                    input: 0,
+                    output: 9,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                Usage {
+                    input: 0,
+                    output: 32,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+            ]
+        );
+        let mut total = Usage::default();
+        for u in usages {
+            total.add(u);
+        }
+        assert_eq!(
+            total,
+            Usage {
+                input: 120,
+                output: 42,
+                cache_read: 10_000,
+                cache_write: 500,
+            }
+        );
     }
 }
