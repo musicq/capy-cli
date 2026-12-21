@@ -58,6 +58,10 @@ struct Config {
     providers: BTreeMap<String, Provider>,
     /// Apply additions and replacements in file order so the last definition of a name wins.
     models: Vec<Entry>,
+    /// `[mcp_servers.NAME]` tables belong to crate::mcp, which checks them one by one,
+    /// so a bad server entry can't take the models down with it.
+    #[serde(rename = "mcp_servers")]
+    _mcp_servers: Option<toml::Value>,
 }
 
 /// One `[providers.NAME]` table can also redirect built-ins without redefining their capabilities.
@@ -552,6 +556,14 @@ mod tests {
             .find(|m| m.name() == "openrouter/some/model")
             .unwrap();
         assert_eq!(custom.api_key_env.as_deref(), Some("OPENROUTER_API_KEY"));
+    }
+
+    #[test]
+    fn mcp_servers_are_left_to_the_mcp_module() {
+        // Even a broken server entry: crate::mcp warns about it, the models still load
+        let text = "model = \"anthropic/claude-opus-5-5\"\n[mcp_servers.x]\ncomand = 1\n";
+        let built = parse(text).unwrap().build().unwrap();
+        assert_eq!(built.startup.as_deref(), Some("anthropic/claude-opus-5-5"));
     }
 
     #[test]

@@ -89,7 +89,13 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     if !ctx.system.is_empty() {
         messages.push(json!({"role": "system", "content": ctx.system}));
     }
+    // Tool messages only carry text here. Images from tool results follow the batch's tool messages in one
+    // user message (a user message between them would break the batch)
+    let mut tool_images = Vec::new();
     for message in &ctx.messages {
+        if !matches!(message, Message::ToolResult(_)) {
+            flush_tool_images(&mut messages, &mut tool_images);
+        }
         match message {
             Message::User(content) => {
                 messages.push(json!({"role": "user", "content": user_content(content)}));
@@ -100,9 +106,24 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
                     messages.push(assistant_json(model, reply));
                 }
             }
-            Message::ToolResult(result) => messages.push(tool_result_json(result)),
+            Message::ToolResult(result) => {
+                messages.push(tool_result_json(result, model.vision));
+                if model.vision && !result.images.is_empty() {
+                    tool_images.push(json!({
+                        "type": "text",
+                        "text": format!("Images returned by tool call {}:", result.call_id),
+                    }));
+                    tool_images.extend(result.images.iter().map(|image| {
+                        json!({
+                            "type": "image_url",
+                            "image_url": {"url": format!("data:{};base64,{}", image.mime, image.data)},
+                        })
+                    }));
+                }
+            }
         }
     }
+    flush_tool_images(&mut messages, &mut tool_images);
 
     // stream: true -> the server sends the reply piece by piece over SSE;
     // include_usage asks DeepSeek and other OpenAI-compatible servers to attach usage on the final chunk
@@ -217,14 +238,19 @@ fn tool_call_json(call: &ToolCall, cut_off: bool) -> Value {
     })
 }
 
-fn tool_result_json(result: &ToolResult) -> Value {
-    // Some APIs don't accept empty content
-    let content = if result.content.is_empty() {
-        "(no output)"
-    } else {
-        &result.content
-    };
+fn tool_result_json(result: &ToolResult, vision: bool) -> Value {
+    let mut content = result.text_for(vision);
+    // Some APIs don't accept empty content; the images follow in a user message
+    if content.is_empty() {
+        content.push_str("(see the images below)");
+    }
     json!({"role": "tool", "tool_call_id": result.call_id, "content": content})
+}
+
+fn flush_tool_images(messages: &mut Vec<Value>, images: &mut Vec<Value>) {
+    if !images.is_empty() {
+        messages.push(json!({"role": "user", "content": std::mem::take(images)}));
+    }
 }
 
 // ---- JSON in the SSE -> unified events ----
@@ -641,6 +667,7 @@ data: [DONE]
                     call_id: "call_1".to_string(),
                     content: String::new(),
                     is_error: false,
+                    images: Vec::new(),
                 }),
             ],
             tools: vec![ToolSpec {
@@ -694,6 +721,52 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"
         let (_, reply) = replay(sse);
         assert_eq!(reply.stop, StopReason::MaxTokens);
         assert_eq!(reply.content.len(), 1);
+    }
+
+    #[test]
+    fn tool_result_images_follow_the_batch_in_a_user_message() {
+        let image = crate::llm::Image {
+            mime: "image/png".into(),
+            data: "iVBOR".into(),
+        };
+        let result = |id: &str, images: Vec<crate::llm::Image>| {
+            Message::ToolResult(ToolResult {
+                call_id: id.into(),
+                content: String::new(),
+                is_error: false,
+                images,
+            })
+        };
+        let ctx = Context {
+            messages: vec![
+                result("a", vec![image.clone()]),
+                result("b", Vec::new()),
+                Message::User(vec![UserContent::Text("next".into())]),
+            ],
+            ..Context::default()
+        };
+        // Flash has vision: both tool messages first, then the images, then the user's text
+        let body = request_body(find("deepseek/deepseek-flash").unwrap(), &ctx);
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "tool", "tool_call_id": "a", "content": "(see the images below)"},
+                {"role": "tool", "tool_call_id": "b", "content": "(no output)"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Images returned by tool call a:"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}},
+                ]},
+                {"role": "user", "content": "next"},
+            ])
+        );
+        // Pro can't see images: a note instead, and no user message
+        let body = request_body(find("deepseek/deepseek-v4-pro").unwrap(), &ctx);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[0]["content"],
+            "[1 image not shown: this model can't see images]"
+        );
     }
 
     #[test]

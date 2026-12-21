@@ -454,6 +454,28 @@ pub fn run(options: Options, prompt: String, warning: Option<&str>) -> Exit {
             return Exit::Failed;
         }
     };
+    // MCP servers, like the TUI's. A one-shot run can't use a server that connects later, so wait until each has
+    // connected or failed (bounded by its startup_timeout_sec) before the first request
+    let mcp = crate::mcp::start(runtime.handle());
+    if let Some(warning) = &mcp.warning {
+        eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
+    }
+    while crate::mcp::connecting() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for notice in mcp.notices.try_iter() {
+        if let crate::mcp::Notice::Failed { server, reason } = notice {
+            eprintln!("capy: warning: MCP server {server} failed: {reason}");
+        }
+    }
+    let exit = drive(&runtime, options, prompt);
+    // Stop stdio servers before exiting, as the TUI does
+    runtime.block_on(crate::mcp::shutdown());
+    exit
+}
+
+/// The run itself, once the runtime and MCP servers are up
+fn drive(runtime: &tokio::runtime::Runtime, options: Options, prompt: String) -> Exit {
     let mut session = match SessionPrompt::capture() {
         Ok(session) => session,
         Err(e) => {
@@ -574,6 +596,7 @@ mod tests {
             call_id: id.into(),
             content: content.into(),
             is_error,
+            images: Vec::new(),
         })
     }
 

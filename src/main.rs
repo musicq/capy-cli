@@ -3,6 +3,7 @@ mod attachment;
 mod cli;
 mod headless;
 mod llm;
+mod mcp;
 mod prompt;
 mod skills;
 mod tools;

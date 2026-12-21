@@ -193,3 +193,76 @@ Frontmatter rules (per the Agent Skills specification):
   over skills with the same name.
 - **Inspect loaded skills**: Run `/skills` to list every loaded skill with its
   source and path.
+
+## MCP servers
+
+Capy can use the tools of [Model Context Protocol](https://modelcontextprotocol.io)
+servers with every model. Add one `[mcp_servers.NAME]` table per server:
+
+```toml
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "replace-with-your-token" }
+# env_vars = ["HTTPS_PROXY"]   # copied from capy's environment when set
+# cwd = "~/src"
+# approval = "allow"           # default "ask"
+# enabled = false
+
+[mcp_servers.docs]
+url = "https://example.com/mcp"
+bearer_token_env = "DOCS_TOKEN"
+# headers = { "X-Api-Key" = "replace-with-your-key" }
+# startup_timeout_sec = 30
+# tool_timeout_sec = 120
+```
+
+Each server needs exactly one of `command` (a local program speaking stdio)
+or `url` (streamable HTTP). Names may use letters, digits, `_` and `-`.
+
+| Field | Applies to | Meaning |
+| --- | --- | --- |
+| `command`, `args` | stdio | The program to start and its arguments |
+| `env` | stdio | Variables to set for the server |
+| `env_vars` | stdio | Variables to copy from capy's environment |
+| `cwd` | stdio | Working directory (`~/` is expanded); default capy's |
+| `url` | HTTP | The server's endpoint |
+| `headers` | HTTP | Extra request headers |
+| `bearer_token_env` | HTTP | Send `Authorization: Bearer` with this variable's value |
+| `approval` | both | `"ask"` (default) or `"allow"` |
+| `enabled` | both | `false` keeps the entry but doesn't start it |
+| `startup_timeout_sec` | both | Time to start, handshake and list tools (default 30) |
+| `tool_timeout_sec` | both | Time for one tool call (default 120) |
+
+A stdio server doesn't inherit capy's whole environment, so your model API
+keys stay with capy. It gets `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`,
+`LANG`, `LC_ALL`, `TERM`, `TMPDIR` and `TZ` (and their Windows
+counterparts), then the variables named in `env_vars`, then `env`. Its
+stderr is captured and never drawn over the screen; the last line appears
+in the failure reason if the server doesn't start.
+
+Servers start in the background when capy starts, so a slow or broken
+server doesn't hold anything up. A toast reports each one as it connects or
+fails, and `/mcp` lists every server with its transport, state, tools and
+approval mode. It never shows `env` values, headers or URL paths.
+
+Tools appear to the model as `mcp__<server>__<tool>`, with characters other
+than letters, digits, `_` and `-` replaced by `_` and long names cut to 64
+characters. The tool list is fixed when a message is sent: a server that is
+still connecting adds its tools from the next message on. After that the
+list only grows. A server that stops keeps its tools listed and its calls
+fail, and servers' tool-list change notifications are ignored, so the
+prompt cache keeps working.
+
+MCP tools can do anything their server can, so with `approval = "ask"` every
+call stops in the approval panel showing the tool and its arguments. Set
+`approval = "allow"` only for servers you trust. Their output is passed to
+the model as untrusted data. Text is passed on as is (up to 30,000
+characters); images go to models with vision and become a note for the
+others; audio, binary resources and other content are summarized in a line.
+Cancelling a turn (Esc) cancels a running call. Capy stops stdio servers
+when it exits.
+
+A bad entry is skipped with a startup warning that names the server and
+the problem without quoting values. Other servers and the model settings
+in the file still apply.

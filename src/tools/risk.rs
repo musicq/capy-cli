@@ -44,6 +44,8 @@ fn risk_in(call: &ToolCall, workspace_root: &Path, cwd: &Path) -> Option<Risk> {
             let command = call.arguments.get("command").and_then(Value::as_str)?;
             bash_risk(command, 0)?
         }
+        // MCP tools can do anything; the server's `approval` setting decides
+        name if crate::mcp::is_mcp(name) => crate::mcp::approval_reason(name)?,
         _ => return None,
     };
     Some(Risk { reason })

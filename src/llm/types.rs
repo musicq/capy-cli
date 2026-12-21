@@ -69,6 +69,38 @@ pub struct ToolResult {
     pub call_id: String,
     pub content: String,
     pub is_error: bool,
+    /// Images that came back with the result (MCP tools can return them). Adapters only send them to models
+    /// with vision; for the others they become a note in the text
+    pub images: Vec<Image>,
+}
+
+/// An image in a tool result. mime is one of the types both adapters accept, data is base64
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub mime: String,
+    pub data: String,
+}
+
+impl ToolResult {
+    /// The text part as the model gets it. Some APIs reject empty content, and a model that can't see the
+    /// images should still know that some came back
+    pub fn text_for(&self, vision: bool) -> String {
+        let mut text = self.content.clone();
+        if !vision && !self.images.is_empty() {
+            let n = self.images.len();
+            let what = if n == 1 { "image" } else { "images" };
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "[{n} {what} not shown: this model can't see images]"
+            ));
+        }
+        if text.is_empty() && self.images.is_empty() {
+            text.push_str("(no output)");
+        }
+        text
+    }
 }
 
 /// Tells the model which tools it can use
@@ -171,5 +203,39 @@ impl Usage {
             cache_read: self.cache_read.saturating_sub(earlier.cache_read),
             cache_write: self.cache_write.saturating_sub(earlier.cache_write),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_result_text_notes_images_a_model_cant_see() {
+        let mut result = ToolResult {
+            call_id: "c".into(),
+            content: String::new(),
+            is_error: false,
+            images: Vec::new(),
+        };
+        assert_eq!(result.text_for(true), "(no output)");
+        result.images = vec![
+            Image {
+                mime: "image/png".into(),
+                data: "x".into(),
+            };
+            2
+        ];
+        assert_eq!(result.text_for(true), "");
+        assert_eq!(
+            result.text_for(false),
+            "[2 images not shown: this model can't see images]"
+        );
+        result.content = "chart".into();
+        assert_eq!(result.text_for(true), "chart");
+        assert_eq!(
+            result.text_for(false),
+            "chart\n[2 images not shown: this model can't see images]"
+        );
     }
 }

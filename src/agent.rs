@@ -139,6 +139,7 @@ async fn handle_reply(
             call_id: call.id,
             content: explanation.to_string(),
             is_error: true,
+            images: Vec::new(),
         };
         messages.push(Message::ToolResult(result.clone()));
         emit(events, AgentEvent::ToolResult(result))?;
@@ -184,6 +185,7 @@ async fn run_calls(
                     call_id: skipped.id.clone(),
                     content: content.to_string(),
                     is_error: true,
+                    images: Vec::new(),
                 };
                 emit(events, AgentEvent::ToolResult(result))?;
             }

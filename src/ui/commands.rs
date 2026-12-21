@@ -64,6 +64,16 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "/mcp",
+        description: "Show MCP servers and tools",
+        listed: true,
+        takes_args: false,
+        run: |app, _, text| {
+            app.messages.push(Role::User, text);
+            app.messages.push(Role::Assistant, crate::mcp::status());
+        },
+    },
+    Command {
         name: "/md",
         description: "Markdown rendering demo",
         listed: false,
@@ -223,12 +233,16 @@ mod tests {
                 .map(|item| item.label)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names("/"), ["/model", "/effort", "/config", "/skills"]);
+        assert_eq!(
+            names("/"),
+            ["/model", "/effort", "/config", "/skills", "/mcp"]
+        );
+        assert_eq!(names("/m"), ["/model", "/mcp"]);
         assert_eq!(names("/E"), ["/effort"]);
         assert_eq!(names("/s"), ["/skills"]);
         assert!(names("/model ").is_empty());
         assert!(names("/effort m").is_empty());
-        assert!(names("/md").is_empty());
+        assert_eq!(names("/md"), Vec::<String>::new());
         assert!(names("model").is_empty());
     }
 
@@ -250,12 +264,12 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "/model", "/effort", "/config", "/skills", "/alpha", "/review"
+                "/model", "/effort", "/config", "/skills", "/mcp", "/alpha", "/review"
             ]
         );
-        assert_eq!(items[4].description, "Short description");
-        assert!(items[5].description.ends_with('…'));
-        assert!(items[5].description.len() <= SKILL_DESCRIPTION_WIDTH + '…'.len_utf8());
+        assert_eq!(items[5].description, "Short description");
+        assert!(items[6].description.ends_with('…'));
+        assert!(items[6].description.len() <= SKILL_DESCRIPTION_WIDTH + '…'.len_utf8());
         assert_eq!(
             completions("/R", &catalog)
                 .into_iter()

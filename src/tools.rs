@@ -24,12 +24,14 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::llm::{REGISTRY, ToolCall, ToolResult, ToolSpec};
+use crate::mcp;
 pub use risk::risk;
 
 /// The process stays in the launch directory. Use "." to keep tool output workspace-relative.
 const WORKSPACE_DIR: &str = ".";
 
-/// The tool list sent to the model
+/// The tool list sent to the model: the built-in tools, the web tools (with a DeepSeek key), then the tools of
+/// the connected MCP servers
 pub fn specs(web_enabled: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         read_file::spec(),
@@ -43,6 +45,7 @@ pub fn specs(web_enabled: bool) -> Vec<ToolSpec> {
     if web_enabled {
         tools.extend([web_search::spec(), web_fetch::spec()]);
     }
+    tools.extend(mcp::specs());
     tools
 }
 
@@ -60,6 +63,7 @@ pub async fn check(call: &ToolCall) -> Option<ToolResult> {
         call_id: call.id.clone(),
         content: format!("Error: {e:#}"),
         is_error: true,
+        images: Vec::new(),
     })
 }
 
@@ -68,6 +72,7 @@ pub fn preview(call: &ToolCall) -> String {
     match call.name.as_str() {
         "write_file" => write_file::preview(&call.arguments),
         "edit_file" => edit_file::preview(&call.arguments),
+        name if mcp::is_mcp(name) => mcp::preview(call),
         // The command itself is what's being approved. describe only shows the first 80 characters of the first line,
         // so multi-line or long commands are shown in full here
         "bash" => {
@@ -85,6 +90,10 @@ pub fn preview(call: &ToolCall) -> String {
 
 /// Run one tool call. Errors aren't returned upwards; they become an is_error result for the model, so it can adjust
 pub async fn run(call: &ToolCall) -> ToolResult {
+    // MCP results can carry images, so they build their own ToolResult
+    if mcp::is_mcp(&call.name) {
+        return mcp::run(call).await;
+    }
     let result = match call.name.as_str() {
         "read_file" => read_file::run(&call.arguments).await,
         "ls" => ls::run(&call.arguments).await,
@@ -105,11 +114,13 @@ pub async fn run(call: &ToolCall) -> ToolResult {
             call_id: call.id.clone(),
             content,
             is_error: false,
+            images: Vec::new(),
         },
         Err(e) => ToolResult {
             call_id: call.id.clone(),
             content: format!("Error: {e:#}"),
             is_error: true,
+            images: Vec::new(),
         },
     }
 }
@@ -165,6 +176,7 @@ pub fn describe(call: &ToolCall) -> String {
             let more = short.len() < value.len();
             format!("{}  {short}{}", call.name, if more { " …" } else { "" })
         }
+        name if mcp::is_mcp(name) => mcp::describe(call),
         other => other.to_string(),
     }
 }
@@ -210,6 +222,7 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
             1 => "1 line".to_string(),
             n => format!("{n} lines"),
         },
+        name if mcp::is_mcp(name) => mcp::summarize(result),
         _ => String::new(),
     }
 }
@@ -561,6 +574,7 @@ mod tests {
                 call_id: "c".into(),
                 content: "ok".into(),
                 is_error: false,
+                images: Vec::new(),
             };
             assert!(billed_web_call(&call, &result));
             result.is_error = true;
@@ -584,6 +598,7 @@ mod tests {
             call_id: "c".into(),
             content: content.into(),
             is_error,
+            images: Vec::new(),
         };
         let bash = call("bash");
         assert_eq!(summarize(&bash, &result("", false)), "no output");

@@ -60,7 +60,7 @@ use usage_meter::{ModelUsage, UsageMeter};
 /// The only function the ui module exposes
 pub fn run() -> io::Result<()> {
     let mut app = App::new()?;
-    ratatui::run(|terminal| {
+    let result = ratatui::run(|terminal| {
         // In normal mode the terminal sends the same byte for Enter and Shift+Enter, so the program can't tell them apart.
         // Terminals that support the kitty keyboard protocol (kitty, Ghostty, WezTerm, recent iTerm2...) can turn on
         // "disambiguate" mode, so Shift+Enter carries SHIFT. It must be turned off before exiting, to restore the terminal
@@ -89,7 +89,10 @@ pub fn run() -> io::Result<()> {
             execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
         }
         result
-    })
+    });
+    // After the terminal is restored: stopping MCP servers can take a moment
+    app.runtime.block_on(crate::mcp::shutdown());
+    result
 }
 
 struct App {
@@ -116,6 +119,8 @@ struct App {
     model: &'static Model,
     /// Session overrides by provider and model id. The shared registry keeps its defaults.
     efforts: HashMap<(&'static str, &'static str), &'static str>,
+    /// Connection results of the MCP servers starting in the background, shown as toasts
+    mcp_notices: Receiver<crate::mcp::Notice>,
     /// The current model on the input box's bottom border: click to open the model picker
     model_label: ModelLabel,
     /// The model or effort picker replaces the input box while open.
@@ -210,6 +215,8 @@ impl App {
         // No splash in tests (they look at the finished header), nor with CAPY_NO_SPLASH set to anything
         let splash =
             Splash::new(!cfg!(test) && header::splash_wanted(std::env::var_os("CAPY_NO_SPLASH")));
+        let runtime = tokio::runtime::Runtime::new()?;
+        let mcp = crate::mcp::start(runtime.handle());
         let mut app = App {
             messages: MessageList::default(),
             input: InputBox::default(),
@@ -224,12 +231,13 @@ impl App {
             registry,
             model: registry.startup(),
             efforts: HashMap::new(),
+            mcp_notices: mcp.notices,
             model_label: ModelLabel::default(),
             picker: None,
             command_popup: CommandPopup::default(),
             usage: Vec::new(),
             usage_meter: UsageMeter::default(),
-            runtime: tokio::runtime::Runtime::new()?,
+            runtime,
             running: None,
             turn: TurnView::default(),
             drawn_thinking: None,
@@ -246,6 +254,9 @@ impl App {
         if let Some(warning) = app.skills.warning() {
             app.messages.push(Role::Assistant, warning.to_string());
         }
+        if let Some(warning) = mcp.warning {
+            app.messages.push(Role::Assistant, warning);
+        }
         app.update_header();
         Ok(app)
     }
@@ -261,6 +272,9 @@ impl App {
             // It's here rather than only on "event wait timed out", because with the mouse moving events keep coming and the timeout never happens
             self.messages.on_tick();
             if self.receive_events() {
+                redraw = true;
+            }
+            if self.receive_mcp_notices() {
                 redraw = true;
             }
             // A new splash frame is due, or the model changed: the header changed, draw it.
@@ -302,10 +316,13 @@ impl App {
         // While waiting for a reply, wake every 50ms to check the channel.
         // That's the simplest approach; switching to tokio's select! later would wake us as soon as a reply arrives
         let waiting = self.running.is_some().then_some(Duration::from_millis(50));
+        // Same while MCP servers are still connecting, to show how it went
+        let connecting = crate::mcp::connecting().then_some(Duration::from_millis(200));
         [
             self.toast.next_frame(),
             self.messages.next_tick(),
             waiting,
+            connecting,
             self.splash.next_frame(),
         ]
         .into_iter()
@@ -844,6 +861,30 @@ impl App {
         received
     }
 
+    /// Toast each MCP server as it connects or fails. Returns true if anything arrived
+    fn receive_mcp_notices(&mut self) -> bool {
+        let mut received = false;
+        while let Ok(notice) = self.mcp_notices.try_recv() {
+            received = true;
+            match notice {
+                crate::mcp::Notice::Connected { server, tools } => {
+                    let noun = if tools == 1 { "tool" } else { "tools" };
+                    self.toast.show(
+                        ToastKind::Success,
+                        format!("MCP {server} connected · {tools} {noun}"),
+                    );
+                }
+                crate::mcp::Notice::Failed { server, reason } => {
+                    self.toast.show(
+                        ToastKind::Error,
+                        format!("MCP {server} failed: {reason} (see /mcp)"),
+                    );
+                }
+            }
+        }
+        received
+    }
+
     /// The agent is waiting for the user's approval
     fn is_asking(&self) -> bool {
         self.running
@@ -891,6 +932,7 @@ impl App {
                 call_id,
                 content: "Cancelled by the user".to_string(),
                 is_error: true,
+                images: Vec::new(),
             }));
         }
     }
@@ -2066,22 +2108,26 @@ mod tests {
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
         // Right above the input box, from its left edge; the input box stays where it was
-        assert!(rows[13].starts_with("╭──"), "{rows:#?}");
+        assert!(rows[12].starts_with("╭──"), "{rows:#?}");
         assert_eq!(
-            rows[14].trim_end(),
+            rows[13].trim_end(),
             "│ › /model   Switch model                │"
         );
         assert_eq!(
-            rows[15].trim_end(),
+            rows[14].trim_end(),
             "│   /effort  Change thinking effort      │"
         );
         assert_eq!(
-            rows[16].trim_end(),
+            rows[15].trim_end(),
             "│   /config  Show config and key sources │"
         );
         assert_eq!(
-            rows[17].trim_end(),
+            rows[16].trim_end(),
             "│   /skills  List loaded skills          │"
+        );
+        assert_eq!(
+            rows[17].trim_end(),
+            "│   /mcp     Show MCP servers and tools  │"
         );
         assert!(rows[18].starts_with("╰ ↑↓ choose · Enter select · Esc close ──╯"));
         assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
@@ -2105,14 +2151,14 @@ mod tests {
         typed(&mut app, "/");
         // Up from the first wraps to the last; the input box keeps its text
         key(&mut app, KeyCode::Up);
-        assert!(popup_rows(&mut app)[3].contains("› /skills"));
+        assert!(popup_rows(&mut app)[4].contains("› /mcp"));
         key(&mut app, KeyCode::Down);
         assert!(popup_rows(&mut app)[0].contains("› /model"));
         ctrl(&mut app, 'n');
         assert!(popup_rows(&mut app)[1].contains("› /effort"));
         ctrl(&mut app, 'p');
         ctrl(&mut app, 'p');
-        assert!(popup_rows(&mut app)[3].contains("› /skills"));
+        assert!(popup_rows(&mut app)[4].contains("› /mcp"));
         assert_eq!(app.input.command_line(), Some("/"));
         // A recalled command isn't offered: Up and Down keep going through the history
         let mut app = App::new().unwrap();
@@ -2257,7 +2303,8 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert!(popup_rows(&mut app).is_empty());
         key(&mut app, KeyCode::Up);
-        assert_eq!(popup_rows(&mut app).len(), 1);
+        // /model and /mcp
+        assert_eq!(popup_rows(&mut app).len(), 2);
 
         // With the picker open (/model typed, then the picker filled from the label)
         let mut app = App::new().unwrap();
@@ -2295,6 +2342,8 @@ mod tests {
         assert!(popup_rows(&mut app)[2].contains("› /config"));
         // The border is the popup's too: an arrow, and it doesn't start a selection in the message area
         mouse(&mut app, MouseEventKind::Moved, 6, skills_row + 1);
+        let border = popup_row_of(&rows, "/mcp") + 1;
+        mouse(&mut app, MouseEventKind::Moved, 6, border);
         assert_eq!(app.pointer, Pointer::Arrow);
         // A command runs
         click(&mut app, 6, config);
@@ -2648,10 +2697,11 @@ mod tests {
         // Slash popup lists /review after the built-in commands
         typed(&mut app, "/");
         let rows = popup_rows(&mut app);
-        assert_eq!(rows.len(), 5, "{rows:#?}");
+        assert_eq!(rows.len(), 6, "{rows:#?}");
         assert!(rows[3].contains("/skills"));
-        assert!(rows[4].contains("/review"));
-        assert!(rows[4].contains("Review code for bugs"));
+        assert!(rows[4].contains("/mcp"));
+        assert!(rows[5].contains("/review"));
+        assert!(rows[5].contains("Review code for bugs"));
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Backspace);
 

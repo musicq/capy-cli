@@ -143,10 +143,19 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
             }
             // Tool results go into a user message
             Message::ToolResult(result) => {
-                let content = if result.content.is_empty() {
-                    "(no output)"
+                let text = result.text_for(model.vision);
+                // With images the content is a list of blocks; the text block goes first, unless it's empty
+                let content = if model.vision && !result.images.is_empty() {
+                    let text = (!text.is_empty()).then(|| json!({"type": "text", "text": text}));
+                    let images = result.images.iter().map(|image| {
+                        json!({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": image.mime, "data": image.data},
+                        })
+                    });
+                    Value::Array(text.into_iter().chain(images).collect())
                 } else {
-                    &result.content
+                    Value::String(text)
                 };
                 let block = json!({
                     "type": "tool_result",
@@ -620,6 +629,7 @@ data: {"type":"message_stop"}
                     call_id: "toolu_1".to_string(),
                     content: "fn main() {}".to_string(),
                     is_error: false,
+                    images: Vec::new(),
                 }),
                 Message::User(vec![UserContent::Text("go on".to_string())]),
             ],
@@ -643,6 +653,34 @@ data: {"type":"message_stop"}
                 ]},
             ])
         );
+    }
+
+    #[test]
+    fn tool_result_images_become_image_blocks() {
+        let image = crate::llm::Image {
+            mime: "image/png".into(),
+            data: "iVBOR".into(),
+        };
+        let result = |content: &str| {
+            Message::ToolResult(ToolResult {
+                call_id: "toolu_1".into(),
+                content: content.into(),
+                is_error: false,
+                images: vec![image.clone()],
+            })
+        };
+        let ctx = Context {
+            messages: vec![result("a chart"), result("")],
+            ..Context::default()
+        };
+        let body = request_body(claude(), &ctx);
+        let png = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR"}});
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"],
+            json!([{"type": "text", "text": "a chart"}, png])
+        );
+        // No empty text block when the tool only returned the image
+        assert_eq!(body["messages"][0]["content"][1]["content"], json!([png]));
     }
 
     #[test]
