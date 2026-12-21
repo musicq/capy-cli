@@ -62,6 +62,11 @@ impl PermissionBadge {
         self.area.contains(pos)
     }
 
+    /// Where the badge was last drawn (empty = not shown). The model label keeps clear of it
+    pub fn area(&self) -> Rect {
+        self.area
+    }
+
     /// Handle a mouse event. Returns true when the user clicked, meaning the mode should switch
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
         let pos = Position::new(mouse.column, mouse.row);

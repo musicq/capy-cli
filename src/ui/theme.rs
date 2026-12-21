@@ -39,6 +39,10 @@ pub const DIFF_DEL: Color = Color::Rgb(195, 80, 80);
 /// Unimportant things: borders, quote bars, code block language labels
 pub const MUTED: Color = Color::DarkGray;
 
+/// The model label on the left of the input box's bottom border: a mid grey, readable on light and dark terminals
+/// and quieter than the badge's text; its provider and effort add DIM on top
+pub const MODEL_LABEL: Color = Color::Rgb(128, 128, 128);
+
 /// Code: text colour of inline code, background of code blocks
 pub const CODE_FG: Color = Color::Rgb(229, 192, 123);
 pub const CODE_BG: Color = Color::Rgb(40, 44, 52);

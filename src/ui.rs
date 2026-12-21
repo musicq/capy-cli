@@ -5,6 +5,7 @@ mod highlight;
 mod history;
 mod input;
 mod messages;
+mod model_label;
 mod permission;
 mod pointer;
 mod theme;
@@ -41,6 +42,7 @@ use header::{Header, Splash};
 use history::History;
 use input::{InputBox, Submission};
 use messages::{MessageList, MouseResult, Role};
+use model_label::{ModelLabel, ModelName};
 use permission::{PermissionBadge, PermissionMode};
 use pointer::Pointer;
 use theme::{ACCENT, MUTED};
@@ -106,6 +108,8 @@ struct App {
     permission: PermissionMode,
     /// The permission badge on the input box's bottom border: click to switch modes, hover for the shortcut
     permission_badge: PermissionBadge,
+    /// The current model on the input box's bottom border, left of the badge: click to list the models
+    model_label: ModelLabel,
     /// tokio runtime: network requests are async and run on it.
     /// The UI loop itself stays synchronous and just hands requests to it to run on background threads
     runtime: tokio::runtime::Runtime,
@@ -188,6 +192,7 @@ impl App {
             model: registry.startup(),
             permission: PermissionMode::default(),
             permission_badge: PermissionBadge::default(),
+            model_label: ModelLabel::default(),
             runtime: tokio::runtime::Runtime::new()?,
             running: None,
             turn: TurnView::default(),
@@ -325,6 +330,10 @@ impl App {
         if self.permission_badge.handle_mouse(mouse) {
             self.set_permission(self.permission.toggle());
         }
+        // The model label next to it: a click lists the models, like typing /model
+        if self.model_label.handle_mouse(mouse) {
+            self.list_models();
+        }
         // Both components need to see every mouse event (each updates its own hover state), so call them separately,
         // not as a || b, because then b isn't called when a returns true
         // The approval panel covers the input box's place; then the mouse belongs to the panel and the input box ignores it
@@ -386,7 +395,10 @@ impl App {
             Pointer::ResizeVertical
         } else if self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
             Pointer::Arrow
-        } else if self.messages.on_toggle(pos) || self.permission_badge.contains(pos) {
+        } else if self.messages.on_toggle(pos)
+            || self.permission_badge.contains(pos)
+            || self.model_label.contains(pos)
+        {
             Pointer::Hand
         } else {
             Pointer::Text
@@ -520,6 +532,16 @@ impl App {
             events_tx,
         ));
         self.running = Some(RunningTurn::new(events, handle));
+    }
+
+    /// The model label was clicked: the same as sending /model, refused the same way while a reply is running
+    fn list_models(&mut self) {
+        if self.running.is_some() {
+            self.toast
+                .show(ToastKind::Error, "Wait until this reply finishes");
+            return;
+        }
+        self.switch_model("");
     }
 
     /// Without a name: list all models. With a name: switch to that model and carry on with the same conversation
@@ -696,6 +718,7 @@ impl App {
         // While the approval panel is up the permission badge isn't on screen; clear its area so an invisible badge can't be hovered or clicked
         if self.is_asking() {
             self.permission_badge.hide();
+            self.model_label.hide();
         }
         if let Some(approval) = self.approval_mut() {
             // No cursor during approval: typing doesn't go into the input box then
@@ -714,6 +737,18 @@ impl App {
                 self.permission,
                 allow_file_changes,
                 border,
+                frame.buffer_mut(),
+            );
+            // The model goes on the same border, left-aligned, in whatever room the badge leaves
+            let model = ModelName {
+                provider: &self.model.provider,
+                id: &self.model.id,
+                effort: self.model.effort,
+            };
+            self.model_label.render(
+                &model,
+                border,
+                self.permission_badge.area(),
                 frame.buffer_mut(),
             );
             // Waiting for a reply or thinking: "thinking" and the seconds on the left of the input box's top border
@@ -1049,5 +1084,111 @@ mod tests {
         let rows = screen(&mut app, 80, 24);
         assert!(rows[2].contains(&other.id), "{rows:#?}");
         assert!(!rows[2].contains(start));
+    }
+
+    /// The bottom row (the input box's bottom border) at this width, 24 rows high
+    fn bottom_row(app: &mut App, width: u16) -> String {
+        screen(app, width, 24).pop().unwrap()
+    }
+
+    fn use_model(app: &mut App, name: &str) {
+        app.switch_model(name);
+        assert_eq!(format!("{}/{}", app.model.provider, app.model.id), name);
+    }
+
+    #[test]
+    fn model_label_sits_bottom_left() {
+        let mut app = App::new().unwrap();
+        let row = bottom_row(&mut app, 80);
+        assert!(row.starts_with("╰─ deepseek/deepseek-flash ─"), "{row}");
+        // The badge keeps its place on the right
+        assert!(row.ends_with("─ always ask ─╯"), "{row}");
+    }
+
+    #[test]
+    fn model_label_follows_a_switch() {
+        let mut app = App::new().unwrap();
+        bottom_row(&mut app, 80);
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        let row = bottom_row(&mut app, 80);
+        assert!(
+            row.starts_with("╰─ anthropic/claude-opus-5-5 · high ─"),
+            "{row}"
+        );
+        assert!(!row.contains("deepseek"));
+    }
+
+    #[test]
+    fn model_label_shortens_then_hides_and_never_meets_the_badge() {
+        let mut app = App::new().unwrap();
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        assert!(bottom_row(&mut app, 50).starts_with("╰─ claude-opus-5-5 · high ─"));
+        assert!(bottom_row(&mut app, 34).starts_with("╰─ claude-opus-5-5 ─"));
+        assert!(bottom_row(&mut app, 30).starts_with("╰─ claude-opu… ─"));
+        assert!(bottom_row(&mut app, 24).starts_with("╰─ clau… ─ always ask ─╯"));
+        // No room left of the badge for 4 characters and the ellipsis: just the border
+        assert_eq!(bottom_row(&mut app, 23), "╰──────── always ask ─╯");
+        for width in 4..=80 {
+            let row = bottom_row(&mut app, width);
+            let cells: Vec<char> = row.chars().collect();
+            assert_eq!(cells[0], '╰', "{width}: {row}");
+            assert_eq!(cells[cells.len() - 1], '╯', "{width}: {row}");
+            // The badge, when it fits, is always whole; the label always ends at least one border cell before it
+            // 2 corner cells on each side + " always ask "
+            if width >= 16 {
+                assert!(row.ends_with("─ always ask ─╯"), "{width}: {row}");
+                let badge = row.find(" always ask ").unwrap();
+                if let Some(end) = row.find("5 ").or_else(|| row.find("… ")) {
+                    assert!(end + 2 < badge, "{width}: {row}");
+                }
+            }
+            // Shortened, but never more than 4 characters and an ellipsis
+            assert!(
+                !row.contains("cla… ") && !row.contains("cl… "),
+                "{width}: {row}"
+            );
+        }
+        // The long badge wins too
+        let tx = start_turn(&mut app);
+        let _answer = ask(&mut app, &tx, "edit_file");
+        app.answer(Choice::AllowTurn);
+        let row = bottom_row(&mut app, 50);
+        assert!(row.starts_with("╰─ claude-opu… ─ file changes"), "{row}");
+    }
+
+    #[test]
+    fn model_label_hides_during_approval() {
+        let mut app = App::new().unwrap();
+        bottom_row(&mut app, 80);
+        let tx = start_turn(&mut app);
+        let _answer = ask(&mut app, &tx, "bash");
+        let row = bottom_row(&mut app, 80);
+        assert!(!row.contains("deepseek"), "{row}");
+        // Gone for the mouse too: no hand pointer, no click
+        assert!(!app.model_label.contains(Position::new(5, 23)));
+    }
+
+    #[test]
+    fn clicking_the_model_label_lists_the_models() {
+        let mut app = App::new().unwrap();
+        bottom_row(&mut app, 80);
+        assert!(app.model_label.contains(Position::new(5, 23)));
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 5,
+            row: 23,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(mouse(MouseEventKind::Moved)).unwrap();
+        assert_eq!(app.pointer, Pointer::Hand);
+        app.on_mouse(mouse(MouseEventKind::Down(event::MouseButton::Left)))
+            .unwrap();
+        app.on_mouse(mouse(MouseEventKind::Up(event::MouseButton::Left)))
+            .unwrap();
+        let rows = screen(&mut app, 80, 40);
+        assert!(
+            rows.iter().any(|row| row.contains("Available models")),
+            "{rows:#?}"
+        );
     }
 }
