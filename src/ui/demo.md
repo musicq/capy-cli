@@ -1,21 +1,21 @@
-# 一级标题
-## 二级标题
-### 三级标题
+# Heading 1
+## Heading 2
+### Heading 3
 
-普通段落，带 **粗体**、*斜体*、***粗斜体***、~~删除线~~ 和 `行内代码`。
-还有一个链接 [ratatui](https://ratatui.rs)。
+A normal paragraph with **bold**, *italic*, ***bold italic***, ~~strikethrough~~ and `inline code`.
+And a link: [ratatui](https://ratatui.rs).
 
-> 引用块：agent 解释原因时常用
-> 可以有好几行
+> Block quote: often used when the agent explains its reasoning
+> It can span several lines
 
-- 无序列表
-- 第二项
-  - 嵌套一层
-1. 有序列表
-2. 第二步
+- Unordered list
+- Second item
+  - One level nested
+1. Ordered list
+2. Second step
 
-- [x] 已完成的任务
-- [ ] 未完成的任务
+- [x] A finished task
+- [ ] An unfinished task
 
 ```rust
 fn main() {
@@ -23,10 +23,10 @@ fn main() {
 }
 ```
 
-| 工具 | 作用 | 需要确认 |
+| Tool | Purpose | Needs approval |
 |------|------|:------:|
-| read_file | 读文件 | 否 |
-| bash | 跑命令 | 是 |
+| read_file | Read a file | No |
+| bash | Run a command | Yes |
 
 ---
-分隔线上面和下面
+Above and below the divider

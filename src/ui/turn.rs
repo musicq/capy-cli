@@ -1,8 +1,8 @@
-//! 把 agent 发来的事件变成消息区里的显示。
+//! Turns the agent's events into what the message area shows.
 //!
-//! 一次模型请求在屏幕上是这样长出来的：
-//! 等待和思考的时候，输入框上边框显示“thinking 几秒”，思考内容不进消息区
-//! → 回复文字（一边收一边显示）→ 每个工具调用一条（结果回来后补在下面）
+//! A model request grows on screen like this:
+//! while waiting and thinking, the input box's top border shows "thinking Ns" and the thinking stays out of the message area
+//! -> reply text (shown as it arrives) -> one entry per tool call (the result is filled in when it comes back)
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -13,34 +13,34 @@ use crate::tools;
 
 #[derive(Default)]
 pub struct TurnView {
-    /// 请求发出去了、还没有看得见的输出（在等、或者在思考）：从什么时候开始的。
-    /// 这段时间输入框上方显示 thinking
+    /// The request was sent and nothing visible has come out yet (waiting, or thinking): since when.
+    /// During this time "thinking" is shown above the input box
     thinking_since: Option<Instant>,
-    /// 正在流式显示的回复文字：(消息位置, 收到的文字)
+    /// Reply text being streamed: (message index, text received)
     text: Option<(usize, String)>,
-    /// 这次请求里已经开始写的工具调用，按顺序存消息位置
+    /// Tool calls already started in this request, message indexes in order
     started_tools: Vec<usize>,
-    /// 还没出结果的工具调用：调用 id → (消息位置, 调用本身)
+    /// Tool calls without a result yet: call id -> (message index, the call)
     running_tools: HashMap<String, (usize, ToolCall)>,
 }
 
 impl TurnView {
-    /// 开始一次模型请求
+    /// A model request starts
     pub fn request_start(&mut self) {
         self.thinking_since = Some(Instant::now());
         self.text = None;
         self.started_tools.clear();
     }
 
-    /// 输入框上方要显示的状态：已经思考了几秒。None = 现在不在思考
+    /// The status to show above the input box: seconds spent thinking so far. None = not thinking now
     pub fn thinking_seconds(&self) -> Option<u64> {
         Some(self.thinking_since?.elapsed().as_secs())
     }
 
     pub fn stream(&mut self, messages: &mut MessageList, event: StreamEvent) {
         match event {
-            // 思考内容不显示（太长了），只靠上方的 thinking 表示还在想。
-            // 完整的思考在 Reply 里，App 存进历史，下次请求原样传回去
+            // The thinking isn't shown (it's too long); the "thinking" above the input is the only sign.
+            // The full thinking is in Reply; App stores it in the history and it's sent back unchanged next time
             StreamEvent::ThinkingDelta(_) => {}
             StreamEvent::TextDelta(delta) => {
                 self.thinking_since = None;
@@ -60,12 +60,12 @@ impl TurnView {
                 let index = messages.push(Role::Tool, format!("{name} …"));
                 self.started_tools.push(index);
             }
-            // Done 不会转到界面来：agent 收到它就发 Reply
+            // Done never reaches the UI: when the agent gets it, it sends Reply
             StreamEvent::Done(_) => {}
         }
     }
 
-    /// 一次请求的完整回复到了：补上截断之类的提示，工具调用换成完整的描述
+    /// The complete reply of one request arrived: add notices like truncation, replace tool calls with full descriptions
     pub fn reply(&mut self, messages: &mut MessageList, reply: &AssistantMessage) {
         self.thinking_since = None;
 
@@ -81,7 +81,7 @@ impl TurnView {
             None => {}
         }
 
-        // 流式时已经显示了“工具名 …”的，换成完整描述；没有的新加一条
+        // Calls already shown as "tool name ..." while streaming get the full description; others get a new entry
         let started = std::mem::take(&mut self.started_tools);
         for (i, call) in reply.tool_calls().enumerate() {
             let description = tools::describe(call);
@@ -95,47 +95,47 @@ impl TurnView {
             self.running_tools
                 .insert(call.id.clone(), (index, call.clone()));
         }
-        // 流里开了头、最后却不在回复里的工具调用（Claude 被拒绝后换模型接手时会丢掉前面的）
+        // Tool calls started in the stream but missing from the reply (Claude drops earlier ones when another model takes over after a refusal)
         for &index in started.iter().skip(reply.tool_calls().count()) {
-            messages.set_text(index, "✗ 已放弃".to_string());
+            messages.set_text(index, "✗ abandoned".to_string());
         }
     }
 
-    /// 请用户确认一个工具调用。问题本身在下面的确认面板里，这里只标一下状态
+    /// Ask the user to approve a tool call. The question itself is in the approval panel below; here we only mark the state
     pub fn ask_approval(&mut self, messages: &mut MessageList, call: &ToolCall) {
         if let Some((index, _)) = self.running_tools.get(&call.id) {
-            let text = format!("{}\n等你确认（看下方）", tools::describe(call));
+            let text = format!("{}\nwaiting for you (see below)", tools::describe(call));
             messages.set_text(*index, text);
         }
     }
 
-    /// 用户回答了确认：去掉提问，结果回来前先显示一个状态
+    /// The user answered: remove the question and show a state until the result comes back
     pub fn answered(&mut self, messages: &mut MessageList, call_id: &str, allowed: bool) {
         if let Some((index, call)) = self.running_tools.get(call_id) {
-            let state = if allowed { "执行中…" } else { "已拒绝" };
+            let state = if allowed { "running…" } else { "denied" };
             messages.set_text(*index, format!("{}\n{state}", tools::describe(call)));
         }
     }
 
-    /// 用户按 Esc 取消了这一回合。返回还没出结果的工具调用 id：
-    /// 历史里要给它们补上结果，不然下次请求 API 会报错
+    /// The user pressed Esc to cancel this turn. Returns the ids of tool calls without a result:
+    /// the history must get results for them, or the next API request fails
     pub fn cancel(&mut self, messages: &mut MessageList) -> Vec<String> {
         self.thinking_since = None;
         let mut unfinished = Vec::new();
         for (id, (index, call)) in self.running_tools.drain() {
-            messages.set_text(index, format!("{}\n✗ 已取消", tools::describe(&call)));
+            messages.set_text(index, format!("{}\n✗ cancelled", tools::describe(&call)));
             unfinished.push(id);
         }
-        // 还在写的工具调用（参数没收完）也标上
+        // Tool calls still being written (arguments not complete) get marked too
         for &index in &self.started_tools {
-            messages.set_text(index, "✗ 已取消".to_string());
+            messages.set_text(index, "✗ cancelled".to_string());
         }
-        messages.push(Role::Assistant, "⚠ 已取消".to_string());
+        messages.push(Role::Assistant, "⚠ cancelled".to_string());
         *self = TurnView::default();
         unfinished
     }
 
-    /// 工具结果回来了，补在那次调用下面
+    /// A tool result came back; fill it in under its call
     pub fn tool_result(&mut self, messages: &mut MessageList, result: &ToolResult) {
         if let Some((index, call)) = self.running_tools.remove(&result.call_id) {
             let summary = tools::summarize(&call, result);
@@ -148,21 +148,21 @@ impl TurnView {
 
     pub fn error(&mut self, messages: &mut MessageList, error: &str) {
         self.thinking_since = None;
-        messages.push(Role::Assistant, format!("⚠ 请求失败：{error}"));
+        messages.push(Role::Assistant, format!("⚠ request failed: {error}"));
     }
 
-    /// 回合结束
+    /// The turn is over
     pub fn done(&mut self) {
         *self = TurnView::default();
     }
 }
 
-/// 不是正常说完的话，在回复后面提示一下原因
+/// When the reply didn't end normally, add a note saying why
 fn stop_notice(stop: &StopReason) -> Option<String> {
     match stop {
         StopReason::EndTurn | StopReason::ToolUse => None,
-        StopReason::MaxTokens => Some("回复太长，被截断了".to_string()),
-        StopReason::Refusal => Some("模型拒绝回答".to_string()),
-        StopReason::Other(reason) => Some(format!("回复异常结束：{reason}")),
+        StopReason::MaxTokens => Some("the reply was too long and got cut off".to_string()),
+        StopReason::Refusal => Some("the model refused to answer".to_string()),
+        StopReason::Other(reason) => Some(format!("the reply ended abnormally: {reason}")),
     }
 }

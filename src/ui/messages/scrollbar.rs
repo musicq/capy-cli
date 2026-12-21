@@ -1,5 +1,5 @@
-//! 消息区右边的滚动条：负责画出来，以及鼠标悬停、点击、拖动。
-//! 它不保存滚动位置，只把“用户想跳到哪一行”告诉 MessageList
+//! The scrollbar on the right of the message area: draws itself and handles hover, click and drag.
+//! It doesn't keep the scroll position; it only tells MessageList "the user wants to jump to this line"
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -9,39 +9,39 @@ use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, Stateful
 
 use crate::ui::theme::ACCENT;
 
-/// 滚动条处理鼠标事件的结果
+/// Result of the scrollbar handling a mouse event
 pub enum ScrollbarAction {
-    /// 和滚动条无关，交给别人处理
+    /// Not about the scrollbar, let someone else handle it
     Ignored,
-    /// 被滚动条用掉了，但不用滚动（比如松开鼠标）
+    /// Used by the scrollbar, but no scrolling needed (e.g. mouse released)
     Consumed,
-    /// 让可见区域的第一行变成这一行
+    /// Make this line the first visible line
     JumpTo(u16),
 }
 
 #[derive(Default)]
 pub struct MessageScrollbar {
-    /// 上一次画在屏幕上的位置。没有滚动条时是空的 Rect，点不中
+    /// Where it was drawn last time. An empty Rect when there's no scrollbar, so it can't be hit
     area: Rect,
-    /// 是否正按着鼠标在拖
+    /// Whether the mouse is held down dragging
     dragging: bool,
-    /// 鼠标正悬停在滚动条上
+    /// The mouse is hovering over the scrollbar
     hover: bool,
 }
 
 impl MessageScrollbar {
-    /// total = 内容一共几行，page = 一屏几行，用来把鼠标位置换算成行号
+    /// total = lines of content, page = lines per screen; used to turn the mouse position into a line number
     pub fn handle_mouse(&mut self, mouse: MouseEvent, total: u16, page: u16) -> ScrollbarAction {
         let pos = Position::new(mouse.column, mouse.row);
-        // 不管什么事件，先更新悬停状态
+        // Whatever the event, update the hover state first
         self.hover = self.contains(pos);
         match mouse.kind {
-            // 在滚动条上按下左键：开始拖动，并立刻跳到这个位置
+            // Left button pressed on the scrollbar: start dragging and jump to this position right away
             MouseEventKind::Down(MouseButton::Left) if self.area.contains(pos) => {
                 self.dragging = true;
                 ScrollbarAction::JumpTo(self.top_for_row(mouse.row, total, page))
             }
-            // 拖动中：鼠标移出滚动条那一列也继续跟着走，体验和普通滚动条一样
+            // While dragging, keep following the mouse even outside the scrollbar column, like a normal scrollbar
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
                 ScrollbarAction::JumpTo(self.top_for_row(mouse.row, total, page))
             }
@@ -53,7 +53,7 @@ impl MessageScrollbar {
         }
     }
 
-    /// 鼠标在不在滚动条上
+    /// Whether the mouse is over the scrollbar
     pub fn contains(&self, pos: Position) -> bool {
         self.area.contains(pos)
     }
@@ -62,25 +62,25 @@ impl MessageScrollbar {
         self.dragging
     }
 
-    /// 让滑块的中心对准屏幕上第 row 行，返回这时可见区域的第一行
+    /// Centre the thumb on screen row `row`, and return the first visible line that gives
     fn top_for_row(&self, row: u16, total: u16, page: u16) -> u16 {
         let track = self.area;
         let max_top = total.saturating_sub(page);
-        // 拖动途中内容变少、滚动条消失了：没有轨道可换算
+        // The content shrank mid-drag and the scrollbar went away: no track to map onto
         if track.height == 0 {
             return max_top;
         }
 
-        // 鼠标在轨道里的第几格，拖到轨道外面也夹回范围内
+        // Which cell of the track the mouse is in, clamped into range when dragged outside
         let y = row.saturating_sub(track.y).min(track.height - 1);
-        // 轨道上的一格代表 total / track.height 行内容。
-        // 用这一格的中点（y + 0.5）换算，乘法先转成 u32，免得 u16 溢出
+        // One cell of the track stands for total / track.height lines of content.
+        // Use the cell's middle (y + 0.5); convert to u32 before multiplying so u16 doesn't overflow
         let center = (2 * u32::from(y) + 1) * u32::from(total) / (2 * u32::from(track.height));
-        // 中心往上半屏就是可见区域的第一行
+        // Half a screen above the centre is the first visible line
         (center as u16).saturating_sub(page / 2).min(max_top)
     }
 
-    /// 画在 area 这一列。top = 可见区域第一行，内容没超出一屏时不画，也不接收点击
+    /// Draw in the column `area`. top = first visible line; when the content fits on one screen, nothing is drawn and clicks are ignored
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, total: u16, top: u16, page: u16) {
         let max_top = total.saturating_sub(page);
         if max_top == 0 {
@@ -89,28 +89,28 @@ impl MessageScrollbar {
         }
         self.area = area;
 
-        // ScrollbarState 的三个数：
-        // content_length = 一共有几个可滚到的位置（0..=max_top，所以 +1）
-        // position = 现在在哪个位置（顶部跳过的行数）
-        // viewport_content_length = 一屏能看到几行，决定滑块有多长
+        // The three numbers of ScrollbarState:
+        // content_length = how many positions can be scrolled to (0..=max_top, hence +1)
+        // position = the current position (lines skipped at the top)
+        // viewport_content_length = lines visible on one screen, decides the thumb length
         let mut state = ScrollbarState::new(usize::from(max_top) + 1)
             .position(usize::from(top))
             .viewport_content_length(usize::from(page));
         Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            // 不要上下两端的箭头，整列都是轨道
+            // No arrows at either end, the whole column is track
             .begin_symbol(None)
             .end_symbol(None)
             .track_symbol(Some("│"))
             .track_style(Style::new().dark_gray())
-            // 滑块用整格的方块，比细线粗，也更好点中
+            // A full-cell block for the thumb: thicker than a thin line and easier to hit
             .thumb_symbol("█")
-            // 悬停或拖动时滑块用强调色
+            // Thumb in the accent colour while hovered or dragged
             .thumb_style(if self.hover || self.dragging {
                 Style::new().fg(ACCENT)
             } else {
                 Style::new().gray()
             })
-            // Scrollbar 是 StatefulWidget：画的时候要带上 state
+            // Scrollbar is a StatefulWidget: drawing needs the state
             .render(area, buf, &mut state);
     }
 }

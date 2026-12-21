@@ -1,11 +1,11 @@
-//! Anthropic Messages 协议的适配器（Claude）。
+//! Adapter for the Anthropic Messages protocol (Claude).
 //!
-//! 和 OpenAI 格式差别最大的几处，正好用来检验统一层：
-//! - system 是顶层字段，不是一条消息
-//! - 工具结果不是单独的 role，而是放进下一条 user 消息的 tool_result 块
-//! - 工具参数（input）是 JSON 对象，不是字符串
-//! - 思考块带签名，要原样传回
-//! - 流式事件按“内容块”组织：content_block_start / delta / stop
+//! It differs most from the OpenAI format in these places, which makes it a good test of the unified layer:
+//! - system is a top-level field, not a message
+//! - tool results aren't their own role; they go in tool_result blocks of the next user message
+//! - tool arguments (input) are a JSON object, not a string
+//! - thinking blocks are signed and must be sent back unchanged
+//! - streaming events are organised by "content block": content_block_start / delta / stop
 
 use std::sync::LazyLock;
 
@@ -22,9 +22,9 @@ use super::types::{
     UserContent,
 };
 
-/// API 版本，放在请求头里
+/// API version, sent in a request header
 const API_VERSION: &str = "2026-10-21";
-/// 被拒绝时换模型接手（fallbacks）是 beta 功能，要在请求头里声明
+/// Letting another model take over after a refusal (fallbacks) is a beta feature that must be declared in a request header
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
 pub static PROVIDER: LazyLock<AnthropicMessages> = LazyLock::new(|| AnthropicMessages {
@@ -67,10 +67,14 @@ async fn run(
 
     let mut sse = SseParser::default();
     let mut partial = Partial::default();
-    while let Some(bytes) = response.chunk().await.context("读回复时连接断了")? {
+    while let Some(bytes) = response
+        .chunk()
+        .await
+        .context("connection lost while reading the reply")?
+    {
         for data in sse.push(&bytes) {
-            let event: Value =
-                serde_json::from_str(&data).with_context(|| format!("看不懂这段回复：{data}"))?;
+            let event: Value = serde_json::from_str(&data)
+                .with_context(|| format!("could not understand this part of the reply: {data}"))?;
             for event in partial.apply(&event)? {
                 tx.send(event).await?;
             }
@@ -79,8 +83,8 @@ async fn run(
     tx.send(StreamEvent::Done(partial.finish())).await
 }
 
-/// 有 API key 就用 key（x-api-key 头）；没有的话试试 `ant auth login` 登录过的账号，
-/// 让 ant 给一个临时的 access token（Authorization: Bearer 头）
+/// Use the API key if there is one (x-api-key header); otherwise try the account logged in with `ant auth login`,
+/// asking ant for a temporary access token (Authorization: Bearer header)
 async fn authorize(
     request: reqwest::RequestBuilder,
     model: &Model,
@@ -98,13 +102,13 @@ async fn authorize(
             Ok(request.bearer_auth(token))
         }
         _ => bail!(
-            "没有 Claude 的凭据：运行 `ant auth login` 登录，或者设置环境变量 {}",
+            "no Claude credentials: run `ant auth login` to log in, or set the environment variable {}",
             model.api_key_env
         ),
     }
 }
 
-// ---- 统一类型 → 请求 JSON ----
+// ---- Unified types -> request JSON ----
 
 fn request_body(model: &Model, ctx: &Context) -> Value {
     let mut messages: Vec<Value> = Vec::new();
@@ -114,7 +118,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
                 let blocks = content
                     .iter()
                     .filter_map(|block| match block {
-                        // 空的文字块 API 会拒绝（只发了图片、没写字的时候）
+                        // The API rejects empty text blocks (when only images were sent, with no text)
                         UserContent::Text(text) if text.is_empty() => None,
                         UserContent::Text(text) => Some(json!({"type": "text", "text": text})),
                         UserContent::Image { mime, data } => Some(json!({
@@ -127,12 +131,12 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
             }
             Message::Assistant(reply) => {
                 let blocks = assistant_blocks(reply);
-                // 空的回复会被 API 拒绝，跳过
+                // The API rejects empty replies, skip them
                 if !blocks.is_empty() {
                     push_message(&mut messages, "assistant", blocks);
                 }
             }
-            // 工具结果放进 user 消息
+            // Tool results go into a user message
             Message::ToolResult(result) => {
                 let content = if result.content.is_empty() {
                     "(no output)"
@@ -155,9 +159,9 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
         "max_tokens": model.max_tokens.unwrap_or(16_000),
         "stream": true,
         "messages": messages,
-        // 思考的摘要也发回来，界面才有东西显示（默认是空的）
+        // Send back summaries of the thinking too, so the UI has something to show (empty by default)
         "thinking": {"type": "adaptive", "display": "summarized"},
-        // 自动缓存：agent 每次请求都带着整段历史，缓存命中的部分便宜很多
+        // Automatic caching: every agent request carries the whole history, and the cached part is much cheaper
         "cache_control": {"type": "ephemeral"},
     });
     if !ctx.system.is_empty() {
@@ -175,8 +179,8 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     body
 }
 
-/// 同一个角色连着的两条消息合成一条：
-/// 好几个工具结果要放在同一条 user 消息里，后面紧跟的用户输入也并进去
+/// Merge consecutive messages from the same role into one:
+/// several tool results must be in the same user message, and user input right after them is merged in too
 fn push_message(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     if let Some(last) = messages.last_mut()
         && last["role"] == role
@@ -197,14 +201,14 @@ fn assistant_blocks(reply: &AssistantMessage) -> Vec<Value> {
                 Some(json!({"type": "text", "text": text}))
             }
             AssistantContent::Text(_) => None,
-            // 带签名的思考块原样送回。没有签名的（来自 DeepSeek 等别家）Anthropic 不认，不发
+            // Signed thinking blocks go back unchanged. Unsigned ones (from DeepSeek and others) aren't accepted by Anthropic, so they're not sent
             AssistantContent::Thinking {
                 text,
                 signature: Some(signature),
             } => Some(json!({"type": "thinking", "thinking": text, "signature": signature})),
             AssistantContent::Thinking { .. } => None,
             AssistantContent::ToolCall(call) => {
-                // 参数是坏 JSON 时（存成了字符串），只能发一个空对象，工具结果里会说明哪里错了
+                // When the arguments are bad JSON (stored as a string), all we can send is an empty object; the tool result explains what went wrong
                 let input = if call.arguments.is_object() {
                     call.arguments.clone()
                 } else {
@@ -226,8 +230,8 @@ fn assistant_blocks(reply: &AssistantMessage) -> Vec<Value> {
         .collect()
 }
 
-/// Anthropic 要求工具调用 id 只有字母、数字、_ 和 -。
-/// 中途从别家模型换过来时，那边生成的 id 可能有别的字符，换成 _
+/// Anthropic requires tool call ids to contain only letters, digits, _ and -.
+/// Ids generated by another vendor's model before a switch may contain other characters; replace them with _
 fn tool_id(id: &str) -> String {
     id.chars()
         .map(|c| {
@@ -245,15 +249,15 @@ fn tool_json(tool: &ToolSpec) -> Value {
         "name": tool.name,
         "description": tool.description,
         "input_schema": tool.parameters,
-        // 参数边生成边发过来，写大文件时不用干等。
-        // 拼完后我们自己用 serde 严格解析，解析不了就当坏 JSON 处理
+        // Arguments are sent while they're being generated, so writing a big file doesn't mean waiting.
+        // Once complete we parse them strictly with serde ourselves; if that fails, it's treated as bad JSON
         "eager_input_streaming": true,
     })
 }
 
-// ---- SSE 事件 → 统一事件 ----
+// ---- SSE events -> unified events ----
 
-/// 拼到一半的一个内容块
+/// One content block assembled halfway
 enum Block {
     Text(String),
     Thinking {
@@ -265,11 +269,11 @@ enum Block {
         name: String,
         json: String,
     },
-    /// 不认识的块，原样留着
+    /// A block we don't recognise, kept as is
     Opaque(Value),
 }
 
-/// 拼到一半的回复。块按流里的 index 存；被丢掉的块是 None
+/// A reply assembled halfway. Blocks are stored by their index in the stream; dropped blocks are None
 #[derive(Default)]
 struct Partial {
     blocks: Vec<Option<Block>>,
@@ -277,7 +281,7 @@ struct Partial {
 }
 
 impl Partial {
-    /// 事件的 JSON 结构变化多，这里直接按字段取，不为每种事件定义 struct
+    /// The JSON of the events varies a lot, so fields are read directly instead of defining a struct per event
     fn apply(&mut self, event: &Value) -> anyhow::Result<Vec<StreamEvent>> {
         let mut events = Vec::new();
         let index = event["index"].as_u64().unwrap_or(0) as usize;
@@ -300,9 +304,9 @@ impl Partial {
                         }
                     }
                     "fallback" => {
-                        // 原来的模型拒绝了，换了一个模型接着写。按规定，送回去时
-                        // fallback 块之前的思考块和工具调用都不要（那些工具调用也不能执行），
-                        // 文字留着，fallback 块本身原样留在原位置
+                        // The original model refused and another model took over. By the rules, when sending back,
+                        // thinking blocks and tool calls before the fallback block are dropped (those tool calls must not run either);
+                        // text stays, and the fallback block itself stays in place
                         for slot in &mut self.blocks {
                             if matches!(slot, Some(Block::Thinking { .. } | Block::Tool { .. })) {
                                 *slot = None;
@@ -344,10 +348,12 @@ impl Partial {
                 }
             }
             "error" => {
-                let message = event["error"]["message"].as_str().unwrap_or("未知错误");
-                return Err(anyhow!("Anthropic 返回错误：{message}"));
+                let message = event["error"]["message"]
+                    .as_str()
+                    .unwrap_or("unknown error");
+                return Err(anyhow!("Anthropic returned an error: {message}"));
             }
-            // message_start、content_block_stop、message_stop、ping：没有要处理的
+            // message_start, content_block_stop, message_stop, ping: nothing to do
             _ => {}
         }
         Ok(events)
@@ -383,7 +389,7 @@ impl Partial {
     }
 }
 
-/// 拼好的参数字符串解析成对象。没有参数时是空字符串；坏 JSON 原样留成字符串，交给工具报错
+/// Parse the assembled arguments string into an object. Empty when there are no arguments; bad JSON stays a string, and the tool reports the error
 fn parse_arguments(raw: String) -> Value {
     if raw.trim().is_empty() {
         return json!({});
@@ -398,7 +404,7 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
         Some("max_tokens") => StopReason::MaxTokens,
         Some("refusal") => StopReason::Refusal,
         Some(other) => StopReason::Other(other.to_string()),
-        None => StopReason::Other("(没有 stop_reason)".to_string()),
+        None => StopReason::Other("(no stop_reason)".to_string()),
     }
 }
 
@@ -433,7 +439,7 @@ event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"读一下"}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"let me read"}}
 
 event: content_block_delta
 data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}
@@ -442,7 +448,7 @@ event: content_block_start
 data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"我看看"}}
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"let me look"}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}
@@ -466,44 +472,44 @@ data: {"type":"message_stop"}
         let (events, reply) = replay(sse);
         assert_eq!(events.len(), 3);
         assert_eq!(reply.stop, StopReason::ToolUse);
-        assert_eq!(reply.text(), "我看看");
+        assert_eq!(reply.text(), "let me look");
         assert!(matches!(
             &reply.content[0],
-            AssistantContent::Thinking { text, signature: Some(s) } if text == "读一下" && s == "sig"
+            AssistantContent::Thinking { text, signature: Some(s) } if text == "let me read" && s == "sig"
         ));
         let call = reply.tool_calls().next().unwrap();
         assert_eq!(call.arguments, json!({"path": "a.rs"}));
 
-        // 送回去：思考带签名、tool_use 的 input 是对象、工具结果和后面的用户输入并成一条 user 消息
+        // Sent back: thinking with its signature, tool_use input as an object, the tool result and the following user input merged into one user message
         let ctx = Context {
-            system: "你是 wren".to_string(),
+            system: "you are wren".to_string(),
             messages: vec![
-                Message::User(vec![UserContent::Text("看看 a.rs".to_string())]),
+                Message::User(vec![UserContent::Text("look at a.rs".to_string())]),
                 Message::Assistant(reply),
                 Message::ToolResult(ToolResult {
                     call_id: "toolu_1".to_string(),
                     content: "fn main() {}".to_string(),
                     is_error: false,
                 }),
-                Message::User(vec![UserContent::Text("继续".to_string())]),
+                Message::User(vec![UserContent::Text("go on".to_string())]),
             ],
             tools: Vec::new(),
         };
         let body = request_body(claude(), &ctx);
-        assert_eq!(body["system"], "你是 wren");
+        assert_eq!(body["system"], "you are wren");
         assert_eq!(body["fallbacks"], "default");
         assert_eq!(
             body["messages"],
             json!([
-                {"role": "user", "content": [{"type": "text", "text": "看看 a.rs"}]},
+                {"role": "user", "content": [{"type": "text", "text": "look at a.rs"}]},
                 {"role": "assistant", "content": [
-                    {"type": "thinking", "thinking": "读一下", "signature": "sig"},
-                    {"type": "text", "text": "我看看"},
+                    {"type": "thinking", "thinking": "let me read", "signature": "sig"},
+                    {"type": "text", "text": "let me look"},
                     {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.rs"}},
                 ]},
                 {"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "toolu_1", "content": "fn main() {}", "is_error": false},
-                    {"type": "text", "text": "继续"},
+                    {"type": "text", "text": "go on"},
                 ]},
             ])
         );
@@ -515,7 +521,7 @@ data: {"type":"message_stop"}
 
 data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
 
-data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"开头"}}
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"start"}}
 
 data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"bash","input":{}}}
 
@@ -523,7 +529,7 @@ data: {"type":"content_block_start","index":3,"content_block":{"type":"fallback"
 
 data: {"type":"content_block_start","index":4,"content_block":{"type":"text","text":""}}
 
-data: {"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"接着写"}}
+data: {"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"carrying on"}}
 
 data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
 
@@ -533,20 +539,20 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
         assert_eq!(
             assistant_blocks(&reply),
             vec![
-                json!({"type": "text", "text": "开头"}),
+                json!({"type": "text", "text": "start"}),
                 json!({"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"}}),
-                json!({"type": "text", "text": "接着写"}),
+                json!({"type": "text", "text": "carrying on"}),
             ]
         );
     }
 
     #[test]
     fn foreign_history_is_converted() {
-        // 从 DeepSeek 换过来：思考没有签名（不发），工具 id 里的怪字符换掉
+        // Switched over from DeepSeek: thinking without a signature (not sent), odd characters in the tool id replaced
         let reply = AssistantMessage {
             content: vec![
                 AssistantContent::Thinking {
-                    text: "想".to_string(),
+                    text: "hmm".to_string(),
                     signature: None,
                 },
                 AssistantContent::ToolCall(ToolCall {
@@ -568,13 +574,13 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
         let ctx = Context {
             messages: vec![
                 Message::User(vec![
-                    UserContent::Text("看这张图".to_string()),
+                    UserContent::Text("look at this image".to_string()),
                     UserContent::Image {
                         mime: "image/png".to_string(),
                         data: "iVBOR".to_string(),
                     },
                 ]),
-                // 只有图、没有文字：不塞空的文字块（API 会拒绝）
+                // Only an image, no text: no empty text block (the API would reject it)
                 Message::User(vec![UserContent::Image {
                     mime: "image/jpeg".to_string(),
                     data: "AA".to_string(),
@@ -585,7 +591,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
         assert_eq!(
             request_body(claude(), &ctx)["messages"],
             json!([{"role": "user", "content": [
-                {"type": "text", "text": "看这张图"},
+                {"type": "text", "text": "look at this image"},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR"}},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AA"}},
             ]}])

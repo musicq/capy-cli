@@ -14,32 +14,32 @@ use regex::Regex;
 use super::theme::ACCENT;
 use crate::attachment::Attachment;
 
-/// 文字区最少显示几行；随内容自动长高时最多长到几行（再多就滚动）。
-/// 用鼠标拖上边框可以拉得比 AUTO_MAX_LINES 更高
+/// Minimum rows of the text area; when growing with the content, at most this many (beyond that it scrolls).
+/// Dragging the top border with the mouse can make it taller than AUTO_MAX_LINES
 const MIN_LINES: u16 = 3;
 const AUTO_MAX_LINES: u16 = 6;
-/// 上下边框各占 1 行
+/// The top and bottom borders take 1 row each
 const BORDER_ROWS: u16 = 2;
-/// 滚轮一格滚几行，和消息区一样
+/// Lines per wheel notch, same as the message area
 const WHEEL_LINES: i16 = 3;
 
-/// 底部输入框：编辑、折行、滚动都交给 ratatui-textarea，我们只做配置和真光标
+/// The input box at the bottom: editing, wrapping and scrolling are left to ratatui-textarea; we only configure it and handle the real cursor
 pub struct InputBox {
-    // 'static：TextArea 里的 Block 标题等只用字符串字面量，不借用别的数据
+    // 'static: the TextArea's block title etc. only use string literals and borrow nothing else
     textarea: TextArea<'static>,
-    /// 用户拖上边框设定的文字行数。None = 没拖过，完全按内容自动长高
+    /// Number of text rows set by dragging the top border. None = never dragged, grows purely with the content
     manual_lines: Option<u16>,
-    /// 上一次画在屏幕上的区域，鼠标事件要用它判断点没点中上边框
+    /// Where it was drawn last time; mouse events use it to tell whether the top border was hit
     area: Rect,
-    /// 鼠标正悬停在上边框上
+    /// The mouse is hovering over the top border
     top_hover: bool,
-    /// 正按着上边框拖动调整高度
+    /// The top border is held down and being dragged to resize
     resizing: bool,
-    /// 挂在输入框上的图片。文字里的 [image N] 占位符里的 N 就是这里的第 N 张（从 1 数）
+    /// Images attached to the input box. The N in a [image N] placeholder in the text is the Nth image here (counting from 1)
     images: Vec<Attachment>,
 }
 
-/// 按 Enter 发出去的一条消息：去掉占位符的文字，加上它引用的图片
+/// A message sent with Enter: the text without placeholders, plus the images they reference
 pub struct Submission {
     pub text: String,
     pub images: Vec<Attachment>,
@@ -58,36 +58,36 @@ impl Default for InputBox {
     }
 }
 
-/// 创建一个配置好的空 TextArea。初始化和发送后清空都用它
+/// Create a configured, empty TextArea. Used at start-up and to clear the box after sending
 fn new_textarea() -> TextArea<'static> {
     let mut textarea = TextArea::default();
     textarea.set_block(
         Block::bordered()
             .border_type(BorderType::Rounded)
-            // 边框用暗灰色，和正文的默认前景色区分开
+            // Dark grey border, distinct from the default foreground of the text
             .border_style(Style::new().dark_gray())
-            // 左右各留 1 格，文字不贴着边框
+            // 1 cell on each side, so the text doesn't touch the border
             .padding(Padding::horizontal(1)),
     );
-    // 优先按单词折行，单词比一行还长时再按字符切
+    // Wrap at word boundaries first; split by character only when a word is longer than the line
     textarea.set_wrap_mode(WrapMode::WordOrGlyph);
-    // 它默认画一个反色方块当光标，我们改用终端真光标，所以把样式清空
+    // By default it draws a reversed block as the cursor; we use the terminal's real cursor instead, so clear the style
     textarea.set_cursor_style(Style::default());
-    // 它默认给光标所在行加下划线，输入框不需要
+    // By default it underlines the cursor line; the input box doesn't need that
     textarea.set_cursor_line_style(Style::default());
     textarea
 }
 
 impl InputBox {
-    /// 粘贴：整段文字原样插进光标处，里面的换行只是换行，不会触发发送。
-    /// 有的终端粘贴时把换行发成 \r，统一换成 \n
+    /// Paste: insert the whole text at the cursor as is; newlines in it are just newlines and never send.
+    /// Some terminals paste newlines as \r, so convert them all to \n
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         self.textarea.insert_str(text);
     }
 
-    /// 把一张图片挂到输入框上：在光标处插一个 [image N] 占位符，
-    /// 和别的文字一样能编辑——把它删掉就是不要这张图了。返回占位符里的 N
+    /// Attach an image to the input box: insert a [image N] placeholder at the cursor,
+    /// editable like any other text, and deleting it means dropping the image. Returns the N in the placeholder
     pub fn attach(&mut self, image: Attachment) -> usize {
         self.images.push(image);
         let number = self.images.len();
@@ -95,8 +95,8 @@ impl InputBox {
         number
     }
 
-    /// 发送没成功（比如模型不看图）：把文字和图片放回输入框，别让用户重打。
-    /// 占位符统一挪到文字后面，按 1..n 重新编号
+    /// Sending failed (e.g. the model can't see images): put the text and images back so the user doesn't retype them.
+    /// The placeholders all move after the text, renumbered 1..n
     pub fn restore(&mut self, submission: Submission) {
         let tokens = placeholders(submission.images.len());
         let text = match (submission.text.is_empty(), tokens.is_empty()) {
@@ -108,10 +108,10 @@ impl InputBox {
         self.paste(&text);
     }
 
-    /// 处理按键。按 Enter 发送时返回要发出去的内容，其他情况返回 None
+    /// Handle a key. Returns what to send when Enter sends, otherwise None
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Submission> {
         match key.code {
-            // Shift+Enter 换行。Alt+Enter 是给分不出 Shift+Enter 的终端留的后备
+            // Shift+Enter inserts a newline. Alt+Enter is the fallback for terminals that can't tell Shift+Enter apart
             KeyCode::Enter
                 if key
                     .modifiers
@@ -120,40 +120,40 @@ impl InputBox {
                 self.textarea.insert_newline();
                 None
             }
-            // Ctrl+J 换行：Ctrl+J 发的是 \n，和 Enter 的 \r 是不同的字节，所以任何终端都分得出来。
-            // crossterm 在 raw mode 下把它报成 Char('j') + CONTROL。
-            // TextArea 默认把 Ctrl+J 当成“删到行首”，这里先截下来
+            // Ctrl+J inserts a newline: Ctrl+J sends \n, a different byte from Enter's \r, so every terminal can tell them apart.
+            // In raw mode crossterm reports it as Char('j') + CONTROL.
+            // TextArea's default for Ctrl+J is "delete to line start", so intercept it here
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.textarea.insert_newline();
                 None
             }
             KeyCode::Enter => self.submit(),
-            // 下面两个覆盖 TextArea 的默认映射（它的 Ctrl+U 是撤销），对齐 shell / macOS 习惯。
-            // Ctrl+U 删到行首。Zed 终端里 Cmd+Backspace 发的就是 Ctrl+U
+            // The next two override TextArea's defaults (its Ctrl+U is undo) to match shell / macOS habits.
+            // Ctrl+U deletes to the line start. In Zed's terminal Cmd+Backspace sends Ctrl+U
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.textarea.delete_line_by_head();
                 None
             }
-            // 撤销挪到 Ctrl+Z（raw mode 下 Ctrl+Z 不会挂起程序，会当普通按键送进来）
+            // Undo moves to Ctrl+Z (in raw mode Ctrl+Z doesn't suspend the program; it arrives as a normal key)
             KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.textarea.undo();
                 None
             }
-            // 图片占位符当成一个整体：光标落在里面时左右键整个跳过去，
-            // 退格 / Delete 一下删掉整个，不会留下半截 [image
+            // An image placeholder acts as one unit: with the cursor inside it, left/right jump over all of it,
+            // and Backspace / Delete remove all of it at once, never leaving half a [image
             KeyCode::Left if key.modifiers.is_empty() && self.skip_placeholder(false) => None,
             KeyCode::Right if key.modifiers.is_empty() && self.skip_placeholder(true) => None,
             KeyCode::Backspace if self.delete_placeholder(false) => None,
             KeyCode::Delete if self.delete_placeholder(true) => None,
-            // Ctrl+W 删一个词：从占位符里面开始删的话也删整个，没碰到占位符就照 TextArea 的默认行为
+            // Ctrl+W deletes a word: starting inside a placeholder it deletes the whole placeholder; otherwise TextArea's default behaviour
             KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if !self.delete_placeholder(false) {
                     self.textarea.input(key);
                 }
                 None
             }
-            // 其他按键交给 TextArea 的默认映射：打字、删除、方向键，以及
-            // Ctrl+A/E 行首行尾、Ctrl+K 删到行尾、Ctrl+W / Alt+Backspace 删一个词、Ctrl+R 重做等
+            // Other keys go to TextArea's default mapping: typing, deleting, arrow keys, and
+            // Ctrl+A/E line start/end, Ctrl+K delete to line end, Ctrl+W / Alt+Backspace delete a word, Ctrl+R redo, etc.
             _ => {
                 self.textarea.input(key);
                 None
@@ -161,7 +161,7 @@ impl InputBox {
         }
     }
 
-    /// 左右键跳过整个占位符。forward = 往右。返回 true 表示这次按键已经处理了
+    /// Left/right jump over a whole placeholder. forward = to the right. Returns true when the key was handled
     fn skip_placeholder(&mut self, forward: bool) -> bool {
         let DataCursor(row, col) = self.textarea.cursor();
         let Some(range) = placeholder_at(&self.textarea.lines()[row], col, forward) else {
@@ -173,21 +173,21 @@ impl InputBox {
         true
     }
 
-    /// 退格 / Delete 落在占位符上时一下删掉整个。forward = Delete（删光标后面的），
-    /// false = Backspace（删光标前面的）。返回 true 表示这次按键已经处理了
+    /// Backspace / Delete on a placeholder removes all of it at once. forward = Delete (removes after the cursor),
+    /// false = Backspace (removes before the cursor). Returns true when the key was handled
     fn delete_placeholder(&mut self, forward: bool) -> bool {
         let DataCursor(row, col) = self.textarea.cursor();
         let Some(range) = placeholder_at(&self.textarea.lines()[row], col, forward) else {
             return false;
         };
-        // delete_str 从光标往后删，所以先把光标挪到占位符开头
+        // delete_str deletes forward from the cursor, so move the cursor to the start of the placeholder first
         self.textarea
             .move_cursor(CursorMove::Jump(row as u16, range.start as u16));
         self.textarea.delete_str(range.len());
         true
     }
 
-    /// 取出全部文字并清空输入框（图片也一起交出去）。空白内容不发送
+    /// Take all the text and clear the input box (the images go along). Blank content isn't sent
     fn submit(&mut self) -> Option<Submission> {
         if self
             .textarea
@@ -197,21 +197,21 @@ impl InputBox {
         {
             return None;
         }
-        // mem::replace：换上一个新的空 TextArea，把旧的整个拿出来（拿到所有权）
+        // mem::replace: put in a new empty TextArea and take out the old one whole (taking ownership)
         let old = std::mem::replace(&mut self.textarea, new_textarea());
         let raw = old.into_lines().join("\n");
         Some(parse_submission(raw, std::mem::take(&mut self.images)))
     }
 
-    /// 输入框需要的总高度（含边框），不超过 max_height。
-    /// 按内容自动长高（3 到 6 行），用户拖高过的话取两者中较大的
+    /// Total height the input box needs (including borders), at most max_height.
+    /// Grows with the content (3 to 6 rows); if the user dragged it taller, the larger of the two
     pub fn height(&self, width: u16, max_height: u16) -> u16 {
         let auto = self.visual_lines(width).clamp(MIN_LINES, AUTO_MAX_LINES);
         let lines = auto.max(self.manual_lines.unwrap_or(0));
         (lines + BORDER_ROWS).min(max_height)
     }
 
-    /// 鼠标在不在上边框那一行上
+    /// Whether the mouse is on the top border row
     pub fn on_top_border(&self, pos: Position) -> bool {
         pos.y == self.area.y && pos.x >= self.area.x && pos.x < self.area.right()
     }
@@ -220,10 +220,10 @@ impl InputBox {
         self.resizing
     }
 
-    /// 处理鼠标：悬停高亮上边框、按住上边框拖动调整高度。返回 true 表示事件被用掉了
+    /// Handle the mouse: hover highlights the top border, dragging the top border resizes. Returns true when the event was used
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
         let pos = Position::new(mouse.column, mouse.row);
-        // 不管什么事件，先更新悬停状态
+        // Whatever the event, update the hover state first
         self.top_hover = self.on_top_border(pos);
 
         match mouse.kind {
@@ -232,7 +232,7 @@ impl InputBox {
                 true
             }
             MouseEventKind::Drag(MouseButton::Left) if self.resizing => {
-                // 输入框底边不动，上边框跟着鼠标走：新的总高度 = 底边 - 鼠标所在行
+                // The bottom edge stays, the top border follows the mouse: new total height = bottom edge - mouse row
                 let height = self.area.bottom().saturating_sub(mouse.row);
                 let lines = height.saturating_sub(BORDER_ROWS).max(MIN_LINES);
                 self.manual_lines = Some(lines);
@@ -242,8 +242,8 @@ impl InputBox {
                 self.resizing = false;
                 true
             }
-            // 鼠标在输入框上滚轮：滚输入框自己的内容，一格 3 行。
-            // TextArea::scroll 移动可见区域，光标被挤出去时会跟着移回可见区域里
+            // Wheel over the input box: scroll its own content, 3 lines per notch.
+            // TextArea::scroll moves the visible area; if the cursor is pushed out, it moves back into view
             MouseEventKind::ScrollUp if self.area.contains(pos) => {
                 self.textarea.scroll((-WHEEL_LINES, 0));
                 true
@@ -256,9 +256,9 @@ impl InputBox {
         }
     }
 
-    /// 文字按这个宽度折行后一共几行。
-    /// TextArea 没有直接提供这个数，所以借一个副本：把光标移到最后，
-    /// 在草稿 Buffer 上画一次（让它按这个宽度算折行），光标所在行号 + 1 就是总行数
+    /// Total rows after wrapping the text at this width.
+    /// TextArea doesn't expose this number, so use a copy: move its cursor to the end,
+    /// draw it once into a scratch Buffer (so it wraps at this width); the cursor row + 1 is the total
     fn visual_lines(&self, width: u16) -> u16 {
         let mut probe = self.textarea.clone();
         probe.move_cursor(CursorMove::Bottom);
@@ -268,33 +268,33 @@ impl InputBox {
         probe.screen_cursor().row as u16 + 1
     }
 
-    /// 真光标在屏幕上的位置。要在 render 之后调用，因为滚动位置是 render 时算出来的
+    /// The real cursor's position on screen. Call it after render, because render computes the scroll position
     pub fn cursor_position(&self, area: Rect) -> Option<Position> {
-        // 文字画在边框（和内边距）里面
+        // The text is drawn inside the border (and padding)
         let inner = self.textarea.block().map_or(area, |b| b.inner(area));
-        // screen_cursor：光标在“折行后的全文”里的第几行第几列
+        // screen_cursor: the cursor's row and column in the whole wrapped text
         let cursor = self.textarea.screen_cursor();
-        // scroll_offset：当前可见区域左上角是全文的第几行第几列
+        // scroll_offset: the row and column of the whole text at the top left of the visible area
         let (top_row, top_col) = self.textarea.scroll_offset();
 
-        // 两者相减 = 光标在可见区域里的位置；滚出去了就返回 None
+        // The difference = the cursor's position in the visible area; None if it's scrolled out
         let row = cursor.row.checked_sub(top_row.into())?;
         let col = cursor.col.checked_sub(top_col.into())?;
         if row >= inner.height.into() || inner.width == 0 {
             return None;
         }
-        // 一行刚好写满时，光标的列号等于宽度，落在框外面了，
-        // 这时先让它停在最后一格（TextArea 不会为它多折一行）
+        // When a line is exactly full, the cursor's column equals the width and falls outside the box;
+        // keep it on the last cell for now (TextArea doesn't wrap an extra line for it)
         let col = col.min(usize::from(inner.width) - 1);
         Some(Position::new(inner.x + col as u16, inner.y + row as u16))
     }
 }
 
-/// 文字里的图片占位符，比如 [image 1]
+/// An image placeholder in the text, e.g. [image 1]
 static PLACEHOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[image (\d+)\]").expect("占位符正则写错了"));
+    LazyLock::new(|| Regex::new(r"\[image (\d+)\]").expect("the placeholder regex is invalid"));
 
-/// 按 1..=count 拼出占位符，中间用空格隔开
+/// The placeholders 1..=count, separated by spaces
 fn placeholders(count: usize) -> String {
     (1..=count)
         .map(|n| format!("[image {n}]"))
@@ -302,7 +302,7 @@ fn placeholders(count: usize) -> String {
         .join(" ")
 }
 
-/// 一行里所有占位符的字符范围（列从 0 数，和光标的位置对得上）
+/// Character ranges of all placeholders in a line (columns from 0, matching the cursor position)
 fn placeholder_ranges(line: &str) -> Vec<Range<usize>> {
     PLACEHOLDER
         .find_iter(line)
@@ -314,9 +314,9 @@ fn placeholder_ranges(line: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// 光标所在位置碰到的占位符。forward = 看光标右边的字符（Delete / 右移），
-/// 否则看左边的（Backspace / 左移）。
-/// 光标正好在占位符开头时往右算碰到它，正好在结尾时往左算碰到它
+/// The placeholder the cursor touches. forward = look at the character to the right of the cursor (Delete / move right),
+/// otherwise the one to the left (Backspace / move left).
+/// A cursor right at the start of a placeholder touches it going right, right at its end touches it going left
 fn placeholder_at(line: &str, col: usize, forward: bool) -> Option<Range<usize>> {
     placeholder_ranges(line).into_iter().find(|range| {
         if forward {
@@ -327,8 +327,8 @@ fn placeholder_at(line: &str, col: usize, forward: bool) -> Option<Range<usize>>
     })
 }
 
-/// 把文字里的占位符换成真正的图片：占位符的位置决定图片的顺序，
-/// 删掉占位符就是不要那张图（图片还存在，只是没人引用，跟着这次发送一起丢掉）
+/// Swap the placeholders in the text for the real images: the placeholders' positions decide the image order,
+/// and a deleted placeholder means that image is dropped (it still exists, but nothing references it, so it goes away with this send)
 fn parse_submission(raw: String, images: Vec<Attachment>) -> Submission {
     let mut attached = Vec::new();
     for captures in PLACEHOLDER.captures_iter(&raw) {
@@ -343,21 +343,21 @@ fn parse_submission(raw: String, images: Vec<Attachment>) -> Submission {
     }
 }
 
-/// 给 &mut 实现：render 时要记下自己画在哪，鼠标事件才能判断位置
+/// Implemented for &mut: render records where it was drawn, so mouse events can check positions
 impl Widget for &mut InputBox {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.area = area;
-        // &TextArea 本身就实现了 Widget，直接转交
+        // &TextArea already implements Widget, so hand it over
         self.textarea.render(area, buf);
-        // 占位符要单独上色。TextArea 只能给整行上色，所以画完再在格子上把 [image N] 找出来改颜色
+        // Placeholders get their own colour. TextArea can only colour whole lines, so after drawing find [image N] in the cells and recolour it
         let inner = self
             .textarea
             .block()
             .map_or(area, |block| block.inner(area));
         color_placeholders(inner, buf);
 
-        // 悬停或拖动时，把上边框那一行换成粗线并染成强调色。
-        // 两个角用 ┍ ┑（竖线细、横线粗），才能和下面的细竖边框接上
+        // While hovered or dragged, the top border row becomes a heavy line in the accent colour.
+        // The corners are ┍ ┑ (thin vertical, heavy horizontal) so they join the thin vertical borders below
         if (self.top_hover || self.resizing) && area.width >= 2 {
             let y = area.y;
             for x in area.left()..area.right() {
@@ -374,12 +374,12 @@ impl Widget for &mut InputBox {
     }
 }
 
-/// 一个占位符最多占几格（"[image " + 几位数字 + "]"），在格子上找的时候只用看这么多
+/// The most cells a placeholder can take ("[image " + some digits + "]"); only this much needs checking in the cells
 const MAX_PLACEHOLDER_WIDTH: u16 = 24;
 
-/// 把画面上的 [image N] 占位符染成强调色。
-/// 直接在画好的格子上找：占位符全是 ASCII，一个字占一格，
-/// 从 "[" 那格开始往后拼一小段，正则认出来就改这几格的前景色
+/// Colour the [image N] placeholders on screen in the accent colour.
+/// Search the drawn cells directly: placeholders are all ASCII, one cell per character;
+/// starting from a "[" cell, join a short run and if the regex recognises it, change the foreground of those cells
 fn color_placeholders(area: Rect, buf: &mut Buffer) {
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
@@ -396,7 +396,7 @@ fn color_placeholders(area: Rect, buf: &mut Buffer) {
             }
             for i in 0..found.end() as u16 {
                 let cell = &mut buf[(x + i, y)];
-                // 只改前景色，选区、光标反色这些修饰照旧
+                // Only the foreground changes; modifiers like the selection and cursor reverse stay
                 cell.set_style(cell.style().fg(ACCENT));
             }
         }
@@ -435,13 +435,13 @@ mod tests {
         input.paste("ab");
         input.attach(image(100));
         assert_eq!(text(&input), "ab[image 1]");
-        // 光标在占位符后面：左键整段跳过去，落在 "[" 上
+        // Cursor after a placeholder: left jumps over the whole thing and lands on "["
         input.handle_key(key(KeyCode::Left));
         assert_eq!(cursor(&input), (0, 2));
-        // 再往左就是普通的一格
+        // Further left is an ordinary single cell
         input.handle_key(key(KeyCode::Left));
         assert_eq!(cursor(&input), (0, 1));
-        // 右键从占位符开头整段跳到它后面
+        // Right jumps from the start of a placeholder to after it
         input.handle_key(key(KeyCode::Right));
         input.handle_key(key(KeyCode::Right));
         assert_eq!(cursor(&input), (0, 11));
@@ -453,14 +453,14 @@ mod tests {
         input.attach(image(100));
         input.paste("x");
         assert_eq!(text(&input), "[image 1]x");
-        // 光标停在占位符中间：往右跳到它后面，往左跳到它前面
+        // Cursor in the middle of a placeholder: right jumps after it, left before it
         input.textarea.move_cursor(CursorMove::Jump(0, 4));
         input.handle_key(key(KeyCode::Right));
         assert_eq!(cursor(&input), (0, 9));
         input.textarea.move_cursor(CursorMove::Jump(0, 4));
         input.handle_key(key(KeyCode::Left));
         assert_eq!(cursor(&input), (0, 0));
-        // 在中间按退格也是整个删掉
+        // Backspace in the middle also deletes all of it
         input.textarea.move_cursor(CursorMove::Jump(0, 4));
         input.handle_key(key(KeyCode::Backspace));
         assert_eq!(text(&input), "x");
@@ -472,19 +472,19 @@ mod tests {
         let mut input = InputBox::default();
         input.paste("ab");
         input.attach(image(100));
-        // 光标在占位符结尾：退格一下删掉整个
+        // Cursor at the end of a placeholder: one Backspace deletes all of it
         input.handle_key(key(KeyCode::Backspace));
         assert_eq!(text(&input), "ab");
         assert_eq!(cursor(&input), (0, 2));
-        // 再退格就是普通的一格
+        // Another Backspace is an ordinary single cell
         input.handle_key(key(KeyCode::Backspace));
         assert_eq!(text(&input), "a");
 
-        // Delete：光标在占位符开头时删掉整个，光标留在原地
+        // Delete: with the cursor at the start of a placeholder it deletes all of it, the cursor stays put
         let mut input = InputBox::default();
         input.attach(image(100));
         input.paste("x");
-        // 左键先跳到 x 前面，再跳过整个占位符
+        // Left first jumps before x, then over the whole placeholder
         input.handle_key(key(KeyCode::Left));
         assert_eq!(cursor(&input), (0, 9));
         input.handle_key(key(KeyCode::Left));
@@ -499,10 +499,10 @@ mod tests {
         let mut input = InputBox::default();
         input.paste("ab ");
         input.attach(image(100));
-        // Ctrl+W：光标在占位符结尾，一下删掉整个占位符，不动前面的 "ab "
+        // Ctrl+W: cursor at the end of a placeholder, one press deletes the whole placeholder and leaves the "ab " before it
         input.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         assert_eq!(text(&input), "ab ");
-        // 不在占位符上就还是原来的删词
+        // Not on a placeholder: the usual word delete
         input.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         assert_eq!(text(&input), "");
     }
@@ -515,10 +515,10 @@ mod tests {
         let area = Rect::new(0, 0, 30, 3);
         let mut buf = Buffer::empty(area);
         (&mut input).render(area, &mut buf);
-        // 第 1 行是内容行，文字从第 2 列开始（边框 1 格 + 内边距 1 格）
+        // Row 1 is the content row; text starts at column 2 (1 cell of border + 1 cell of padding)
         let line: String = (2..14).map(|x| buf[(x, 1)].symbol()).collect();
         assert_eq!(line, "ab [image 1]");
-        // 普通文字不上色，占位符从头到尾都是强调色
+        // Normal text isn't coloured; the placeholder is in the accent colour from start to end
         assert_ne!(buf[(2, 1)].style().fg, Some(ACCENT));
         assert_eq!(buf[(5, 1)].style().fg, Some(ACCENT));
         assert_eq!(buf[(13, 1)].style().fg, Some(ACCENT));
@@ -527,14 +527,14 @@ mod tests {
     #[test]
     fn attach_then_submit() {
         let mut input = InputBox::default();
-        input.paste("看看这个");
-        // 占位符插在光标处，编号从 1 开始
+        input.paste("look at this");
+        // The placeholder goes in at the cursor, numbered from 1
         assert_eq!(input.attach(image(100)), 1);
         let submission = input.handle_key(key(KeyCode::Enter)).unwrap();
-        assert_eq!(submission.text, "看看这个");
+        assert_eq!(submission.text, "look at this");
         assert_eq!(submission.images.len(), 1);
         assert_eq!(submission.images[0].width, 100);
-        // 发完就清空了
+        // Cleared once sent
         assert!(input.handle_key(key(KeyCode::Enter)).is_none());
     }
 
@@ -549,39 +549,39 @@ mod tests {
 
     #[test]
     fn placeholders_decide_images_and_order() {
-        // 先引用的图排在前面；被删掉的占位符、瞎写的编号都不算
+        // The image referenced first comes first; deleted placeholders and made-up numbers don't count
         let submission = parse_submission(
-            "看 [image 2] 和 [image 1]，还有 [image 9]".to_string(),
+            "see [image 2] and [image 1], and [image 9]".to_string(),
             vec![image(100), image(200)],
         );
-        assert_eq!(submission.text, "看  和 ，还有");
+        assert_eq!(submission.text, "see  and , and");
         let widths: Vec<_> = submission.images.iter().map(|i| i.width).collect();
         assert_eq!(widths, vec![200, 100]);
 
-        // 同一张图可以引用两次
+        // The same image can be referenced twice
         let twice = parse_submission("[image 1] [image 1]".to_string(), vec![image(100)]);
         assert_eq!(twice.images.len(), 2);
         assert_eq!(twice.text, "");
 
-        // 占位符删掉了：图跟着这次发送一起丢掉
-        let dropped = parse_submission("算了".to_string(), vec![image(100)]);
+        // Placeholder deleted: the image is dropped with this send
+        let dropped = parse_submission("never mind".to_string(), vec![image(100)]);
         assert!(dropped.images.is_empty());
-        assert_eq!(dropped.text, "算了");
+        assert_eq!(dropped.text, "never mind");
     }
 
     #[test]
     fn restore_puts_everything_back() {
         let mut input = InputBox::default();
-        input.paste("看下");
+        input.paste("look");
         input.attach(image(100));
         input.attach(image(200));
         let submission = input.handle_key(key(KeyCode::Enter)).unwrap();
         assert_eq!(submission.images.len(), 2);
 
-        // 发送失败（比如当前模型不看图）：放回输入框，再发一次还是原来的东西
+        // Sending failed (e.g. the current model can't see images): put it back, and sending again gives the same thing
         input.restore(submission);
         let again = input.handle_key(key(KeyCode::Enter)).unwrap();
-        assert_eq!(again.text, "看下");
+        assert_eq!(again.text, "look");
         let widths: Vec<_> = again.images.iter().map(|i| i.width).collect();
         assert_eq!(widths, vec![100, 200]);
     }

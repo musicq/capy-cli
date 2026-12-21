@@ -1,5 +1,5 @@
-//! 消息区：保存所有消息，负责滚动和把排好版的行画出来。
-//! 排版在 layout（助手消息的 markdown 在 markdown），滚动条在 scrollbar，选中文字在 selection
+//! The message area: keeps all messages, handles scrolling and draws the laid-out lines.
+//! Layout lives in layout (markdown for assistant messages in markdown), the scrollbar in scrollbar, text selection in selection
 
 mod layout;
 mod markdown;
@@ -17,25 +17,25 @@ use layout::{Document, VisualLine};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
 use selection::{ClickCounter, Hit, Selection};
 
-/// 拖选到文字区外面时，每隔多久自动滚一次
+/// When drag-selecting outside the text area, how often to auto-scroll
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// 一条消息是谁说的
+/// Who a message is from
 pub enum Role {
     User,
     Assistant,
-    /// 一次工具调用：调用了什么，结果怎样
+    /// A tool call: what was called and how it went
     Tool,
 }
 
 pub struct Message {
     pub role: Role,
     pub text: String,
-    /// 折叠起来的详细内容（工具的完整输出、改动的 diff）。有它的消息点一下标题能展开
+    /// Folded-away detail (a tool's full output, the diff of an edit). Messages that have it expand when their title is clicked
     pub detail: Option<String>,
-    /// 现在是不是展开的
+    /// Whether it's expanded now
     pub expanded: bool,
-    /// 展开的内容超过最大高度时，往下滚了几行
+    /// When the expanded content is taller than the maximum, how many rows it's scrolled down
     pub detail_scroll: usize,
 }
 
@@ -51,60 +51,60 @@ impl Message {
     }
 }
 
-/// 消息区处理鼠标事件的结果
+/// Result of the message area handling a mouse event
 pub enum MouseResult {
-    /// 和消息区无关
+    /// Nothing to do with the message area
     Ignored,
-    /// 消息区用掉了这个事件
+    /// The message area used this event
     Handled,
-    /// 选完了一段文字（松开了鼠标），这是选中的内容，交给上层复制
+    /// A selection was finished (mouse released); this is the selected text, for the layer above to copy
     Copy(String),
 }
 
-/// 消息区：按顺序保存所有消息，默认停在最新一条，可以往回翻
+/// The message area: keeps all messages in order, sticks to the newest by default, can scroll back
 #[derive(Default)]
 pub struct MessageList {
     messages: Vec<Message>,
-    /// 排版结果的缓存，和排版时的宽度一起存。来了新消息或宽度变了才重新排版，
-    /// 鼠标每动一下都会重画，不缓存的话每次都要把所有消息重新折一遍
+    /// Cached layout, stored with the width it was made for. Only redone when a message arrives or the width changes;
+    /// every mouse move redraws, and without the cache every message would be re-wrapped each time
     layout: Option<(u16, Document)>,
-    /// 从底部往上滚了几行。0 = 停在底部，跟着最新消息
+    /// How many lines scrolled up from the bottom. 0 = at the bottom, following the newest message
     scroll_up: u16,
-    /// 上一次画的时候可见区域有几行，翻页时用它决定一页翻多少
+    /// Height of the visible area when last drawn; paging uses it to decide how far a page goes
     page_height: u16,
-    /// 上一次画的时候排版后一共几行，拖动滚动条时用来换算位置
+    /// Total lines of the layout when last drawn; used to convert positions while dragging the scrollbar
     total_lines: u16,
-    /// 上一次画的时候文字区在屏幕上的位置，鼠标坐标要靠它换算成第几行第几列
+    /// Where the text area was on screen when last drawn; mouse coordinates are converted to line and column with it
     text_area: Rect,
     scrollbar: MessageScrollbar,
-    /// 正在拖选的文字。松开鼠标复制完就清掉
+    /// The text being drag-selected. Cleared once it's copied on mouse release
     selection: Option<Selection>,
-    /// 正按着鼠标在选文字
+    /// The mouse is held down selecting text
     selecting: bool,
-    /// 数双击、三击
+    /// Counts double and triple clicks
     clicks: ClickCounter,
-    /// 拖选时鼠标最后的位置。鼠标停在文字区外面不动时也要靠它继续自动滚动
+    /// Last mouse position while drag-selecting. Auto-scroll keeps going from it even when the mouse rests outside the text area
     drag_pos: Position,
-    /// 下一次自动滚动的时间。None = 现在不需要自动滚动
+    /// When the next auto-scroll happens. None = no auto-scroll needed now
     next_autoscroll: Option<Instant>,
-    /// 按下鼠标时是不是点在可以展开的标题上，松开时没有选中文字就展开/收起它
+    /// Whether the press landed on an expandable title; if nothing was selected on release, expand/collapse it
     pressed_toggle: Option<usize>,
-    /// 展开/收起之后，下次 render 要保持的顶部位置
+    /// The top position to keep on the next render after expanding/collapsing
     keep_top: Option<u16>,
 }
 
 impl MessageList {
-    /// 加一条消息，返回它的位置，以后可以用 set_text 改它
+    /// Add a message and return its index, so it can be changed later with set_text
     pub fn push(&mut self, role: Role, text: String) -> usize {
         self.messages.push(Message::new(role, text));
-        // 内容变了，排版要重来
+        // The content changed, so the layout has to be redone
         self.layout = None;
-        // 来了新消息就跳回底部
+        // A new message jumps back to the bottom
         self.scroll_up = 0;
         self.messages.len() - 1
     }
 
-    /// 改某一条消息的文字（工具结果回来了，补到那条工具调用下面）
+    /// Change the text of a message (a tool result came back and goes under its call)
     pub fn set_text(&mut self, index: usize, text: String) {
         if let Some(msg) = self.messages.get_mut(index) {
             msg.text = text;
@@ -112,7 +112,7 @@ impl MessageList {
         }
     }
 
-    /// 给某一条消息放上可以展开的详细内容
+    /// Give a message expandable detail
     pub fn set_detail(&mut self, index: usize, detail: String) {
         if let Some(msg) = self.messages.get_mut(index) {
             msg.detail = Some(detail);
@@ -120,9 +120,9 @@ impl MessageList {
         }
     }
 
-    /// 展开或收起一条消息。点击的那一行在屏幕上不动：
-    /// scroll_up 是从底部数的，下面的内容变长变短会让上面的东西跟着跑，所以记住现在的顶部，
-    /// 下次 render 排好版、知道新的总行数以后再换算回去
+    /// Expand or collapse a message. The clicked line stays put on screen:
+    /// scroll_up counts from the bottom, so content below growing or shrinking would move everything above it; remember the current top,
+    /// and convert back on the next render, once the layout is done and the new total is known
     fn toggle(&mut self, index: usize) {
         if let Some(msg) = self.messages.get_mut(index) {
             msg.expanded = !msg.expanded;
@@ -131,7 +131,7 @@ impl MessageList {
         }
     }
 
-    /// 屏幕上这个位置是哪一个排好版的行
+    /// Which laid-out line is at this screen position
     fn line_at(&self, pos: Position) -> Option<&VisualLine> {
         let (_, doc) = self.layout.as_ref()?;
         if !self.text_area.contains(pos) {
@@ -141,14 +141,14 @@ impl MessageList {
         doc.lines.get(row)
     }
 
-    /// 屏幕上这个位置是不是一条可以展开/收起的标题行，是的话返回消息的位置
+    /// Whether this screen position is a title that can be expanded/collapsed; if so, return the message index
     fn toggle_at(&self, pos: Position) -> Option<usize> {
         let line = self.line_at(pos)?;
         line.toggle.then_some(line.msg)
     }
 
-    /// 滚轮在展开的工具内容上：滚内容自己。返回 false 表示不是在能滚的内容上，
-    /// 或者已经滚到头了，交给外面滚整个消息区（这样一路滚下去不会卡在里面）
+    /// Mouse wheel over expanded tool content: scroll the content itself. Returns false when it's not over scrollable content,
+    /// or the content is already at its end, so the whole message area scrolls instead (scrolling on never gets stuck inside)
     pub fn scroll_detail(&mut self, pos: Position, delta: isize) -> bool {
         let Some(line) = self.line_at(pos) else {
             return false;
@@ -167,12 +167,12 @@ impl MessageList {
         true
     }
 
-    /// 鼠标在不在可以点开的标题上（换成手形指针）
+    /// Whether the mouse is over a clickable title (switch to the hand pointer)
     pub fn on_toggle(&self, pos: Position) -> bool {
         self.toggle_at(pos).is_some()
     }
 
-    /// 替换最后一条消息的文字（占位的“思考中…”换成真正的回复）
+    /// Replace the text of the last message
     pub fn replace_last(&mut self, text: String) {
         if let Some(last) = self.messages.last_mut() {
             last.text = text;
@@ -180,7 +180,7 @@ impl MessageList {
         }
     }
 
-    /// 往上滚 n 行。这里不管上限，render 时才知道最多能滚多少
+    /// Scroll up n lines. No upper limit here; only render knows how far it can go
     pub fn scroll_up_by(&mut self, n: u16) {
         self.scroll_up = self.scroll_up.saturating_add(n);
     }
@@ -189,7 +189,7 @@ impl MessageList {
         self.scroll_up = self.scroll_up.saturating_sub(n);
     }
 
-    /// 往上翻一页。保留 1 行重叠，翻页后还能看到上一页的最后一行，不容易看丢
+    /// Page up. Keeps 1 line of overlap, so the last line of the previous page is still visible and you don't lose your place
     pub fn page_up(&mut self) {
         self.scroll_up_by(self.page_step());
     }
@@ -202,9 +202,9 @@ impl MessageList {
         self.page_height.saturating_sub(1).max(1)
     }
 
-    /// 处理鼠标事件
+    /// Handle a mouse event
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> MouseResult {
-        // 滚动条优先，它不要的事件再看是不是在选文字
+        // The scrollbar comes first; events it doesn't want may be text selection
         match self
             .scrollbar
             .handle_mouse(mouse, self.total_lines, self.page_height)
@@ -218,18 +218,18 @@ impl MessageList {
         }
     }
 
-    /// 按下开始选，拖动扩大选区，松开结束并把选中的文字交出去复制
+    /// Press starts a selection, drag extends it, release ends it and hands the selected text over to be copied
     fn handle_selection_mouse(&mut self, mouse: MouseEvent) -> MouseResult {
         let handled = match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let pos = Position::new(mouse.column, mouse.row);
-                // 不管点在哪，旧的选区都取消；点在文字区里才开始新的一次
+                // Wherever the click is, the old selection goes away; only a click inside the text area starts a new one
                 self.selection = None;
                 if !self.text_area.contains(pos) {
                     return MouseResult::Ignored;
                 }
                 self.pressed_toggle = self.toggle_at(pos);
-                // 标题行上快速点两下是展开又收起，不当成双击选词
+                // Two quick clicks on a title expand and collapse it, not a double-click word selection
                 let clicks = match self.pressed_toggle {
                     Some(_) => 1,
                     None => self.clicks.click(mouse.column, mouse.row),
@@ -245,7 +245,7 @@ impl MessageList {
             MouseEventKind::Drag(MouseButton::Left) if self.selecting => {
                 self.drag_pos = Position::new(mouse.column, mouse.row);
                 self.extend_selection();
-                // 拖出了文字区的上下边：开始定时自动滚动；拖回来就停
+                // Dragged past the top or bottom of the text area: start timed auto-scrolling; stop when dragged back
                 self.next_autoscroll = match (self.autoscroll_speed(), self.next_autoscroll) {
                     (0, _) => None,
                     (_, Some(next)) => Some(next),
@@ -256,8 +256,8 @@ impl MessageList {
             MouseEventKind::Up(MouseButton::Left) if self.selecting => {
                 self.selecting = false;
                 self.next_autoscroll = None;
-                // 松开就复制（和很多终端的“选中即复制”一样），然后马上取消选中，
-                // 高亮消失，恢复原样。只是点了一下没拖动时没有文字：点在标题上就展开/收起
+                // Copy on release (like many terminals' "copy on select"), then clear the selection right away,
+                // so the highlight disappears. A plain click without dragging has no text: on a title it expands/collapses it
                 let text = self.selected_text();
                 self.selection = None;
                 let pressed = self.pressed_toggle.take();
@@ -281,7 +281,7 @@ impl MessageList {
         }
     }
 
-    /// 选区的另一头跟到鼠标现在的位置
+    /// Move the other end of the selection to where the mouse is now
     fn extend_selection(&mut self) {
         if let Some(hit) = self.hit(self.drag_pos.x, self.drag_pos.y)
             && let Some(selection) = &mut self.selection
@@ -290,8 +290,8 @@ impl MessageList {
         }
     }
 
-    /// 拖选时鼠标在文字区外面多远：负数 = 在上面，正数 = 在下面，0 = 在里面。
-    /// 离得越远滚得越快，最快一次 5 行
+    /// How far outside the text area the mouse is while drag-selecting: negative = above, positive = below, 0 = inside.
+    /// The farther away, the faster it scrolls, at most 5 lines at a time
     fn autoscroll_speed(&self) -> i32 {
         let area = self.text_area;
         let row = i32::from(self.drag_pos.y);
@@ -305,13 +305,13 @@ impl MessageList {
         distance.clamp(-5, 5)
     }
 
-    /// 离下一次自动滚动还有多久。事件循环靠它知道要在什么时候醒来
+    /// How long until the next auto-scroll. The event loop uses it to know when to wake up
     pub fn next_tick(&self) -> Option<Duration> {
         let next = self.next_autoscroll?;
         Some(next.saturating_duration_since(Instant::now()))
     }
 
-    /// 到点了就自动滚动一次，并让选区跟上。每一轮事件循环都会调用，没到点什么都不做
+    /// Auto-scroll once when it's time, and keep the selection following. Called on every event loop iteration; does nothing before it's time
     pub fn on_tick(&mut self) {
         let Some(next) = self.next_autoscroll else {
             return;
@@ -322,12 +322,12 @@ impl MessageList {
         let speed = self.autoscroll_speed();
         let lines = speed.unsigned_abs() as u16;
         if speed < 0 {
-            // 往上滚，但不能超过顶。这里先夹好，因为马上就要用新位置算选区
+            // Scroll up, but not past the top. Clamp it here because the selection is about to use the new position
             self.scroll_up = self.scroll_up.saturating_add(lines).min(self.max_scroll());
         } else {
             self.scroll_down_by(lines);
         }
-        // 内容滚动了，鼠标底下换成了别的字
+        // The content scrolled, so there's a different character under the mouse now
         self.extend_selection();
         self.next_autoscroll = Some(Instant::now() + AUTOSCROLL_INTERVAL);
     }
@@ -337,7 +337,7 @@ impl MessageList {
         self.selection.as_ref()?.text(doc)
     }
 
-    /// 屏幕坐标 → 原文位置。拖出文字区时夹回边上：拖到上面算第一行，拖到左边算行首
+    /// Screen coordinates -> source position. Dragged outside the text area clamps to the edge: above means the first line, left means the start of the line
     fn hit(&self, column: u16, row: u16) -> Option<Hit> {
         let (_, doc) = self.layout.as_ref()?;
         let area = self.text_area;
@@ -353,7 +353,7 @@ impl MessageList {
         )
     }
 
-    /// 鼠标在不在滚动条上
+    /// Whether the mouse is over the scrollbar
     pub fn on_scrollbar(&self, pos: Position) -> bool {
         self.scrollbar.contains(pos)
     }
@@ -362,29 +362,29 @@ impl MessageList {
         self.scrollbar.is_dragging()
     }
 
-    /// 最多能往上滚几行 = 总行数 - 可见行数
+    /// How far it can scroll up = total lines - visible lines
     fn max_scroll(&self) -> u16 {
         self.total_lines.saturating_sub(self.page_height)
     }
 
-    /// 可见区域第一行是第几行（从顶部数）
+    /// Which line is the first visible one (counted from the top)
     fn top(&self) -> u16 {
-        // scroll_up 只在 render 时才夹到上限，渲染之前就算位置的话可能超过，所以用 saturating
+        // scroll_up is only clamped in render; computing a position before rendering may overshoot, hence saturating
         self.max_scroll().saturating_sub(self.scroll_up)
     }
 }
 
-/// 给 &mut 实现：render 时要更新排版缓存、修正 scroll_up，并记下可见高度
+/// Implemented for &mut: render updates the layout cache, fixes scroll_up and records the visible height
 impl Widget for &mut MessageList {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        // 最右边一列留给滚动条。没有滚动条时也留着，免得出现滚动条时文字重新折行跳一下
+        // The rightmost column is for the scrollbar. Kept even without a scrollbar, so text doesn't re-wrap and jump when one appears
         let [text_area, scrollbar_area] =
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
-        // 左右各留 1 格，和输入框里的文字大致对齐
+        // 1 cell on each side, roughly lined up with the text in the input box
         let area = text_area.inner(Margin::new(1, 0));
         self.text_area = area;
 
-        // 宽度变了（或者还没排过版）就重新排版
+        // Width changed (or never laid out): redo the layout
         if self.layout.as_ref().is_none_or(|(w, _)| *w != area.width) {
             self.layout = Some((area.width, Document::build(&self.messages, area.width)));
         }
@@ -392,7 +392,7 @@ impl Widget for &mut MessageList {
             return;
         };
 
-        // 宽度和高度只有现在才知道：记下来，再把翻过头的 scroll_up 修正回来
+        // Width and height are only known now: record them, then fix a scroll_up that went too far
         self.total_lines = doc.lines.len() as u16;
         self.page_height = area.height;
         if let Some(top) = self.keep_top.take() {
@@ -401,8 +401,8 @@ impl Widget for &mut MessageList {
         self.scroll_up = self.scroll_up.min(self.max_scroll());
         let top = self.top();
 
-        // 从第 top 行开始，一行行画到屏幕上；set_line 会把超出宽度的部分裁掉。
-        // 选中的部分在 to_line 里加上高亮背景
+        // Draw line by line starting at line top; set_line clips whatever is wider than the area.
+        // The selected part gets its highlight in to_line
         for (y, line) in (area.y..area.bottom()).zip(doc.lines.iter().skip(usize::from(top))) {
             let selected = self.selection.as_ref().and_then(|s| s.range_in(line.msg));
             buf.set_line(area.x, y, &line.to_line(selected), area.width);

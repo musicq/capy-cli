@@ -1,42 +1,42 @@
-//! 模型表：每个模型用哪种协议、发到哪、密钥在哪个环境变量。
+//! The model table: which protocol each model uses, where requests go, which environment variable holds the key.
 //!
-//! 先写死在代码里，够用也最好理解；以后需要用户自定义模型再加配置文件。
-//! 上下文长度、价格这些等第一次用到时再照官方文档补上
+//! Hard-coded for now: enough, and easiest to follow; a config file can come when users need custom models.
+//! Context length, prices and so on get added from the official docs when we first need them
 
-/// 协议。一种协议对应一个适配器
+/// Protocol. One adapter per protocol
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Api {
-    /// OpenAI Chat Completions 以及各家的兼容接口
+    /// OpenAI Chat Completions and the compatible APIs of other vendors
     OpenAiCompletions,
-    /// Anthropic Messages（Claude）
+    /// Anthropic Messages (Claude)
     AnthropicMessages,
 }
 
-/// 同一个协议下各家、各模型在细节上的差异写在这里，
-/// 适配器按它调整，而不是到处写 if provider == "deepseek"
+/// Differences in detail between vendors and models on the same protocol go here,
+/// and the adapter adjusts to them, instead of `if provider == "deepseek"` everywhere
 #[derive(Debug)]
 pub struct Compat {
-    /// OpenAI 兼容：思考内容放在 assistant 消息的哪个字段里。DeepSeek 是 reasoning_content
+    /// OpenAI-compatible: which field of the assistant message holds the thinking. DeepSeek uses reasoning_content
     pub reasoning_field: Option<&'static str>,
-    /// Anthropic：被安全策略拒绝时，让服务器自动换一个模型接着回答（fallbacks: "default"）
+    /// Anthropic: when a safety policy refuses, let the server switch to another model and carry on (fallbacks: "default")
     pub refusal_fallbacks: bool,
 }
 
 #[derive(Debug)]
 pub struct Model {
-    /// 厂商，和 id 合起来是 "deepseek/deepseek-flash"
+    /// Vendor; together with id it makes "deepseek/deepseek-flash"
     pub provider: &'static str,
-    /// 发给 API 的模型名
+    /// Model name sent to the API
     pub id: &'static str,
     pub api: Api,
     pub base_url: &'static str,
-    /// API key 从哪个环境变量读
+    /// Which environment variable holds the API key
     pub api_key_env: &'static str,
-    /// 每次请求的输出上限。None = 不发，用服务器默认值（Anthropic 必须发）
+    /// Output limit per request. None = not sent, use the server default (Anthropic requires it)
     pub max_tokens: Option<u32>,
-    /// 思考强度。None = 不发，用服务器默认值
+    /// Thinking effort. None = not sent, use the server default
     pub effort: Option<&'static str>,
-    /// 能不能看懂图片。不能的话发图前就拦下来，别等 API 报个看不懂的错
+    /// Whether it understands images. If not, images are stopped before sending instead of waiting for a confusing API error
     pub vision: bool,
     pub compat: Compat,
 }
@@ -46,7 +46,7 @@ const DEEPSEEK_COMPAT: Compat = Compat {
     refusal_fallbacks: false,
 };
 
-/// 程序里一直存在的静态数据：到处传 &'static Model，不用 clone，也不用管生命周期
+/// Static data that lives for the whole program: pass &'static Model everywhere, no clone, no lifetimes to manage
 pub static MODELS: &[Model] = &[
     Model {
         provider: "deepseek",
@@ -55,22 +55,22 @@ pub static MODELS: &[Model] = &[
         base_url: "https://api.deepseek.com",
         api_key_env: "DEEPSEEK_API_KEY",
         max_tokens: None,
-        // DeepSeek 默认开思考、强度 high
+        // DeepSeek thinks by default, at effort high
         effort: None,
-        // Flash 能看图（api-docs.deepseek.com/guides/vision）：用户消息里放 image_url 块，
-        // url 是 data:image/png;base64,... 这种 data URL，和 openai.rs 里拼的一样
+        // Flash can see images (api-docs.deepseek.com/guides/vision): an image_url block in the user message,
+        // whose url is a data URL like data:image/png;base64,..., exactly what openai.rs builds
         vision: true,
         compat: DEEPSEEK_COMPAT,
     },
     Model {
         provider: "deepseek",
-        // 文档里只写了 Flash 支持图片，Pro 先当作不支持
+        // The docs only say Flash supports images, so treat Pro as not supporting them for now
         id: "deepseek-v4-pro",
         api: Api::OpenAiCompletions,
         base_url: "https://api.deepseek.com",
         api_key_env: "DEEPSEEK_API_KEY",
         max_tokens: None,
-        // DeepSeek 默认开思考、强度 high
+        // DeepSeek thinks by default, at effort high
         effort: None,
         vision: false,
         compat: DEEPSEEK_COMPAT,
@@ -80,10 +80,10 @@ pub static MODELS: &[Model] = &[
         id: "claude-opus-5-5",
         api: Api::AnthropicMessages,
         base_url: "https://api.anthropic.com",
-        // 没设置的话，适配器会试试 `ant auth login` 登录的账号
+        // If it's not set, the adapter tries the account logged in with `ant auth login`
         api_key_env: "ANTHROPIC_API_KEY",
         max_tokens: Some(64_000),
-        // 这个模型默认是 medium，写代码用 high 更稳
+        // This model defaults to medium; high is safer for writing code
         effort: Some("high"),
         vision: true,
         compat: Compat {
@@ -95,7 +95,7 @@ pub static MODELS: &[Model] = &[
 
 pub const DEFAULT_MODEL: &str = "deepseek/deepseek-flash";
 
-/// 按 "厂商/模型名" 找模型
+/// Find a model by "vendor/model name"
 pub fn find(name: &str) -> Option<&'static Model> {
     let (provider, id) = name.split_once('/')?;
     MODELS

@@ -1,9 +1,9 @@
-//! 和大模型说话的统一层。
+//! The unified layer for talking to LLMs.
 //!
-//! 上层（App，以后是 agent）只认识这里的类型：Message、Context、StreamEvent……
-//! 每家模型的 JSON 格式差异都关在各自的适配器里。适配器按“协议”分，不按“公司”分：
-//! DeepSeek、Kimi、Ollama 说的都是 OpenAI Chat Completions 协议，
-//! 区别只是模型表里的一份配置（地址、密钥、小怪癖）；Claude 说的是 Anthropic Messages 协议。
+//! The layers above (App, then agent) only know the types here: Message, Context, StreamEvent...
+//! Each vendor's JSON quirks stay inside its adapter. Adapters are split by protocol, not by company:
+//! DeepSeek, Kimi and Ollama all speak the OpenAI Chat Completions protocol,
+//! and differ only in their entry in the model table (URL, key, small quirks); Claude speaks the Anthropic Messages protocol.
 
 mod anthropic;
 mod http;
@@ -17,19 +17,19 @@ pub use model::{Api, DEFAULT_MODEL, MODELS, Model, find};
 pub use stream::{EventStream, StreamEvent};
 pub use types::*;
 
-/// 一个协议的适配器：把统一类型转成这家的请求，把响应转回统一事件。
+/// The adapter for one protocol: turns the unified types into that protocol's request, and the response back into unified events.
 ///
-/// stream 是普通 fn 而不是 async fn：trait 里的 async fn 没法做成 `dyn Provider`
-/// （编译器不知道返回的 Future 有多大），而我们要按模型配置在运行时挑适配器。
-/// 返回一个具体类型 EventStream 就没有这个问题
+/// stream is a plain fn, not an async fn: an async fn in a trait can't be used as `dyn Provider`
+/// (the compiler doesn't know how big the returned Future is), and we pick the adapter at runtime from the model config.
+/// Returning the concrete type EventStream avoids the problem
 pub trait Provider: Send + Sync {
-    /// 同步部分把 ctx 转成请求 JSON（所以可以借用 ctx），
-    /// 真正的网络请求在后台任务里跑，结果从 EventStream 出来。
-    /// 要在 tokio 运行时里调用
+    /// The synchronous part turns ctx into the request JSON (so it can borrow ctx);
+    /// the actual network request runs in a background task and its results come out of the EventStream.
+    /// Must be called inside a tokio runtime
     fn stream(&self, model: &'static Model, ctx: &Context) -> EventStream;
 }
 
-/// 模型配置里写了用哪种协议，这里找到对应的适配器
+/// The model config names the protocol; find the matching adapter here
 pub fn provider_for(api: &Api) -> &'static dyn Provider {
     match api {
         Api::OpenAiCompletions => &*openai::PROVIDER,

@@ -1,25 +1,25 @@
-//! 全局配色。改颜色只改这里
+//! Global colours. Change colours only here
 
 use ratatui::style::Color;
 
-/// 强调色（tint color）：悬停、拖动等高亮都用它
+/// Accent (tint) colour: used for hover, drag and other highlights
 pub const ACCENT: Color = Color::Rgb(78, 189, 98);
 
-/// 用户消息的文字：比正文暗一些的灰
+/// User message text: a grey a bit darker than the body text
 pub const USER_TEXT: Color = Color::Rgb(150, 156, 168);
 
-/// 工具调用前面的标记
+/// The marker in front of tool calls
 pub const TOOL: Color = Color::Rgb(209, 154, 102);
 
-/// 不重要的东西：边框、引用竖线、代码块语言标签
+/// Unimportant things: borders, quote bars, code block language labels
 pub const MUTED: Color = Color::DarkGray;
 
-/// 代码：行内代码的文字色，代码块的背景色
+/// Code: text colour of inline code, background of code blocks
 pub const CODE_FG: Color = Color::Rgb(229, 192, 123);
 pub const CODE_BG: Color = Color::Rgb(40, 44, 52);
 
-/// 链接文字
+/// Link text
 pub const LINK: Color = Color::Rgb(97, 175, 239);
 
-/// 引用块里的文字
+/// Text inside block quotes
 pub const QUOTE: Color = Color::Gray;

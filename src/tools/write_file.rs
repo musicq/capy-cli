@@ -1,4 +1,4 @@
-//! write_file：新建或整个覆盖一个文件。要用户确认。
+//! write_file: create a file or overwrite it completely. Needs the user's approval.
 
 use anyhow::Context as _;
 use serde::Deserialize;
@@ -38,11 +38,11 @@ pub async fn run(arguments: &Value) -> anyhow::Result<String> {
     {
         tokio::fs::create_dir_all(parent)
             .await
-            .with_context(|| format!("建不了目录 {}", parent.display()))?;
+            .with_context(|| format!("cannot create directory {}", parent.display()))?;
     }
     tokio::fs::write(&args.path, &args.content)
         .await
-        .with_context(|| format!("写不了 {}", args.path))?;
+        .with_context(|| format!("cannot write {}", args.path))?;
     Ok(format!(
         "Wrote {} lines to {}",
         args.content.lines().count(),
@@ -50,18 +50,18 @@ pub async fn run(arguments: &Value) -> anyhow::Result<String> {
     ))
 }
 
-/// 确认前给用户看：新建还是覆盖、多少行、开头几行
+/// Shown to the user before approval: create or overwrite, how many lines, the first few lines
 pub fn preview(arguments: &Value) -> String {
     let Ok(args) = parse_args::<Args>(arguments) else {
         return String::new();
     };
     let action = if std::path::Path::new(&args.path).exists() {
-        "覆盖"
+        "Overwrite"
     } else {
-        "新建"
+        "Create"
     };
     let lines: Vec<&str> = args.content.lines().collect();
-    let mut out = format!("{action}文件，{} 行", lines.len());
+    let mut out = format!("{action} file, {} lines", lines.len());
     for line in lines.iter().take(super::PREVIEW_LINES) {
         out.push_str(&format!("\n+ {line}"));
     }

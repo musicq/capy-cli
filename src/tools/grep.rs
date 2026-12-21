@@ -1,7 +1,7 @@
-//! grep：在文件里按正则搜索，跳过 .gitignore 忽略的文件。
+//! grep: search files with a regex, skipping files ignored by .gitignore.
 //!
-//! 用 ripgrep 作者写的两个 crate：ignore 负责遍历目录（认 .gitignore、跳过隐藏文件），
-//! regex 负责匹配。遍历和读文件是同步的，放到 spawn_blocking 里跑，不卡住 tokio 的线程
+//! Uses two crates by the author of ripgrep: ignore walks the directories (honours .gitignore, skips hidden files),
+//! regex does the matching. Walking and reading are synchronous, so they run in spawn_blocking and don't block tokio's threads
 
 use anyhow::Context as _;
 use ignore::WalkBuilder;
@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use super::parse_args;
 use crate::llm::ToolSpec;
 
-/// 最多返回多少条匹配，太多了模型也看不过来
+/// Return at most this many matches; the model can't take in more anyway
 const MAX_MATCHES: usize = 200;
-/// 一行最多显示多少字符
+/// Show at most this many characters of a line
 const MAX_LINE_CHARS: usize = 300;
 
 pub fn spec() -> ToolSpec {
@@ -50,7 +50,7 @@ struct Args {
 
 pub async fn run(arguments: &Value) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
-    // spawn_blocking 把同步的活交给专门跑阻塞任务的线程池，await 等它干完
+    // spawn_blocking hands synchronous work to a thread pool meant for blocking tasks; await waits for it to finish
     tokio::task::spawn_blocking(move || search(&args)).await?
 }
 
@@ -58,13 +58,13 @@ fn search(args: &Args) -> anyhow::Result<String> {
     let regex = RegexBuilder::new(&args.pattern)
         .case_insensitive(args.ignore_case)
         .build()
-        .context("正则写得不对")?;
+        .context("invalid regex")?;
     let root = args.path.as_deref().unwrap_or(".");
     let mut walker = WalkBuilder::new(root);
     if let Some(glob) = &args.glob {
         let overrides = OverrideBuilder::new(root)
             .add(glob)
-            .context("glob 写得不对")?
+            .context("invalid glob")?
             .build()?;
         walker.overrides(overrides);
     }
@@ -76,7 +76,7 @@ fn search(args: &Args) -> anyhow::Result<String> {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        // 读不出 UTF-8 文本的（图片、二进制）直接跳过
+        // Files that aren't UTF-8 text (images, binaries) are skipped
         let Ok(text) = std::fs::read_to_string(entry.path()) else {
             continue;
         };

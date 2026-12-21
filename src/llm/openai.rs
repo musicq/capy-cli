@@ -1,6 +1,6 @@
-//! OpenAI Chat Completions 协议的适配器。DeepSeek 用的就是它。
+//! Adapter for the OpenAI Chat Completions protocol. DeepSeek uses it.
 //!
-//! 只做两件事：把统一类型转成请求 JSON，把 SSE 流里的一段段 JSON 转回统一事件。
+//! It does just two things: turn the unified types into request JSON, and turn the pieces of JSON in the SSE stream back into unified events.
 
 use std::sync::LazyLock;
 
@@ -18,22 +18,22 @@ use super::types::{
     ToolSpec, UserContent,
 };
 
-/// 全程序共用一个适配器。LazyLock：第一次用到时才创建，之后一直复用
+/// One adapter shared by the whole program. LazyLock: created on first use, reused after that
 pub static PROVIDER: LazyLock<OpenAiCompletions> = LazyLock::new(|| OpenAiCompletions {
     http: reqwest::Client::new(),
 });
 
 pub struct OpenAiCompletions {
-    /// reqwest::Client 内部有连接池，建一个反复用
+    /// reqwest::Client has a connection pool inside; create one and keep reusing it
     http: reqwest::Client,
 }
 
 impl Provider for OpenAiCompletions {
     fn stream(&self, model: &'static Model, ctx: &Context) -> EventStream {
-        // 同步部分：趁 ctx 还借着，先转成 JSON。后台任务只拿走这个 JSON，不再借用 ctx，
-        // 所以满足 tokio::spawn 要求的 'static
+        // The synchronous part: while ctx is still borrowed, turn it into JSON. The background task only takes this JSON and doesn't borrow ctx,
+        // so it meets the 'static requirement of tokio::spawn
         let body = request_body(model, ctx);
-        // reqwest::Client 内部是 Arc，clone 很便宜，还是同一个连接池
+        // reqwest::Client is an Arc inside, so clone is cheap and it's still the same connection pool
         let http = self.http.clone();
         let (tx, stream) = EventStream::channel();
         tokio::spawn(async move {
@@ -45,7 +45,7 @@ impl Provider for OpenAiCompletions {
     }
 }
 
-/// 发请求，一边读 SSE 一边把增量事件发出去，最后发 Done
+/// Send the request, emit delta events while reading the SSE, and finally emit Done
 async fn run(
     http: &reqwest::Client,
     model: &Model,
@@ -60,15 +60,19 @@ async fn run(
 
     let mut sse = SseParser::default();
     let mut partial = Partial::default();
-    // chunk() 每次给一块收到的字节，可能是半个事件，也可能是好几个事件，交给 SseParser 切分
-    while let Some(bytes) = response.chunk().await.context("读回复时连接断了")? {
+    // chunk() gives one chunk of received bytes at a time, which may be half an event or several events; SseParser splits them
+    while let Some(bytes) = response
+        .chunk()
+        .await
+        .context("connection lost while reading the reply")?
+    {
         for data in sse.push(&bytes) {
-            // 流的最后一个事件，后面没东西了
+            // The last event of the stream, nothing follows
             if data == "[DONE]" {
                 continue;
             }
-            let chunk: Chunk =
-                serde_json::from_str(&data).with_context(|| format!("看不懂这段回复：{data}"))?;
+            let chunk: Chunk = serde_json::from_str(&data)
+                .with_context(|| format!("could not understand this part of the reply: {data}"))?;
             for event in partial.apply(model, chunk) {
                 tx.send(event).await?;
             }
@@ -77,9 +81,9 @@ async fn run(
     tx.send(StreamEvent::Done(partial.finish())).await
 }
 
-// ---- 统一类型 → 请求 JSON ----
+// ---- Unified types -> request JSON ----
 
-/// 请求体字段多、还有可选的，用 json! 宏拼比定义一堆 struct 直观
+/// The request body has many fields, some optional; building it with the json! macro is clearer than defining a pile of structs
 fn request_body(model: &Model, ctx: &Context) -> Value {
     let mut messages = Vec::new();
     if !ctx.system.is_empty() {
@@ -91,7 +95,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
                 messages.push(json!({"role": "user", "content": user_content(content)}));
             }
             Message::Assistant(reply) => {
-                // 空的回复（出错时可能出现）有的 API 会拒绝，直接跳过
+                // Some APIs reject an empty reply (which can happen after errors), so skip it
                 if !reply.content.is_empty() {
                     messages.push(assistant_json(model, reply));
                 }
@@ -100,7 +104,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
         }
     }
 
-    // stream: true → 服务器用 SSE 一段一段地发回复
+    // stream: true -> the server sends the reply piece by piece over SSE
     let mut body = json!({"model": model.id, "messages": messages, "stream": true});
     if !ctx.tools.is_empty() {
         body["tools"] = ctx.tools.iter().map(tool_json).collect();
@@ -126,8 +130,8 @@ fn tool_json(tool: &ToolSpec) -> Value {
     })
 }
 
-/// 只有文字的时候 content 直接是字符串（各家兼容接口都认，也最省事）。
-/// 有图片时改成块数组：图片是 data URL 形式的 image_url
+/// With text only, content is a plain string (every compatible API accepts it, and it's simplest).
+/// With images it becomes an array of blocks: each image is an image_url with a data URL
 fn user_content(content: &[UserContent]) -> Value {
     let mut text = String::new();
     let mut images = Vec::new();
@@ -163,24 +167,24 @@ fn assistant_json(model: &Model, reply: &AssistantMessage) -> Value {
     for block in &reply.content {
         match block {
             AssistantContent::Text(t) => text.push_str(t),
-            // 别家模型（比如 Claude）的思考也当成思考内容传，签名这个协议用不上
+            // Thinking from other vendors' models (e.g. Claude) is sent as thinking too; this protocol has no use for the signature
             AssistantContent::Thinking { text: t, .. } => thinking.push_str(t),
             AssistantContent::ToolCall(call) => tool_calls.push(tool_call_json(call)),
-            // 别的协议特有的块，这里用不上
+            // Blocks specific to other protocols are no use here
             AssistantContent::Opaque { .. } => {}
         }
     }
 
     let mut message = json!({"role": "assistant", "content": text});
     if !tool_calls.is_empty() {
-        // 只调用工具、不说话的时候 content 用 null
+        // When it only calls tools and says nothing, content is null
         if text.is_empty() {
             message["content"] = Value::Null;
         }
         message["tool_calls"] = Value::Array(tool_calls);
     }
-    // DeepSeek：请求带 tools 时，之前每条回复的思考都必须原样传回，不然返回 400；
-    // 不带 tools 时传了也会被忽略。所以有就总是传
+    // DeepSeek: when the request has tools, the thinking of every earlier reply must be sent back unchanged, or it returns 400;
+    // without tools it's ignored anyway. So always send it when there is some
     if let Some(field) = model.compat.reasoning_field
         && !thinking.is_empty()
     {
@@ -189,9 +193,9 @@ fn assistant_json(model: &Model, reply: &AssistantMessage) -> Value {
     message
 }
 
-/// {"id", "type": "function", "function": {"name", "arguments": "JSON 字符串"}}
+/// {"id", "type": "function", "function": {"name", "arguments": "a JSON string"}}
 fn tool_call_json(call: &ToolCall) -> Value {
-    // 这个协议里 arguments 是一个字符串，里面装着 JSON。当初解析失败存下来的原字符串原样送回
+    // In this protocol arguments is a string holding JSON. A raw string kept because parsing failed is sent back as is
     let arguments = match &call.arguments {
         Value::String(raw) => raw.clone(),
         other => other.to_string(),
@@ -204,7 +208,7 @@ fn tool_call_json(call: &ToolCall) -> Value {
 }
 
 fn tool_result_json(result: &ToolResult) -> Value {
-    // 有的 API 不接受空的 content
+    // Some APIs don't accept empty content
     let content = if result.content.is_empty() {
         "(no output)"
     } else {
@@ -213,12 +217,12 @@ fn tool_result_json(result: &ToolResult) -> Value {
     json!({"role": "tool", "tool_call_id": result.call_id, "content": content})
 }
 
-// ---- SSE 里的 JSON → 统一事件 ----
+// ---- JSON in the SSE -> unified events ----
 
-/// 流里每个事件是这样一段 JSON。只写我们关心的字段，其他字段 serde 会忽略
+/// Each event in the stream is a piece of JSON like this. Only the fields we care about; serde ignores the rest
 #[derive(Deserialize)]
 struct Chunk {
-    /// 有的服务最后会发一个 choices 为空、只带用量的事件
+    /// Some services send a final event with empty choices that only carries usage
     #[serde(default)]
     choices: Vec<ChunkChoice>,
 }
@@ -229,18 +233,18 @@ struct ChunkChoice {
     finish_reason: Option<String>,
 }
 
-/// 这一小段新增的内容
+/// The newly added content in this piece
 #[derive(Deserialize)]
 struct Delta {
     content: Option<String>,
     tool_calls: Option<Vec<DeltaToolCall>>,
-    /// 其他字段都收在这里。思考内容的字段名各家不一样（看 Compat），没法写死成 struct 字段
+    /// All other fields end up here. The name of the thinking field differs between vendors (see Compat), so it can't be a fixed struct field
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
 
-/// 工具调用也是一段段来的：第一段带 id 和名字，后面每段带一截参数字符串，
-/// 靠 index 知道是第几个工具调用
+/// Tool calls also come in pieces: the first carries the id and name, every later one a chunk of the arguments string;
+/// index tells which tool call it belongs to
 #[derive(Deserialize)]
 struct DeltaToolCall {
     index: usize,
@@ -254,7 +258,7 @@ struct DeltaFunction {
     arguments: Option<String>,
 }
 
-/// 拼到一半的回复
+/// A reply assembled halfway
 #[derive(Default)]
 struct Partial {
     thinking: String,
@@ -267,12 +271,12 @@ struct Partial {
 struct PartialTool {
     id: String,
     name: String,
-    /// 参数字符串的片段拼起来，等流结束才能当 JSON 解析
+    /// The pieces of the arguments string joined; only parseable as JSON once the stream ends
     arguments: String,
 }
 
 impl Partial {
-    /// 把一段增量拼进来，返回要发给上层的事件
+    /// Add one delta, returning the events to send to the layer above
     fn apply(&mut self, model: &Model, chunk: Chunk) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         for choice in chunk.choices {
@@ -317,7 +321,7 @@ impl Partial {
         events
     }
 
-    /// 流结束了，拼成完整的回复
+    /// The stream ended: assemble the complete reply
     fn finish(self) -> AssistantMessage {
         let mut content = Vec::new();
         if !self.thinking.is_empty() {
@@ -343,10 +347,10 @@ impl Partial {
     }
 }
 
-/// 把 JSON 字符串形式的参数解析成对象。模型偶尔会写出坏 JSON：这时不报错中断，
-/// 原字符串存下来，执行工具时告诉模型“参数不是合法 JSON”，让它自己重试
+/// Parse arguments given as a JSON string into an object. Models occasionally write bad JSON: instead of failing,
+/// keep the raw string, and when running the tool tell the model "the arguments are not valid JSON" so it can retry itself
 fn parse_arguments(raw: String) -> Value {
-    // 不带参数的工具，有的模型会给空字符串
+    // For tools without arguments, some models send an empty string
     if raw.trim().is_empty() {
         return json!({});
     }
@@ -360,7 +364,7 @@ fn stop_reason(finish_reason: Option<&str>) -> StopReason {
         Some("length") => StopReason::MaxTokens,
         Some("content_filter") => StopReason::Refusal,
         Some(other) => StopReason::Other(other.to_string()),
-        None => StopReason::Other("(没有 finish_reason)".to_string()),
+        None => StopReason::Other("(no finish_reason)".to_string()),
     }
 }
 
@@ -377,7 +381,7 @@ mod tests {
         Message::User(vec![UserContent::Text(text.to_string())])
     }
 
-    /// 把一段 SSE 文字喂进去，故意切成 7 字节一块，模拟网络上随便断开的样子
+    /// Feed in some SSE text, deliberately cut into 7-byte chunks, like the network splitting it anywhere
     fn replay(sse_text: &str) -> (Vec<StreamEvent>, AssistantMessage) {
         let mut parser = SseParser::default();
         let mut partial = Partial::default();
@@ -395,14 +399,14 @@ mod tests {
     #[test]
     fn request_json() {
         let ctx = Context {
-            messages: vec![user("你好")],
+            messages: vec![user("hi")],
             ..Context::default()
         };
         assert_eq!(
             request_body(deepseek(), &ctx),
             json!({
                 "model": "deepseek-flash",
-                "messages": [{"role": "user", "content": "你好"}],
+                "messages": [{"role": "user", "content": "hi"}],
                 "stream": true,
             })
         );
@@ -413,25 +417,25 @@ mod tests {
         let reply = AssistantMessage {
             content: vec![
                 AssistantContent::Thinking {
-                    text: "想一想".to_string(),
+                    text: "let me think".to_string(),
                     signature: None,
                 },
-                AssistantContent::Text("你好！".to_string()),
+                AssistantContent::Text("hi!".to_string()),
             ],
             stop: StopReason::EndTurn,
         };
         let ctx = Context {
-            system: "你是 wren".to_string(),
-            messages: vec![user("你好"), Message::Assistant(reply), user("再见")],
+            system: "you are wren".to_string(),
+            messages: vec![user("hi"), Message::Assistant(reply), user("bye")],
             tools: Vec::new(),
         };
         assert_eq!(
             request_body(deepseek(), &ctx)["messages"],
             json!([
-                {"role": "system", "content": "你是 wren"},
-                {"role": "user", "content": "你好"},
-                {"role": "assistant", "content": "你好！", "reasoning_content": "想一想"},
-                {"role": "user", "content": "再见"},
+                {"role": "system", "content": "you are wren"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hi!", "reasoning_content": "let me think"},
+                {"role": "user", "content": "bye"},
             ])
         );
     }
@@ -440,7 +444,7 @@ mod tests {
     fn image_content_becomes_parts() {
         let ctx = Context {
             messages: vec![Message::User(vec![
-                UserContent::Text("这个按钮为什么歪了".to_string()),
+                UserContent::Text("why is this button crooked".to_string()),
                 UserContent::Image {
                     mime: "image/png".to_string(),
                     data: "iVBOR".to_string(),
@@ -453,13 +457,13 @@ mod tests {
             json!([{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "这个按钮为什么歪了"},
+                    {"type": "text", "text": "why is this button crooked"},
                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}},
                 ],
             }])
         );
 
-        // 只发图片、没写字：没有文字块，只有一个图片块
+        // Only an image, no text: no text block, just one image block
         let only_image = Context {
             messages: vec![Message::User(vec![UserContent::Image {
                 mime: "image/jpeg".to_string(),
@@ -476,29 +480,29 @@ mod tests {
     #[test]
     fn stream_text_and_thinking() {
         let sse = concat!(
-            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"想\"}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":null,\"reasoning_content\":\"一想\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"let me\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":null,\"reasoning_content\":\" think\"}}]}\n\n",
             ": keep-alive\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"！\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5}}\n\n",
             "data: [DONE]\n\n",
         );
         let (events, reply) = replay(sse);
-        assert!(matches!(&events[0], StreamEvent::ThinkingDelta(t) if t == "想"));
-        assert!(matches!(&events[2], StreamEvent::TextDelta(t) if t == "你好"));
+        assert!(matches!(&events[0], StreamEvent::ThinkingDelta(t) if t == "let me"));
+        assert!(matches!(&events[2], StreamEvent::TextDelta(t) if t == "hi"));
         assert_eq!(events.len(), 4);
-        assert_eq!(reply.text(), "你好！");
+        assert_eq!(reply.text(), "hi!");
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert!(matches!(
             &reply.content[0],
-            AssistantContent::Thinking { text, .. } if text == "想一想"
+            AssistantContent::Thinking { text, .. } if text == "let me think"
         ));
     }
 
     #[test]
     fn tool_round_trip() {
-        // 模型要求调用两个工具，参数一截一截地来；第二个的参数是坏 JSON
+        // The model calls two tools, with the arguments arriving chunk by chunk; the second one's arguments are bad JSON
         let sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\": \"}}]}}]}\n\n",
@@ -514,10 +518,10 @@ mod tests {
         let calls: Vec<_> = reply.tool_calls().collect();
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].arguments, json!({"path": "a.rs"}));
-        // 坏 JSON 原样留着
+        // Bad JSON is kept as is
         assert_eq!(calls[1].arguments, json!("{oops"));
 
-        // 下一次请求：带上工具定义、刚才的调用和工具结果
+        // The next request: with the tool definitions, the calls just made and the tool results
         let ctx = Context {
             system: String::new(),
             messages: vec![
@@ -530,7 +534,7 @@ mod tests {
             ],
             tools: vec![ToolSpec {
                 name: "read_file".to_string(),
-                description: "读文件".to_string(),
+                description: "read a file".to_string(),
                 parameters: json!({"type": "object"}),
             }],
         };
@@ -549,7 +553,7 @@ mod tests {
                     {"role": "tool", "tool_call_id": "call_1", "content": "(no output)"},
                 ],
                 "tools": [{"type": "function", "function": {
-                    "name": "read_file", "description": "读文件", "parameters": {"type": "object"},
+                    "name": "read_file", "description": "read a file", "parameters": {"type": "object"},
                 }}],
             })
         );
@@ -557,7 +561,7 @@ mod tests {
 
     #[test]
     fn truncated_response() {
-        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"写到一半\"},\"finish_reason\":\"length\"}]}\n\n";
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"half writ\"},\"finish_reason\":\"length\"}]}\n\n";
         let (_, reply) = replay(sse);
         assert_eq!(reply.stop, StopReason::MaxTokens);
         assert_eq!(reply.content.len(), 1);

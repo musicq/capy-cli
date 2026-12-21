@@ -1,25 +1,25 @@
-//! SSE（Server-Sent Events）逐行解析，两个适配器共用。
+//! Line-by-line SSE (Server-Sent Events) parsing, shared by both adapters.
 //!
-//! 流式回复的格式是一行一行的文字：
+//! A streamed reply is text, one line at a time:
 //!
 //! ```text
-//! data: {"choices": [...]}      ← 一个事件的数据
-//!                               ← 空行 = 这个事件结束
-//! : keep-alive                  ← 冒号开头是注释，忽略
-//! event: message_stop           ← 事件名（Anthropic 用，数据里也有，我们不看）
+//! data: {"choices": [...]}      <- the data of one event
+//!                               <- empty line = end of this event
+//! : keep-alive                  <- lines starting with a colon are comments, ignored
+//! event: message_stop           <- event name (Anthropic sends it; it's in the data too, so we ignore it)
 //! ```
 //!
-//! 网络是一块块收字节的，一块可能只有半行，也可能把一个汉字从中间切开，
-//! 所以先攒字节，凑够一整行再按 UTF-8 解码
+//! The network delivers bytes in chunks; a chunk may hold half a line, or split a multi-byte character in the middle,
+//! so we collect bytes first and only decode UTF-8 once we have a whole line
 
-/// 喂字节进去，吐出完整事件的 data
+/// Feed bytes in, get the data of complete events out
 #[derive(Default)]
 pub struct SseParser {
-    /// 还没凑成一整行的字节
+    /// Bytes that don't make a whole line yet
     buf: Vec<u8>,
-    /// 当前事件已经收到的 data（一个事件可以有多行 data，用 \n 连起来）
+    /// The data received so far for the current event (an event can have several data lines, joined with \n)
     data: String,
-    /// 当前事件有没有 data 行
+    /// Whether the current event has any data line
     has_data: bool,
 }
 
@@ -28,13 +28,13 @@ impl SseParser {
         self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
         while let Some(end) = self.buf.iter().position(|&b| b == b'\n') {
-            // drain 把这一行（连同 \n）从 buf 里拿出来
+            // drain takes this line (including the \n) out of buf
             let raw: Vec<u8> = self.buf.drain(..=end).collect();
             let line = String::from_utf8_lossy(&raw);
             let line = line.trim_end_matches(['\n', '\r']);
 
             if line.is_empty() {
-                // 空行：一个事件结束
+                // Empty line: one event ends
                 if self.has_data {
                     events.push(std::mem::take(&mut self.data));
                     self.has_data = false;
@@ -43,11 +43,11 @@ impl SseParser {
                 if self.has_data {
                     self.data.push('\n');
                 }
-                // 冒号后面的一个空格不算内容
+                // The single space after the colon is not part of the content
                 self.data.push_str(value.strip_prefix(' ').unwrap_or(value));
                 self.has_data = true;
             }
-            // 其他行（注释、event:、id:）不需要
+            // Other lines (comments, event:, id:) aren't needed
         }
         events
     }
@@ -60,9 +60,10 @@ mod tests {
     #[test]
     fn splits_events_across_chunks() {
         let mut parser = SseParser::default();
+        // Chinese on purpose: each character is 3 bytes in UTF-8
         let text = "data: 你好\r\n\r\n: ping\n\nevent: x\ndata: a\ndata: b\n\n";
         let mut events = Vec::new();
-        // 一个字节一个字节地喂：汉字会被切开
+        // Feed it one byte at a time: the Chinese characters get split in the middle
         for byte in text.as_bytes() {
             events.extend(parser.push(&[*byte]));
         }

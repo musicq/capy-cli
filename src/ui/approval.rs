@@ -1,7 +1,7 @@
-//! 确认面板：agent 要改文件或跑命令时，在输入框的位置弹出来，问用户允不允许。
+//! The approval panel: when the agent wants to change files or run a command, it pops up in place of the input box and asks the user.
 //!
-//! 面板显示的时候按键都归它：↑↓ 选、Enter 确认，也可以直接按 y / a / n，Esc 等于拒绝。
-//! 鼠标点选项也行
+//! While it's shown it takes all keys: ↑↓ to choose, Enter to confirm, or press y / a / n directly; Esc means deny.
+//! Clicking an option works too
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -14,14 +14,14 @@ use super::theme::{ACCENT, MUTED, TOOL};
 use crate::llm::ToolCall;
 use crate::tools;
 
-/// 预览最多显示几行，再多就省略
+/// Show at most this many preview lines, more are elided
 const MAX_PREVIEW_LINES: usize = 12;
-/// 用户的选择
+/// The user's choice
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
-    /// 这一次允许
+    /// Allow this once
     Allow,
-    /// 允许，并且切到 full access，以后都不问
+    /// Allow, and switch to full access so it never asks again
     AllowAll,
     Deny,
 }
@@ -32,25 +32,25 @@ impl Choice {
     }
 }
 
-/// 选项：选择、显示的文字、快捷键。顺序就是屏幕上的顺序
+/// Options: choice, label, shortcut key. The order is the order on screen
 const OPTIONS: [(Choice, &str, &str); 3] = [
-    (Choice::Allow, "允许", "y"),
+    (Choice::Allow, "Allow", "y"),
     (
         Choice::AllowAll,
-        "允许，以后都不问（切到 full access）",
+        "Allow, don't ask again (switch to full access)",
         "a",
     ),
-    (Choice::Deny, "拒绝", "n"),
+    (Choice::Deny, "Deny", "n"),
 ];
 
 pub struct ApprovalPrompt {
-    /// 第一行：调用了什么工具、对什么东西
+    /// First line: which tool, on what
     title: String,
-    /// 下面的预览：要写的内容、要改的行、完整的命令
+    /// The preview below: content to write, lines to change, the full command
     preview: Vec<String>,
-    /// 当前选中的是 OPTIONS 里的第几个
+    /// Index of the currently selected entry in OPTIONS
     selected: usize,
-    /// 上一次画的时候整个面板和每个选项在屏幕上的位置，鼠标要用
+    /// Where the whole panel and each option were drawn last time; the mouse needs it
     area: Rect,
     option_areas: [Rect; OPTIONS.len()],
 }
@@ -67,8 +67,8 @@ impl ApprovalPrompt {
         }
     }
 
-    /// 按键。做出选择时返回 Some(选择)。
-    /// Shift+Tab 不在这里：它是全局的切换模式键，App 先截走了
+    /// Keys. Returns Some(choice) when a choice is made.
+    /// Shift+Tab isn't here: it's the global mode switch key and App takes it first
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Choice> {
         let last = OPTIONS.len() - 1;
         match key.code {
@@ -84,7 +84,7 @@ impl ApprovalPrompt {
         None
     }
 
-    /// 鼠标：移到选项上就选中它，点一下就是确定
+    /// Mouse: moving over an option selects it, a click confirms
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Choice> {
         let pos = Position::new(mouse.column, mouse.row);
         let hovered = self
@@ -98,18 +98,18 @@ impl ApprovalPrompt {
         }
     }
 
-    /// 鼠标在不在面板上
+    /// Whether the mouse is over the panel
     pub fn contains(&self, pos: Position) -> bool {
         self.area.contains(pos)
     }
 
-    /// 面板需要多高：边框 2 行 + 标题 1 行 + 预览 + 空行 1 行 + 每个选项 1 行
+    /// Height of the panel: 2 border rows + 1 title row + preview + 1 empty row + 1 row per option
     pub fn height(&self) -> u16 {
         let preview = self.preview_lines().len() as u16;
         2 + 1 + preview + 1 + OPTIONS.len() as u16
     }
 
-    /// 要显示的预览行：太长的截掉，最后补一行省略号
+    /// The preview lines to show: long previews are cut, with a final "…" line
     fn preview_lines(&self) -> Vec<&str> {
         let mut lines: Vec<&str> = self
             .preview
@@ -124,15 +124,18 @@ impl ApprovalPrompt {
     }
 }
 
-/// &mut：画的时候顺便记下选项的位置，给鼠标用
+/// &mut: drawing also records where the options are, for the mouse
 impl Widget for &mut ApprovalPrompt {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(TOOL))
-            .title(Span::styled(" 需要你确认 ", Style::new().fg(TOOL).bold()))
+            .title(Span::styled(
+                " Approval needed ",
+                Style::new().fg(TOOL).bold(),
+            ))
             .title_bottom(Span::styled(
-                " ↑↓ 选择 · Enter 确认 · y 允许 · a 都允许 · n / Esc 拒绝 ",
+                " ↑↓ choose · Enter confirm · y allow · a allow all · n / Esc deny ",
                 Style::new().fg(MUTED),
             ))
             .padding(Padding::horizontal(1));
@@ -151,7 +154,7 @@ impl Widget for &mut ApprovalPrompt {
         }
         lines.push(Line::default());
 
-        // 选项从第几行开始（相对面板内部）
+        // The row where options start (relative to the panel's inside)
         let first_option = lines.len() as u16;
         for (i, (_, label, key)) in OPTIONS.iter().enumerate() {
             let selected = i == self.selected;
@@ -165,18 +168,18 @@ impl Widget for &mut ApprovalPrompt {
                 Span::styled(format!("{}. {label}", i + 1), style),
                 Span::styled(format!("  {key}"), Style::new().fg(MUTED)),
             ]));
-            // 整行都算点中这个选项
+            // The whole row counts as a click on this option
             self.option_areas[i] =
                 Rect::new(inner.x, inner.y + first_option + i as u16, inner.width, 1)
                     .intersection(inner);
         }
 
-        // 不折行：太长的行直接截掉，面板高度才能算得准
+        // No wrapping: long lines are cut, so the panel height can be computed exactly
         Paragraph::new(lines).block(block).render(area, buf);
     }
 }
 
-/// 预览里 + 开头的是要加的行（绿），- 开头的是要删的行（红），其他的暗色
+/// Preview lines starting with + are added lines (green), - are removed lines (red), everything else is dim
 fn preview_style(line: &str) -> Style {
     if line.starts_with("+ ") {
         Style::new().fg(Color::Green)
@@ -211,11 +214,11 @@ mod tests {
         assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Allow));
         assert_eq!(p.handle_key(key(KeyCode::Down)), None);
         assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::AllowAll));
-        // 到底了再按也停在最后一个
+        // Pressing down at the end stays on the last one
         p.handle_key(key(KeyCode::Down));
         p.handle_key(key(KeyCode::Down));
         assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Deny));
-        // Tab 转一圈回到第一个
+        // Tab cycles back to the first one
         p.handle_key(key(KeyCode::Tab));
         assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Allow));
         assert_eq!(
@@ -230,12 +233,12 @@ mod tests {
     #[test]
     fn click_an_option() {
         let mut p = prompt();
-        // 边框 + 标题 + 2 行预览 + 空行 + 3 个选项
+        // Border + title + 2 preview lines + empty line + 3 options
         assert_eq!(p.height(), 9);
         let area = Rect::new(0, 10, 40, p.height());
         let mut buf = Buffer::empty(area);
         (&mut p).render(area, &mut buf);
-        // 选项从第 10 + 1(边框) + 4 = 15 行开始，“拒绝”是第三个，在 17 行
+        // Options start at row 10 + 1 (border) + 4 = 15; "Deny" is the third, at row 17
         let click = |row| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 5,

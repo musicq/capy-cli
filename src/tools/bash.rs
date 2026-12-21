@@ -1,4 +1,4 @@
-//! bash：在工作目录里执行一条 shell 命令，返回输出。要用户确认。
+//! bash: run a shell command in the working directory and return its output. Needs the user's approval.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use crate::llm::ToolSpec;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
-/// 输出最多保留多少字符。太长的只留结尾：报错一般在最后
+/// Keep at most this many characters of output. Longer output keeps only the end: errors are usually last
 const MAX_OUTPUT_CHARS: usize = 30_000;
 
 pub fn spec() -> ToolSpec {
@@ -53,12 +53,12 @@ pub async fn run(arguments: &Value) -> anyhow::Result<String> {
         .arg("-c")
         .arg(&args.command)
         .stdin(Stdio::null())
-        // 这次调用被取消（future 被 drop）时把进程也杀掉，不留在后台
+        // If this call is cancelled (the future is dropped), kill the process too instead of leaving it running
         .kill_on_drop(true);
 
     let output = match tokio::time::timeout(Duration::from_secs(timeout), command.output()).await {
-        Ok(output) => output.context("启动不了 bash")?,
-        Err(_) => bail!("命令超过 {timeout} 秒还没结束，已经停掉"),
+        Ok(output) => output.context("could not start bash")?,
+        Err(_) => bail!("command timed out after {timeout}s and was stopped"),
     };
 
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -78,7 +78,7 @@ pub async fn run(arguments: &Value) -> anyhow::Result<String> {
     Ok(text)
 }
 
-/// 只留最后 max 个字符
+/// Keep only the last max characters
 fn keep_tail(text: &str, max: usize) -> String {
     let total = text.chars().count();
     if total <= max {
@@ -103,7 +103,7 @@ mod tests {
         let err = run(&json!({"command": "sleep 5", "timeout_secs": 1}))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("1 秒"));
+        assert!(err.to_string().contains("after 1s"));
     }
 
     #[test]

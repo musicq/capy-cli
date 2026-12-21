@@ -1,7 +1,7 @@
-//! 图片附件：从剪贴板或文件读进来，缩到模型能接受的大小，编码成 base64。
+//! Image attachments: read from the clipboard or a file, shrink to a size the model accepts, encode as base64.
 //!
-//! 模型只认 PNG / JPEG 这类图片格式，不认识原始像素：剪贴板给的是 RGBA，要先编码。
-//! 请求里的图片就是一段 base64 字符串，直接放进 UserContent::Image
+//! Models only accept image formats like PNG / JPEG, not raw pixels: the clipboard gives RGBA, which has to be encoded first.
+//! An image in the request is just a base64 string, put straight into UserContent::Image
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -11,48 +11,49 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use image::{DynamicImage, ImageFormat};
 
-/// 长边最多这么多像素。Anthropic 建议不超过 1568，再大也会被服务器缩下去，白花 token
+/// Longest side at most this many pixels. Anthropic recommends at most 1568; larger images get shrunk by the server anyway, wasting tokens
 const MAX_SIDE: u32 = 1568;
-/// 原始图片最多这么大。Anthropic 单张上限 5MB，超了就把 PNG 换成 JPEG
+/// Raw image at most this big. Anthropic's limit is 5MB per image; above that, PNG becomes JPEG
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 
-/// 一张挂在用户消息上的图片
+/// An image attached to a user message
 #[derive(Debug, Clone)]
 pub struct Attachment {
-    /// image/png 或 image/jpeg。发请求时放在 media_type 里
+    /// image/png or image/jpeg. Goes into media_type in the request
     pub mime: &'static str,
-    /// base64 编码的图片数据，不带 data: 前缀
+    /// base64-encoded image data, without the data: prefix
     pub data: String,
     pub width: u32,
     pub height: u32,
 }
 
 impl Attachment {
-    /// 屏幕上显示这张图用的说明
+    /// The label shown on screen for this image
     pub fn label(&self) -> String {
         format!("[image {}×{}]", self.width, self.height)
     }
 }
 
-/// 剪贴板里的原始像素（RGBA）→ 附件
+/// Raw clipboard pixels (RGBA) -> attachment
 pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<Attachment> {
     let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
-        .context("剪贴板里的图片数据不对")?;
+        .context("the clipboard image data is invalid")?;
     encode(DynamicImage::ImageRgba8(image), true)
 }
 
-/// 图片文件 → 附件
+/// Image file -> attachment
 pub fn from_file(path: &Path) -> anyhow::Result<Attachment> {
-    let bytes = std::fs::read(path).with_context(|| format!("读不了 {}", path.display()))?;
-    let format = image::guess_format(&bytes).context("这不是一张图片")?;
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let format = image::guess_format(&bytes).context("this is not an image")?;
     let mime = match format {
         ImageFormat::Png => "image/png",
         ImageFormat::Jpeg => "image/jpeg",
-        _ => bail!("只支持 PNG 和 JPEG：{}", path.display()),
+        _ => bail!("only PNG and JPEG are supported: {}", path.display()),
     };
-    let image = image::load_from_memory_with_format(&bytes, format).context("图片解码失败")?;
+    let image = image::load_from_memory_with_format(&bytes, format)
+        .context("could not decode the image")?;
     let (width, height) = (image.width(), image.height());
-    // 尺寸和大小都合适就原样发：JPEG 照片重新编码会变大，也费时间
+    // Send it as is when size and dimensions are fine: re-encoding a JPEG photo makes it bigger and takes time
     if width.max(height) <= MAX_SIDE && bytes.len() <= MAX_BYTES {
         return Ok(Attachment {
             mime,
@@ -64,7 +65,7 @@ pub fn from_file(path: &Path) -> anyhow::Result<Attachment> {
     encode(image, mime == "image/png")
 }
 
-/// 缩小（需要的话）再编码成 base64。prefer_png：先试 PNG，超过大小上限就换成 JPEG
+/// Shrink (if needed), then encode as base64. prefer_png: try PNG first, switch to JPEG when it's over the size limit
 fn encode(image: DynamicImage, prefer_png: bool) -> anyhow::Result<Attachment> {
     let image = shrink(image);
     let (width, height) = (image.width(), image.height());
@@ -86,7 +87,7 @@ fn encode(image: DynamicImage, prefer_png: bool) -> anyhow::Result<Attachment> {
     })
 }
 
-/// 长边超过 MAX_SIDE 就等比缩小
+/// Shrink proportionally when the longest side exceeds MAX_SIDE
 fn shrink(image: DynamicImage) -> DynamicImage {
     if image.width().max(image.height()) > MAX_SIDE {
         image.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle)
@@ -99,12 +100,12 @@ fn to_bytes(image: &DynamicImage, format: ImageFormat) -> anyhow::Result<Vec<u8>
     let mut bytes = Vec::new();
     image
         .write_to(Cursor::new(&mut bytes), format)
-        .context("图片编码失败")?;
+        .context("could not encode the image")?;
     Ok(bytes)
 }
 
-/// 粘贴进来的文字是不是一串图片文件路径。把文件拖进终端、从访达复制文件，
-/// 终端贴进来的都是一串路径——这条路在 SSH 远程时也能用
+/// Whether pasted text is a list of image file paths. Dragging files into the terminal or copying files in Finder
+/// makes the terminal paste a list of paths, and that also works over SSH
 pub fn image_paths(text: &str) -> Vec<PathBuf> {
     let paths: Vec<PathBuf> = text
         .lines()
@@ -112,14 +113,14 @@ pub fn image_paths(text: &str) -> Vec<PathBuf> {
         .filter(|line| !line.is_empty())
         .map(clean_path)
         .collect();
-    // 有一条不是图片路径就都不算：普通文字里夹了个文件路径的话，不能把文字吞掉
+    // If any line isn't an image path, none count: a file path inside normal text must not swallow the text
     if paths.is_empty() || !paths.iter().all(|path| is_image_file(path)) {
         return Vec::new();
     }
     paths
 }
 
-/// 路径外面可能包着引号、空格可能被反斜杠转义，去掉它们
+/// Paths may be wrapped in quotes and spaces may be backslash-escaped; remove those
 fn clean_path(line: &str) -> PathBuf {
     let line = line.trim();
     let line = line
@@ -133,7 +134,7 @@ fn clean_path(line: &str) -> PathBuf {
     PathBuf::from(line.replace("\\ ", " "))
 }
 
-/// 确实存在、并且扩展名是 PNG 或 JPEG 的文件
+/// A file that exists and has a PNG or JPEG extension
 fn is_image_file(path: &Path) -> bool {
     let extension = path
         .extension()
@@ -147,7 +148,7 @@ fn is_image_file(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// 临时目录里的一个文件，名字带进程号，测试之间不会撞
+    /// A file in the temp directory; the name includes the process id so tests don't collide
     fn temp_file(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("wren-attachment-{}-{name}", std::process::id()))
     }
@@ -163,7 +164,7 @@ mod tests {
 
     #[test]
     fn rgba_becomes_png() {
-        // 2x2 的红色图
+        // A 2x2 red image
         let rgba = [255u8, 0, 0, 255].repeat(4);
         let attachment = from_rgba(2, 2, &rgba).unwrap();
         assert_eq!(attachment.mime, "image/png");
@@ -175,7 +176,7 @@ mod tests {
 
     #[test]
     fn large_images_are_shrunk() {
-        // 长边 1600 的细条，缩完长边应该是 1568
+        // A thin strip with a 1600 long side; after shrinking the long side should be 1568
         let attachment = from_rgba(1600, 2, &vec![0u8; 1600 * 2 * 4]).unwrap();
         assert_eq!(attachment.width, 1568);
         assert!(attachment.height <= 2);
@@ -188,7 +189,7 @@ mod tests {
         let attachment = from_file(&path).unwrap();
         assert_eq!(attachment.mime, "image/png");
         assert_eq!((attachment.width, attachment.height), (3, 2));
-        // 尺寸合适时原样发，不重新编码
+        // When the size is fine it's sent as is, not re-encoded
         assert_eq!(STANDARD.decode(&attachment.data).unwrap(), png_bytes(3, 2));
         std::fs::remove_file(&path).unwrap();
     }
@@ -220,12 +221,12 @@ mod tests {
         std::fs::write(&plain, png_bytes(1, 1)).unwrap();
         std::fs::write(&text_file, b"hi").unwrap();
 
-        // 单个路径
+        // A single path
         assert_eq!(
             image_paths(&plain.display().to_string()),
             vec![plain.clone()]
         );
-        // 带引号、空格被转义
+        // Quoted, and with escaped spaces
         assert_eq!(
             image_paths(&format!("\"{}\"", with_space.display())),
             vec![with_space.clone()]
@@ -234,15 +235,15 @@ mod tests {
             image_paths(&with_space.display().to_string().replace(' ', "\\ ")),
             vec![with_space.clone()]
         );
-        // 好几个文件，一行一个
+        // Several files, one per line
         let two = format!("{}\n{}", plain.display(), with_space.display());
         assert_eq!(image_paths(&two), vec![plain.clone(), with_space.clone()]);
-        // 普通文字、别的文件、不存在的文件都不算
-        assert!(image_paths("看下这个函数").is_empty());
+        // Plain text, other files and missing files don't count
+        assert!(image_paths("look at this function").is_empty());
         assert!(image_paths(&text_file.display().to_string()).is_empty());
         assert!(image_paths("/no/such/file.png").is_empty());
-        // 文字里夹着路径也不算：不能把用户的文字吞掉
-        assert!(image_paths(&format!("看下 {}", plain.display())).is_empty());
+        // A path inside text doesn't count either: the user's text must not be swallowed
+        assert!(image_paths(&format!("look at {}", plain.display())).is_empty());
         assert!(image_paths(&format!("{}\nhello", plain.display())).is_empty());
 
         std::fs::remove_file(&with_space).unwrap();

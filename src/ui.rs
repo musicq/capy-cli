@@ -41,13 +41,13 @@ use theme::{ACCENT, MUTED};
 use toast::{Toast, ToastKind};
 use turn::TurnView;
 
-/// ui 模块对外只暴露这一个函数
+/// The only function the ui module exposes
 pub fn run() -> io::Result<()> {
     let mut app = App::new()?;
     ratatui::run(|terminal| {
-        // 普通模式下，终端对 Enter 和 Shift+Enter 发的是同一个字节，程序分不出来。
-        // 支持 kitty 键盘协议的终端（kitty、Ghostty、WezTerm、新版 iTerm2 等）可以打开
-        // “消歧义”模式，这样 Shift+Enter 才会带上 SHIFT。退出前要关掉，把终端恢复原样
+        // In normal mode the terminal sends the same byte for Enter and Shift+Enter, so the program can't tell them apart.
+        // Terminals that support the kitty keyboard protocol (kitty, Ghostty, WezTerm, recent iTerm2...) can turn on
+        // "disambiguate" mode, so Shift+Enter carries SHIFT. It must be turned off before exiting, to restore the terminal
         let enhanced = supports_keyboard_enhancement().unwrap_or(false);
         if enhanced {
             execute!(
@@ -55,17 +55,17 @@ pub fn run() -> io::Result<()> {
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
         }
-        // 让终端把鼠标事件（包括滚轮）发给我们，而不是自己处理。
-        // 副作用：终端原生的拖动选中被接管，Zed 里按住 Shift 拖动才能选中文字
+        // Have the terminal send mouse events (including the wheel) to us instead of handling them itself.
+        // Side effect: the terminal's native drag selection is taken over; in Zed hold Shift while dragging to select text
         execute!(io::stdout(), EnableMouseCapture)?;
-        // 不开的话，粘贴进来的文字就是一串普通按键，里面的换行会被当成 Enter 直接发送。
-        // 打开 bracketed paste 后，终端会把整段粘贴包在一对标记里，crossterm 收到的是一个
-        // Event::Paste(整段文字)
+        // Without this, pasted text arrives as plain key presses, and newlines in it would send like Enter.
+        // With bracketed paste on, the terminal wraps the whole paste in a pair of markers and crossterm gets one
+        // Event::Paste(the whole text)
         execute!(io::stdout(), EnableBracketedPaste)?;
 
         let result = app.run(terminal);
 
-        // 指针形状也要交还给终端
+        // Hand the pointer shape back to the terminal too
         Pointer::Reset.apply()?;
         execute!(io::stdout(), DisableBracketedPaste)?;
         execute!(io::stdout(), DisableMouseCapture)?;
@@ -79,51 +79,51 @@ pub fn run() -> io::Result<()> {
 struct App {
     messages: MessageList,
     input: InputBox,
-    /// 当前请求终端显示的鼠标指针，只在变化时才重新发送
+    /// The mouse pointer currently requested from the terminal; only re-sent when it changes
     pointer: Pointer,
     clipboard: Clipboard,
-    /// 右上角弹出的通知（“已复制”）
+    /// The notification in the top right corner ("Copied")
     toast: Toast,
     exit: bool,
 
-    /// 发给模型的对话历史。和 messages（屏幕上显示的）分开存：
-    /// 屏幕上可能有错误提示、/md 样例这些不该发给模型的东西
+    /// The conversation history sent to the model. Kept apart from messages (what's on screen):
+    /// the screen may show error notices, the /md demo and other things that shouldn't go to the model
     history: Vec<Message>,
-    /// 当前用的模型。换模型只要换这一项，其他代码都不用动
+    /// The current model. Switching models only changes this; no other code needs to change
     model: &'static Model,
-    /// 改文件、跑命令前问不问用户
+    /// Whether to ask the user before changing files or running commands
     permission: PermissionMode,
-    /// 输入框下边框上的权限标签：点它切换模式，鼠标停上去显示快捷键提示
+    /// The permission badge on the input box's bottom border: click to switch modes, hover for the shortcut
     permission_badge: PermissionBadge,
-    /// tokio 运行时：网络请求是 async 的，要在它上面跑。
-    /// UI 循环本身还是同步的，只是把请求交给它在后台线程执行
+    /// tokio runtime: network requests are async and run on it.
+    /// The UI loop itself stays synchronous and just hands requests to it to run on background threads
     runtime: tokio::runtime::Runtime,
-    /// 正在跑的回合。None = 空闲，可以发新消息
+    /// The turn that's running. None = idle, a new message can be sent
     running: Option<RunningTurn>,
-    /// 正在进行的回合怎么显示
+    /// How the running turn is shown
     turn: TurnView,
-    /// 上一次画出来的 thinking 秒数，变了才需要重画
+    /// The thinking seconds drawn last time; only redraw when it changes
     drawn_thinking: Option<u64>,
 }
 
-/// 一个正在后台跑的 agent 回合
+/// An agent turn running in the background
 struct RunningTurn {
-    /// agent 通过它把发生的事告诉 UI 循环。每个回合一个新 channel：
-    /// 取消时把它丢掉，被取消的任务再发什么都收不到，不会和下一回合混在一起
+    /// The agent tells the UI loop what happens through this. A new channel per turn:
+    /// on cancel it's dropped, so whatever the cancelled task still sends goes nowhere and can't mix with the next turn
     events: Receiver<AgentEvent>,
-    /// 后台任务的把手，abort() 可以中途停掉它
+    /// Handle of the background task; abort() can stop it midway
     handle: JoinHandle<()>,
-    /// agent 在等用户确认
+    /// The agent is waiting for the user's approval
     approval: Option<Approval>,
 }
 
-/// 一个等用户回答的确认
+/// An approval waiting for the user's answer
 struct Approval {
-    /// 哪次工具调用
+    /// Which tool call
     call_id: String,
-    /// 回答用的发送端
+    /// The sender to answer with
     reply: oneshot::Sender<bool>,
-    /// 显示在输入框位置的面板
+    /// The panel shown in place of the input box
     prompt: ApprovalPrompt,
 }
 
@@ -137,7 +137,8 @@ impl App {
             toast: Toast::default(),
             exit: false,
             history: Vec::new(),
-            model: llm::find(llm::DEFAULT_MODEL).expect("默认模型应该在模型表里"),
+            model: llm::find(llm::DEFAULT_MODEL)
+                .expect("the default model should be in the model table"),
             permission: PermissionMode::default(),
             permission_badge: PermissionBadge::default(),
             runtime: tokio::runtime::Runtime::new()?,
@@ -148,12 +149,12 @@ impl App {
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
-        // 这一轮要不要重画。等回复时每 50ms 醒来一次，什么都没收到就不画：
-        // 每画一次 ratatui 都会重新显示、移动一次光标，画得太勤光标就一直闪
+        // Whether to redraw this round. While waiting for a reply we wake every 50ms; if nothing arrived, don't draw:
+        // every draw makes ratatui show and move the cursor again, and drawing too often makes the cursor flicker
         let mut redraw = true;
         while !self.exit {
-            // 拖选到边上时的自动滚动是按时间走的：每一轮先看看到点没有。
-            // 放在这里而不是只在“等事件超时”时做，是因为鼠标一直在动的话事件不断，永远等不到超时
+            // Auto-scroll while drag-selecting at the edge runs on time: check every round whether it's due.
+            // It's here rather than only on "event wait timed out", because with the mouse moving events keep coming and the timeout never happens
             self.messages.on_tick();
             if self.receive_events() {
                 redraw = true;
@@ -162,13 +163,13 @@ impl App {
                 draw(terminal, |frame| self.render(frame))?;
             }
 
-            // 有定时要做的事（提示到点要消失、自动滚动），就最多等到那个时候：
-            // 等不到事件就回到循环开头。没有的话就一直等下一个事件
+            // If something is timed (a notification due to disappear, auto-scroll), wait at most until then:
+            // with no event by then, go back to the top of the loop. Otherwise wait for the next event
             if let Some(timeout) = self.next_wakeup()
                 && !event::poll(timeout)?
             {
-                // 超时醒来：通知在动、正在自动滚动、thinking 的秒数变了，要画下一帧；
-                // 只是来看看 agent 的话先不画
+                // Woke on a timeout: redraw if a notification is animating, auto-scroll is running or the thinking seconds changed;
+                // if we only woke to check on the agent, don't draw yet
                 redraw = self.toast.next_frame().is_some()
                     || self.messages.next_tick().is_some()
                     || self.turn.thinking_seconds() != self.drawn_thinking;
@@ -176,7 +177,7 @@ impl App {
             }
             redraw = true;
 
-            // 现在有键盘和鼠标两种事件，用 match 分开处理
+            // There are keyboard and mouse events now, handled separately with match
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
                 Event::Mouse(mouse) => self.on_mouse(mouse)?,
@@ -187,10 +188,10 @@ impl App {
         Ok(())
     }
 
-    /// 最多再等多久就要醒来重画。None = 没有定时的事，一直等事件
+    /// The longest wait before waking up to redraw. None = nothing timed, wait for events
     fn next_wakeup(&self) -> Option<Duration> {
-        // 等回复时每 50ms 醒来看一眼 channel 里有没有回复。
-        // 这是最简单的做法；以后换成 tokio 的 select!，回复一到就能马上被唤醒
+        // While waiting for a reply, wake every 50ms to check the channel.
+        // That's the simplest approach; switching to tokio's select! later would wake us as soon as a reply arrives
         let waiting = self.running.is_some().then_some(Duration::from_millis(50));
         [self.toast.next_frame(), self.messages.next_tick(), waiting]
             .into_iter()
@@ -200,28 +201,28 @@ impl App {
 
     fn on_key(&mut self, key: KeyEvent) {
         match key.code {
-            // raw mode 下终端不会把 Ctrl+C 变成中断信号，它就是一个普通按键：c + CONTROL
+            // In raw mode the terminal doesn't turn Ctrl+C into an interrupt signal; it's an ordinary key: c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
-            // Shift+Tab 切换权限模式，什么时候都能按，包括确认面板弹出来的时候。
-            // crossterm 把 Shift+Tab 报成一个单独的键 BackTab
+            // Shift+Tab switches the permission mode, any time, including while the approval panel is up.
+            // crossterm reports Shift+Tab as a separate key, BackTab
             KeyCode::BackTab => self.set_permission(self.permission.toggle()),
-            // agent 在等确认时，按键都交给确认面板，不进输入框
+            // While the agent waits for approval, keys go to the approval panel, not the input box
             _ if self.is_asking() => {
                 if let Some(choice) = self.approval_mut().and_then(|a| a.prompt.handle_key(key)) {
                     self.answer(choice);
                 }
             }
-            // Ctrl+V 贴图。终端自己处理的 ⌘V 只会把剪贴板里的文字送过来，
-            // 剪贴板里是图片时终端什么都不发，只能自己问系统剪贴板
+            // Ctrl+V pastes an image. ⌘V, handled by the terminal itself, only sends the clipboard's text;
+            // when the clipboard holds an image the terminal sends nothing, so we ask the system clipboard ourselves
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.paste_clipboard()
             }
-            // 回合进行中按 Esc：取消
+            // Esc while a turn is running: cancel
             KeyCode::Esc if self.running.is_some() => self.cancel(),
-            // 消息区翻页。TextArea 默认也用 PageUp/PageDown 滚它自己，这里先截下来
+            // Page the message area. TextArea also uses PageUp/PageDown to scroll itself by default, so intercept them here
             KeyCode::PageUp => self.messages.page_up(),
             KeyCode::PageDown => self.messages.page_down(),
-            // 其他按键都交给输入框自己处理
+            // All other keys go to the input box
             _ => {
                 if let Some(submission) = self.input.handle_key(key) {
                     self.send(submission);
@@ -231,14 +232,14 @@ impl App {
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) -> io::Result<()> {
-        // 权限标签就在输入框下边框上：点一下切换模式，移上去会显示快捷键提示。
-        // 弹出确认面板时标签没显示，区域是空的，收不到点击
+        // The permission badge sits on the input box's bottom border: click to switch modes, hover for the shortcut.
+        // While the approval panel is up the badge isn't shown, its area is empty and it gets no clicks
         if self.permission_badge.handle_mouse(mouse) {
             self.set_permission(self.permission.toggle());
         }
-        // 两个组件都要看到每个鼠标事件（各自更新悬停状态），所以分开调用，
-        // 不写成 a || b —— 那样 a 返回 true 时 b 就不会被调用了
-        // 确认面板盖在输入框的位置上，这时鼠标归面板，输入框不处理
+        // Both components need to see every mouse event (each updates its own hover state), so call them separately,
+        // not as a || b, because then b isn't called when a returns true
+        // The approval panel covers the input box's place; then the mouse belongs to the panel and the input box ignores it
         let used_by_input = if self.is_asking() {
             let choice = self
                 .approval_mut()
@@ -260,8 +261,8 @@ impl App {
         };
 
         if !used_by_input && !used_by_messages {
-            // 滚轮一格滚 3 行。输入框上的滚轮已经被输入框自己用掉了；
-            // 停在展开的工具内容上先滚内容，滚到头了再滚整个消息区
+            // Wheel scrolls 3 lines per notch. The wheel over the input box was already used by the input box;
+            // over expanded tool content, scroll the content first, and the whole message area once it reaches the end
             let pos = Position::new(mouse.column, mouse.row);
             match mouse.kind {
                 MouseEventKind::ScrollUp if !self.messages.scroll_detail(pos, -3) => {
@@ -277,7 +278,7 @@ impl App {
         self.update_pointer(Position::new(mouse.column, mouse.row))
     }
 
-    /// 根据鼠标位置和拖动状态决定指针形状。拖动中优先，鼠标移出区域也保持
+    /// Pick the pointer shape from the mouse position and drag state. Dragging wins, and holds even when the mouse leaves the area
     fn update_pointer(&mut self, pos: Position) -> io::Result<()> {
         let over_prompt = self
             .running
@@ -285,7 +286,7 @@ impl App {
             .and_then(|r| r.approval.as_ref())
             .map(|a| a.prompt.contains(pos));
         let wanted = if let Some(over_prompt) = over_prompt {
-            // 确认面板显示时输入框不在屏幕上，不看它的边框；面板上显示普通箭头
+            // While the approval panel is shown the input box isn't on screen, so ignore its border; the panel gets the normal arrow
             if over_prompt || self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
                 Pointer::Arrow
             } else if self.messages.on_toggle(pos) {
@@ -302,7 +303,7 @@ impl App {
         } else {
             Pointer::Text
         };
-        // 鼠标每动一下都会来一个事件，只有形状变了才发转义序列
+        // Every mouse move is an event; only send the escape sequence when the shape changes
         if wanted != self.pointer {
             wanted.apply()?;
             self.pointer = wanted;
@@ -310,16 +311,16 @@ impl App {
         Ok(())
     }
 
-    /// 复制到剪贴板，并在右下角提示一下结果
+    /// Copy to the clipboard and show the result in a notification
     fn copy(&mut self, text: &str) {
         match self.clipboard.copy(text) {
-            Ok(()) => self.toast.show(ToastKind::Success, "已复制"),
-            Err(_) => self.toast.show(ToastKind::Error, "复制失败"),
+            Ok(()) => self.toast.show(ToastKind::Success, "Copied"),
+            Err(_) => self.toast.show(ToastKind::Error, "Copy failed"),
         }
     }
 
-    /// 粘贴进来的文字。要是整段就是几个图片文件的路径（把文件拖进终端、
-    /// 从访达复制文件），就读成图片附件；不然照普通文字贴进输入框
+    /// Pasted text. If the whole thing is a few image file paths (files dragged into the terminal,
+    /// copied in Finder), read them as image attachments; otherwise paste it into the input box as text
     fn on_paste(&mut self, text: String) {
         let paths = attachment::image_paths(&text);
         if paths.is_empty() {
@@ -334,8 +335,8 @@ impl App {
         }
     }
 
-    /// Ctrl+V：先看剪贴板里有没有图片，有就挂到输入框上；没有就当文字贴。
-    /// 剪贴板是系统资源，拿不到（比如通过 SSH 跑）就当里面没东西
+    /// Ctrl+V: check the clipboard for an image first and attach it if there is one; otherwise paste as text.
+    /// The clipboard is a system resource; if we can't get it (e.g. over SSH), treat it as empty
     fn paste_clipboard(&mut self) {
         let Ok(image) = self.clipboard.image() else {
             if let Some(text) = self.clipboard.text() {
@@ -343,40 +344,44 @@ impl App {
             }
             return;
         };
-        // arboard 给的是 RGBA 原始像素，模型要 PNG / JPEG，编码在 attachment 里做
+        // arboard gives raw RGBA pixels while models want PNG / JPEG; attachment does the encoding
         match attachment::from_rgba(image.width as u32, image.height as u32, &image.bytes) {
             Ok(image) => self.attach(image),
             Err(e) => self.toast.show(ToastKind::Error, format!("{e:#}")),
         }
     }
 
-    /// 把一张图挂到输入框上，顺便说一声加上了第几张、多大
+    /// Attach an image to the input box, and say which number it is and how big
     fn attach(&mut self, image: Attachment) {
         let size = format!("{}×{}", image.width, image.height);
         let number = self.input.attach(image);
         self.toast
-            .show(ToastKind::Success, format!("已添加图片 {number}（{size}）"));
+            .show(ToastKind::Success, format!("Added image {number} ({size})"));
     }
 
-    /// 发送一条用户消息：记进历史，在后台请求模型
+    /// Send a user message: record it in the history and request the model in the background
     fn send(&mut self, submission: Submission) {
-        // 上一条还没回来就先不发：把文字和图片放回输入框，免得丢掉
+        // The previous reply isn't back yet, so don't send: put the text and images back in the input box so nothing is lost
         if self.running.is_some() {
             self.input.restore(submission);
-            self.toast.show(ToastKind::Error, "等这条回复完再发");
+            self.toast
+                .show(ToastKind::Error, "Wait until this reply finishes");
             return;
         }
-        // 模型看不懂图片：在本地就拦下来，别等 API 报一个看不懂的错
+        // The model can't understand images: stop here instead of waiting for a confusing API error
         if !submission.images.is_empty() && !self.model.vision {
             self.input.restore(submission);
             self.toast.show(
                 ToastKind::Error,
-                format!("{} 不看图片，用 /model 换一个支持视觉的模型", self.model.id),
+                format!(
+                    "{} can't see images; use /model to switch to a model with vision",
+                    self.model.id
+                ),
             );
             return;
         }
         let Submission { text, images } = submission;
-        // /model、/md：查看或切换模型、显示 markdown 样例。本地命令，不发给模型
+        // /model, /md: show or switch models, show the markdown demo. Local commands, not sent to the model
         if images.is_empty() {
             let mut words = text.split_whitespace();
             if words.next() == Some("/model") {
@@ -393,7 +398,7 @@ impl App {
             }
         }
 
-        // 屏幕上显示的文字：图片用一行说明代替，真正的图存在历史里发给模型
+        // The text shown on screen: images are replaced by a one-line label; the real images go into the history for the model
         self.messages.push(Role::User, shown_text(&text, &images));
         let mut content = Vec::new();
         if !text.is_empty() {
@@ -406,8 +411,8 @@ impl App {
             });
         }
         self.history.push(Message::User(content));
-        // 后台任务要拿走自己的一份数据（'static）：历史复制一份，Sender 给它。
-        // model 是 &'static，直接带进去就行
+        // The background task needs its own copy of the data ('static): clone the history and give it the Sender.
+        // model is &'static, so it can just be passed in
         let (events_tx, events) = mpsc::channel();
         let handle =
             self.runtime
@@ -419,33 +424,33 @@ impl App {
         });
     }
 
-    /// 不带名字：列出所有模型。带名字：换成那个模型，之前的对话接着用
+    /// Without a name: list all models. With a name: switch to that model and carry on with the same conversation
     fn switch_model(&mut self, name: &str) {
         let reply = if name.is_empty() {
-            let mut list = String::from("可用的模型（`/model 名字` 切换）：\n");
+            let mut list = String::from("Available models (`/model name` to switch):\n");
             for model in llm::MODELS {
                 let full = format!("{}/{}", model.provider, model.id);
                 let current = if std::ptr::eq(model, self.model) {
-                    "（当前）"
+                    " (current)"
                 } else {
                     ""
                 };
-                // 贴图之前得知道哪个模型看图
-                let vision = if model.vision { "（能看图）" } else { "" };
+                // Before pasting an image you need to know which models can see images
+                let vision = if model.vision { " (vision)" } else { "" };
                 list.push_str(&format!("\n- `{full}`{current}{vision}"));
             }
             list
         } else if let Some(model) = llm::find(name) {
             self.model = model;
-            format!("已切换到 `{name}`")
+            format!("Switched to `{name}`")
         } else {
-            format!("⚠ 没有叫 `{name}` 的模型，输入 /model 查看全部")
+            format!("⚠ No model named `{name}`; type /model to see them all")
         };
         self.messages.push(Role::Assistant, reply);
     }
 
-    /// 看看 agent 有没有新消息。try_recv 不会阻塞：没有就马上返回。
-    /// 显示交给 TurnView，这里只管把回复和工具结果存进历史。收到了东西返回 true
+    /// Check whether the agent has sent anything. try_recv doesn't block: it returns right away if there's nothing.
+    /// Display is left to TurnView; here we only store replies and tool results in the history. Returns true if anything arrived
     fn receive_events(&mut self) -> bool {
         let Some(running) = &mut self.running else {
             return false;
@@ -461,10 +466,10 @@ impl App {
                 AgentEvent::Stream(event) => self.turn.stream(messages, event),
                 AgentEvent::Reply(reply) => {
                     self.turn.reply(messages, &reply);
-                    // 历史里存完整的回复（包括思考），下次请求要原样传回去
+                    // The history keeps the full reply (including thinking); the next request must send it back unchanged
                     self.history.push(Message::Assistant(reply));
                 }
-                // full access：不弹面板，直接替用户说“允许”
+                // full access: no panel, answer "allow" for the user right away
                 AgentEvent::Approve { call, reply } if full_access => {
                     self.turn.answered(messages, &call.id, true);
                     let _ = reply.send(true);
@@ -492,7 +497,7 @@ impl App {
         received
     }
 
-    /// agent 在等用户确认
+    /// The agent is waiting for the user's approval
     fn is_asking(&self) -> bool {
         self.running
             .as_ref()
@@ -503,12 +508,16 @@ impl App {
         self.running.as_mut()?.approval.as_mut()
     }
 
-    /// 切换权限模式。切到 full access 时如果正好在问，就当用户点了允许
+    /// Switch the permission mode. If switching to full access while a question is open, treat it as the user clicking allow
     fn set_permission(&mut self, mode: PermissionMode) {
         self.permission = mode;
         let message = match mode {
-            PermissionMode::AlwaysAsk => "always ask：改文件、跑命令前会先问你",
-            PermissionMode::FullAccess => "full access：改文件、跑命令都不再问",
+            PermissionMode::AlwaysAsk => {
+                "always ask: you'll be asked before file changes and commands"
+            }
+            PermissionMode::FullAccess => {
+                "full access: file changes and commands run without asking"
+            }
         };
         self.toast.show(ToastKind::Success, message);
         if mode == PermissionMode::FullAccess && self.is_asking() {
@@ -516,10 +525,10 @@ impl App {
         }
     }
 
-    /// 用户做出了选择：告诉 agent，面板收起来
+    /// The user made a choice: tell the agent and close the panel
     fn answer(&mut self, choice: Choice) {
         if choice == Choice::AllowAll {
-            // 切到 full access 时，set_permission 会顺手把正在问的这个答成“允许”
+            // When switching to full access, set_permission also answers the open question with "allow"
             self.set_permission(PermissionMode::FullAccess);
             return;
         }
@@ -529,31 +538,31 @@ impl App {
         {
             self.turn
                 .answered(&mut self.messages, &approval.call_id, allowed);
-            // agent 已经不在了（比如出错结束）的话发送会失败，忽略
+            // If the agent is already gone (e.g. it ended with an error), sending fails; ignore it
             let _ = approval.reply.send(allowed);
         }
     }
 
-    /// 取消正在跑的回合
+    /// Cancel the running turn
     fn cancel(&mut self) {
         let Some(running) = self.running.take() else {
             return;
         };
-        // abort 让后台任务在下一个 await 的地方停下。它手里的东西都会被 drop：
-        // 正在读的网络回复、正在跑的 bash 进程（kill_on_drop）
+        // abort makes the background task stop at its next await. Everything it holds gets dropped:
+        // the network reply being read, a running bash process (kill_on_drop)
         running.handle.abort();
         for call_id in self.turn.cancel(&mut self.messages) {
             self.history.push(Message::ToolResult(ToolResult {
                 call_id,
-                content: "用户取消了".to_string(),
+                content: "Cancelled by the user".to_string(),
                 is_error: true,
             }));
         }
     }
 
-    // &mut self：消息区画的时候要修正自己的滚动位置
+    // &mut self: the message area fixes its own scroll position while drawing
     fn render(&mut self, frame: &mut Frame) {
-        // 底部是输入框，或者在等确认时换成确认面板。高度随内容变化，但至少给消息区留 3 行
+        // At the bottom is the input box, or the approval panel while waiting for approval. The height follows the content, but the message area keeps at least 3 rows
         let screen = frame.area();
         let max_height = screen.height.saturating_sub(3);
         let bottom_height = match self.running.as_ref().and_then(|r| r.approval.as_ref()) {
@@ -565,16 +574,16 @@ impl App {
                 .areas(screen);
 
         frame.render_widget(&mut self.messages, messages_area);
-        // 确认面板出现时权限标签不在屏幕上，顺手清掉它的区域，免得看不见的标签还能悬停和点击
+        // While the approval panel is up the permission badge isn't on screen; clear its area so an invisible badge can't be hovered or clicked
         if self.is_asking() {
             self.permission_badge.hide();
         }
         if let Some(approval) = self.approval_mut() {
-            // 确认时不显示光标：这时打字不会进输入框
+            // No cursor during approval: typing doesn't go into the input box then
             frame.render_widget(&mut approval.prompt, bottom_area);
         } else {
             frame.render_widget(&mut self.input, bottom_area);
-            // 权限模式写在输入框下边框上，靠右，左右各让出 2 格不压住圆角
+            // The permission mode goes on the input box's bottom border, right-aligned, 2 cells in from each side to stay clear of the rounded corners
             let border = Rect::new(
                 bottom_area.x + 2,
                 bottom_area.bottom().saturating_sub(1),
@@ -583,7 +592,7 @@ impl App {
             );
             self.permission_badge
                 .render(self.permission, border, frame.buffer_mut());
-            // 在等回复、在思考：输入框上边框左边显示 thinking 和秒数
+            // Waiting for a reply or thinking: "thinking" and the seconds on the left of the input box's top border
             self.drawn_thinking = self.turn.thinking_seconds();
             if let Some(seconds) = self.drawn_thinking {
                 let title = Rect::new(
@@ -594,23 +603,23 @@ impl App {
                 );
                 frame.render_widget(thinking_title(seconds), title);
             }
-            // 鼠标停在标签上时在输入框上面弹提示（写着快捷键），盖在消息区上面
+            // While hovering the badge, show a tooltip above the input box (with the shortcut), over the message area
             self.permission_badge
                 .render_tooltip(screen, bottom_area.y, frame.buffer_mut());
-            // 真光标只能通过 Frame 设置：输入框算坐标，这里负责放光标
+            // The real cursor can only be set through Frame: the input box computes the position, and it's placed here
             if let Some(pos) = self.input.cursor_position(bottom_area) {
                 frame.set_cursor_position(pos);
             }
         }
-        // 通知最后画，盖在所有东西上面
+        // Notifications are drawn last, on top of everything
         frame.render_widget(&self.toast, screen);
     }
 }
 
-/// 画一帧，前后包上“同步更新”（ESC [ ? 2026 h / l）。
-/// 终端收到开始标记后先不刷新屏幕，等结束标记来了再一次性显示整帧。
-/// 不包的话，终端可能在半帧的时候就刷新：光标正停在消息区写字的位置，看起来就是光标乱跳、闪。
-/// 不支持的终端会忽略这两个序列
+/// Draw a frame wrapped in "synchronized update" markers (ESC [ ? 2026 h / l).
+/// After the start marker the terminal holds off refreshing the screen until the end marker, then shows the whole frame at once.
+/// Without it the terminal may refresh halfway through a frame, with the cursor still where the message area was being written, so it jumps and flickers.
+/// Terminals that don't support it ignore both sequences
 fn draw(terminal: &mut DefaultTerminal, render: impl FnOnce(&mut Frame)) -> io::Result<()> {
     execute!(io::stdout(), BeginSynchronizedUpdate)?;
     let result = terminal.draw(render).map(|_| ());
@@ -618,19 +627,22 @@ fn draw(terminal: &mut DefaultTerminal, render: impl FnOnce(&mut Frame)) -> io::
     result
 }
 
-/// markdown 渲染效果的样例，发 /md 就显示这一份
+/// The markdown rendering demo, shown when you send /md
 const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
 
-/// 输入框上方的“✻ thinking 3s · esc 取消”
+/// "✻ thinking 3s · esc to cancel" above the input box
 fn thinking_title(seconds: u64) -> Line<'static> {
     Line::from(vec![
         Span::styled(" ✻ ", Style::new().fg(ACCENT)),
         Span::styled("thinking", Style::new().fg(ACCENT).italic()),
-        Span::styled(format!(" {seconds}s · esc 取消 "), Style::new().fg(MUTED)),
+        Span::styled(
+            format!(" {seconds}s · esc to cancel "),
+            Style::new().fg(MUTED),
+        ),
     ])
 }
 
-/// 用户消息在屏幕上显示的文字：原来的文字后面跟上每张图的说明
+/// The text of a user message shown on screen: the original text followed by a label per image
 fn shown_text(text: &str, images: &[Attachment]) -> String {
     let mut shown = text.to_string();
     for image in images {

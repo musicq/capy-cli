@@ -1,10 +1,10 @@
-//! agent 循环：一个用户回合 = 可能好几次模型请求。
+//! The agent loop: one user turn = possibly several model requests.
 //!
-//! 用户发一句话 → 请求模型 → 模型说要调用工具 → 执行工具，把结果加进历史 → 再请求模型 → ……
-//! 直到模型不再调用工具，这一回合才结束。这就是 coding agent 和聊天机器人的本质区别。
+//! The user says something -> request the model -> the model asks to call tools -> run them, add the results to the history -> request the model again -> ...
+//! The turn only ends when the model stops calling tools. That's the essential difference between a coding agent and a chatbot.
 //!
-//! agent 跑在 tokio 后台任务里，只认识 llm 的统一类型，不知道背后是哪家模型；
-//! 也不认识 UI 的组件，只通过 channel 把发生的事（AgentEvent）告诉界面
+//! The agent runs in a tokio background task and only knows llm's unified types, not which vendor is behind them;
+//! it doesn't know the UI's components either, and only tells the UI what happens (AgentEvent) through a channel
 
 use std::sync::mpsc::Sender;
 
@@ -16,32 +16,32 @@ use crate::llm::{
 };
 use crate::tools;
 
-/// agent 告诉界面的事
+/// What the agent tells the UI
 pub enum AgentEvent {
-    /// 开始一次模型请求（界面可以显示“思考中…”）
+    /// A model request starts (the UI can show "thinking")
     RequestStart,
-    /// 模型回复的增量：一段文字、一段思考、开始写某个工具调用。只是给界面实时显示用的
+    /// A delta of the model's reply: some text, some thinking, a tool call starting. Only for live display in the UI
     Stream(StreamEvent),
-    /// 模型回复了一条消息。界面要把它存进自己的历史，下一回合要用
+    /// The model replied with a message. The UI stores it in its history for the next turn
     Reply(AssistantMessage),
-    /// 要执行一个会改文件或跑命令的工具，请用户确认。
-    /// 界面通过 reply 回答：true 允许，false 拒绝。oneshot 是只能发一次的 channel，正好用来问一个问题
+    /// About to run a tool that changes files or runs commands; ask the user to approve.
+    /// The UI answers through reply: true allows, false denies. oneshot is a channel that sends exactly once, just right for asking one question
     Approve {
         call: ToolCall,
         reply: oneshot::Sender<bool>,
     },
-    /// 一个工具执行完了。同样要存进历史
+    /// A tool finished running. Also goes into the history
     ToolResult(ToolResult),
-    /// 出错了，这一回合提前结束
+    /// Something went wrong; the turn ends early
     Error(String),
-    /// 这一回合结束了
+    /// The turn is over
     Done,
 }
 
-/// 跑一个回合。history 里最后一条是用户刚发的消息
+/// Run one turn. The last entry of history is the message the user just sent
 pub async fn run_turn(model: &'static Model, history: Vec<Message>, events: Sender<AgentEvent>) {
     if let Err(e) = turn(model, history, &events).await {
-        // {:#} 会把 anyhow 错误的整条原因链打印出来
+        // {:#} prints the whole cause chain of an anyhow error
         let _ = events.send(AgentEvent::Error(format!("{e:#}")));
     }
     let _ = events.send(AgentEvent::Done);
@@ -61,14 +61,14 @@ async fn turn(
 
     loop {
         emit(events, AgentEvent::RequestStart)?;
-        // 一边收一边把增量转给界面，收到 Done 就是完整的回复
+        // Forward the deltas to the UI as they arrive; Done is the complete reply
         let mut stream = provider.stream(model, &ctx);
         let reply = loop {
             match stream.next().await {
                 Some(Ok(StreamEvent::Done(reply))) => break reply,
                 Some(Ok(event)) => emit(events, AgentEvent::Stream(event))?,
                 Some(Err(e)) => return Err(e),
-                None => bail!("回复还没完成，连接就断了"),
+                None => bail!("the connection closed before the reply was complete"),
             }
         };
         ctx.messages.push(Message::Assistant(reply.clone()));
@@ -78,14 +78,14 @@ async fn turn(
         if calls.is_empty() {
             return Ok(());
         }
-        // 输出被截断时，最后一个工具调用的参数可能只写了一半；被拒绝时回复本身就不该继续。
-        // 这两种都不执行，这一回合到此为止。每个工具调用都必须有结果（不然下次请求 API 会报错），
-        // 所以给每个调用一个说明
+        // When the output was cut off, the last tool call's arguments may be half-written; when refused, the reply shouldn't go on at all.
+        // Neither runs, and the turn ends here. Every tool call must have a result (or the next API request fails),
+        // so each call gets an explanation
         if matches!(reply.stop, StopReason::MaxTokens | StopReason::Refusal) {
             for call in &calls {
                 let result = ToolResult {
                     call_id: call.id.clone(),
-                    content: "没有执行：回复被截断或被拒绝，工具调用可能不完整".to_string(),
+                    content: "Not run: the reply was cut off or refused, so the tool call may be incomplete".to_string(),
                     is_error: true,
                 };
                 emit(events, AgentEvent::ToolResult(result))?;
@@ -93,16 +93,16 @@ async fn turn(
             return Ok(());
         }
 
-        // 一个一个执行，结果都加进历史，然后带着结果再请求一次
+        // Run them one by one, add every result to the history, then request again with the results
         for (i, call) in calls.iter().enumerate() {
             if tools::needs_approval(&call.name) && !ask(events, call).await? {
-                // 用户拒绝了：这个和后面的都不执行，结束这一回合，等用户说接下来怎么办。
-                // 每个工具调用都必须有结果，不然下次请求 API 会报错，所以没执行的也要给一个
+                // The user denied: don't run this one or the rest, end the turn and wait for the user to say what next.
+                // Every tool call must have a result or the next API request fails, so the skipped ones get one too
                 for (j, skipped) in calls[i..].iter().enumerate() {
                     let content = if j == 0 {
-                        "用户拒绝了这个操作"
+                        "The user denied this action"
                     } else {
-                        "没有执行：用户拒绝了前面的操作"
+                        "Not run: the user denied an earlier action"
                     };
                     let result = ToolResult {
                         call_id: skipped.id.clone(),
@@ -120,7 +120,7 @@ async fn turn(
     }
 }
 
-/// 问用户要不要执行这个工具调用。界面没回答就关了，当作拒绝
+/// Ask the user whether to run this tool call. If the UI closes without answering, treat it as denied
 async fn ask(events: &Sender<AgentEvent>, call: &ToolCall) -> anyhow::Result<bool> {
     let (reply, answer) = oneshot::channel();
     emit(
@@ -133,9 +133,9 @@ async fn ask(events: &Sender<AgentEvent>, call: &ToolCall) -> anyhow::Result<boo
     Ok(answer.await.unwrap_or(false))
 }
 
-/// 发给界面。界面已经关了的话就别再干了
+/// Send to the UI. If the UI is already gone, stop working
 fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> anyhow::Result<()> {
-    events.send(event).map_err(|_| anyhow!("界面已经关闭"))
+    events.send(event).map_err(|_| anyhow!("the UI is closed"))
 }
 
 fn system_prompt() -> String {
@@ -157,8 +157,8 @@ mod tests {
     use super::*;
     use crate::llm::UserContent;
 
-    /// 真的去调 DeepSeek：要联网、要 DEEPSEEK_API_KEY，还花钱，所以平时不跑。
-    /// 手动跑：cargo test live -- --ignored --nocapture
+    /// Really calls DeepSeek: needs the network and DEEPSEEK_API_KEY, and costs money, so it doesn't run normally.
+    /// Run it by hand: cargo test live -- --ignored --nocapture
     #[tokio::test]
     #[ignore]
     async fn live_tool_loop() {
@@ -172,29 +172,29 @@ mod tests {
         let mut answer = String::new();
         for event in rx.try_iter() {
             match event {
-                AgentEvent::RequestStart => println!("→ 请求模型"),
+                AgentEvent::RequestStart => println!("-> request the model"),
                 AgentEvent::Stream(_) => {}
                 AgentEvent::Reply(reply) => {
                     for call in reply.tool_calls() {
-                        println!("  调用 {}", tools::describe(call));
+                        println!("  call {}", tools::describe(call));
                     }
                     answer = reply.text();
                 }
                 AgentEvent::ToolResult(result) => {
                     used_tool = true;
                     println!(
-                        "  结果 {} 字节, is_error={}",
+                        "  result {} bytes, is_error={}",
                         result.content.len(),
                         result.is_error
                     );
                 }
-                AgentEvent::Approve { .. } => panic!("这个问题不应该需要确认"),
-                AgentEvent::Error(e) => panic!("出错：{e}"),
-                AgentEvent::Done => println!("✓ 回合结束"),
+                AgentEvent::Approve { .. } => panic!("this question shouldn't need approval"),
+                AgentEvent::Error(e) => panic!("error: {e}"),
+                AgentEvent::Done => println!("✓ turn over"),
             }
         }
-        println!("回答：{answer}");
-        assert!(used_tool, "模型应该先读文件");
+        println!("answer: {answer}");
+        assert!(used_tool, "the model should read the file first");
         assert!(answer.contains("wren"));
     }
 }

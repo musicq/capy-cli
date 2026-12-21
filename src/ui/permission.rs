@@ -1,10 +1,10 @@
-//! 权限模式：agent 要改文件、跑命令时，问不问用户。
+//! Permission mode: whether to ask the user when the agent wants to change files or run commands.
 //!
-//! agent 那边不知道有模式这回事，它每次都照样发 Approve 来问；
-//! full access 时 UI 收到就直接替用户回答“允许”。这样模式只是 UI 的事，agent 不用改
+//! The agent doesn't know about modes; it always sends Approve to ask.
+//! In full access the UI answers "allow" for the user as soon as it arrives. So the mode is purely a UI concern and the agent stays unchanged
 //!
-//! 模式显示成输入框下边框右边的一个小标签：点一下就切换，
-//! 鼠标停上去会在标签上面弹一个提示，写着快捷键
+//! The mode shows as a small badge on the right of the input box's bottom border: click it to switch,
+//! hover it to get a tooltip above it showing the shortcut
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -18,10 +18,10 @@ use super::theme::{ACCENT, MUTED, TOOL};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PermissionMode {
-    /// 每次改文件、跑命令前都问（默认）
+    /// Ask before every file change or command (default)
     #[default]
     AlwaysAsk,
-    /// 什么都不问，直接执行
+    /// Never ask, just run
     FullAccess,
 }
 
@@ -41,28 +41,28 @@ impl PermissionMode {
     }
 }
 
-/// 鼠标停在标签上时，提示里强调显示的快捷键
+/// The shortcut highlighted in the tooltip when hovering the badge
 const SHORTCUT: &str = "shift+tab";
 
-/// 输入框下边框右边的权限标签。点一下切换模式，鼠标停上去在它上面弹一个提示。
-/// 位置和悬停状态都是画的时候、收到鼠标事件时更新的，所以 App 里要存一份
+/// The permission badge on the right of the input box's bottom border. Click to switch modes, hover for a tooltip above it.
+/// Its position and hover state are updated while drawing and on mouse events, so App keeps one around
 #[derive(Default)]
 pub struct PermissionBadge {
-    /// 上一次画的时候标签占的区域，鼠标要靠它判断悬停和点击。空 = 现在没显示
+    /// The area the badge took when last drawn; the mouse uses it for hover and clicks. Empty = not shown now
     area: Rect,
-    /// 鼠标正停在标签上
+    /// The mouse is over the badge
     hovered: bool,
-    /// 在标签上按下了左键。松开时还停在标签上才算一次点击
+    /// The left button was pressed on the badge. Only counts as a click if it's still on the badge when released
     pressed: bool,
 }
 
 impl PermissionBadge {
-    /// 鼠标在不在标签上。换成手形指针靠它
+    /// Whether the mouse is over the badge. Used to switch to the hand pointer
     pub fn contains(&self, pos: Position) -> bool {
         self.area.contains(pos)
     }
 
-    /// 处理鼠标事件。返回 true 表示用户点了一下，该切换模式了
+    /// Handle a mouse event. Returns true when the user clicked, meaning the mode should switch
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
         let pos = Position::new(mouse.column, mouse.row);
         match mouse.kind {
@@ -74,7 +74,7 @@ impl PermissionBadge {
                 self.pressed = self.contains(pos);
                 false
             }
-            // 在标签上按下、也在标签上松开才算点击；按下后拖出去再松开当作用户反悔了
+            // A click is press and release both on the badge; pressing, dragging away and releasing means the user changed their mind
             MouseEventKind::Up(MouseButton::Left) => {
                 std::mem::take(&mut self.pressed) && self.contains(pos)
             }
@@ -82,26 +82,26 @@ impl PermissionBadge {
         }
     }
 
-    /// 标签不显示了（弹出了确认面板）。清掉区域和状态，免得看不见的标签还能悬停和点击
+    /// The badge is no longer shown (the approval panel popped up). Clear the area and state so an invisible badge can't be hovered or clicked
     pub fn hide(&mut self) {
         *self = Self::default();
     }
 
-    /// 画在输入框下边框那一行上，靠右。area 是能画的范围，已经去掉了两头的圆角
+    /// Draw on the input box's bottom border row, right-aligned. area is the drawable range, already without the rounded corners
     pub fn render(&mut self, mode: PermissionMode, area: Rect, buf: &mut Buffer) {
-        // 两边各留一格空白，鼠标好点一些
+        // One blank cell on each side, so it's easier to hit
         let text = format!(" {} ", mode.name());
         let width = text.width() as u16;
-        // 一行放不下就不画，也不响应鼠标
+        // If it doesn't fit on the line, don't draw it and don't react to the mouse
         if width > area.width {
             self.area = Rect::default();
             return;
         }
         let style = if self.hovered {
-            // 悬停高亮统一用强调色，告诉用户这里能点
+            // Hover highlight always uses the accent colour, telling the user it's clickable
             Style::new().fg(ACCENT).bold()
         } else {
-            // full access 用醒目的颜色，提醒用户现在什么都不会问
+            // full access uses a loud colour, a reminder that nothing will be asked now
             match mode {
                 PermissionMode::AlwaysAsk => Style::new().fg(MUTED),
                 PermissionMode::FullAccess => Style::new().fg(TOOL).bold(),
@@ -113,32 +113,32 @@ impl PermissionBadge {
             .render(area, buf);
     }
 
-    /// 悬停时在标签上面弹一个提示，写着快捷键。
-    /// above 是标签所在区域（输入框）最上面一行，提示就贴着它往上画
+    /// While hovered, show a tooltip above the badge with the shortcut.
+    /// above is the top row of the area the badge is in (the input box); the tooltip is drawn right above it
     pub fn render_tooltip(&self, screen: Rect, above: u16, buf: &mut Buffer) {
         if !self.hovered || self.area.is_empty() {
             return;
         }
         let line = Line::from(vec![
-            Span::styled("点击或 ", Style::new().fg(MUTED)),
+            Span::styled("Click or ", Style::new().fg(MUTED)),
             Span::styled(SHORTCUT, Style::new().fg(ACCENT).bold()),
-            Span::styled(" 切换", Style::new().fg(MUTED)),
+            Span::styled(" to switch", Style::new().fg(MUTED)),
         ]);
-        // 卡片内容：边框左右各 1 格 + 内边距左右各 1 格
+        // Card content: 1 cell of border on each side + 1 cell of padding on each side
         let width = (line.width() as u16 + 4).min(screen.width);
         let height = 3;
-        // 输入框上面还剩几行能画。屏幕上方放不下就干脆不画，不画到屏幕外面去
+        // How many rows are left above the input box. If it doesn't fit, don't draw it at all rather than off screen
         let room = above.saturating_sub(screen.y);
         if room < height || width == 0 {
             return;
         }
-        // 优先和输入框隔开一行；实在没地方就贴着输入框的上边框
+        // Prefer one row of gap above the input box; if there's no room, sit right on its top border
         let y = if room > height {
             above - height - 1
         } else {
             above - height
         };
-        // 右边和标签对齐，但别超出屏幕
+        // Right edge aligned with the badge, but not off screen
         let x = self
             .area
             .right()
@@ -146,7 +146,7 @@ impl PermissionBadge {
             .max(screen.x)
             .min(screen.right() - width);
 
-        // 和 toast 一样：先画在一块单独的小画布上，再把落在屏幕里的格子拷过去
+        // Like the toast: draw on a separate small canvas first, then copy the cells that land on screen
         let card_area = Rect::new(0, 0, width, height);
         let mut card = Buffer::empty(card_area);
         Paragraph::new(line)
@@ -163,7 +163,7 @@ impl PermissionBadge {
                 continue;
             }
             let mut cell = card[pos].clone();
-            // 最后一列放不下两格宽的汉字，终端会把它折到下一行画出来，在这里换成空格
+            // A two-cell wide character can't fit in the last column and the terminal would wrap it to the next line; replace it with a space here
             if target.x + cell.symbol().width() as u16 > screen.right() {
                 cell.set_symbol(" ");
             }
@@ -186,7 +186,7 @@ mod tests {
         }
     }
 
-    /// 40 x 24 的屏幕，输入框占最后 3 行（21..24），标签画在下边框上
+    /// A 40 x 24 screen, the input box takes the last 3 rows (21..24), the badge is on its bottom border
     const SCREEN: Rect = Rect::new(0, 0, 40, 24);
     const BORDER: Rect = Rect::new(2, 23, 36, 1);
 
@@ -197,7 +197,7 @@ mod tests {
         badge
     }
 
-    /// 某一行的内容（宽字符的后一格是空的，拼起来就是看到的文字）
+    /// The content of one row (the cell after a wide character is empty, so joining gives the visible text)
     fn row_text(buf: &Buffer, y: u16) -> String {
         (0..SCREEN.width).map(|x| buf[(x, y)].symbol()).collect()
     }
@@ -205,25 +205,25 @@ mod tests {
     #[test]
     fn click_toggles_once() {
         let mut badge = draw();
-        // “ full access ” 13 格，右边和输入框对齐，落在 25..38 列
+        // " full access " is 13 cells, right-aligned with the input box, at columns 25..38
         assert!(badge.contains(Position::new(30, 23)));
         assert!(!badge.contains(Position::new(5, 23)));
-        // 在标签上按下、在标签上松开 = 一次点击
+        // Press on the badge and release on the badge = one click
         assert!(!badge.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 23)));
         assert!(badge.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 30, 23)));
-        // 按下后拖到标签外面松开：不算点击
+        // Press, drag outside the badge, release: not a click
         assert!(!badge.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 23)));
         assert!(!badge.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 23)));
-        // 没按就松开也不算
+        // Releasing without a press doesn't count either
         assert!(!badge.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 30, 23)));
-        // 在别的地方按和松都不算
+        // Pressing and releasing elsewhere doesn't count
         assert!(!badge.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 23)));
         assert!(!badge.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 23)));
     }
 
     #[test]
     fn tooltip_only_on_hover() {
-        // 提示是个 3 行的卡片，画在输入框上面：21 - 3 - 1 = 第 17 行到 19 行，文字在中间那行
+        // The tooltip is a 3-row card above the input box: 21 - 3 - 1 = rows 17 to 19, text in the middle row
         let tip_row = 18;
         fn blank(badge: &PermissionBadge, y: u16) -> bool {
             let mut buf = Buffer::empty(SCREEN);
@@ -236,14 +236,14 @@ mod tests {
         let mut badge = draw();
         assert!(hidden(&badge));
 
-        // 鼠标移到标签上：弹出提示，写着快捷键
+        // Mouse moves onto the badge: the tooltip pops up, showing the shortcut
         badge.handle_mouse(mouse(MouseEventKind::Moved, 30, 23));
         let mut buf = Buffer::empty(SCREEN);
         badge.render_tooltip(SCREEN, 21, &mut buf);
         let text = row_text(&buf, tip_row);
         assert!(text.contains("shift+tab"), "{text}");
 
-        // 移开就收起来
+        // Moving away hides it
         badge.handle_mouse(mouse(MouseEventKind::Moved, 5, 23));
         assert!(hidden(&badge));
     }
@@ -262,7 +262,7 @@ mod tests {
         let mut badge = draw();
         badge.handle_mouse(mouse(MouseEventKind::Moved, 30, 23));
         let mut buf = Buffer::empty(SCREEN);
-        // 输入框贴着屏幕顶，上面一行都没有：画不下就不画
+        // Input box right at the top of the screen, no row above: no room, so nothing is drawn
         badge.render_tooltip(SCREEN, 0, &mut buf);
         assert!(buf.content.iter().all(|cell| cell.symbol() == " "));
     }

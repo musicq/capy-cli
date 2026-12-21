@@ -1,12 +1,12 @@
-//! 把 markdown 渲染成屏幕行。
+//! Render markdown into screen lines.
 //!
-//! pulldown-cmark 是“拉取式”解析器：它不生成语法树，而是按顺序吐出一串事件，比如
-//! Start(Strong) → Text("粗体") → End(Strong)。我们边读事件边维护几个栈：
-//! - 行内样式栈：进入 ** 压一层粗体，出来弹掉，文字用栈顶的样式
-//! - 容器栈：引用块、列表、列表项，决定每一行前面放什么（竖线、符号、缩进）
+//! pulldown-cmark is a "pull" parser: it doesn't build a syntax tree but emits a sequence of events, e.g.
+//! Start(Strong) -> Text("bold") -> End(Strong). While reading the events we maintain a few stacks:
+//! - inline style stack: entering ** pushes bold, leaving pops it; text uses the style on top
+//! - container stack: block quotes, lists, list items; decides what goes in front of each line (bar, bullet, indent)
 //!
-//! 一段文字收集完（段落、标题结束）才交给 MessageBuilder 折行输出。
-//! 显示出来的文字进可复制文字，符号、边框都是装饰，所以选中和复制只认正文
+//! A piece of text is only handed to MessageBuilder for wrapping once it's complete (end of paragraph or heading).
+//! Displayed text goes into the copyable text; bullets and borders are decoration, so selection and copy only see the content
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
@@ -15,9 +15,9 @@ use unicode_width::UnicodeWidthStr;
 use super::layout::{MessageBuilder, Part, Runs, parts_width, slice_runs, wrap};
 use crate::ui::theme::{ACCENT, CODE_BG, CODE_FG, LINK, MUTED, QUOTE};
 
-/// 渲染一条 markdown 消息
+/// Render one markdown message
 pub fn render(builder: &mut MessageBuilder, source: &str) {
-    // 除了标准 CommonMark，再打开 GitHub 风格的表格、删除线、任务列表
+    // Besides standard CommonMark, enable GitHub-style tables, strikethrough and task lists
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut renderer = Renderer {
@@ -35,41 +35,41 @@ pub fn render(builder: &mut MessageBuilder, source: &str) {
     renderer.flush();
 }
 
-/// 会影响每一行前缀的容器
+/// Containers that affect the prefix of every line
 enum Container {
-    /// 引用块：每行前面一条竖线
+    /// Block quote: a bar in front of each line
     Quote,
-    /// 列表。Some(n) = 有序列表，下一项的编号；None = 无序列表
+    /// List. Some(n) = ordered list, number of the next item; None = unordered list
     List(Option<u64>),
-    /// 列表项：marker 是 "• "、"1. "、"☐ " 这样的符号，只在第一行显示，之后的行用等宽的空格
+    /// List item: marker is a symbol like "• ", "1. ", "☐ ", shown only on the first line; later lines use spaces of the same width
     Item { marker: String, shown: bool },
 }
 
-/// 正在收集的代码块
+/// The code block being collected
 struct CodeBlock {
     lang: String,
     text: String,
 }
 
-/// 正在收集的表格
+/// The table being collected
 struct Table {
     aligns: Vec<Alignment>,
-    /// 每一行、每一格的文字
+    /// Text of every row and cell
     rows: Vec<Vec<Runs>>,
-    /// 表头有几行（就是第一行）
+    /// How many header rows (just the first one)
     header_rows: usize,
-    /// 正在收集的这一格
+    /// The cell being collected
     cell: Runs,
 }
 
 struct Renderer<'a> {
     builder: &'a mut MessageBuilder,
     containers: Vec<Container>,
-    /// 行内样式栈。栈底是默认样式，所以永远不会是空的
+    /// Inline style stack. The bottom is the default style, so it's never empty
     styles: Vec<Style>,
-    /// 正在收集的这一段文字
+    /// The text being collected
     runs: Runs,
-    /// 刚进入引用块：里面的第一个块前面不要空行
+    /// Just entered a block quote: no empty line before its first block
     fresh: bool,
     code: Option<CodeBlock>,
     table: Option<Table>,
@@ -82,13 +82,13 @@ impl Renderer<'_> {
             Event::End(tag) => self.end(tag),
             Event::Text(text) => self.push_text(&text, self.style()),
             Event::Code(code) => {
-                // 行内代码只换颜色，不加背景
+                // Inline code only changes colour, no background
                 let style = self.style().fg(CODE_FG);
                 self.push_text(&code, style);
             }
-            // 段落里的单个换行在 markdown 里只是空格
+            // A single newline inside a paragraph is just a space in markdown
             Event::SoftBreak => self.push_text(" ", self.style()),
-            // 行尾两个空格或反斜杠：真的换行
+            // Two trailing spaces or a backslash: a real line break
             Event::HardBreak => self.flush(),
             Event::Rule => {
                 self.begin_block();
@@ -103,7 +103,7 @@ impl Renderer<'_> {
                     *marker = if checked { "☑ " } else { "☐ " }.to_string();
                 }
             }
-            // HTML、脚注等先当普通文字显示
+            // HTML, footnotes etc. are shown as plain text for now
             Event::Html(text) | Event::InlineHtml(text) => self.push_text(&text, self.style()),
             Event::FootnoteReference(name) => self.push_text(&format!("[^{name}]"), self.style()),
             _ => {}
@@ -135,7 +135,7 @@ impl Renderer<'_> {
                 });
             }
             Tag::List(start) => {
-                // 嵌套列表前面的文字（紧凑列表里没有段落事件）先输出
+                // Text before a nested list (tight lists have no paragraph events) is output first
                 self.flush();
                 if !self.in_list() {
                     self.begin_block();
@@ -165,7 +165,7 @@ impl Renderer<'_> {
                     cell: Vec::new(),
                 });
             }
-            // 表头没有 TableRow 事件，单元格直接在 TableHead 里
+            // The table head has no TableRow event; its cells come straight inside TableHead
             Tag::TableHead | Tag::TableRow => {
                 if let Some(table) = &mut self.table {
                     table.rows.push(Vec::new());
@@ -230,12 +230,12 @@ impl Renderer<'_> {
         self.styles.last().copied().unwrap_or_default()
     }
 
-    /// 在当前样式上叠加一层（粗体里再斜体 = 粗斜体）
+    /// Layer a style on top of the current one (italic inside bold = bold italic)
     fn push_style(&mut self, style: Style) {
         self.styles.push(self.style().patch(style));
     }
 
-    /// 文字该去哪：代码块、表格单元格，或者当前段落
+    /// Where text goes: a code block, a table cell, or the current paragraph
     fn push_text(&mut self, text: &str, style: Style) {
         if let Some(code) = &mut self.code {
             code.text.push_str(text);
@@ -252,19 +252,19 @@ impl Renderer<'_> {
             .any(|c| matches!(c, Container::List(_)))
     }
 
-    /// 新的块（段落、标题、代码块……）开始前空一行。
-    /// 列表里面不空行，显得紧凑；刚进引用块的第一个块也不空
+    /// An empty line before a new block (paragraph, heading, code block...).
+    /// None inside lists, so they look compact; none before the first block of a block quote either
     fn begin_block(&mut self) {
         self.flush();
         if std::mem::take(&mut self.fresh) || self.builder.is_empty() || self.in_list() {
             return;
         }
-        // 空行也要带上引用竖线，引用块才是连续的一条
+        // Empty lines get the quote bar too, so the block quote stays one continuous bar
         let (_, rest) = self.prefixes(false);
         self.builder.push_line(rest, true);
     }
 
-    /// 下一个列表项的符号：有序列表用编号，无序列表按嵌套层数换符号
+    /// The marker of the next list item: numbers for ordered lists, symbols by nesting depth for unordered ones
     fn next_marker(&mut self) -> String {
         let depth = self
             .containers
@@ -281,8 +281,8 @@ impl Renderer<'_> {
         }
     }
 
-    /// 当前这一行前面要放的装饰：(第一行用的, 后面的行用的)。
-    /// show_marker = true 时列表符号算是显示过了，之后同一个列表项里的行只用空格
+    /// The decoration in front of the current line: (for the first line, for later lines).
+    /// show_marker = true marks the list bullet as shown, so later lines of the same item only get spaces
     fn prefixes(&mut self, show_marker: bool) -> (Vec<Part>, Vec<Part>) {
         let mut first = Vec::new();
         let mut rest = Vec::new();
@@ -309,7 +309,7 @@ impl Renderer<'_> {
         (first, rest)
     }
 
-    /// 把收集好的这一段文字折行输出
+    /// Wrap and output the collected text
     fn flush(&mut self) {
         if self.runs.is_empty() {
             return;
@@ -319,8 +319,8 @@ impl Renderer<'_> {
         self.builder.paragraph(&runs, &first, &rest);
     }
 
-    /// 代码块：上面一行灰色的语言名，代码整块铺上背景色，不按单词折行（太长就硬折）。
-    /// 复制时只有代码本身，背景色补的空格不算
+    /// Code block: a grey language name on the line above, the code on a solid background, no word wrapping (hard wrap when too long).
+    /// Only the code itself is copied, not the padding spaces for the background
     fn render_code(&mut self, code: CodeBlock) {
         let (first, rest) = self.prefixes(true);
         let width = self.builder.width.saturating_sub(parts_width(&rest));
@@ -332,7 +332,7 @@ impl Renderer<'_> {
             self.builder.push_line(parts, false);
         }
 
-        // 左右各留 1 格背景色当内边距
+        // One cell of background on each side as padding
         let inner = width.saturating_sub(2).max(1);
         let text = code.text.strip_suffix('\n').unwrap_or(&code.text);
         for (i, line) in text.split('\n').enumerate() {
@@ -352,8 +352,8 @@ impl Renderer<'_> {
         }
     }
 
-    /// 表格：先算每列宽度（放得下就用内容宽度，放不下就从最宽的列开始一格格缩），
-    /// 单元格里的文字在列宽内折行，再画上圆角边框
+    /// Table: first compute the column widths (content width if it fits, otherwise shrink one cell at a time starting with the widest column),
+    /// wrap cell text within the column width, then draw a rounded border
     fn render_table(&mut self, table: Table) {
         let (_, rest) = self.prefixes(true);
         let cols = table.rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -367,7 +367,7 @@ impl Renderer<'_> {
                 widths[c] = widths[c].max(cell_width(cell));
             }
         }
-        // 边框和内边距：│ a │ b │ = 1 + 每列 3
+        // Borders and padding: │ a │ b │ = 1 + 3 per column
         let available = self
             .builder
             .width
@@ -401,7 +401,7 @@ impl Renderer<'_> {
                 border_line(self.builder, rule("├", "┼", "┤"));
             }
             let header = r < table.header_rows;
-            // 每一格各自折行，这一行的高度取最高的那格
+            // Each cell wraps on its own; the row height is the tallest cell
             let wrapped: Vec<(String, Vec<std::ops::Range<usize>>)> = (0..cols)
                 .map(|c| {
                     let joined: String = row
@@ -423,7 +423,7 @@ impl Renderer<'_> {
                 parts.push(Part::Decor("│".to_string(), border));
                 for c in 0..cols {
                     if c > 0 {
-                        // 复制出来时单元格之间用制表符分开
+                        // When copied, cells are separated by tabs
                         parts.push(Part::CopyOnly("\t"));
                     }
                     let (_, rows) = &wrapped[c];
@@ -440,7 +440,7 @@ impl Renderer<'_> {
                     }
                     let used: usize = texts.iter().map(|(t, _)| t.width()).sum();
                     let free = widths[c].saturating_sub(used);
-                    // 对齐：多出来的空格放左边、右边，或者两边分
+                    // Alignment: extra spaces go on the left, the right, or split between both
                     let (left, right) = match table.aligns.get(c) {
                         Some(Alignment::Right) => (free, 0),
                         Some(Alignment::Center) => (free / 2, free - free / 2),
@@ -458,7 +458,7 @@ impl Renderer<'_> {
     }
 }
 
-/// 标题：一级、二级用强调色，一级再加下划线；三级以下只加粗
+/// Headings: levels 1 and 2 use the accent colour, level 1 is also underlined; level 3 and below are just bold
 fn heading_style(level: HeadingLevel) -> Style {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     match level {
@@ -468,7 +468,7 @@ fn heading_style(level: HeadingLevel) -> Style {
     }
 }
 
-/// 代码按宽度硬折：不找空格，满了就断，缩进和空格原样保留
+/// Hard-wrap code by width: no looking for spaces, break when full, keep indentation and spaces as they are
 fn hard_wrap(line: &str, width: usize) -> Vec<std::ops::Range<usize>> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut rows = Vec::new();
@@ -491,7 +491,7 @@ mod tests {
     use crate::ui::messages::layout::Document;
     use crate::ui::messages::{Message, Role};
 
-    /// 渲染一段 markdown，返回 (屏幕上的每一行, 可复制文字)
+    /// Render some markdown, return (each screen line, the copyable text)
     fn render(source: &str, width: u16) -> (Vec<String>, String) {
         let messages = vec![Message::new(Role::Assistant, source)];
         let doc = Document::build(&messages, width);
@@ -505,9 +505,9 @@ mod tests {
 
     #[test]
     fn inline_marks_are_not_copied() {
-        let (lines, text) = render("带 **粗体** 和 `code`", 40);
-        assert_eq!(lines[0], "● 带 粗体 和 code");
-        assert_eq!(text, "带 粗体 和 code");
+        let (lines, text) = render("with **bold** and `code`", 40);
+        assert_eq!(lines[0], "● with bold and code");
+        assert_eq!(text, "with bold and code");
     }
 
     #[test]

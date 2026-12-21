@@ -1,7 +1,7 @@
-//! edit_file：把文件里的一段文字换成另一段。要用户确认。
+//! edit_file: replace one piece of text in a file with another. Needs the user's approval.
 //!
-//! 用“找原文替换”而不是“按行号替换”：行号在模型读完文件之后可能就变了，
-//! 原文对不上会直接报错，不会改错地方。原文必须在文件里只出现一次，除非明确要全部替换
+//! It finds and replaces the original text instead of replacing by line number: line numbers may have changed
+//! since the model read the file, while text that doesn't match fails loudly instead of editing the wrong place. The text must occur exactly once unless replace_all is set
 
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
@@ -44,32 +44,34 @@ pub async fn run(arguments: &Value) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
     let text = tokio::fs::read_to_string(&args.path)
         .await
-        .with_context(|| format!("读不了 {}", args.path))?;
+        .with_context(|| format!("cannot read {}", args.path))?;
     let (new_text, count) = replace(&text, &args.old_string, &args.new_string, args.replace_all)?;
     tokio::fs::write(&args.path, new_text)
         .await
-        .with_context(|| format!("写不了 {}", args.path))?;
+        .with_context(|| format!("cannot write {}", args.path))?;
     Ok(format!("Edited {} ({count} replacement(s))", args.path))
 }
 
-/// 纯字符串部分单独拿出来，方便测试
+/// The pure string part, split out so it's easy to test
 fn replace(text: &str, old: &str, new: &str, all: bool) -> anyhow::Result<(String, usize)> {
     if old.is_empty() {
-        bail!("old_string 不能是空的");
+        bail!("old_string must not be empty");
     }
     let count = text.matches(old).count();
     match count {
-        0 => bail!("文件里找不到 old_string。先用 read_file 看看现在的内容，注意缩进和空格"),
+        0 => bail!(
+            "old_string was not found in the file. Use read_file to check the current content, mind indentation and spaces"
+        ),
         1 => Ok((text.replacen(old, new, 1), 1)),
         _ if all => Ok((text.replace(old, new), count)),
         _ => bail!(
-            "old_string 在文件里出现了 {count} 次。多带几行上下文让它唯一，\
-             或者设置 replace_all: true 全部替换"
+            "old_string occurs {count} times in the file. Include more surrounding lines to make it unique, \
+             or set replace_all: true to replace all of them"
         ),
     }
 }
 
-/// 确认前给用户看：删掉哪些行、加上哪些行
+/// Shown to the user before approval: which lines are removed and which are added
 pub fn preview(arguments: &Value) -> String {
     let Ok(args) = parse_args::<Args>(arguments) else {
         return String::new();
@@ -85,7 +87,7 @@ pub fn preview(arguments: &Value) -> String {
         }
     }
     if args.replace_all {
-        out.push_str("（全部替换）\n");
+        out.push_str("(replace all)\n");
     }
     out.trim_end().to_string()
 }

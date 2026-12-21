@@ -1,4 +1,4 @@
-//! read_file：读一个文本文件，带行号返回。
+//! read_file: read a text file and return it with line numbers.
 
 use anyhow::Context as _;
 use serde::Deserialize;
@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 use super::parse_args;
 use crate::llm::ToolSpec;
 
-/// 一次最多返回多少行，太长的文件让模型用 offset 分段读
+/// Return at most this many lines at once; for longer files the model reads in chunks with offset
 const MAX_LINES: usize = 2000;
-/// 一行最多多少个字符，防止压缩过的 js 之类一行就几 MB
+/// At most this many characters per line, so a minified js file can't send megabytes in one line
 const MAX_LINE_CHARS: usize = 2000;
 
 pub fn spec() -> ToolSpec {
@@ -32,7 +32,7 @@ pub fn spec() -> ToolSpec {
     }
 }
 
-/// 参数。Option 字段模型可以不传
+/// Arguments. The model may leave out the Option fields
 #[derive(Deserialize)]
 struct Args {
     path: String,
@@ -42,14 +42,14 @@ struct Args {
 
 pub async fn run(arguments: &Value) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
-    // tokio::fs 是 async 版本的文件操作，不会卡住运行时的线程
+    // tokio::fs is the async version of the file operations; it doesn't block the runtime's threads
     let text = tokio::fs::read_to_string(&args.path)
         .await
-        .with_context(|| format!("读不了 {}", args.path))?;
+        .with_context(|| format!("cannot read {}", args.path))?;
     Ok(number_lines(&text, args.offset, args.limit))
 }
 
-/// 取出 [offset, offset + limit) 这些行，前面加上行号
+/// Take the lines [offset, offset + limit) and prefix each with its line number
 fn number_lines(text: &str, offset: Option<usize>, limit: Option<usize>) -> String {
     let start = offset.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(MAX_LINES).min(MAX_LINES);
