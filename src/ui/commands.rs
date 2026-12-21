@@ -193,15 +193,19 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::skills::{Skill, SkillSource};
+    use crate::skills::{Skill, SkillKind, SkillSource};
 
     fn skill(name: &str, description: &str) -> Skill {
         Skill {
             name: name.into(),
             description: description.into(),
-            source: SkillSource::ProjectCapy,
+            source: SkillSource::Project {
+                kind: SkillKind::Capy,
+                location: None,
+            },
             path: PathBuf::from(format!("/repo/.capy/skills/{name}/SKILL.md")),
             dir: PathBuf::from(format!("/repo/.capy/skills/{name}")),
+            shadowed: Vec::new(),
         }
     }
 

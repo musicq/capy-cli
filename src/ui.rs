@@ -187,12 +187,23 @@ impl App {
 
     fn with_registry(registry: &'static llm::Registry) -> io::Result<Self> {
         let prompt = SessionPrompt::capture()?;
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(std::path::PathBuf::from);
         // Tests build whole Apps; they must never read or write the real ~/.capy
         let skills = if cfg!(test) {
             SkillCatalog::default()
         } else {
-            SkillCatalog::discover(prompt.workspace_root(), home.as_deref())
+            let external = skills::external_skills_enabled(
+                registry.external_skills(),
+                std::env::var_os("CAPY_DISABLE_EXTERNAL_SKILLS").as_deref(),
+            );
+            SkillCatalog::discover(
+                prompt.workspace_root(),
+                prompt.git_root(),
+                home.as_deref(),
+                external,
+            )
         };
         Self::with_registry_and_skills(registry, prompt, home.as_deref(), skills)
     }
@@ -2663,13 +2674,27 @@ mod tests {
             "---\nname: review\ndescription: Review code for bugs and edge cases.\n---\n# Review\nRun `scripts/check.sh`.\n",
         )
         .unwrap();
+        // A shadowed duplicate in ~/.claude/skills should not trigger a startup warning,
+        // and should appear in /skills instead
+        let shadowed_skill = home.path().join(".claude/skills/review");
+        std::fs::create_dir_all(&shadowed_skill).unwrap();
+        std::fs::write(
+            shadowed_skill.join("SKILL.md"),
+            "---\nname: review\ndescription: User copy shadowed by project.\n---\nBody\n",
+        )
+        .unwrap();
         // A broken skill in home produces a single startup warning
         let bad_skill = home.path().join(".capy/skills/broken");
         std::fs::create_dir_all(&bad_skill).unwrap();
         std::fs::write(bad_skill.join("SKILL.md"), "---\nname: broken\n---\n").unwrap();
 
-        let catalog = SkillCatalog::discover(workspace.path(), Some(home.path()));
         let prompt = SessionPrompt::capture_in(workspace.path().to_path_buf()).unwrap();
+        let catalog = SkillCatalog::discover(
+            prompt.workspace_root(),
+            prompt.git_root(),
+            Some(home.path()),
+            true,
+        );
         let app = App::with_registry_and_skills(&llm::REGISTRY, prompt, Some(home.path()), catalog)
             .unwrap();
         (app, workspace, home)
@@ -2677,14 +2702,15 @@ mod tests {
 
     #[test]
     fn skills_appear_in_popup_list_warning_prompt_and_slash_invocation() {
-        let (mut app, workspace, _home) = app_with_temp_skills();
+        let (mut app, _workspace, home) = app_with_temp_skills();
 
-        // Startup warning is shown for invalid skills without entering model history
+        // Startup warning is shown for invalid skills only (not shadowed duplicates) without entering model history
         let startup = screen(&mut app, 140, 40).join("\n");
         assert!(
             startup.contains("Skipped 1 skill issue(s) at startup"),
             "{startup}"
         );
+        assert!(!startup.contains("duplicate skill"), "{startup}");
         assert!(app.history.is_empty());
 
         // System prompt includes metadata and absolute path, never the body
@@ -2705,13 +2731,25 @@ mod tests {
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Backspace);
 
-        // /skills prints loaded skills with source and path, staying out of history
+        // /skills prints loaded skills with source, path, and shadowed duplicates, staying out of history
         send(&mut app, "/skills");
         assert!(app.history.is_empty());
-        let text = screen(&mut app, 160, 40).join("\n");
+        let text = screen(&mut app, 180, 40).join("\n");
         assert!(text.contains("Loaded skills (1):"), "{text}");
         assert!(text.contains("/review"), "{text}");
-        assert!(text.contains("project (.capy/skills)"), "{text}");
+        assert!(text.contains("project .capy"), "{text}");
+        assert!(text.contains("also in user ~/.claude"), "{text}");
+        assert!(text.contains("shadowed"), "{text}");
+        assert!(
+            text.contains(
+                &home
+                    .path()
+                    .join(".claude/skills/review/SKILL.md")
+                    .display()
+                    .to_string()
+            ),
+            "{text}"
+        );
 
         // Typing /review with args expands SKILL.md body + folder path into model history
         send(&mut app, "/review src/main.rs");
@@ -2723,7 +2761,7 @@ mod tests {
         let UserContent::Text(sent) = &parts[0] else {
             panic!("expected text content");
         };
-        let expected_dir = workspace.path().join(".capy/skills/review");
+        let expected_dir = app.prompt.workspace_root().join(".capy/skills/review");
         assert!(sent.contains(&expected_dir.display().to_string()), "{sent}");
         assert!(sent.contains("Run `scripts/check.sh`."), "{sent}");
         assert!(sent.ends_with("src/main.rs"), "{sent}");

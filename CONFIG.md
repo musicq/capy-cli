@@ -142,17 +142,51 @@ stay frozen for the session so the prompt cache holds.
 
 ### Where to put skills
 
-Capy scans `*/SKILL.md` in these directories, in precedence order:
+Capy scans `*/SKILL.md` in project directories first, then user directories:
 
-1. `<workspace>/.capy/skills/` (project)
-2. `<workspace>/.agents/skills/` (project, cross-agent compatibility)
-3. `<workspace>/.claude/skills/` (project, Claude compatibility)
-4. `~/.capy/skills/` (user)
+1. **Project** (for each directory from the workspace root up to the Git root,
+   inclusive, nearest first; outside a Git repository, only the workspace root):
+   - `<dir>/.capy/skills/`
+   - `<dir>/.agents/skills/`
+   - `<dir>/.claude/skills/`
+2. **User**:
+   - `~/.capy/skills/`
+   - `~/.agents/skills/`
+   - `~/.claude/skills/`
 
-Project skills take precedence over user skills. When two skills share a name,
-the first one in the order above wins and Capy shows one startup warning
-listing any shadowed duplicates or invalid skills. Capy loads up to 100 skills
-per session and skips `SKILL.md` files larger than 128 KiB.
+This matches the directory conventions used by Codex (`.agents/skills` up to
+the repo root and `~/.agents/skills`), opencode (`.claude/skills` and
+`.agents/skills` up to the Git worktree root plus global folders), and Claude
+Code (`.claude/skills` and `~/.claude/skills`), so existing project and
+personal skills work without copying.
+
+#### Precedence and duplicates
+
+Nearer project directories beat farther project directories, and project skills
+beat user skills. Within one directory level, `.capy` beats `.agents`, which
+beats `.claude`. The first skill found for a given name wins.
+
+The same folder reached more than once (for example via symlinks, when the
+workspace is the repo root, or when the workspace is `$HOME`) is deduplicated
+by canonical path and loaded once. Distinct lower-precedence copies with the
+same name are shadowed silently at startup and shown under that skill in
+`/skills` (`also in ..., shadowed`). Invalid skills and cap overflow still
+produce one startup warning. Capy loads up to 100 skills per session and skips
+`SKILL.md` files larger than 128 KiB.
+
+#### Disabling external skill folders
+
+To skip the borrowed `.agents/skills` and `.claude/skills` folders (both
+project and user) and load only `.capy/skills` and `~/.capy/skills`, set
+`CAPY_DISABLE_EXTERNAL_SKILLS=1` in the environment or disable them in
+`~/.capy/config.toml`:
+
+```toml
+[skills]
+external = false
+```
+
+`external` defaults to `true`. `.capy/skills` folders are always read.
 
 ### `SKILL.md` format
 
@@ -192,7 +226,7 @@ Frontmatter rules (per the Agent Skills specification):
   command names (`/model`, `/effort`, `/config`, `/skills`, `/md`) always win
   over skills with the same name.
 - **Inspect loaded skills**: Run `/skills` to list every loaded skill with its
-  source and path.
+  source label, path, and any shadowed lower-precedence copies.
 
 ## MCP servers
 

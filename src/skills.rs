@@ -10,6 +10,7 @@
 //! via `read_file` or when the user invokes `/<skill-name> [args]`.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -27,24 +28,59 @@ const MAX_NAME_CHARS: usize = 64;
 /// Maximum `description` length in characters per the Agent Skills spec.
 const MAX_DESCRIPTION_CHARS: usize = 1024;
 
-/// Where a skill was discovered, ordered by precedence (first wins on duplicate names).
+/// Which tool's skills folder a skill lives in, ordered by precedence within one directory level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillKind {
+    Capy,
+    Agents,
+    Claude,
+}
+
+impl SkillKind {
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Capy => ".capy",
+            Self::Agents => ".agents",
+            Self::Claude => ".claude",
+        }
+    }
+}
+
+/// Where a skill was discovered.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillSource {
-    ProjectCapy,
-    ProjectAgents,
-    ProjectClaude,
-    User,
+    /// Discovered in the workspace root (`location: None`), the git repo root
+    /// (`Some("repo root")`), or an intermediate ancestor directory (`Some("packages/web")`).
+    Project {
+        kind: SkillKind,
+        location: Option<String>,
+    },
+    /// Discovered under the user's home directory (`~/.capy`, `~/.agents`, or `~/.claude`).
+    User { kind: SkillKind },
 }
 
 impl SkillSource {
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::ProjectCapy => "project (.capy/skills)",
-            Self::ProjectAgents => "project (.agents/skills)",
-            Self::ProjectClaude => "project (.claude/skills)",
-            Self::User => "user (~/.capy/skills)",
+            Self::Project {
+                kind,
+                location: None,
+            } => format!("project {}", kind.folder()),
+            Self::Project {
+                kind,
+                location: Some(loc),
+            } => format!("project {} ({loc})", kind.folder()),
+            Self::User { kind } => format!("user ~/{}", kind.folder()),
         }
     }
+}
+
+/// A lower-precedence duplicate of a loaded skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowedSkill {
+    pub source: SkillSource,
+    /// Absolute path to the shadowed skill's `SKILL.md`.
+    pub path: PathBuf,
 }
 
 /// Metadata for one validated skill. Bodies are not held in memory or injected into the prompt.
@@ -57,60 +93,123 @@ pub struct Skill {
     pub path: PathBuf,
     /// Absolute path to the skill's directory (parent of `path`).
     pub dir: PathBuf,
+    /// Lower-precedence skills with the same name shadowed by this one, in discovery order.
+    pub shadowed: Vec<ShadowedSkill>,
+}
+
+/// Resolve whether borrowed external skill folders (`.agents/skills`, `.claude/skills`) are enabled.
+/// Combines `[skills] external` from config (default true) with `CAPY_DISABLE_EXTERNAL_SKILLS`.
+/// Takes the env value directly so tests never mutate the process environment.
+pub fn external_skills_enabled(config_external: bool, disable_env: Option<&OsStr>) -> bool {
+    if !config_external {
+        return false;
+    }
+    let disabled_by_env = disable_env.and_then(OsStr::to_str).is_some_and(|val| {
+        let trimmed = val.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    });
+    !disabled_by_env
 }
 
 /// Frozen session-start set of discovered skills and any single startup warning.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SkillCatalog {
     /// Sorted by `name` for deterministic prompt rendering and UI listings.
     skills: Vec<Skill>,
-    /// Single startup warning summarizing invalid skills, shadowed duplicates, and cap overflow.
+    /// Single startup warning summarizing invalid skills and cap overflow (not shadowed duplicates).
     warning: Option<String>,
+    /// Whether external skill folders (`.agents`, `.claude`) were scanned.
+    external_enabled: bool,
+}
+
+impl Default for SkillCatalog {
+    fn default() -> Self {
+        Self {
+            skills: Vec::new(),
+            warning: None,
+            external_enabled: true,
+        }
+    }
 }
 
 impl SkillCatalog {
-    /// Discover skills from project roots (in precedence order) and then `~/.capy/skills`.
-    /// Project roots: `<workspace_root>/.capy/skills`, `.agents/skills`, `.claude/skills`.
-    pub fn discover(workspace_root: &Path, home: Option<&Path>) -> Self {
+    /// Discover skills from project directories (workspace root up to `git_root`, inclusive,
+    /// nearest first; or only `workspace_root` when not in a git repository) and then user
+    /// directories under `home`.
+    ///
+    /// Within each directory level, precedence is `.capy/skills` > `.agents/skills` > `.claude/skills`.
+    /// When `external` is `false`, only `.capy/skills` folders (project and user) are scanned.
+    pub fn discover(
+        workspace_root: &Path,
+        git_root: Option<&Path>,
+        home: Option<&Path>,
+        external: bool,
+    ) -> Self {
         let workspace_abs = absolutize(workspace_root);
-        let mut roots = vec![
-            (
-                SkillSource::ProjectCapy,
-                workspace_abs.join(".capy").join("skills"),
-            ),
-            (
-                SkillSource::ProjectAgents,
-                workspace_abs.join(".agents").join("skills"),
-            ),
-            (
-                SkillSource::ProjectClaude,
-                workspace_abs.join(".claude").join("skills"),
-            ),
-        ];
-        if let Some(home) = home {
-            roots.push((
-                SkillSource::User,
-                absolutize(home).join(".capy").join("skills"),
-            ));
+        let dirs = project_dirs(&workspace_abs, git_root);
+        let kinds: &[SkillKind] = if external {
+            &[SkillKind::Capy, SkillKind::Agents, SkillKind::Claude]
+        } else {
+            &[SkillKind::Capy]
+        };
+
+        let mut roots: Vec<(SkillSource, PathBuf)> = Vec::new();
+        let repo_root = (dirs.len() > 1).then(|| dirs.last().unwrap().as_path());
+        for (idx, dir) in dirs.iter().enumerate() {
+            let location = if idx == 0 {
+                None
+            } else if idx + 1 == dirs.len() {
+                Some("repo root".to_string())
+            } else {
+                repo_root
+                    .and_then(|root| dir.strip_prefix(root).ok())
+                    .map(|rel| rel.display().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some("parent".to_string()))
+            };
+            for &kind in kinds {
+                roots.push((
+                    SkillSource::Project {
+                        kind,
+                        location: location.clone(),
+                    },
+                    dir.join(kind.folder()).join("skills"),
+                ));
+            }
         }
-        Self::discover_from_roots(&roots, MAX_SKILLS, MAX_SKILL_FILE_BYTES)
+        if let Some(home) = home {
+            let home_abs = absolutize(home);
+            for &kind in kinds {
+                roots.push((
+                    SkillSource::User { kind },
+                    home_abs.join(kind.folder()).join("skills"),
+                ));
+            }
+        }
+        Self::discover_from_roots(&roots, MAX_SKILLS, MAX_SKILL_FILE_BYTES, external)
     }
 
     /// Construct a catalog from pre-built skills (sorted by name) and an optional warning.
     #[cfg(test)]
     pub fn from_skills(mut skills: Vec<Skill>, warning: Option<String>) -> Self {
         skills.sort_by(|a, b| a.name.cmp(&b.name));
-        Self { skills, warning }
+        Self {
+            skills,
+            warning,
+            external_enabled: true,
+        }
     }
 
     fn discover_from_roots(
         roots: &[(SkillSource, PathBuf)],
         max_skills: usize,
         max_file_bytes: u64,
+        external_enabled: bool,
     ) -> Self {
         let mut loaded: Vec<Skill> = Vec::new();
-        let mut seen_names: HashMap<String, SkillSource> = HashMap::new();
+        let mut seen_names: HashMap<String, usize> = HashMap::new();
         let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+        let mut seen_skill_dirs: HashSet<(PathBuf, String)> = HashSet::new();
         let mut issues: Vec<String> = Vec::new();
         let mut cap_skipped: usize = 0;
 
@@ -135,6 +234,13 @@ impl SkillCatalog {
                 }
                 let skill_dir = entry.path();
                 if !fs::metadata(&skill_dir).is_ok_and(|meta| meta.is_dir()) {
+                    continue;
+                }
+                let skill_dir_key = (
+                    fs::canonicalize(&skill_dir).unwrap_or_else(|_| skill_dir.clone()),
+                    dir_name.to_string(),
+                );
+                if !seen_skill_dirs.insert(skill_dir_key) {
                     continue;
                 }
                 let skill_md = skill_dir.join("SKILL.md");
@@ -181,25 +287,25 @@ impl SkillCatalog {
                         continue;
                     }
                 };
-                if let Some(first_source) = seen_names.get(&name) {
-                    issues.push(format!(
-                        "`{}`: duplicate skill `{name}` (already loaded from {})",
-                        skill_md.display(),
-                        first_source.label()
-                    ));
+                if let Some(&idx) = seen_names.get(&name) {
+                    loaded[idx].shadowed.push(ShadowedSkill {
+                        source: source.clone(),
+                        path: skill_md,
+                    });
                     continue;
                 }
                 if loaded.len() >= max_skills {
                     cap_skipped += 1;
                     continue;
                 }
-                seen_names.insert(name.clone(), *source);
+                seen_names.insert(name.clone(), loaded.len());
                 loaded.push(Skill {
                     name,
                     description,
-                    source: *source,
+                    source: source.clone(),
                     path: skill_md,
                     dir: skill_dir,
+                    shadowed: Vec::new(),
                 });
             }
         }
@@ -223,6 +329,7 @@ impl SkillCatalog {
         Self {
             skills: loaded,
             warning,
+            external_enabled,
         }
     }
 
@@ -239,7 +346,7 @@ impl SkillCatalog {
             .map(|idx| &self.skills[idx])
     }
 
-    /// Single startup warning for invalid/duplicate/capped skills, if any.
+    /// Single startup warning for invalid or capped skills, if any.
     pub fn warning(&self) -> Option<&str> {
         self.warning.as_deref()
     }
@@ -275,10 +382,19 @@ impl SkillCatalog {
     /// Human-readable Markdown summary for `/skills`.
     pub fn describe(&self, is_builtin: impl Fn(&str) -> bool) -> String {
         if self.skills.is_empty() {
-            return "No skills loaded.\n\n\
-                    Capy looks for `*/SKILL.md` in `.capy/skills`, `.agents/skills`, \
-                    `.claude/skills` (project) and `~/.capy/skills` (user) at session start."
-                .to_string();
+            return if self.external_enabled {
+                "No skills loaded.\n\n\
+                 Capy looks for `*/SKILL.md` in `.capy/skills`, `.agents/skills`, \
+                 `.claude/skills` (from the workspace up to the git root) and \
+                 `~/.capy/skills`, `~/.agents/skills`, `~/.claude/skills` (user) at session start."
+                    .to_string()
+            } else {
+                "No skills loaded.\n\n\
+                 Capy looks for `*/SKILL.md` in `.capy/skills` (from the workspace up to the git \
+                 root) and `~/.capy/skills` (user) at session start \
+                 (external `.agents`/`.claude` folders disabled)."
+                    .to_string()
+            };
         }
         let mut out = format!("Loaded skills ({}):\n", self.skills.len());
         for skill in &self.skills {
@@ -295,6 +411,16 @@ impl SkillCatalog {
                     " (slash invocation shadowed by built-in `{slash}`)"
                 ));
             }
+            for shadowed in &skill.shadowed {
+                out.push_str(&format!(
+                    "  \n  also in {} · `{}`, shadowed",
+                    shadowed.source.label(),
+                    shadowed.path.display()
+                ));
+            }
+        }
+        if !self.external_enabled {
+            out.push_str("\n\nExternal skill folders (`.agents`, `.claude`) are disabled.");
         }
         out
     }
@@ -396,6 +522,27 @@ pub fn truncate_description(description: &str, max_width: usize) -> String {
     }
     let trimmed = out.trim_end().to_string();
     format!("{trimmed}…")
+}
+
+/// Walk from `workspace_abs` up to `git_root` (inclusive), nearest first.
+/// Without a git root (or if `git_root` is not an ancestor of `workspace_abs`), returns
+/// only `[workspace_abs]` so discovery never walks above the workspace.
+fn project_dirs(workspace_abs: &Path, git_root: Option<&Path>) -> Vec<PathBuf> {
+    let Some(git_root) = git_root else {
+        return vec![workspace_abs.to_path_buf()];
+    };
+    let git_root_abs = absolutize(git_root);
+    let git_root_canon = fs::canonicalize(&git_root_abs).unwrap_or_else(|_| git_root_abs.clone());
+    let mut dirs = Vec::new();
+    for dir in workspace_abs.ancestors() {
+        dirs.push(dir.to_path_buf());
+        if dir == git_root_abs
+            || fs::canonicalize(dir).ok().as_deref() == Some(git_root_canon.as_path())
+        {
+            return dirs;
+        }
+    }
+    vec![workspace_abs.to_path_buf()]
 }
 
 /// Make `path` absolute without collapsing symlink directory names.
@@ -1137,7 +1284,8 @@ description: Write clear documentation
         let workspace = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
 
-        // Precedence: .capy/skills > .agents/skills > .claude/skills > ~/.capy/skills
+        // Precedence within workspace and user:
+        // project .capy > project .agents > project .claude > user ~/.capy > ~/.agents > ~/.claude
         write_skill(
             &workspace.path().join(".capy/skills"),
             "shared",
@@ -1166,12 +1314,32 @@ description: Write clear documentation
         write_skill(
             &home.path().join(".capy/skills"),
             "claude-only",
-            "---\nname: claude-only\ndescription: From user home\n---\nBody\n",
+            "---\nname: claude-only\ndescription: From user .capy\n---\nBody\n",
         );
         write_skill(
             &home.path().join(".capy/skills"),
-            "user-only",
-            "---\nname: user-only\ndescription: From user home\n---\nBody\n",
+            "user-capy",
+            "---\nname: user-capy\ndescription: From user .capy\n---\nBody\n",
+        );
+        write_skill(
+            &home.path().join(".agents/skills"),
+            "user-capy",
+            "---\nname: user-capy\ndescription: From user .agents\n---\nBody\n",
+        );
+        write_skill(
+            &home.path().join(".agents/skills"),
+            "user-agents",
+            "---\nname: user-agents\ndescription: From user .agents\n---\nBody\n",
+        );
+        write_skill(
+            &home.path().join(".claude/skills"),
+            "user-agents",
+            "---\nname: user-agents\ndescription: From user .claude\n---\nBody\n",
+        );
+        write_skill(
+            &home.path().join(".claude/skills"),
+            "user-claude",
+            "---\nname: user-claude\ndescription: From user .claude\n---\nBody\n",
         );
         // Invalid skill skipped with warning.
         write_skill(
@@ -1184,47 +1352,336 @@ description: Write clear documentation
         fs::create_dir_all(workspace.path().join(".capy/skills/empty-folder")).unwrap();
         fs::create_dir_all(workspace.path().join(".capy/skills/.hidden")).unwrap();
 
-        let catalog = SkillCatalog::discover(workspace.path(), Some(home.path()));
+        let catalog = SkillCatalog::discover(workspace.path(), None, Some(home.path()), true);
         let names: Vec<&str> = catalog.skills().iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["agents-only", "claude-only", "shared", "user-only"]);
+        assert_eq!(
+            names,
+            [
+                "agents-only",
+                "claude-only",
+                "shared",
+                "user-agents",
+                "user-capy",
+                "user-claude",
+            ]
+        );
 
         assert_eq!(
             catalog.get("shared").unwrap().source,
-            SkillSource::ProjectCapy
+            SkillSource::Project {
+                kind: SkillKind::Capy,
+                location: None,
+            }
         );
         assert_eq!(
             catalog.get("shared").unwrap().description,
             "From project .capy"
         );
+        assert_eq!(catalog.get("shared").unwrap().shadowed.len(), 1);
         assert_eq!(
             catalog.get("agents-only").unwrap().source,
-            SkillSource::ProjectAgents
+            SkillSource::Project {
+                kind: SkillKind::Agents,
+                location: None,
+            }
         );
         assert_eq!(
             catalog.get("claude-only").unwrap().source,
-            SkillSource::ProjectClaude
+            SkillSource::Project {
+                kind: SkillKind::Claude,
+                location: None,
+            }
         );
-        assert_eq!(catalog.get("user-only").unwrap().source, SkillSource::User);
+        assert_eq!(
+            catalog.get("user-capy").unwrap().source,
+            SkillSource::User {
+                kind: SkillKind::Capy
+            }
+        );
+        assert_eq!(
+            catalog.get("user-agents").unwrap().source,
+            SkillSource::User {
+                kind: SkillKind::Agents
+            }
+        );
+        assert_eq!(
+            catalog.get("user-claude").unwrap().source,
+            SkillSource::User {
+                kind: SkillKind::Claude
+            }
+        );
 
-        // One single startup warning lists all duplicates and invalid skills.
+        // Startup warning includes only the invalid skill, never shadowed duplicates.
         let warning = catalog.warning().expect("expected startup warning");
-        assert!(warning.starts_with("⚠ Skipped 4 skill issue(s) at startup:"));
-        assert!(warning.contains("duplicate skill `shared`"));
-        assert!(warning.contains("duplicate skill `agents-only`"));
-        assert!(warning.contains("duplicate skill `claude-only`"));
+        assert!(
+            warning.starts_with("⚠ Skipped 1 skill issue(s) at startup:"),
+            "{warning}"
+        );
         assert!(warning.contains("missing required `description`"));
+        assert!(!warning.contains("duplicate"));
+
+        // /skills lists source labels and shadowed duplicates.
+        let listed = catalog.describe(|_| false);
+        assert!(listed.contains("project .capy ·"), "{listed}");
+        assert!(listed.contains("user ~/.agents ·"), "{listed}");
+        assert!(listed.contains("user ~/.claude ·"), "{listed}");
+        assert!(
+            listed.contains("also in project .agents ·") && listed.contains(", shadowed"),
+            "{listed}"
+        );
+        assert!(listed.contains("also in user ~/.claude ·"), "{listed}");
     }
 
     #[test]
-    fn discovery_deduplicates_when_workspace_is_home() {
+    fn discovery_walks_up_to_git_root_and_stops_there() {
+        let outer = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let repo = outer.path().join("repo");
+        let pkg = repo.join("packages/app");
+        let sub = pkg.join("src");
+        fs::create_dir_all(&sub).unwrap();
+
+        // Above git root: must never be discovered.
+        write_skill(
+            &outer.path().join(".capy/skills"),
+            "above-repo",
+            "---\nname: above-repo\ndescription: Outside git root.\n---\nBody\n",
+        );
+        // At git root: `.claude/skills` and a shadowed copy of `override-me`.
+        write_skill(
+            &repo.join(".claude/skills"),
+            "repo-skill",
+            "---\nname: repo-skill\ndescription: From repo root.\n---\nBody\n",
+        );
+        write_skill(
+            &repo.join(".capy/skills"),
+            "override-me",
+            "---\nname: override-me\ndescription: From repo root.\n---\nBody\n",
+        );
+        // Intermediate directory `packages/app`.
+        write_skill(
+            &pkg.join(".agents/skills"),
+            "pkg-skill",
+            "---\nname: pkg-skill\ndescription: From packages/app.\n---\nBody\n",
+        );
+        write_skill(
+            &pkg.join(".claude/skills"),
+            "override-me",
+            "---\nname: override-me\ndescription: From packages/app.\n---\nBody\n",
+        );
+        // Nearest (workspace `packages/app/src`): `.claude` here still beats `.capy` at repo root.
+        write_skill(
+            &sub.join(".claude/skills"),
+            "override-me",
+            "---\nname: override-me\ndescription: From workspace.\n---\nBody\n",
+        );
+
+        let catalog = SkillCatalog::discover(&sub, Some(&repo), Some(home.path()), true);
+        let names: Vec<&str> = catalog.skills().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["override-me", "pkg-skill", "repo-skill"]);
+        assert!(catalog.warning().is_none(), "{:?}", catalog.warning());
+
+        let winner = catalog.get("override-me").unwrap();
+        assert_eq!(winner.description, "From workspace.");
+        assert_eq!(winner.source.label(), "project .claude");
+        assert_eq!(winner.shadowed.len(), 2);
+        assert_eq!(
+            winner.shadowed[0].source.label(),
+            "project .claude (packages/app)"
+        );
+        assert_eq!(
+            winner.shadowed[1].source.label(),
+            "project .capy (repo root)"
+        );
+
+        assert_eq!(
+            catalog.get("pkg-skill").unwrap().source.label(),
+            "project .agents (packages/app)"
+        );
+        assert_eq!(
+            catalog.get("repo-skill").unwrap().source.label(),
+            "project .claude (repo root)"
+        );
+
+        let described = catalog.describe(|_| false);
+        assert!(
+            described.contains("project .claude (repo root) ·"),
+            "{described}"
+        );
+        assert!(
+            described.contains("project .agents (packages/app) ·"),
+            "{described}"
+        );
+        assert!(
+            described.contains("also in project .capy (repo root) ·"),
+            "{described}"
+        );
+
+        // Without a git root, discovery only scans workspace `sub` (never walks up to `pkg` or `repo`).
+        let no_git = SkillCatalog::discover(&sub, None, Some(home.path()), true);
+        let names: Vec<&str> = no_git.skills().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["override-me"]);
+        assert!(no_git.get("override-me").unwrap().shadowed.is_empty());
+    }
+
+    #[test]
+    fn session_prompt_git_root_feeds_subfolder_skill_discovery() {
+        let outer = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let repo = outer.path().join("repo");
+        let sub = repo.join("src");
+        fs::create_dir_all(&sub).unwrap();
+
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        write_skill(
+            &outer.path().join(".capy/skills"),
+            "outside",
+            "---\nname: outside\ndescription: Above git root.\n---\nBody\n",
+        );
+        write_skill(
+            &repo.join(".claude/skills"),
+            "repo-root-skill",
+            "---\nname: repo-root-skill\ndescription: Found via SessionPrompt::git_root.\n---\nBody\n",
+        );
+        write_skill(
+            &home.path().join(".agents/skills"),
+            "user-skill",
+            "---\nname: user-skill\ndescription: Found in home .agents.\n---\nBody\n",
+        );
+
+        let prompt = crate::prompt::SessionPrompt::capture_in(sub).unwrap();
+        assert_eq!(
+            prompt.git_root(),
+            Some(repo.canonicalize().unwrap().as_path())
+        );
+
+        let catalog = SkillCatalog::discover(
+            prompt.workspace_root(),
+            prompt.git_root(),
+            Some(home.path()),
+            true,
+        );
+        let names: Vec<&str> = catalog.skills().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["repo-root-skill", "user-skill"]);
+        assert_eq!(
+            catalog.get("repo-root-skill").unwrap().source.label(),
+            "project .claude (repo root)"
+        );
+        assert_eq!(
+            catalog.get("user-skill").unwrap().source.label(),
+            "user ~/.agents"
+        );
+        assert!(catalog.warning().is_none(), "{:?}", catalog.warning());
+    }
+
+    #[test]
+    fn external_skills_opt_out_via_env_and_config() {
+        // Env and config resolution without mutating process env.
+        assert!(external_skills_enabled(true, None));
+        assert!(external_skills_enabled(true, Some(OsStr::new(""))));
+        assert!(external_skills_enabled(true, Some(OsStr::new("0"))));
+        assert!(external_skills_enabled(true, Some(OsStr::new("false"))));
+        assert!(!external_skills_enabled(true, Some(OsStr::new("1"))));
+        assert!(!external_skills_enabled(true, Some(OsStr::new("true"))));
+        assert!(!external_skills_enabled(true, Some(OsStr::new("TRUE"))));
+        assert!(!external_skills_enabled(false, None));
+        assert!(!external_skills_enabled(false, Some(OsStr::new("0"))));
+
+        // Config file `[skills] external = false` integrates cleanly with discovery.
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let sub = repo.join("src");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&sub).unwrap();
+
+        let config_path = home.join(".capy/config.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, "[skills]\nexternal = false\n").unwrap();
+        let registry = crate::llm::Registry::load(Some(&config_path));
+        assert!(!registry.external_skills());
+
+        write_skill(
+            &sub.join(".capy/skills"),
+            "ws-capy",
+            "---\nname: ws-capy\ndescription: Workspace .capy.\n---\nBody\n",
+        );
+        write_skill(
+            &sub.join(".agents/skills"),
+            "ws-agents",
+            "---\nname: ws-agents\ndescription: Workspace .agents.\n---\nBody\n",
+        );
+        write_skill(
+            &repo.join(".capy/skills"),
+            "root-capy",
+            "---\nname: root-capy\ndescription: Repo .capy.\n---\nBody\n",
+        );
+        write_skill(
+            &repo.join(".claude/skills"),
+            "root-claude",
+            "---\nname: root-claude\ndescription: Repo .claude.\n---\nBody\n",
+        );
+        write_skill(
+            &home.join(".capy/skills"),
+            "home-capy",
+            "---\nname: home-capy\ndescription: User .capy.\n---\nBody\n",
+        );
+        write_skill(
+            &home.join(".agents/skills"),
+            "home-agents",
+            "---\nname: home-agents\ndescription: User .agents.\n---\nBody\n",
+        );
+        write_skill(
+            &home.join(".claude/skills"),
+            "home-claude",
+            "---\nname: home-claude\ndescription: User .claude.\n---\nBody\n",
+        );
+
+        let via_config = SkillCatalog::discover(
+            &sub,
+            Some(&repo),
+            Some(&home),
+            external_skills_enabled(registry.external_skills(), None),
+        );
+        let names: Vec<&str> = via_config
+            .skills()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["home-capy", "root-capy", "ws-capy"]);
+        assert!(
+            via_config
+                .describe(|_| false)
+                .contains("External skill folders")
+        );
+
+        let via_env = SkillCatalog::discover(
+            &sub,
+            Some(&repo),
+            Some(&home),
+            external_skills_enabled(true, Some(OsStr::new("1"))),
+        );
+        let names: Vec<&str> = via_env.skills().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["home-capy", "root-capy", "ws-capy"]);
+    }
+
+    #[test]
+    fn discovery_deduplicates_when_workspace_is_home_or_git_root() {
         let dir = TempDir::new().unwrap();
         write_skill(
             &dir.path().join(".capy/skills"),
             "solo",
             "---\nname: solo\ndescription: Only once.\n---\nBody\n",
         );
-        let catalog = SkillCatalog::discover(dir.path(), Some(dir.path()));
+        let catalog = SkillCatalog::discover(dir.path(), Some(dir.path()), Some(dir.path()), true);
         assert_eq!(catalog.skills().len(), 1);
+        assert!(catalog.skills()[0].shadowed.is_empty());
+        assert_eq!(catalog.skills()[0].source.label(), "project .capy");
         assert!(catalog.warning().is_none(), "{:?}", catalog.warning());
     }
 
@@ -1248,8 +1705,14 @@ description: Write clear documentation
             ),
         );
 
-        let roots = [(SkillSource::ProjectCapy, skills_root)];
-        let catalog = SkillCatalog::discover_from_roots(&roots, 2, 1024);
+        let roots = [(
+            SkillSource::Project {
+                kind: SkillKind::Capy,
+                location: None,
+            },
+            skills_root,
+        )];
+        let catalog = SkillCatalog::discover_from_roots(&roots, 2, 1024, true);
         let names: Vec<&str> = catalog.skills().iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["alpha", "beta"]);
         let warning = catalog.warning().unwrap();
@@ -1262,9 +1725,10 @@ description: Write clear documentation
 
     #[cfg(unix)]
     #[test]
-    fn discovery_follows_symlinked_skill_directories() {
+    fn discovery_follows_and_deduplicates_symlinked_roots_and_skills() {
         use std::os::unix::fs::symlink;
         let workspace = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
         let target = TempDir::new().unwrap();
         let real_skill = target.path().join("linked-skill");
         fs::create_dir_all(&real_skill).unwrap();
@@ -1273,14 +1737,31 @@ description: Write clear documentation
             "---\nname: linked-skill\ndescription: From symlink.\n---\nBody\n",
         )
         .unwrap();
-        let root = workspace.path().join(".capy/skills");
-        fs::create_dir_all(&root).unwrap();
-        symlink(&real_skill, root.join("linked-skill")).unwrap();
 
-        let catalog = SkillCatalog::discover(workspace.path(), None);
-        assert_eq!(catalog.skills().len(), 1);
-        assert_eq!(catalog.skills()[0].name, "linked-skill");
-        assert!(catalog.warning().is_none());
+        // Skill-level symlink present in both .capy and .agents -> loads once, not shadowed.
+        let capy_root = workspace.path().join(".capy/skills");
+        let agents_root = workspace.path().join(".agents/skills");
+        fs::create_dir_all(&capy_root).unwrap();
+        fs::create_dir_all(&agents_root).unwrap();
+        symlink(&real_skill, capy_root.join("linked-skill")).unwrap();
+        symlink(&real_skill, agents_root.join("linked-skill")).unwrap();
+
+        // Root-level symlink: ~/.claude/skills -> ~/.agents/skills -> loads once, not shadowed.
+        let home_agents = home.path().join(".agents/skills");
+        write_skill(
+            &home_agents,
+            "user-linked",
+            "---\nname: user-linked\ndescription: Shared home root.\n---\nBody\n",
+        );
+        fs::create_dir_all(home.path().join(".claude")).unwrap();
+        symlink(&home_agents, home.path().join(".claude/skills")).unwrap();
+
+        let catalog = SkillCatalog::discover(workspace.path(), None, Some(home.path()), true);
+        let names: Vec<&str> = catalog.skills().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["linked-skill", "user-linked"]);
+        assert!(catalog.get("linked-skill").unwrap().shadowed.is_empty());
+        assert!(catalog.get("user-linked").unwrap().shadowed.is_empty());
+        assert!(catalog.warning().is_none(), "{:?}", catalog.warning());
     }
 
     #[test]
@@ -1301,7 +1782,7 @@ description: Write clear documentation
             "---\nname: alpha\ndescription: First skill\n---\nSECRET_ALPHA_BODY\n",
         );
 
-        let catalog = SkillCatalog::discover(workspace.path(), None);
+        let catalog = SkillCatalog::discover(workspace.path(), None, None, true);
         let r1 = catalog.render_prompt_section().unwrap();
         let r2 = catalog.render_prompt_section().unwrap();
         assert_eq!(
@@ -1335,7 +1816,7 @@ description: Write clear documentation
             "---\nname: config\ndescription: Shadowed by builtin.\n---\nShould not run\n",
         );
 
-        let catalog = SkillCatalog::discover(workspace.path(), None);
+        let catalog = SkillCatalog::discover(workspace.path(), None, None, true);
         let is_builtin = |name: &str| matches!(name, "/model" | "/effort" | "/config" | "/skills");
 
         // Built-in name wins even when a skill shares the name.

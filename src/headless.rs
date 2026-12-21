@@ -485,7 +485,16 @@ fn drive(runtime: &tokio::runtime::Runtime, options: Options, prompt: String) ->
     };
     // The same skills the TUI offers, so a headless run can use them too
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let skills = crate::skills::SkillCatalog::discover(session.workspace_root(), home.as_deref());
+    let external = crate::skills::external_skills_enabled(
+        crate::llm::REGISTRY.external_skills(),
+        std::env::var_os("CAPY_DISABLE_EXTERNAL_SKILLS").as_deref(),
+    );
+    let skills = crate::skills::SkillCatalog::discover(
+        session.workspace_root(),
+        session.git_root(),
+        home.as_deref(),
+        external,
+    );
     if let Some(warning) = skills.warning() {
         eprintln!("capy: warning: {warning}");
     }

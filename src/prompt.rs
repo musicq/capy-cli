@@ -128,6 +128,11 @@ impl SessionPrompt {
         &self.cwd
     }
 
+    /// The Git repository root, if the workspace is inside a Git repository.
+    pub fn git_root(&self) -> Option<&Path> {
+        self.git.as_ref().map(|git| Path::new(&git.root))
+    }
+
     /// Input history stays shared across workspaces within one Git project.
     pub fn history_dir(&self) -> PathBuf {
         let dir = self
@@ -700,12 +705,14 @@ mod tests {
         assert!(rendered.contains("- Workspace root: /workspace/demo\n"));
         assert!(rendered.contains("stay inside this workspace unless the user asks otherwise"));
         assert!(rendered.contains("- Git: not a git repository\n"));
+        assert_eq!(snap.git_root(), None);
         assert_eq!(snap.history_dir(), snap.workspace_root());
 
         snap.git = Some(GitInfo {
             root: "/workspace/demo".into(),
             head: GitHead::Branch("main".into()),
         });
+        assert_eq!(snap.git_root(), Some(Path::new("/workspace/demo")));
         let rendered = snap.render_session_part(model);
         assert!(rendered.contains("- Workspace root: /workspace/demo\n"));
         assert!(rendered.contains("- Git: repository root /workspace/demo, branch main\n"));

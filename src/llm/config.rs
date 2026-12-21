@@ -44,6 +44,8 @@ pub struct Registry {
     file: Option<PathBuf>,
     /// Distinguish a missing file from one we found but couldn't use.
     status: &'static str,
+    /// Whether to scan borrowed skill folders (`.agents/skills`, `.claude/skills`).
+    external_skills: bool,
 }
 
 /// Read the whole file before applying any settings so a bad entry can't leave a partial configuration.
@@ -62,6 +64,22 @@ struct Config {
     /// so a bad server entry can't take the models down with it.
     #[serde(rename = "mcp_servers")]
     _mcp_servers: Option<toml::Value>,
+    /// Skill discovery settings (`[skills]`).
+    skills: SkillsConfig,
+}
+
+/// Skill discovery settings under `[skills]`.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SkillsConfig {
+    /// Also scan `.agents/skills` and `.claude/skills` (project and user). Default: true.
+    external: bool,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self { external: true }
+    }
 }
 
 /// One `[providers.NAME]` table can also redirect built-ins without redefining their capabilities.
@@ -106,6 +124,7 @@ struct BuiltConfig {
     web: Option<WebApi>,
     startup: Option<String>,
     effort: Option<String>,
+    external_skills: bool,
 }
 
 impl Registry {
@@ -122,6 +141,7 @@ impl Registry {
             path: path.map_or_else(|| "~/.capy/config.toml".into(), |p| p.display().to_string()),
             file: path.map(Path::to_path_buf),
             status: "no HOME, not loaded",
+            external_skills: true,
         };
         let Some(path) = path else { return registry };
         let text = match fs::read_to_string(path) {
@@ -147,9 +167,11 @@ impl Registry {
                 web,
                 startup,
                 effort,
+                external_skills,
             }) => {
                 registry.models = models;
                 registry.web = web;
+                registry.external_skills = external_skills;
                 registry.status = "exists, loaded";
                 if let Some(name) = startup {
                     if registry.find(&name).is_some() {
@@ -198,6 +220,11 @@ impl Registry {
         self.startup_effort
     }
 
+    /// Whether external skill folders (`.agents/skills`, `.claude/skills`) are enabled in config.
+    pub fn external_skills(&self) -> bool {
+        self.external_skills
+    }
+
     /// Remember a pick for the next start: set `model`, and `effort` when it differs from the model's default
     /// (otherwise remove it, so a later change to the default applies). The rest of the file, comments and
     /// formatting included, stays as it is. Without a file path (no HOME, tests) nothing is written
@@ -227,6 +254,9 @@ impl Registry {
                 web.base_url
             )),
             None => text.push_str("\nWeb tools off (missing DeepSeek key)\n"),
+        }
+        if !self.external_skills {
+            text.push_str("\nExternal skills off (`.agents`, `.claude` disabled in config)\n");
         }
         // A provider may have different endpoints or key sources on individual models.
         let mut groups = BTreeMap::new();
@@ -432,6 +462,7 @@ impl Config {
             web,
             startup: self.model,
             effort: self.effort,
+            external_skills: self.skills.external,
         })
     }
 }
@@ -866,5 +897,47 @@ mod tests {
         assert_eq!(registry.startup().name(), "deepseek/deepseek-flash");
         assert_eq!(registry.startup_effort(), None);
         assert!(registry.warning.unwrap().contains("has no effort `xhigh`"));
+    }
+
+    #[test]
+    fn skills_external_config_defaults_opt_out_validation_and_save_preservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // Missing file defaults to true.
+        assert!(Registry::load(Some(&path)).external_skills());
+
+        // Explicit [skills] external = false disables external skill folders.
+        fs::write(&path, "[skills]\nexternal = false\n").unwrap();
+        let registry = Registry::load(Some(&path));
+        assert!(registry.warning.is_none(), "{:?}", registry.warning);
+        assert!(!registry.external_skills());
+        assert!(registry.describe().contains("External skills off"));
+
+        // Saving model choice keeps [skills] intact.
+        let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+        registry.save_choice(opus, None).unwrap();
+        let reloaded = Registry::load(Some(&path));
+        assert!(reloaded.warning.is_none(), "{:?}", reloaded.warning);
+        assert!(!reloaded.external_skills());
+        assert_eq!(reloaded.startup().name(), "anthropic/claude-opus-5-5");
+
+        // Empty [skills] table keeps the default true.
+        fs::write(&path, "[skills]\n").unwrap();
+        let registry = Registry::load(Some(&path));
+        assert!(registry.warning.is_none(), "{:?}", registry.warning);
+        assert!(registry.external_skills());
+
+        // Unknown field or wrong type in [skills] rejects the config with a warning and restores defaults.
+        for bad in [
+            "[skills]\nexternal = false\nextra = true\n",
+            "[skills]\nexternal = 'no'\n",
+        ] {
+            fs::write(&path, bad).unwrap();
+            let registry = Registry::load(Some(&path));
+            assert!(registry.external_skills());
+            assert!(registry.describe().contains("exists, not loaded"));
+            assert!(registry.warning.is_some());
+        }
     }
 }
