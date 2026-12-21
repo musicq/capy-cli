@@ -51,6 +51,29 @@ Use only trusted endpoints. Overriding a built-in provider's `base_url`
 directs its credentials and conversation to that URL. To use independent
 credentials for a compatible service, give it a separate provider name.
 
+## Web search
+
+Capy offers `web_search` and `web_fetch` to every chat model, including Claude
+and custom models, when it finds a DeepSeek key at startup. Set
+`DEEPSEEK_API_KEY` or configure `api_key_env` or `api_key` under
+`[providers.deepseek]`. Check `/config` for the status and key source.
+Without a key, both tools are omitted.
+
+These tools run without an approval prompt. **Queries and URLs go to DeepSeek
+even when chatting with Claude.** Results go back to the active chat model.
+Keep secrets out of queries and URLs. A provider-level `base_url` routes both
+tools and the key through that endpoint instead of `https://api.deepseek.com`.
+Capy keeps proxy path prefixes and appends `/v1/tools/search` or
+`/v1/tools/fetch`, using a trailing `/v1` only once. Individual `[[models]]`
+overrides apply only to chat.
+
+[DeepSeek Search and Fetch](https://api-docs.deepseek.com/guides/search/)
+each cost $0.75 per 1,000 successful requests with results. Empty searches
+and errors are free. Search returns 8 results by default (1–20). Fetch
+returns up to 48,000 characters of Markdown per call. Continuing with
+`offset` skips that many characters from the start of the page and makes
+another request. The session cost estimate includes these charges.
+
 ## Custom models
 
 Each `[[models]]` entry requires `provider`, `id` and `api`. Set `api` to

@@ -32,6 +32,8 @@ pub enum AgentEvent {
         reason: &'static str,
         reply: oneshot::Sender<bool>,
     },
+    /// A successful, billable DeepSeek search or fetch, independent of the chat model.
+    WebRequest,
     /// A tool finished running. Also goes into the history
     ToolResult(ToolResult),
     /// Something went wrong; the turn ends early
@@ -54,7 +56,7 @@ pub async fn run_turn(
         system,
         effort,
         messages: history,
-        tools: tools::specs(),
+        tools: tools::specs(llm::REGISTRY.web.is_some()),
     };
 
     if let Err(e) = turn(model, ctx, &project_root, &events).await {
@@ -188,6 +190,9 @@ async fn run_calls(
             return Ok(false);
         }
         let result = tools::run(call).await;
+        if tools::billed_web_call(call, &result) {
+            emit(events, AgentEvent::WebRequest)?;
+        }
         messages.push(Message::ToolResult(result.clone()));
         emit(events, AgentEvent::ToolResult(result))?;
     }
@@ -536,7 +541,7 @@ mod tests {
         for event in rx.try_iter() {
             match event {
                 AgentEvent::RequestStart => println!("-> request the model"),
-                AgentEvent::Stream(_) => {}
+                AgentEvent::Stream(_) | AgentEvent::WebRequest => {}
                 AgentEvent::Reply(reply) => {
                     for call in reply.tool_calls() {
                         println!("  call {}", tools::describe(call));

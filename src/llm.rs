@@ -15,6 +15,7 @@ mod stream;
 mod types;
 
 pub use config::{REGISTRY, Registry};
+pub use http::WebApi;
 #[cfg(test)]
 pub use model::DEFAULT_MODEL;
 pub use model::{Api, Model, Price};

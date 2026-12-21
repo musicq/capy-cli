@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
+use super::http::WebApi;
 use super::model::{self, Api, DEFAULT_MODEL, Model, Price};
 use toml_edit::DocumentMut;
 
@@ -30,6 +31,7 @@ pub static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 pub struct Registry {
     /// Shared by the picker and the adapters so every listed model can be selected.
     pub models: Vec<Model>,
+    pub web: Option<WebApi>,
     /// Combine startup problems into one UI message that stays out of the model's history.
     pub warning: Option<String>,
     /// The model this session started with. A later pick is saved to the file for the next start, not here.
@@ -95,12 +97,21 @@ struct Entry {
     price: Option<Price>,
 }
 
+struct BuiltConfig {
+    models: Vec<Model>,
+    web: Option<WebApi>,
+    startup: Option<String>,
+    effort: Option<String>,
+}
+
 impl Registry {
     /// Start from working defaults so a missing or invalid file can't prevent startup.
     /// Accept the path here so tests can use a temporary directory or skip file access entirely.
     pub fn load(path: Option<&Path>) -> Self {
+        let mut models = model::builtins();
         let mut registry = Self {
-            models: model::builtins(),
+            web: WebApi::resolve(deepseek(&mut models)),
+            models,
             warning: None,
             startup: DEFAULT_MODEL.into(),
             startup_effort: None,
@@ -127,8 +138,14 @@ impl Registry {
         let parsed = parse(&text);
         let mut warnings = Vec::new();
         match parsed.and_then(Config::build) {
-            Ok((models, startup, effort)) => {
+            Ok(BuiltConfig {
+                models,
+                web,
+                startup,
+                effort,
+            }) => {
                 registry.models = models;
+                registry.web = web;
                 registry.status = "exists, loaded";
                 if let Some(name) = startup {
                     if registry.find(&name).is_some() {
@@ -199,6 +216,14 @@ impl Registry {
             "Config file `{}` ({})\n\nStartup model `{}`{effort}\n",
             self.path, self.status, self.startup
         );
+        match &self.web {
+            Some(web) => text.push_str(&format!(
+                "\nWeb tools on (DeepSeek, {}, `{}`)\n",
+                web.source(),
+                web.base_url
+            )),
+            None => text.push_str("\nWeb tools off (missing DeepSeek key)\n"),
+        }
         // A provider may have different endpoints or key sources on individual models.
         let mut groups = BTreeMap::new();
         for model in &self.models {
@@ -320,6 +345,13 @@ fn parse(text: &str) -> Result<Config> {
     })
 }
 
+fn deepseek(models: &mut [Model]) -> &mut Model {
+    models
+        .iter_mut()
+        .find(|m| m.provider == "deepseek")
+        .expect("built-in DeepSeek model")
+}
+
 impl Config {
     /// Apply shared settings first so individual entries can override the URL and variable.
     fn apply_provider(providers: &BTreeMap<String, Provider>, model: &mut Model) {
@@ -333,11 +365,16 @@ impl Config {
     }
 
     /// Merge entries before checking the startup name so a custom model can be the default.
-    fn build(self) -> Result<(Vec<Model>, Option<String>, Option<String>)> {
+    fn build(self) -> Result<BuiltConfig> {
         let mut models = model::builtins();
         for model in &mut models {
             Self::apply_provider(&self.providers, model);
         }
+        // A [[models]] override is for chat only. Never redirect the shared web
+        // credential to an individual model's endpoint.
+        let provider = deepseek(&mut models);
+        validate(provider)?;
+        let web = WebApi::resolve(provider);
         for entry in self.models {
             ensure!(
                 !entry.provider.is_empty()
@@ -386,7 +423,12 @@ impl Config {
         for model in &mut models {
             validate(model)?;
         }
-        Ok((models, self.model, self.effort))
+        Ok(BuiltConfig {
+            models,
+            web,
+            startup: self.model,
+            effort: self.effort,
+        })
     }
 }
 
@@ -480,7 +522,7 @@ mod tests {
             ))
             .unwrap()
             .build()
-            .map(|(mut models, ..)| models.pop().unwrap())
+            .map(|mut config| config.models.pop().unwrap())
         };
         assert!(build("anthropic", "").unwrap().efforts.is_empty());
         assert!(build("openai", "effort='high'").is_err());
@@ -501,7 +543,9 @@ mod tests {
             .split_once("```")
             .unwrap()
             .0;
-        let (models, startup, _) = parse(example).unwrap().build().unwrap();
+        let BuiltConfig {
+            models, startup, ..
+        } = parse(example).unwrap().build().unwrap();
         assert_eq!(startup.as_deref(), Some("anthropic/claude-opus-5-5"));
         let custom = models
             .iter()
@@ -604,6 +648,50 @@ mod tests {
             assert!(warning.contains("config.toml"));
             assert!(!warning.contains("SECRET"));
         }
+    }
+
+    #[test]
+    fn web_uses_provider_even_when_a_builtin_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+            model = "anthropic/claude-opus-5-5"
+            [providers.deepseek]
+            base_url = "https://proxy.example/prefix/"
+            api_key = "SECRET"
+            [[models]]
+            provider = "deepseek"
+            id = "deepseek-flash"
+            api = "openai"
+            base_url = "https://chat.example"
+        "#,
+        )
+        .unwrap();
+        let mut registry = Registry::load(Some(&path));
+        let text = registry.describe();
+        assert!(
+            text.contains("Web tools on (DeepSeek, config file, `https://proxy.example/prefix`)")
+        );
+        assert!(!text.contains("SECRET"));
+        let request = registry
+            .web
+            .as_ref()
+            .unwrap()
+            .request(&reqwest::Client::new(), "search")
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "https://proxy.example/prefix/v1/tools/search"
+        );
+        registry.web = None;
+        assert!(
+            registry
+                .describe()
+                .contains("Web tools off (missing DeepSeek key)")
+        );
     }
 
     #[test]

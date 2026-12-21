@@ -17,6 +17,7 @@ use crate::llm::{Price, Usage};
 
 /// Blank cells between columns in the hover breakdown card
 const GAP: &str = "  ";
+const WEB_REQUEST_USD: f64 = 0.00075;
 /// Cap long custom model names in the breakdown card so the columns stay compact
 const MAX_MODEL_WIDTH: usize = 26;
 
@@ -61,6 +62,8 @@ pub enum Cost {
 #[derive(Default)]
 pub struct UsageMeter {
     view: UsageView,
+    /// Billable DeepSeek requests across all models, separate from token counts.
+    pub web_requests: u64,
     /// Where the meter was last drawn; empty when hidden (no usage yet, narrow terminal, or panel up)
     area: Rect,
     /// The mouse is over the meter
@@ -114,13 +117,13 @@ impl UsageMeter {
     /// Before the first usage arrives, or when there isn't enough room, nothing is drawn
     pub fn render(&mut self, models: &[ModelUsage<'_>], border: Rect, buf: &mut Buffer) {
         let total_tokens = sum_usage(models).total();
-        if total_tokens == 0 {
+        if total_tokens == 0 && self.web_requests == 0 {
             self.area = Rect::default();
             return;
         }
         let label = match self.view {
             UsageView::Tokens => format_tokens(total_tokens),
-            UsageView::Cost => format_cost(total_cost(models)),
+            UsageView::Cost => format_cost(total_cost(models, self.web_requests)),
         };
         // One blank cell on each side so it reads clearly against the border and is easier to click
         let text = format!(" {label} ");
@@ -155,12 +158,12 @@ impl UsageMeter {
             return;
         }
         let used: Vec<&ModelUsage<'_>> = models.iter().filter(|m| !m.usage.is_empty()).collect();
-        if used.is_empty() {
+        if used.is_empty() && self.web_requests == 0 {
             return;
         }
 
         let totals = sum_usage(models);
-        let session_cost = total_cost(models);
+        let session_cost = total_cost(models, self.web_requests);
         let show_models = used.len() > 1;
 
         let model_rows: Vec<(String, String, String)> = if show_models {
@@ -177,7 +180,7 @@ impl UsageMeter {
             Vec::new()
         };
 
-        let category_rows = [
+        let mut category_rows = vec![
             (
                 "input",
                 format_count(totals.input),
@@ -199,6 +202,13 @@ impl UsageMeter {
                 format_cost(bucket_cost(models, |u| u.output, |p| p.output)),
             ),
         ];
+        if self.web_requests > 0 {
+            category_rows.push((
+                "web calls",
+                format_count(self.web_requests),
+                format_usd(self.web_requests as f64 * WEB_REQUEST_USD),
+            ));
+        }
         let total_row = (
             "total",
             format_count(totals.total()),
@@ -386,9 +396,9 @@ pub fn model_cost(usage: Usage, price: Price) -> Cost {
 }
 
 /// Estimated total cost across all models used in the session
-pub fn total_cost(models: &[ModelUsage<'_>]) -> Cost {
-    let mut known = 0.0;
-    let mut any_known = false;
+pub fn total_cost(models: &[ModelUsage<'_>], web_requests: u64) -> Cost {
+    let mut known = web_requests as f64 * WEB_REQUEST_USD;
+    let mut any_known = web_requests > 0;
     let mut any_unknown = false;
     for m in models {
         if m.usage.is_empty() {
@@ -652,7 +662,10 @@ mod tests {
                 price: Price::default(),
             },
         ];
-        match total_cost(&models) {
+        assert_eq!(total_cost(&[], 2), Cost::Exact(0.0015));
+        assert_eq!(total_cost(&models[1..], 1), Cost::Partial(0.00075));
+        assert_eq!(total_cost(&models[..1], 1), Cost::Exact(0.80 + 0.00075));
+        match total_cost(&models, 0) {
             Cost::Partial(usd) => assert!((usd - 0.80).abs() < 1e-9, "{usd}"),
             other => panic!("expected partial total, got {other:?}"),
         }

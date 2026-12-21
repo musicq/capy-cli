@@ -35,6 +35,33 @@ fn key(model: &Model) -> Option<Key> {
     lookup(model, |name| std::env::var(name).ok())
 }
 
+/// Standalone DeepSeek tools share one provider credential across all chat models.
+/// Resolve it once so the prompt, tool list and /config agree throughout the session.
+pub struct WebApi {
+    pub base_url: String,
+    key: Key,
+}
+
+impl WebApi {
+    pub(super) fn resolve(model: &Model) -> Option<Self> {
+        Some(Self {
+            base_url: model.base_url.clone(),
+            key: key(model)?,
+        })
+    }
+
+    pub(super) fn source(&self) -> &str {
+        &self.key.source
+    }
+
+    pub fn request(&self, client: &reqwest::Client, tool: &str) -> reqwest::RequestBuilder {
+        let base = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
+        client
+            .post(format!("{base}/v1/tools/{tool}"))
+            .bearer_auth(&self.key.value)
+    }
+}
+
 impl Model {
     /// Let `/model` and `/config` check for a key without exposing its value or running ant.
     pub fn key_source(&self) -> Option<String> {

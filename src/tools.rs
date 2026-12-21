@@ -13,6 +13,9 @@ mod grep;
 mod ls;
 mod read_file;
 mod risk;
+mod web;
+mod web_fetch;
+mod web_search;
 mod write_file;
 
 use anyhow::{Context as _, bail};
@@ -20,12 +23,12 @@ use ignore::WalkBuilder;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::llm::{ToolCall, ToolResult, ToolSpec};
+use crate::llm::{REGISTRY, ToolCall, ToolResult, ToolSpec};
 pub use risk::risk;
 
 /// The tool list sent to the model
-pub fn specs() -> Vec<ToolSpec> {
-    vec![
+pub fn specs(web_enabled: bool) -> Vec<ToolSpec> {
+    let mut tools = vec![
         read_file::spec(),
         ls::spec(),
         glob::spec(),
@@ -33,7 +36,11 @@ pub fn specs() -> Vec<ToolSpec> {
         edit_file::spec(),
         write_file::spec(),
         bash::spec(),
-    ]
+    ];
+    if web_enabled {
+        tools.extend([web_search::spec(), web_fetch::spec()]);
+    }
+    tools
 }
 
 /// Show at most this many lines in the approval preview
@@ -83,6 +90,11 @@ pub async fn run(call: &ToolCall) -> ToolResult {
         "edit_file" => edit_file::run(&call.arguments).await,
         "write_file" => write_file::run(&call.arguments).await,
         "bash" => bash::run(&call.arguments).await,
+        "web_search" | "web_fetch" => match &REGISTRY.web {
+            Some(api) if call.name == "web_search" => web_search::run(api, &call.arguments).await,
+            Some(api) => web_fetch::run(api, &call.arguments).await,
+            None => Err(anyhow::anyhow!("web tools need a DeepSeek API key")),
+        },
         other => Err(anyhow::anyhow!("no tool named {other}")),
     };
     match result {
@@ -97,6 +109,16 @@ pub async fn run(call: &ToolCall) -> ToolResult {
             is_error: true,
         },
     }
+}
+
+/// Empty searches and failed requests are free.
+pub fn billed_web_call(call: &ToolCall, result: &ToolResult) -> bool {
+    !result.is_error
+        && match call.name.as_str() {
+            "web_search" => result.content != web_search::EMPTY,
+            "web_fetch" => true,
+            _ => false,
+        }
 }
 
 /// One line for the UI: which tool was called, on what
@@ -129,11 +151,16 @@ pub fn describe(call: &ToolCall) -> String {
             None => format!("{}  {}", call.name, arg("pattern")),
         },
         // Multi-line commands show only the first line, long ones are cut
-        "bash" => {
-            let first = arg("command").lines().next().unwrap_or("");
+        "bash" | "web_search" | "web_fetch" => {
+            let value = arg(match call.name.as_str() {
+                "web_search" => "query",
+                "web_fetch" => "url",
+                _ => "command",
+            });
+            let first = value.lines().next().unwrap_or("");
             let short: String = first.chars().take(80).collect();
-            let more = short.len() < arg("command").len();
-            format!("bash  {short}{}", if more { " …" } else { "" })
+            let more = short.len() < value.len();
+            format!("{}  {short}{}", call.name, if more { " …" } else { "" })
         }
         other => other.to_string(),
     }
@@ -171,6 +198,8 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
         "ls" | "glob" | "grep" => summarize_search(&call.name, &result.content),
         "edit_file" => edit_file::summarize(&result.content),
         "write_file" => "written".to_string(),
+        "web_search" => web_search::summarize(&result.content),
+        "web_fetch" => web_fetch::summarize(&result.content),
         // Command output only says how many lines; expand to see the content.
         // Kept short: the status sits after the title on the same row
         "bash" => match result.content.trim_end().lines().count() {
@@ -504,6 +533,41 @@ mod tests {
         assert_eq!(summarize(&multi, &res), "edited (2 replacements)");
         let det = detail(&multi, &res).unwrap();
         assert!(det.contains("── edit 1/2 ──") && det.contains("── edit 2/2 ──"));
+    }
+
+    #[test]
+    fn web_tools_require_a_key_and_only_results_cost_money() {
+        assert!(!specs(false).iter().any(|s| s.name.starts_with("web_")));
+        for (name, args, title) in [
+            ("web_search", json!({"query": "rust"}), "web_search  rust"),
+            (
+                "web_fetch",
+                json!({"url": "https://example.org"}),
+                "web_fetch  https://example.org",
+            ),
+        ] {
+            assert!(specs(true).iter().any(|s| s.name == name));
+            let call = ToolCall {
+                id: "c".into(),
+                name: name.into(),
+                arguments: args,
+            };
+            assert_eq!(risk(&call, std::path::Path::new(".")), None);
+            assert_eq!(describe(&call), title);
+            let mut result = ToolResult {
+                call_id: "c".into(),
+                content: "ok".into(),
+                is_error: false,
+            };
+            assert!(billed_web_call(&call, &result));
+            result.is_error = true;
+            assert!(!billed_web_call(&call, &result));
+            if name == "web_search" {
+                result.is_error = false;
+                result.content = web_search::EMPTY.into();
+                assert!(!billed_web_call(&call, &result));
+            }
+        }
     }
 
     #[test]

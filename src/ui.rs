@@ -787,6 +787,7 @@ impl App {
                         reply,
                     });
                 }
+                AgentEvent::WebRequest => self.usage_meter.web_requests += 1,
                 AgentEvent::ToolResult(result) => {
                     self.turn.tool_result(messages, &result);
                     self.history.push(Message::ToolResult(result));
@@ -836,8 +837,12 @@ impl App {
         running.handle.abort();
         // Count any usage already sent before the cancel took effect
         while let Ok(event) = running.events.try_recv() {
-            if let AgentEvent::Stream(StreamEvent::Usage(usage)) = event {
-                record_usage(&mut self.usage, running.model, usage);
+            match event {
+                AgentEvent::Stream(StreamEvent::Usage(usage)) => {
+                    record_usage(&mut self.usage, running.model, usage)
+                }
+                AgentEvent::WebRequest => self.usage_meter.web_requests += 1,
+                _ => {}
             }
         }
         for call_id in self.turn.cancel(&mut self.messages) {
