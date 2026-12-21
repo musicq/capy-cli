@@ -88,6 +88,8 @@ fn detail_theme() -> Theme {
         // in most grammars it's fn / def / function / class, not a type name
         scopes: vec![
             item("keyword, storage, constant.language", SYN_KEYWORD, None),
+            // Operators (= + && ...) are keyword.operator in most grammars; in keyword colour they're too busy
+            item("keyword.operator", DETAIL_TEXT, None),
             item("string, constant.character", SYN_STRING, None),
             item("constant.numeric", SYN_NUMBER, None),
             item(
@@ -358,6 +360,8 @@ mod tests {
         assert_eq!(fg(1, "main"), Some(SYN_FUNCTION));
         assert_eq!(fg(2, "x"), Some(SYN_STRING));
         assert_eq!(fg(2, "let"), Some(SYN_KEYWORD));
+        // Operators stay plain grey
+        assert_eq!(fg(2, "="), Some(DETAIL_TEXT));
         // Never a background
         assert!(lines.iter().flatten().all(|(_, s)| s.bg.is_none()));
     }
