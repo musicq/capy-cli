@@ -1246,3 +1246,20 @@ Phase 1a rewrites how `ui::App` and `headless.rs` drive the agent, and phase
    at 5a and restart MCP servers on upgrade?
 10. **Linger time.** 10 minutes for an idle daemon with no client. Longer
     keeps MCP servers warm for a quick return, shorter frees memory sooner.
+
+### Owner decisions (2026-12-21)
+
+All ten open questions are settled as follows. Where this differs from the text above, this list wins.
+
+1. **Daemon per thread:** accepted.
+2. **Quitting while a turn runs:** the TUI detaches, the turn keeps running, and a one-line hint says how to reattach.
+3. **Signing key:** a password-protected minisign key in a protected GitHub environment; CI signs the manifest on tag builds.
+4. **Update default:** `mode = "auto"`: download and stage in the background, the user clicks to restart the client, daemons follow at their next idle point.
+5. **macOS notarization:** not planned. No capy-managed channel sets the quarantine attribute (install script via curl, self-update over HTTP, npm, cargo). The README tells users to install with the script rather than a browser download. Revisit only if browser downloads matter.
+6. **Transcripts:** stored in plain text, kept 90 days by default, with `[threads] persist = false` to opt out (which disables resume and crash recovery).
+7. **`capy -p`:** embedded by default (no process left behind, Ctrl+C stops it); `--detach` runs it in a background daemon.
+8. **Approvals with nobody attached:** wait up to 24 hours, then deny. (`capy -p` keeps its deny-and-continue policy.)
+9. **Phase 5b (MCP adoption):** not now. Stop at 5a: MCP servers are restarted by the new image while the thread is idle. 5b may be revisited later.
+10. **Linger:** 10 minutes.
+
+Distribution: GitHub Releases on `musicq/capy-cli` is the primary channel. npm and Homebrew may be added later; installs they manage are only notified about updates (section 6.3).
