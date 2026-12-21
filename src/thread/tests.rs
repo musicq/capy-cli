@@ -195,6 +195,7 @@ fn a_full_turn_round_trips_through_the_journal() {
     journal
         .append(RecordBody::Approval {
             turn: 1,
+            approval_id: None,
             call_id: "c1".into(),
             reason: Some("outside the workspace".into()),
             allowed: true,
@@ -890,7 +891,9 @@ fn prefixes_resolve_to_one_thread() {
         fx.store
             .resolve("0193a5b2-0000-7000-8000-0000000000")
             .map_err(|e| e.to_string()),
-        Err("0193a5b2-0000-7000-8000-0000000000 fits several threads: 0193a5b2, 0193a5b2".into())
+        Err("0193a5b2-0000-7000-8000-0000000000 fits several threads: \
+             0193a5b2-0000-7000-8000-000000000001, 0193a5b2-0000-7000-8000-000000000002"
+            .into())
     );
     assert!(
         matches!(fx.store.resolve("0193a5b200007000800000000000000"), Err(Error::Ambiguous(_, ids)) if ids == [a, b])
@@ -942,7 +945,10 @@ fn prune_removes_old_threads_but_skips_live_ones() {
         .as_millis() as u64;
     meta.write(&meta_path).unwrap();
 
-    assert_eq!(fx.store.prune(0, later).unwrap(), PruneReport::default());
+    assert_eq!(
+        fx.store.prune(0, later).unwrap(),
+        super::store::PruneReport::default()
+    );
     let report = fx.store.prune(store::DEFAULT_KEEP_DAYS, later).unwrap();
     assert_eq!(report.removed, vec![old_id]);
     assert_eq!(report.skipped_live, vec![old_live.id()]);
@@ -1106,6 +1112,7 @@ fn the_record_shapes_match_the_design() {
     assert_eq!(
         record(RecordBody::Approval {
             turn: 1,
+            approval_id: None,
             call_id: "c".into(),
             reason: None,
             allowed: false,

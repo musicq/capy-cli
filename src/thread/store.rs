@@ -233,6 +233,7 @@ pub struct Repair {
 }
 
 impl Repair {
+    #[allow(dead_code, reason = "the tests use it")]
     pub fn is_empty(&self) -> bool {
         *self == Repair::default()
     }
@@ -274,6 +275,11 @@ impl ThreadStore {
         }
     }
 
+    /// The store under `CAPY_HOME` or `~/.capy`; None without either
+    pub fn from_env(persist: bool) -> Option<Self> {
+        Home::from_env().map(|home| Self::new(home).with_persist(persist))
+    }
+
     /// `[threads] persist = false`: new threads are not written to disk at all (no journal, no meta, no blobs),
     /// so they cannot be resumed or recovered. Locks still work. Threads already on disk open as usual.
     pub fn with_persist(mut self, persist: bool) -> Self {
@@ -281,6 +287,7 @@ impl ThreadStore {
         self
     }
 
+    #[allow(dead_code, reason = "the tests use it")]
     pub fn home(&self) -> &Home {
         &self.home
     }
@@ -330,6 +337,7 @@ impl ThreadStore {
     }
 
     /// Is there a journal for this thread?
+    #[allow(dead_code, reason = "the tests use it")]
     pub fn exists(&self, id: ThreadId) -> bool {
         self.home.journal_file(id).is_file()
     }

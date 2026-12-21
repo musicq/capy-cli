@@ -9,7 +9,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::llm::{Model, Registry};
 
@@ -68,12 +68,75 @@ pub struct Cli {
     /// With -p in text mode, report tool calls and approvals on stderr as they happen
     #[arg(long, requires = "print")]
     pub verbose: bool,
+
+    /// Continue the most recent thread of this project (a new one if it has none)
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    pub continue_thread: bool,
+
+    /// Open the thread with this id (a unique prefix is enough). Without an id the TUI shows a picker
+    #[arg(
+        short = 'r',
+        long,
+        value_name = "ID",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
+    pub resume: Option<String>,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Install the newest capy release, or check for one, or go back to the previous version
     Update(crate::update::UpdateArgs),
+    /// List this project's threads, newest first; remove or prune them
+    Threads(ThreadsArgs),
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadsArgs {
+    #[command(subcommand)]
+    pub action: Option<ThreadsAction>,
+    /// Every project's threads, not just this one's
+    #[arg(long)]
+    pub all: bool,
+    /// One JSON array instead of the table
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum ThreadsAction {
+    /// Delete a thread (refused while a capy process has it open)
+    Rm {
+        /// The thread's id or a unique prefix of it
+        id: String,
+    },
+    /// Delete threads with no activity for `[threads] keep_days` days (threads in use are kept)
+    Prune,
+}
+
+/// Which thread the TUI opens with
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    /// A new thread (`capy`)
+    New,
+    /// The most recent thread of the project (`-c`)
+    Continue,
+    /// This thread (`-r ID`)
+    Resume(String),
+    /// A new thread with the `/resume` picker open (`-r` alone)
+    Pick,
+}
+
+impl Cli {
+    pub fn launch(&self) -> Launch {
+        match self.resume.as_deref() {
+            Some("") => Launch::Pick,
+            Some(id) => Launch::Resume(id.to_string()),
+            None if self.continue_thread => Launch::Continue,
+            None => Launch::New,
+        }
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +203,7 @@ pub fn read_prompt(
     Ok(prompt)
 }
 
+#[cfg(test)]
 /// Pick the model and effort for a headless run. Without `-m` it's the startup model from the config; without
 /// `--effort`, the config's effort when that's the model in use, else the model's own default
 pub fn choose_model(
@@ -147,7 +211,17 @@ pub fn choose_model(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(&'static Model, Option<&'static str>), String> {
-    let startup = registry.startup();
+    let default = (registry.startup(), registry.startup_effort());
+    choose_model_from(registry, default, model, effort)
+}
+
+/// The same with another default than the config's: a continued thread's model and effort
+pub fn choose_model_from(
+    registry: &'static Registry,
+    (startup, startup_effort): (&'static Model, Option<&'static str>),
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(&'static Model, Option<&'static str>), String> {
     let model = match model {
         None => startup,
         Some(name) => registry.find(name).ok_or_else(|| {
@@ -171,7 +245,7 @@ pub fn choose_model(
                     ),
                 })?,
         ),
-        None if std::ptr::eq(model, startup) => registry.startup_effort().or(model.effort),
+        None if std::ptr::eq(model, startup) => startup_effort.or(model.effort),
         None => model.effort,
     };
     Ok((model, effort))
@@ -275,7 +349,7 @@ mod tests {
         use crate::update::UpdateArgs;
         let update = |args: &[&str]| match parse(args).unwrap().command {
             Some(Command::Update(update)) => update,
-            None => panic!("no subcommand in {args:?}"),
+            other => panic!("no update subcommand in {args:?}: {other:?}"),
         };
         assert_eq!(update(&["update"]), UpdateArgs::default());
         assert!(update(&["update", "--check"]).check);
@@ -291,6 +365,63 @@ mod tests {
         assert_eq!(cli.prompt.as_deref(), Some("update"));
         assert!(parse(&["-p", "update the docs"]).unwrap().command.is_none());
         assert!(parse(&[]).unwrap().command.is_none());
+    }
+
+    #[test]
+    fn continue_resume_and_threads_parse() {
+        assert_eq!(parse(&[]).unwrap().launch(), Launch::New);
+        for args in [&["-c"][..], &["--continue"]] {
+            assert_eq!(parse(args).unwrap().launch(), Launch::Continue);
+        }
+        assert_eq!(parse(&["-r"]).unwrap().launch(), Launch::Pick);
+        assert_eq!(parse(&["--resume"]).unwrap().launch(), Launch::Pick);
+        assert_eq!(
+            parse(&["-r", "0193a5b2"]).unwrap().launch(),
+            Launch::Resume("0193a5b2".into())
+        );
+        assert_eq!(
+            parse(&["--resume=0193"]).unwrap().launch(),
+            Launch::Resume("0193".into())
+        );
+        // -c and -r can't be combined
+        let error = parse(&["-c", "-r", "0193"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+
+        // Headless: the prompt and the thread
+        let cli = parse(&["-p", "go on", "-c"]).unwrap();
+        assert!(cli.print && cli.continue_thread);
+        assert_eq!(cli.prompt.as_deref(), Some("go on"));
+        let cli = parse(&["-p", "go on", "--resume", "0193a5b2"]).unwrap();
+        assert_eq!(cli.resume.as_deref(), Some("0193a5b2"));
+        assert_eq!(cli.prompt.as_deref(), Some("go on"));
+        let cli = parse(&["-p", "-r", "0193", "go on"]).unwrap();
+        assert_eq!(cli.resume.as_deref(), Some("0193"));
+        assert_eq!(cli.prompt.as_deref(), Some("go on"));
+
+        let threads = |args: &[&str]| match parse(args).unwrap().command {
+            Some(Command::Threads(threads)) => threads,
+            other => panic!("{args:?}: {other:?}"),
+        };
+        assert_eq!(threads(&["threads"]), ThreadsArgs::default());
+        let all = threads(&["threads", "--all", "--json"]);
+        assert!(all.all && all.json && all.action.is_none());
+        assert_eq!(
+            threads(&["threads", "rm", "0193"]).action,
+            Some(ThreadsAction::Rm { id: "0193".into() })
+        );
+        assert_eq!(
+            threads(&["threads", "prune"]).action,
+            Some(ThreadsAction::Prune)
+        );
+        assert_eq!(
+            parse(&["threads", "rm"]).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse(&["threads", "stop", "0193"]).is_err());
+        // After -p, `threads` is the prompt
+        let cli = parse(&["-p", "threads"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.prompt.as_deref(), Some("threads"));
     }
 
     #[test]

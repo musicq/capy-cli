@@ -11,12 +11,14 @@ mod model_label;
 mod model_picker;
 mod pointer;
 mod theme;
+mod thread_picker;
 mod toast;
 mod turn;
 pub(crate) mod usage_meter;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,17 +37,20 @@ use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::attachment::{self, Attachment};
+use crate::cli::Launch;
 use crate::llm::{self, Price, Usage};
 use crate::prompt::SessionPrompt;
 use crate::session::{
-    self, Client, Command, ErrorCode, ImageIn, Level, ModelInfo, Outcome, Response, Session, Show,
-    SkillInfo, State, Topic, TurnSend,
+    self, Client, Command, Envelope, ErrorCode, ImageIn, Level, ModelInfo, Outcome, Response,
+    Session, Show, SkillInfo, State, Topic, TurnSend,
 };
 use crate::skills::{self, SkillCatalog};
+use crate::thread::{ThreadId, ThreadStore};
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
 use command_popup::CommandPopup;
 use commands::Item;
+pub(crate) use header::tilde;
 use header::{Header, Splash};
 use history::History;
 use input::{InputBox, Submission};
@@ -54,6 +59,7 @@ use model_label::{ModelLabel, ModelName};
 use model_picker::{KeyStatus, ModelPicker, PickerAction, PickerRow};
 use pointer::Pointer;
 use theme::{ACCENT, MUTED};
+use thread_picker::{ThreadAction, ThreadPicker, ThreadRow};
 use toast::{Toast, ToastKind};
 use turn::TurnView;
 use usage_meter::{ModelUsage, UsageMeter};
@@ -64,9 +70,66 @@ pub(crate) fn is_builtin_command(slash_name: &str) -> bool {
     commands::is_builtin(slash_name)
 }
 
-/// The TUI: draws one session and sends it what the user does
-pub fn run() -> io::Result<()> {
-    let mut app = App::new()?;
+/// The TUI: draws one session and sends it what the user does. `launch` says which thread it opens with
+pub fn run(launch: Launch) -> io::Result<()> {
+    let registry = &*llm::REGISTRY;
+    let settings = registry.threads();
+    let store = ThreadStore::from_env(settings.persist);
+    let prompt = SessionPrompt::capture()?;
+    let mut notes = Vec::new();
+    // Retention: old threads go at startup. Live ones are skipped; a problem never stops capy from starting
+    if let Some(store) = &store
+        && let Err(e) = store.prune(settings.keep_days, std::time::SystemTime::now())
+    {
+        notes.push(format!("⚠ Couldn't remove old threads: {e}"));
+    }
+    // Open the thread before the terminal is taken over, so a refusal is an ordinary error message
+    let mut pick = false;
+    let resume = match launch {
+        Launch::New => None,
+        Launch::Pick => {
+            pick = true;
+            None
+        }
+        Launch::Continue | Launch::Resume(_) => {
+            let Some(store) = &store else {
+                return Err(io::Error::other(
+                    "no capy home to keep threads in (set HOME or CAPY_HOME)",
+                ));
+            };
+            let wanted = match &launch {
+                Launch::Resume(id) => Some(id.as_str()),
+                _ => None,
+            };
+            let found = crate::thread::pick(store, &prompt.history_dir(), wanted)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            match found {
+                Some(id) => {
+                    Some(session::open(store, id).map_err(|e| io::Error::other(e.to_string()))?)
+                }
+                None => {
+                    notes.push("No earlier thread in this project; this is a new one".to_string());
+                    None
+                }
+            }
+        }
+    };
+    let mut app = App::start(Start {
+        registry,
+        prompt,
+        skills: None,
+        home: home_dir(),
+        store,
+        resume,
+        notes,
+        #[cfg(test)]
+        model: None,
+        #[cfg(test)]
+        manual: true,
+    })?;
+    if pick {
+        app.open_thread_picker();
+    }
     let result = ratatui::run(|terminal| {
         // In normal mode the terminal sends the same byte for Enter and Shift+Enter, so the program can't tell them apart.
         // Terminals that support the kitty keyboard protocol (kitty, Ghostty, WezTerm, recent iTerm2...) can turn on
@@ -97,9 +160,94 @@ pub fn run() -> io::Result<()> {
         }
         result
     });
+    // Cancel a running turn (recorded as cancelled), flush the journal and release the thread
+    app.client.close_blocking();
     // After the terminal is restored: stopping MCP servers can take a moment
     app.runtime.block_on(crate::mcp::shutdown());
+    if let Some((id, true)) = app.thread {
+        println!("Thread {} saved. Continue: capy -c", id.short());
+    }
     result
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// What an App starts with
+struct Start {
+    registry: &'static llm::Registry,
+    prompt: SessionPrompt,
+    /// None: discover them (never in tests)
+    skills: Option<SkillCatalog>,
+    home: Option<PathBuf>,
+    store: Option<ThreadStore>,
+    resume: Option<session::Resume>,
+    /// More startup lines for the message area (a failed prune, "no earlier thread")
+    notes: Vec<String>,
+    /// The model new threads start with, when not the registry's startup model (a scripted test model)
+    #[cfg(test)]
+    model: Option<&'static llm::Model>,
+    /// Hand agent runs to the test instead of running the agent
+    #[cfg(test)]
+    manual: bool,
+}
+
+/// What every session the App starts shares: a new thread's prompt and skills, where threads are kept, MCP notices
+struct Base {
+    registry: &'static llm::Registry,
+    prompt: SessionPrompt,
+    skills: SkillCatalog,
+    store: Option<ThreadStore>,
+    notices: session::Notices,
+    #[cfg(test)]
+    model: Option<&'static llm::Model>,
+    #[cfg(test)]
+    manual: Option<std::sync::mpsc::Sender<session::ManualRun>>,
+}
+
+impl Base {
+    /// A session's config. `current`: the model in use, which a new thread keeps (and the fallback for a resumed
+    /// thread whose model is gone)
+    fn config(
+        &self,
+        resume: Option<session::Resume>,
+        current: Option<&CurrentModel>,
+        warnings: Vec<String>,
+    ) -> session::Config {
+        let mut config =
+            session::Config::new(self.registry, self.prompt.clone(), self.skills.clone());
+        #[cfg(test)]
+        if let Some(model) = self.model {
+            config.model = model;
+            config.effort = None;
+        }
+        if let Some(current) = current
+            && let Some(model) = self.find(&current.name())
+        {
+            config.model = model;
+            config.effort = current.effort.filter(|level| model.efforts.contains(level));
+        }
+        config.warnings = warnings;
+        config.notices = Some(self.notices.clone());
+        config.store = self.store.clone();
+        config.resume = resume;
+        #[cfg(test)]
+        {
+            config.manual = self.manual.clone();
+        }
+        config
+    }
+
+    fn find(&self, name: &str) -> Option<&'static llm::Model> {
+        #[cfg(test)]
+        if let Some(model) = self.model.filter(|model| model.name() == name) {
+            return Some(model);
+        }
+        self.registry.find(name)
+    }
 }
 
 struct App {
@@ -115,6 +263,12 @@ struct App {
     /// The session owns the conversation: the history sent to the model, the prompt snapshot, the skills, the
     /// model and its efforts, usage, the agent. The App only sends it commands and draws its events
     client: Client,
+    /// What `/new` and `/resume` start their sessions with
+    base: Base,
+    /// The thread shown, once it exists, and whether it is saved (only then is its id shown)
+    thread: Option<(ThreadId, bool)>,
+    /// Events up to this seq are a resumed thread's replay: the snapshot already counted their usage and model
+    replayed_until: Option<u64>,
     /// The loaded skills' names and descriptions, for the command popup
     skills: Vec<SkillInfo>,
     /// What the user sent before in this project, for Up/Down in the input box. Not the conversation (the session has it)
@@ -127,6 +281,10 @@ struct App {
     picker: Option<ModelPicker>,
     /// The models the open model picker lists, in its row order, so a pick can be named to the session
     picker_models: Vec<ModelInfo>,
+    /// The `/resume` picker, also in place of the input box
+    thread_picker: Option<ThreadPicker>,
+    /// The threads it lists, in its row order
+    picker_threads: Vec<ThreadId>,
     /// The slash-command popup above the input box. Its rows follow the input box's text; this keeps the selection
     command_popup: CommandPopup,
     /// Token totals accumulated this session from its usage events, one entry per model in order of first use
@@ -218,19 +376,57 @@ struct UsageModel {
 }
 
 impl App {
+    #[cfg(test)]
     fn new() -> io::Result<Self> {
         Self::with_registry(&llm::REGISTRY)
     }
 
+    #[cfg(test)]
     fn with_registry(registry: &'static llm::Registry) -> io::Result<Self> {
-        let prompt = SessionPrompt::capture()?;
-        let home = std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(std::path::PathBuf::from);
+        Self::with_registry_and_skills(
+            registry,
+            SessionPrompt::capture()?,
+            home_dir().as_deref(),
+            SkillCatalog::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn with_registry_and_skills(
+        registry: &'static llm::Registry,
+        prompt: SessionPrompt,
+        home: Option<&std::path::Path>,
+        skills: SkillCatalog,
+    ) -> io::Result<Self> {
+        Self::start(Start {
+            registry,
+            prompt,
+            skills: Some(skills),
+            home: home.map(std::path::Path::to_path_buf),
+            store: None,
+            resume: None,
+            notes: Vec::new(),
+            model: None,
+            manual: true,
+        })
+    }
+
+    fn start(start: Start) -> io::Result<Self> {
+        let Start {
+            registry,
+            prompt,
+            skills,
+            home,
+            store,
+            resume,
+            notes,
+            #[cfg(test)]
+                model: test_model,
+            #[cfg(test)]
+            manual,
+        } = start;
         // Tests build whole Apps; they must never read or write the real ~/.capy
-        let skills = if cfg!(test) {
-            SkillCatalog::default()
-        } else {
+        let skills = skills.unwrap_or_else(|| {
             let external = skills::external_skills_enabled(
                 registry.external_skills(),
                 std::env::var_os("CAPY_DISABLE_EXTERNAL_SKILLS").as_deref(),
@@ -241,21 +437,12 @@ impl App {
                 home.as_deref(),
                 external,
             )
-        };
-        Self::with_registry_and_skills(registry, prompt, home.as_deref(), skills)
-    }
-
-    fn with_registry_and_skills(
-        registry: &'static llm::Registry,
-        prompt: SessionPrompt,
-        home: Option<&std::path::Path>,
-        skills: SkillCatalog,
-    ) -> io::Result<Self> {
+        });
         let runtime = tokio::runtime::Runtime::new()?;
-        // MCP is process-wide: it starts here, in the process that hosts the session, and the session passes its
-        // notices on
+        // MCP is process-wide: it starts here, in the process that hosts the session, and each session the App
+        // runs passes its notices on
         let mcp = crate::mcp::start(runtime.handle());
-        let warnings = [
+        let mut warnings: Vec<String> = [
             registry.warning.clone(),
             skills.warning().map(str::to_string),
             mcp.warning,
@@ -263,18 +450,27 @@ impl App {
         .into_iter()
         .flatten()
         .collect();
-        let mut config = session::Config::new(registry, prompt, skills);
-        config.warnings = warnings;
-        config.notices = Some(mcp.notices);
-        // Tests never run the agent from an App: the session hands each run to them instead
+        warnings.extend(notes);
+        let notices = session::Notices::start(mcp.notices);
+        // Tests don't run the agent from an App unless they ask: the session hands each run to them instead
         #[cfg(test)]
-        let manual_runs = {
-            let (manual, runs) = std::sync::mpsc::channel();
-            config.manual = Some(manual);
-            runs
+        let (manual, manual_runs) = {
+            let (sender, runs) = std::sync::mpsc::channel();
+            (manual.then_some(sender), runs)
         };
-        let client = Session::spawn(config, runtime.handle());
-        let snapshot = client.snapshot.clone();
+        let base = Base {
+            registry,
+            prompt,
+            skills,
+            store,
+            notices,
+            #[cfg(test)]
+            model: test_model,
+            #[cfg(test)]
+            manual,
+        };
+        let client = Session::spawn(base.config(resume, None, warnings), runtime.handle());
+        let snapshot = &client.snapshot;
 
         // Tests build whole Apps; they must never read or write the real ~/.capy
         let path = if cfg!(test) {
@@ -283,12 +479,11 @@ impl App {
             History::default_path()
         };
         let inputs = History::load(path, &snapshot.project_dir);
-        let header_dir = header::shown_dir(&snapshot.workspace_root, home);
+        let header_dir = header::shown_dir(&snapshot.workspace_root, home.as_deref());
+        let model = CurrentModel::new(&snapshot.model);
         // No splash in tests (they look at the finished header), nor with CAPY_NO_SPLASH set to anything
         let splash =
             Splash::new(!cfg!(test) && header::splash_wanted(std::env::var_os("CAPY_NO_SPLASH")));
-        let mut usage_meter = UsageMeter::default();
-        usage_meter.web_requests = snapshot.web_requests;
         // Tests build whole Apps; they must never check for updates or touch ~/.capy
         let update_notice = if cfg!(test) {
             None
@@ -303,28 +498,22 @@ impl App {
             toast: Toast::default(),
             exit: false,
             client,
-            skills: snapshot.skills,
+            base,
+            thread: None,
+            replayed_until: None,
+            skills: Vec::new(),
             inputs,
-            model: CurrentModel::new(&snapshot.model),
+            model,
             model_label: ModelLabel::default(),
             picker: None,
             picker_models: Vec::new(),
+            thread_picker: None,
+            picker_threads: Vec::new(),
             command_popup: CommandPopup::default(),
-            usage: snapshot
-                .usage
-                .into_iter()
-                .map(|row| {
-                    let model = UsageModel {
-                        name: row.model,
-                        id: row.id,
-                        price: row.price,
-                    };
-                    (model, row.usage)
-                })
-                .collect(),
-            usage_meter,
+            usage: Vec::new(),
+            usage_meter: UsageMeter::default(),
             runtime,
-            running: (snapshot.state != State::Idle).then(RunningTurn::default),
+            running: None,
             turn: TurnView::default(),
             drawn_thinking: None,
             splash,
@@ -334,11 +523,153 @@ impl App {
             #[cfg(test)]
             _manual_runs: manual_runs,
         };
-        for warning in snapshot.warnings {
-            app.messages.push(Role::Assistant, warning);
-        }
-        app.update_header();
+        app.adopt();
         Ok(app)
+    }
+
+    /// Take over the state of the session `client` now talks to: its snapshot, then its replayed events, fed
+    /// through the same code live events go through
+    fn adopt(&mut self) {
+        let snapshot = self.client.snapshot.clone();
+        self.messages = MessageList::default();
+        self.turn = TurnView::default();
+        self.picker = None;
+        self.thread_picker = None;
+        self.thread = snapshot.thread_id.map(|id| (id, true));
+        self.replayed_until = snapshot.last_seq;
+        self.skills = snapshot.skills;
+        self.model = CurrentModel::new(&snapshot.model);
+        self.usage = snapshot
+            .usage
+            .into_iter()
+            .map(|row| {
+                let model = UsageModel {
+                    name: row.model,
+                    id: row.id,
+                    price: row.price,
+                };
+                (model, row.usage)
+            })
+            .collect();
+        self.usage_meter.web_requests = snapshot.web_requests;
+        self.running = (snapshot.state != State::Idle).then(RunningTurn::default);
+        for warning in snapshot.warnings {
+            self.messages.push(Role::Assistant, warning);
+        }
+        self.receive_events();
+        self.update_header();
+    }
+
+    /// Show another session: the current one is closed (its thread flushed and released) and the new one adopted
+    fn switch_to(&mut self, client: Client) {
+        let old = std::mem::replace(&mut self.client, client);
+        old.close_blocking();
+        self.adopt();
+    }
+
+    /// `/new`: a fresh thread on the current model. Refused while a reply is running
+    fn new_thread(&mut self) {
+        if self.running.is_some() {
+            self.toast
+                .show(ToastKind::Error, "Wait until this reply finishes");
+            return;
+        }
+        let config = self.base.config(None, Some(&self.model), Vec::new());
+        let client = Session::spawn(config, self.runtime.handle());
+        self.switch_to(client);
+        self.toast.show(ToastKind::Success, "New thread");
+    }
+
+    /// `/resume`: list this project's threads in place of the input box
+    fn open_thread_picker(&mut self) {
+        if self.running.is_some() {
+            self.toast
+                .show(ToastKind::Error, "Wait until this reply finishes");
+            return;
+        }
+        let Some(store) = &self.base.store else {
+            self.toast.show(
+                ToastKind::Error,
+                "Threads aren't kept here (no HOME or CAPY_HOME)",
+            );
+            return;
+        };
+        let rows = match store.list_project(&self.client.snapshot.project_dir) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.toast
+                    .show(ToastKind::Error, format!("Couldn't list threads: {e}"));
+                return;
+            }
+        };
+        let now = crate::thread::now_ms();
+        let current = self.thread.map(|(id, _)| id);
+        self.picker_threads = rows.iter().map(|row| row.meta.id).collect();
+        let rows = rows
+            .into_iter()
+            .map(|row| ThreadRow {
+                short: row.meta.id.short(),
+                when: crate::thread::ago(row.meta.updated_ms, now),
+                title: crate::thread::command::title(&row.meta.title, 80),
+                model: row.meta.model.unwrap_or_default(),
+                live: row.live && Some(row.meta.id) != current,
+                current: Some(row.meta.id) == current,
+            })
+            .collect();
+        self.thread_picker = Some(ThreadPicker::new(rows));
+    }
+
+    /// The user is done with the thread picker
+    fn picked_thread(&mut self, action: ThreadAction) {
+        self.thread_picker = None;
+        if let ThreadAction::Open(index) = action
+            && let Some(&id) = self.picker_threads.get(index)
+        {
+            self.resume_thread(id);
+        }
+    }
+
+    /// `/resume ID`: a unique prefix names the thread
+    fn resume_by_prefix(&mut self, prefix: &str) {
+        let Some(store) = &self.base.store else {
+            return self.toast.show(
+                ToastKind::Error,
+                "Threads aren't kept here (no HOME or CAPY_HOME)",
+            );
+        };
+        match store.resolve(prefix) {
+            Ok(id) => self.resume_thread(id),
+            Err(e) => self.toast.show(ToastKind::Error, e.to_string()),
+        }
+    }
+
+    /// Replace the conversation with thread `id`. It is opened first, so a refusal (another process has it)
+    /// leaves the current one as it was
+    fn resume_thread(&mut self, id: ThreadId) {
+        if self.running.is_some() {
+            return self
+                .toast
+                .show(ToastKind::Error, "Wait until this reply finishes");
+        }
+        if self.thread.map(|(current, _)| current) == Some(id) {
+            return self
+                .toast
+                .show(ToastKind::Success, "Already in this thread");
+        }
+        let Some(store) = &self.base.store else {
+            return;
+        };
+        let resume = match session::open(store, id) {
+            Ok(resume) => resume,
+            Err(e) => return self.toast.show(ToastKind::Error, e.to_string()),
+        };
+        let config = self
+            .base
+            .config(Some(resume), Some(&self.model), Vec::new());
+        let client = Session::spawn(config, self.runtime.handle());
+        self.switch_to(client);
+        self.toast
+            .show(ToastKind::Success, format!("Resumed thread {}", id.short()));
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
@@ -426,6 +757,10 @@ impl App {
         let header = Header {
             model: self.model.id.to_string(),
             dir: self.header_dir.clone(),
+            thread: self
+                .thread
+                .filter(|(_, saved)| *saved)
+                .map(|(id, _)| id.short()),
             frame: self.splash.frame(),
         };
         self.messages.set_header(header)
@@ -447,6 +782,12 @@ impl App {
             _ if self.picker.is_some() => {
                 if let Some(action) = self.picker.as_mut().and_then(|p| p.handle_key(key)) {
                     self.picked(action);
+                }
+            }
+            // The thread picker the same way
+            _ if self.thread_picker.is_some() => {
+                if let Some(action) = self.thread_picker.as_mut().and_then(|p| p.handle_key(key)) {
+                    self.picked_thread(action);
                 }
             }
             // While the command popup is open it takes ↑↓, Ctrl+P/N, Tab, Enter and Esc, ahead of the history and of
@@ -489,7 +830,7 @@ impl App {
     /// panel or the model picker is up
     fn sync_popup(&mut self) -> Vec<Item> {
         let line = match self.input.command_line() {
-            Some(line) if !self.is_asking() && self.picker.is_none() => line,
+            Some(line) if !self.is_asking() && !self.panel_open() => line,
             _ => "",
         };
         let items = commands::completions(line, &self.skills);
@@ -568,6 +909,13 @@ impl App {
                 self.picked(action);
             }
             over
+        } else if let Some(picker) = &mut self.thread_picker {
+            let action = picker.handle_mouse(mouse);
+            let over = picker.contains(Position::new(mouse.column, mouse.row));
+            if let Some(action) = action {
+                self.picked_thread(action);
+            }
+            over
         } else if over_meter {
             self.input.clear_top_hover();
             !matches!(
@@ -612,10 +960,11 @@ impl App {
         // (over the panel, over a row that can be clicked) while the approval panel or the model picker is shown.
         // Approval wins if both were somehow up, as it does for drawing and keys
         let approval = self.running.as_ref().and_then(|r| r.approval.as_ref());
-        let panel = match (approval, &self.picker) {
-            (Some(approval), _) => Some((approval.prompt.contains(pos), false)),
-            (None, Some(picker)) => Some((picker.contains(pos), picker.on_row(pos))),
-            (None, None) => None,
+        let panel = match (approval, &self.picker, &self.thread_picker) {
+            (Some(approval), _, _) => Some((approval.prompt.contains(pos), false)),
+            (None, Some(picker), _) => Some((picker.contains(pos), picker.on_row(pos))),
+            (None, None, Some(picker)) => Some((picker.contains(pos), picker.on_row(pos))),
+            (None, None, None) => None,
         };
         let wanted = if let Some((over_panel, on_row)) = panel {
             // While a panel is shown the input box isn't on screen, so ignore its border; the panel gets the normal arrow,
@@ -669,8 +1018,12 @@ impl App {
     /// copied in Finder), read them as image attachments; otherwise paste it into the input box as text
     fn on_paste(&mut self, text: String) {
         self.splash.skip();
-        // While the model picker is open, pasted text goes into its filter
+        // While a picker is open, pasted text goes into its filter
         if let Some(picker) = &mut self.picker {
+            picker.paste(&text);
+            return;
+        }
+        if let Some(picker) = &mut self.thread_picker {
             picker.paste(&text);
             return;
         }
@@ -902,18 +1255,25 @@ impl App {
     /// Returns true if anything arrived
     fn receive_events(&mut self) -> bool {
         let mut received = false;
-        while let Ok(event) = self.client.events.try_recv() {
+        while let Ok(envelope) = self.client.events.try_recv() {
             received = true;
-            self.on_event(event);
+            self.on_event(envelope);
         }
         received
     }
 
-    /// One event from the session. The display of a turn is left to TurnView
-    fn on_event(&mut self, event: session::Event) {
+    /// One event from the session, live or replayed. The display of a turn is left to TurnView
+    fn on_event(&mut self, envelope: Envelope) {
         use session::Event;
+        // A resumed thread's events up to the snapshot: its totals and model are already in the snapshot
+        let replayed = envelope
+            .seq
+            .zip(self.replayed_until)
+            .is_some_and(|(seq, until)| seq <= until);
         let messages = &mut self.messages;
-        match event {
+        match envelope.event {
+            Event::ThreadStarted { id, saved } => self.thread = Some((id, saved)),
+            Event::Usage { .. } | Event::ModelChanged { .. } if replayed => {}
             Event::TurnStarted { .. } => self.running = Some(RunningTurn::default()),
             Event::UserMessage { shown, .. } => {
                 messages.push(Role::User, shown);
@@ -980,6 +1340,13 @@ impl App {
             Event::TurnEnded { outcome, error, .. } => {
                 match outcome {
                     Outcome::Cancelled => self.turn.cancel(messages),
+                    Outcome::Interrupted => {
+                        messages.push(
+                            Role::Assistant,
+                            "⚠ interrupted: capy stopped before this turn finished".to_string(),
+                        );
+                        self.turn.done(messages);
+                    }
                     _ => {
                         if let Some(error) = error {
                             self.turn.error(messages, &error);
@@ -1023,6 +1390,11 @@ impl App {
                 false
             }
         }
+    }
+
+    /// The model or thread picker is up in place of the input box
+    fn panel_open(&self) -> bool {
+        self.picker.is_some() || self.thread_picker.is_some()
     }
 
     /// The session is waiting for the user's approval
@@ -1073,11 +1445,13 @@ impl App {
         let bottom_height = match (
             self.running.as_ref().and_then(|r| r.approval.as_ref()),
             &self.picker,
+            &self.thread_picker,
         ) {
-            (Some(approval), _) => approval.prompt.height().min(max_height),
-            // The picker always keeps its title, one row and its keys, even if the message area gets less than 3 rows
-            (None, Some(picker)) => picker.height().min(max_height).max(3).min(screen.height),
-            (None, None) => self.input.height(screen.width, max_height),
+            (Some(approval), _, _) => approval.prompt.height().min(max_height),
+            // A picker always keeps its title, one row and its keys, even if the message area gets less than 3 rows
+            (None, Some(picker), _) => picker.height().min(max_height).max(3).min(screen.height),
+            (None, None, Some(picker)) => picker.height().min(max_height).max(3).min(screen.height),
+            (None, None, None) => self.input.height(screen.width, max_height),
         };
         let [messages_area, bottom_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(bottom_height)])
@@ -1092,7 +1466,7 @@ impl App {
         frame.render_widget(&mut self.messages, messages_area);
         // While the approval panel or the model picker is up the model label isn't on screen; clear its area so an
         // invisible label can't be hovered or clicked
-        if self.is_asking() || self.picker.is_some() {
+        if self.is_asking() || self.panel_open() {
             self.model_label.hide();
             self.usage_meter.hide();
         }
@@ -1103,6 +1477,8 @@ impl App {
             frame.render_widget(&mut approval.prompt, bottom_area);
         } else if let Some(picker) = &mut self.picker {
             // No cursor in the picker either: typing goes into its filter
+            frame.render_widget(picker, bottom_area);
+        } else if let Some(picker) = &mut self.thread_picker {
             frame.render_widget(picker, bottom_area);
         } else {
             frame.render_widget(&mut self.input, bottom_area);
@@ -2265,26 +2641,34 @@ mod tests {
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
         // Right above the input box, from its left edge; the input box stays where it was
-        assert!(rows[12].starts_with("╭──"), "{rows:#?}");
+        assert!(rows[10].starts_with("╭──"), "{rows:#?}");
         assert_eq!(
-            rows[13].trim_end(),
+            rows[11].trim_end(),
             "│ › /model   Switch model                │"
         );
         assert_eq!(
-            rows[14].trim_end(),
+            rows[12].trim_end(),
             "│   /effort  Change thinking effort      │"
         );
         assert_eq!(
-            rows[15].trim_end(),
+            rows[13].trim_end(),
             "│   /config  Show config and key sources │"
         );
         assert_eq!(
-            rows[16].trim_end(),
+            rows[14].trim_end(),
             "│   /skills  List loaded skills          │"
         );
         assert_eq!(
-            rows[17].trim_end(),
+            rows[15].trim_end(),
             "│   /mcp     Show MCP servers and tools  │"
+        );
+        assert_eq!(
+            rows[16].trim_end(),
+            "│   /new     Start a new thread          │"
+        );
+        assert_eq!(
+            rows[17].trim_end(),
+            "│   /resume  Resume an earlier thread    │"
         );
         assert!(rows[18].starts_with("╰ ↑↓ choose · Enter select · Esc close ──╯"));
         assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
@@ -2308,14 +2692,14 @@ mod tests {
         typed(&mut app, "/");
         // Up from the first wraps to the last; the input box keeps its text
         key(&mut app, KeyCode::Up);
-        assert!(popup_rows(&mut app)[4].contains("› /mcp"));
+        assert!(popup_rows(&mut app)[6].contains("› /resume"));
         key(&mut app, KeyCode::Down);
         assert!(popup_rows(&mut app)[0].contains("› /model"));
         ctrl(&mut app, 'n');
         assert!(popup_rows(&mut app)[1].contains("› /effort"));
         ctrl(&mut app, 'p');
         ctrl(&mut app, 'p');
-        assert!(popup_rows(&mut app)[4].contains("› /mcp"));
+        assert!(popup_rows(&mut app)[6].contains("› /resume"));
         assert_eq!(app.input.command_line(), Some("/"));
         // A recalled command isn't offered: Up and Down keep going through the history
         let mut app = App::new().unwrap();
@@ -2499,7 +2883,7 @@ mod tests {
         assert!(popup_rows(&mut app)[2].contains("› /config"));
         // The border is the popup's too: an arrow, and it doesn't start a selection in the message area
         mouse(&mut app, MouseEventKind::Moved, 6, skills_row + 1);
-        let border = popup_row_of(&rows, "/mcp") + 1;
+        let border = popup_row_of(&rows, "/resume") + 1;
         mouse(&mut app, MouseEventKind::Moved, 6, border);
         assert_eq!(app.pointer, Pointer::Arrow);
         // A command runs
@@ -2869,11 +3253,12 @@ mod tests {
         // Slash popup lists /review after the built-in commands
         typed(&mut app, "/");
         let rows = popup_rows(&mut app);
-        assert_eq!(rows.len(), 6, "{rows:#?}");
+        assert_eq!(rows.len(), 8, "{rows:#?}");
         assert!(rows[3].contains("/skills"));
         assert!(rows[4].contains("/mcp"));
-        assert!(rows[5].contains("/review"));
-        assert!(rows[5].contains("Review code for bugs"));
+        assert!(rows[6].contains("/resume"));
+        assert!(rows[7].contains("/review"));
+        assert!(rows[7].contains("Review code for bugs"));
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Backspace);
 
@@ -2923,5 +3308,188 @@ mod tests {
             !screen_text.contains("Run `scripts/check.sh`."),
             "{screen_text}"
         );
+    }
+
+    // ---- threads: replay, /new, /resume ----
+
+    /// An App on a scripted model that really runs the agent, keeping its threads in `store`
+    fn threaded_app(
+        model: &'static llm::Model,
+        store: &ThreadStore,
+        resume: Option<session::Resume>,
+    ) -> App {
+        App::start(Start {
+            registry: &llm::REGISTRY,
+            prompt: SessionPrompt::capture().unwrap(),
+            skills: Some(SkillCatalog::default()),
+            home: None,
+            store: Some(store.clone()),
+            resume,
+            notes: Vec::new(),
+            model: Some(model),
+            manual: false,
+        })
+        .unwrap()
+    }
+
+    fn temp_store() -> (tempfile::TempDir, ThreadStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ThreadStore::new(crate::paths::Home::new(dir.path().join("capy")));
+        (dir, store)
+    }
+
+    fn scripted(lines: &[serde_json::Value]) -> &'static llm::Model {
+        let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        Box::leak(Box::new(llm::scripted::model(&text.join("\n")).unwrap()))
+    }
+
+    /// Take in the session's events until the running turn is over
+    fn finish_turn(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.running.is_some() {
+            assert!(Instant::now() < deadline, "the turn didn't end");
+            std::thread::sleep(Duration::from_millis(5));
+            app.receive_events();
+        }
+        app.update_header();
+    }
+
+    #[test]
+    fn a_reopened_thread_looks_as_it_did_live() {
+        let (_dir, store) = temp_store();
+        let model = scripted(&[
+            serde_json::json!({"events": [
+                {"text": "Let me look."},
+                {"tool_call": {"id": "c1", "name": "bash", "arguments": {"command": "echo hi"}}},
+                {"usage": {"input": 1000, "output": 100}},
+            ]}),
+            serde_json::json!({"expect": {"tool_results": ["c1"]}, "events": [
+                {"text": "It says **hi**."},
+                {"usage": {"input": 2000, "output": 50}},
+            ]}),
+            serde_json::json!({"events": [{"text": "Second answer."}]}),
+        ]);
+        let mut app = threaded_app(model, &store, None);
+        send(&mut app, "what's here?");
+        finish_turn(&mut app);
+        send(&mut app, "and then?");
+        finish_turn(&mut app);
+        let live = app.messages.dump();
+        let live_screen = screen(&mut app, 100, 30);
+        let live_meter = input_top_row(&mut app, 100);
+        let Some((id, true)) = app.thread else {
+            panic!("no saved thread: {:?}", app.thread);
+        };
+        assert!(live_screen[1].contains(&id.short()), "{live_screen:#?}");
+        assert!(live.iter().any(|m| m.contains("echo hi")), "{live:#?}");
+        // Quit as the TUI does
+        app.client.close_blocking();
+        drop(app);
+
+        let resume = session::open(&store, id).unwrap();
+        let mut app = threaded_app(model, &store, Some(resume));
+        assert_eq!(app.messages.dump(), live);
+        assert_eq!(screen(&mut app, 100, 30), live_screen);
+        assert_eq!(input_top_row(&mut app, 100), live_meter);
+        assert_eq!(app.thread, Some((id, true)));
+        assert!(app.running.is_none());
+    }
+
+    #[test]
+    fn slash_new_starts_over_and_slash_resume_brings_the_thread_back() {
+        let (_dir, store) = temp_store();
+        let model = scripted(&[
+            serde_json::json!({"events": [{"text": "Hello there."}]}),
+            serde_json::json!({"events": [{"pause_ms": 10000}, {"text": "too slow"}]}),
+        ]);
+        let mut app = threaded_app(model, &store, None);
+        // Nothing to resume yet
+        send(&mut app, "/resume");
+        assert!(app.thread_picker.is_some());
+        assert!(
+            screen(&mut app, 100, 30)
+                .join("\n")
+                .contains("no threads in this project yet")
+        );
+        key(&mut app, KeyCode::Esc);
+        assert!(app.thread_picker.is_none());
+
+        send(&mut app, "say hello");
+        finish_turn(&mut app);
+        let first = app.messages.dump();
+        let (id, _) = app.thread.unwrap();
+
+        send(&mut app, "/new");
+        assert_eq!(app.toast.text(), Some("New thread"));
+        assert!(app.messages.dump().is_empty());
+        assert_eq!(app.thread, None);
+        assert!(!screen(&mut app, 100, 30)[1].contains(&id.short()));
+        // The old thread was released: it is listed, and not as live
+        assert!(!store.is_live(id));
+
+        send(&mut app, "/resume");
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(rows.contains("Resume a thread"), "{rows}");
+        assert!(
+            rows.contains(&id.short()) && rows.contains("say hello"),
+            "{rows}"
+        );
+        key(&mut app, KeyCode::Enter);
+        assert!(app.thread_picker.is_none());
+        assert_eq!(app.messages.dump(), first);
+        assert_eq!(app.thread, Some((id, true)));
+        assert_eq!(
+            app.toast.text().map(str::to_string),
+            Some(format!("Resumed thread {}", id.short()))
+        );
+        // The current thread is marked, and choosing it again changes nothing
+        send(&mut app, "/resume");
+        assert!(
+            screen(&mut app, 100, 30)
+                .join("\n")
+                .contains(&format!("● {}", id.short()))
+        );
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.toast.text(), Some("Already in this thread"));
+        // /resume ID works too
+        send(&mut app, &format!("/resume {}", &id.short()[..10]));
+        assert_eq!(app.toast.text(), Some("Already in this thread"));
+        send(&mut app, "/resume ffff");
+        assert!(app.toast.text().unwrap().contains("no thread ffff"));
+
+        // Both are refused while a reply runs
+        send(&mut app, "take your time");
+        assert!(app.running.is_some());
+        for command in ["/new", "/resume"] {
+            send(&mut app, command);
+            assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
+            assert!(app.thread_picker.is_none());
+            assert_eq!(app.thread.map(|(t, _)| t), Some(id));
+        }
+        key(&mut app, KeyCode::Esc);
+        finish_turn(&mut app);
+    }
+
+    #[test]
+    fn a_thread_another_process_holds_is_refused_by_name() {
+        let (_dir, store) = temp_store();
+        let model = scripted(&[serde_json::json!({"events": [{"text": "Hi."}]})]);
+        let mut owner = threaded_app(model, &store, None);
+        send(&mut owner, "mine");
+        finish_turn(&mut owner);
+        let (id, _) = owner.thread.unwrap();
+
+        let mut other = threaded_app(model, &store, None);
+        send(&mut other, "/resume");
+        assert!(screen(&mut other, 100, 30).join("\n").contains("live"));
+        key(&mut other, KeyCode::Enter);
+        assert_eq!(
+            other.toast.text().map(str::to_string),
+            Some(format!(
+                "thread {} is in use by another capy process",
+                id.short()
+            ))
+        );
+        assert_eq!(other.thread, None);
     }
 }

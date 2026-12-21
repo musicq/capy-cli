@@ -77,9 +77,11 @@ pub enum RecordBody {
         web_requests: u64,
     },
     ToolResult(StoredToolResult),
-    /// An approval was answered
+    /// An approval was answered. `approval_id` is the session's id for it (optional, added in phase 1c)
     Approval {
         turn: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<u64>,
         call_id: String,
         #[serde(default)]
         reason: Option<String>,
@@ -104,6 +106,7 @@ pub enum RecordBody {
 
 impl RecordBody {
     /// The turn the record belongs to, if any
+    #[allow(dead_code, reason = "part of the record API; the tests use it")]
     pub fn turn(&self) -> Option<u64> {
         match self {
             RecordBody::TurnStarted { turn, .. }
@@ -157,6 +160,20 @@ pub struct SkillRecord {
     pub source: SkillSource,
     pub path: PathBuf,
     pub dir: PathBuf,
+}
+
+impl SkillRecord {
+    /// Back to a skill of the catalog. What it shadowed is not kept: only the winner matters after the start
+    pub fn to_skill(&self) -> Skill {
+        Skill {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            source: self.source.clone(),
+            path: self.path.clone(),
+            dir: self.dir.clone(),
+            shadowed: Vec::new(),
+        }
+    }
 }
 
 impl From<&Skill> for SkillRecord {
@@ -668,6 +685,7 @@ pub struct Journal {
     id: ThreadId,
     /// None when the thread is not persisted
     file: Option<File>,
+    #[allow(dead_code, reason = "read by path(), which the tests use")]
     path: PathBuf,
     /// Length of the file after the last complete record; a failed write is cut back to it
     len: u64,
@@ -848,6 +866,10 @@ impl Journal {
     }
 
     /// `usage` for one request
+    #[allow(
+        dead_code,
+        reason = "the session appends the record itself; the tests use this"
+    )]
     pub fn usage(
         &mut self,
         turn: u64,
@@ -881,8 +903,25 @@ impl Journal {
     }
 
     /// The journal file (also with `persist = false`, where it is never created)
+    #[allow(dead_code, reason = "the tests use it")]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// A writer that keeps nothing: records get their seq and are returned, nothing is written. For a thread that
+    /// is not persisted (`persist = false`, no capy home, tests), and to carry on after a write failed.
+    pub fn detached(id: ThreadId, meta: ThreadMeta, next_seq: u64) -> Self {
+        Self {
+            id,
+            file: None,
+            path: PathBuf::new(),
+            len: 0,
+            next_seq,
+            blobs: BlobStore::new(None),
+            meta,
+            meta_path: None,
+            meta_written: false,
+        }
     }
 }
 

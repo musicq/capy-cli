@@ -301,6 +301,38 @@ A bad entry is skipped with a startup warning that names the server and
 the problem without quoting values. Other servers and the model settings
 in the file still apply.
 
+## Threads
+
+Every conversation is a thread, saved under `~/.capy/threads/<id>/` (or
+`$CAPY_HOME/threads/`) from its first message on. Quitting leaves it there;
+starting capy and quitting without typing saves nothing.
+
+```toml
+[threads]
+keep_days = 90    # remove threads with no activity for this many days; 0 keeps every thread
+persist = true    # false: new threads are not written to disk and can't be resumed
+```
+
+- `capy -c` (`--continue`) reopens the newest thread of the project (the git
+  root, else the working directory). `capy -r ID` (`--resume`) opens one by
+  id or a unique prefix of it; `capy -r` alone opens a list to choose from.
+- In the TUI, `/resume` lists this project's threads (type to filter, Enter
+  opens, Esc cancels) and `/resume ID` opens one directly. `/new` starts a
+  fresh thread. Neither works while a reply is running. The header shows the
+  current thread's short id.
+- `capy threads` lists this project's threads, newest first; `--all` lists
+  every project's, `--json` prints them as JSON. `capy threads rm ID`
+  removes one, `capy threads prune` removes the old ones now.
+- A thread open in another capy is marked `live`, can't be opened a second
+  time (capy says which thread and why) and is never pruned or removed.
+- Capy prunes old threads when the TUI starts. A failure there is a warning
+  in the message area, never a startup error.
+- A resumed thread keeps the system prompt, skills, model and effort it was
+  started with. If its model is no longer configured, capy says so and uses
+  the startup model. Quitting while a reply is running cancels the reply;
+  the thread shows it as cancelled when you come back.
+- With `persist = false`, threads already on disk can still be resumed.
+
 ## Updates
 
 Capy installed with `install.sh` lives in `~/.capy/versions/<version>/capy`;

@@ -129,6 +129,28 @@ impl MessageList {
         true
     }
 
+    /// Every message as text (role, text, detail, state), for tests that compare two message areas
+    #[cfg(test)]
+    pub fn dump(&self) -> Vec<String> {
+        self.messages
+            .iter()
+            .map(|m| {
+                let role = match m.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::Tool => "tool",
+                };
+                format!(
+                    "{role} done={} fold={:?}: {}\n{}",
+                    m.done,
+                    m.fold,
+                    m.text,
+                    m.detail.as_deref().unwrap_or("")
+                )
+            })
+            .collect()
+    }
+
     /// Add a message and return its index, so it can be changed later with set_text
     pub fn push(&mut self, role: Role, text: String) -> usize {
         self.messages.push(Message::new(role, text));
@@ -739,6 +761,7 @@ mod tests {
         let header = Header {
             model: "claude-opus-5-5".to_string(),
             dir: "~/p".to_string(),
+            thread: None,
             frame: crate::ui::header::LAST_FRAME,
         };
         assert!(list.set_header(header.clone()));

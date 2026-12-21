@@ -192,8 +192,8 @@ impl SkillCatalog {
         Self::discover_from_roots(&roots, MAX_SKILLS, MAX_SKILL_FILE_BYTES, external)
     }
 
-    /// Construct a catalog from pre-built skills (sorted by name) and an optional warning.
-    #[cfg(test)]
+    /// Construct a catalog from pre-built skills (sorted by name) and an optional warning. A resumed thread
+    /// rebuilds its frozen catalog this way.
     pub fn from_skills(mut skills: Vec<Skill>, warning: Option<String>) -> Self {
         skills.sort_by(|a, b| a.name.cmp(&b.name));
         Self {

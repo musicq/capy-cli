@@ -11,6 +11,10 @@
 //!
 //! Run is a plain state machine over session events writing to any `Write`, so tests feed it a session driven by
 //! scripted agent events; [`run`] wires it to a real session, stdout/stderr and Ctrl+C
+//!
+//! Threads: a run is a thread like a TUI conversation, journalled the same way. `-c` and `--resume ID` continue
+//! one (the host opens it and passes it in [`Thread`]); its earlier events are not printed again. The result
+//! object names the thread (`thread_id`) when it is saved.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -24,7 +28,8 @@ use serde_json::Value;
 use crate::cli::OutputFormat;
 use crate::llm::{Model, Usage};
 use crate::prompt::SessionPrompt;
-use crate::session::{self, ApprovalPolicy, Client, Command, Session, TurnSend};
+use crate::session::{self, ApprovalPolicy, Client, Command, Resume, Session, TurnSend};
+use crate::thread::{ThreadId, ThreadStore};
 use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, model_cost};
 
 /// How the process ends. 130 is the shell convention for "killed by SIGINT" (128 + 2)
@@ -55,6 +60,13 @@ impl From<Exit> for ExitCode {
     }
 }
 
+/// Where the run's thread lives: the store for a new one, or the thread to continue
+#[derive(Default)]
+pub struct Thread {
+    pub store: Option<ThreadStore>,
+    pub resume: Option<Resume>,
+}
+
 /// Everything about a run that's decided before it starts
 pub struct Options {
     pub model: &'static Model,
@@ -81,6 +93,9 @@ impl Options {
             ApprovalPolicy::DenyContinue
         };
         config.max_requests = self.max_turns;
+        // Only this run's events are printed, and its model is the one chosen for it (the thread's by default)
+        config.replay = false;
+        config.thread_model = false;
         config
     }
 }
@@ -104,6 +119,8 @@ pub struct Run<'a, O: Write, E: Write> {
     calls: HashMap<String, String>,
     /// Why each approval was needed, by approval id
     reasons: HashMap<u64, String>,
+    /// The thread, once it exists and is saved: the result names it so it can be continued
+    thread: Option<ThreadId>,
 }
 
 impl<'a, O: Write, E: Write> Run<'a, O, E> {
@@ -121,6 +138,7 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             error: None,
             calls: HashMap::new(),
             reasons: HashMap::new(),
+            thread: None,
         }
     }
 
@@ -137,6 +155,9 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
     /// One session event. Returns true when the turn is over and the result can be printed
     pub fn on_event(&mut self, event: &session::Event) -> bool {
         match event {
+            session::Event::ThreadStarted { id, saved } => {
+                self.thread = saved.then_some(*id);
+            }
             session::Event::RequestStarted { .. } => {
                 self.turns += 1;
                 self.stream(&Event::Request { turn: self.turns });
@@ -315,6 +336,7 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             duration_ms: self.started.elapsed().as_millis() as u64,
             is_error: self.error.is_some(),
             error: self.error.as_deref(),
+            thread_id: self.thread.map(|id| id.to_string()),
         }
     }
 
@@ -378,6 +400,9 @@ enum Event<'a> {
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<&'a str>,
+        /// The saved thread this run is part of: `capy -p --resume ID` continues it
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
     },
 }
 
@@ -409,7 +434,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// Run one task with a real session, stdout, stderr and Ctrl+C
-pub fn run(options: Options, prompt: String, warning: Option<&str>) -> Exit {
+pub fn run(options: Options, thread: Thread, prompt: String, warning: Option<&str>) -> Exit {
     if let Some(warning) = warning {
         eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
     }
@@ -435,14 +460,19 @@ pub fn run(options: Options, prompt: String, warning: Option<&str>) -> Exit {
             eprintln!("capy: warning: MCP server {server} failed: {reason}");
         }
     }
-    let exit = drive(&runtime, options, prompt);
+    let exit = drive(&runtime, options, thread, prompt);
     // Stop stdio servers before exiting, as the TUI does
     runtime.block_on(crate::mcp::shutdown());
     exit
 }
 
 /// The run itself, once the runtime and MCP servers are up
-fn drive(runtime: &tokio::runtime::Runtime, options: Options, prompt: String) -> Exit {
+fn drive(
+    runtime: &tokio::runtime::Runtime,
+    options: Options,
+    thread: Thread,
+    prompt: String,
+) -> Exit {
     let session_prompt = match SessionPrompt::capture() {
         Ok(session) => session,
         Err(e) => {
@@ -465,10 +495,22 @@ fn drive(runtime: &tokio::runtime::Runtime, options: Options, prompt: String) ->
     if let Some(warning) = skills.warning() {
         eprintln!("capy: warning: {warning}");
     }
-    let mut client = Session::spawn(options.config(session_prompt, skills), runtime.handle());
+    let mut config = options.config(session_prompt, skills);
+    config.store = thread.store;
+    config.resume = thread.resume;
+    let mut client = Session::spawn(config, runtime.handle());
+    for warning in &client.snapshot.warnings {
+        eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
+    }
     let mut run = Run::new(&options, io::stdout(), io::stderr());
+    run.thread = client.snapshot.thread_id;
     run.start(&client.snapshot.workspace_root);
-    runtime.block_on(follow(&mut client, run, prompt))
+    runtime.block_on(async move {
+        let exit = follow(&mut client, run, prompt).await;
+        // Flush the journal and release the thread
+        client.close().await;
+        exit
+    })
 }
 
 /// Send the prompt and print the session's events until the turn ends or Ctrl+C
@@ -501,7 +543,7 @@ async fn follow<O: Write, E: Write>(
     loop {
         tokio::select! {
             event = client.events.recv() => match event {
-                Some(event) => if run.on_event(&event) {
+                Some(envelope) => if run.on_event(&envelope.event) {
                     return run.finish();
                 },
                 None => return run.failed("the session stopped".into()),
@@ -649,8 +691,8 @@ mod tests {
 
         /// Hand the Run what the session has emitted. Returns true once the turn is over
         fn forward(&mut self) -> bool {
-            while let Ok(event) = self.client.events.try_recv() {
-                self.finished |= self.run.on_event(&event);
+            while let Ok(envelope) = self.client.events.try_recv() {
+                self.finished |= self.run.on_event(&envelope.event);
             }
             self.finished
         }

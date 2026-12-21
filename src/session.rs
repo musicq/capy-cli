@@ -14,6 +14,12 @@
 //! `approval_requested`, holds the agent's oneshot, and resolves it when any client answers (or the policy does).
 //! The headless policies live here too: `deny-continue` (deny what would ask, tell the model why, keep going,
 //! give up after [`MAX_DENIALS`]) and `max_requests`.
+//!
+//! Threads (design section 3): the session journals before it emits. Every durable event is first appended to the
+//! thread's journal as a record, and what goes to clients is the projection of the written record (`project.rs`),
+//! with the record's `seq`. The thread's directory, journal and lock are created at the first user message, so a
+//! session nobody typed into leaves nothing behind. A resumed thread ([`open`]) starts from its journal: the frozen
+//! prompt and skills, the history, model, effort and usage, and its records projected again for the client.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,7 +35,14 @@ use crate::llm::{
 };
 use crate::prompt::SessionPrompt;
 use crate::skills::{self, SkillCatalog};
+use crate::thread::{
+    self, ApprovalBy, Journal, Opened, Record, RecordBody, Synthetic, ThreadId, ThreadLock,
+    ThreadMeta, ThreadStarted, ThreadStore, TurnOutcome, journal::StoredToolResult,
+};
 use crate::tools;
+use project::Projector;
+
+mod project;
 
 /// Under `deny-continue`, after this many denied actions the model is clearly stuck on something it can't do
 /// here; stop paying for it
@@ -179,6 +192,12 @@ pub type CommandResult = Result<Response, CommandError>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    /// The thread exists from here on: at the first user message, or record 0 of a resumed thread.
+    /// `saved`: it is written to disk (false with `[threads] persist = false`, or when it can't be)
+    ThreadStarted {
+        id: ThreadId,
+        saved: bool,
+    },
     TurnStarted {
         turn: u64,
         model: String,
@@ -256,12 +275,13 @@ impl Event {
     /// Whether a journal records this event (section 3.2); the others are live-only
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the journal (phase 1b) is the first user")
+        expect(dead_code, reason = "phase 2 sends seq only on these")
     )]
     pub fn is_durable(&self) -> bool {
         matches!(
             self,
-            Event::TurnStarted { .. }
+            Event::ThreadStarted { .. }
+                | Event::TurnStarted { .. }
                 | Event::UserMessage { .. }
                 | Event::Reply { .. }
                 | Event::ApprovalResolved { .. }
@@ -271,6 +291,16 @@ impl Event {
                 | Event::ModelChanged { .. }
         )
     }
+}
+
+/// An event as it goes to a client: `{"event": "tool_result", "seq": 41, "data": {…}}`. `seq` is the journal
+/// record's, on durable events of a thread that has one (section 4.4)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(flatten)]
+    pub event: Event,
 }
 
 /// A tool call as clients show it
@@ -348,6 +378,11 @@ pub enum KeyStatus {
 /// What a client needs to draw the thread before any event: the `thread` object of the handshake (section 4.5)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// None until the first user message creates the thread
+    pub thread_id: Option<ThreadId>,
+    /// The seq of the last record the snapshot includes: replayed events up to it are already counted in `usage`,
+    /// `web_requests` and `model` (only their display is still to do)
+    pub last_seq: Option<u64>,
     pub workspace_root: PathBuf,
     /// Git top level or the workspace root: groups input history and, later, threads
     pub project_dir: PathBuf,
@@ -394,7 +429,8 @@ pub enum ApprovalPolicy {
     Allow,
 }
 
-/// The stop reason's wire name
+/// The stop reason's wire name (the journal has its own copy, which the projection uses)
+#[cfg(test)]
 pub fn stop_name(stop: &StopReason) -> &str {
     match stop {
         StopReason::EndTurn => "end_turn",
@@ -427,6 +463,8 @@ enum Inbox {
     },
     /// MCP servers connecting in the background (process-wide, started by the host)
     Mcp(crate::mcp::Notice),
+    /// End the session: stop a running turn, flush the journal, release the thread's lock, then reply
+    Close(oneshot::Sender<()>),
     #[cfg(test)]
     Test(TestOp),
 }
@@ -435,7 +473,7 @@ enum Inbox {
 pub struct Client {
     inbox: mpsc::UnboundedSender<Inbox>,
     /// Events in the order the session emitted them. try_recv suits a draw loop; recv suits async code
-    pub events: mpsc::UnboundedReceiver<Event>,
+    pub events: mpsc::UnboundedReceiver<Envelope>,
     /// The thread as it was when the client connected
     pub snapshot: Snapshot,
 }
@@ -459,6 +497,85 @@ impl Client {
     fn send(&self, message: Inbox) -> Result<(), CommandError> {
         self.inbox.send(message).map_err(|_| closed())
     }
+
+    /// End the session and wait until its thread is flushed and unlocked (a running turn is cancelled first)
+    pub async fn close(&self) {
+        let (reply, done) = oneshot::channel();
+        if self.send(Inbox::Close(reply)).is_ok() {
+            let _ = done.await;
+        }
+    }
+
+    /// The same, for the TUI's loop
+    pub fn close_blocking(&self) {
+        let (reply, done) = oneshot::channel();
+        if self.send(Inbox::Close(reply)).is_ok() {
+            let _ = done.blocking_recv();
+        }
+    }
+}
+
+/// MCP notices for whichever session the host runs now. The host starts it once; each session it spawns takes it
+/// over, so `/new` and `/resume` keep getting them. It holds no session open
+#[derive(Clone)]
+pub struct Notices(std::sync::Arc<std::sync::Mutex<Option<mpsc::WeakUnboundedSender<Inbox>>>>);
+
+impl Notices {
+    pub fn start(notices: std::sync::mpsc::Receiver<crate::mcp::Notice>) -> Self {
+        let current = Self(Default::default());
+        let target = current.clone();
+        // The MCP channel is a std one: a small thread moves its notices into the current session's inbox
+        std::thread::spawn(move || {
+            for notice in notices {
+                let inbox = target
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(mpsc::WeakUnboundedSender::upgrade);
+                if let Some(inbox) = inbox {
+                    let _ = inbox.send(Inbox::Mcp(notice));
+                }
+            }
+        });
+        current
+    }
+
+    fn attach(&self, inbox: &mpsc::UnboundedSender<Inbox>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(inbox.downgrade());
+    }
+}
+
+/// A thread opened by its owner: locked, repaired, and read. Hand it to [`Config::resume`]
+pub struct Resume {
+    lock: ThreadLock,
+    opened: Opened,
+}
+
+impl Resume {
+    pub fn id(&self) -> ThreadId {
+        self.lock.id()
+    }
+
+    /// `provider/id` of the thread's model, from its last turn or model switch
+    pub fn model(&self) -> Option<&str> {
+        self.opened.totals.model.as_deref()
+    }
+
+    pub fn effort(&self) -> Option<&str> {
+        self.opened.totals.effort.as_deref()
+    }
+}
+
+/// Open a thread to resume it: take its lock (refused with [`thread::Error::Locked`] while another process holds
+/// it), repair it (design 3.5) and read it
+pub fn open(store: &ThreadStore, id: ThreadId) -> Result<Resume, thread::Error> {
+    let lock = store.lock(id)?;
+    let opened = store.open(&lock)?;
+    Ok(Resume { lock, opened })
 }
 
 fn closed() -> CommandError {
@@ -478,7 +595,15 @@ pub struct Config {
     pub max_requests: Option<u32>,
     pub warnings: Vec<String>,
     /// MCP connection notices to pass on as `notice` events
-    pub notices: Option<std::sync::mpsc::Receiver<crate::mcp::Notice>>,
+    pub notices: Option<Notices>,
+    /// Where a new thread is written. None: nowhere (records still get their seq)
+    pub store: Option<ThreadStore>,
+    /// Continue this thread instead of starting a new one
+    pub resume: Option<Resume>,
+    /// Emit a resumed thread's events before anything else, so the client draws it (the TUI). `capy -p` doesn't
+    pub replay: bool,
+    /// On resume, the thread's model and effort win over `model` and `effort` (the TUI). `capy -p` picks its own
+    pub thread_model: bool,
     /// Hand each agent run to a test instead of running the agent loop
     #[cfg(test)]
     pub manual: Option<std::sync::mpsc::Sender<ManualRun>>,
@@ -496,6 +621,10 @@ impl Config {
             max_requests: None,
             warnings: Vec::new(),
             notices: None,
+            store: None,
+            resume: None,
+            replay: true,
+            thread_model: true,
             #[cfg(test)]
             manual: None,
         }
@@ -521,16 +650,28 @@ pub struct Session {
     /// The conversation sent to the model
     history: Vec<Message>,
     /// Token totals, one entry per model in order of first use
-    usage: Vec<(&'static Model, Usage)>,
+    usage: Vec<UsageRow>,
     web_requests: u64,
     approval: ApprovalPolicy,
     max_requests: Option<u32>,
     turns: u64,
     next_approval: u64,
     running: Option<Running>,
-    events: mpsc::UnboundedSender<Event>,
+    events: mpsc::UnboundedSender<Envelope>,
+    thread: ThreadState,
+    projector: Projector,
     #[cfg(test)]
     manual: Option<std::sync::mpsc::Sender<ManualRun>>,
+}
+
+/// The session's thread on disk
+struct ThreadState {
+    id: ThreadId,
+    store: Option<ThreadStore>,
+    /// Held from the first record (or the open) until the session ends
+    lock: Option<ThreadLock>,
+    /// None until the first user message. A detached one (nothing written) when the thread isn't persisted
+    journal: Option<Journal>,
 }
 
 /// The turn in progress
@@ -548,14 +689,15 @@ struct Running {
     handle: Option<JoinHandle<()>>,
     /// The agent reported an error; the turn fails when the run ends
     error: Option<String>,
-    /// Calls seen in this turn's replies, to describe their results
-    calls: HashMap<String, ToolCall>,
     /// Calls without a result yet, in reply order: they get one if the turn is cancelled
     unfinished: Vec<String>,
     /// Calls the policy denied, with the reason they needed approval
     denied: HashMap<String, &'static str>,
     /// The policy denied a call in the current agent run
     denied_this_run: bool,
+    /// A call was denied (by the user or the policy) in the current agent run: the agent skips the rest of its
+    /// reply. Its result is journalled as `denied`, the others' as `skipped`
+    refused: Option<String>,
     denials: u32,
     approval: Option<PendingApproval>,
 }
@@ -563,6 +705,7 @@ struct Running {
 struct PendingApproval {
     id: u64,
     call_id: String,
+    reason: &'static str,
     reply: oneshot::Sender<bool>,
 }
 
@@ -579,45 +722,136 @@ impl Session {
             effort,
             approval,
             max_requests,
-            warnings,
+            mut warnings,
             notices,
+            store,
+            resume,
+            replay,
+            thread_model,
             #[cfg(test)]
             manual,
         } = config;
-        // Skills are discovered once and their metadata goes into the system prompt
-        prompt.set_skills_section(skills.render_prompt_section());
-        let mut session = Session {
-            registry,
-            prompt,
-            skills,
-            model,
-            efforts: HashMap::new(),
-            history: Vec::new(),
-            usage: Vec::new(),
-            web_requests: 0,
-            approval,
-            max_requests,
-            turns: 0,
-            next_approval: 0,
-            running: None,
-            events,
-            #[cfg(test)]
-            manual,
+        let projector = Projector::new(registry, vec![model]);
+        // A resumed thread keeps its own effort unless the host picks the model (capy -p), or its model is gone
+        let mut host_effort = resume.is_none() || !thread_model;
+        let mut session = match resume {
+            None => {
+                // Skills are discovered once and their metadata goes into the system prompt
+                prompt.set_skills_section(skills.render_prompt_section());
+                Session {
+                    registry,
+                    prompt,
+                    skills,
+                    model,
+                    efforts: HashMap::new(),
+                    history: Vec::new(),
+                    usage: Vec::new(),
+                    web_requests: 0,
+                    approval,
+                    max_requests,
+                    turns: 0,
+                    next_approval: 0,
+                    running: None,
+                    events,
+                    thread: ThreadState {
+                        id: ThreadId::new(),
+                        store,
+                        lock: None,
+                        journal: None,
+                    },
+                    projector,
+                    #[cfg(test)]
+                    manual,
+                }
+            }
+            Some(Resume { lock, opened }) => {
+                let Opened {
+                    journal,
+                    started,
+                    records,
+                    history,
+                    totals,
+                    repair,
+                } = opened;
+                // The frozen prompt (skills section included) and catalog, so the system prompt is byte-identical
+                // and the provider's prompt cache still applies
+                let catalog = SkillCatalog::from_skills(
+                    started
+                        .skills
+                        .iter()
+                        .map(|skill| skill.to_skill())
+                        .collect(),
+                    None,
+                );
+                let mut session = Session {
+                    registry,
+                    prompt: started.prompt.clone(),
+                    skills: catalog,
+                    model,
+                    efforts: HashMap::new(),
+                    history,
+                    usage: Vec::new(),
+                    web_requests: 0,
+                    approval,
+                    max_requests,
+                    turns: totals.next_turn.saturating_sub(1),
+                    next_approval: 0,
+                    running: None,
+                    events,
+                    thread: ThreadState {
+                        id: lock.id(),
+                        store,
+                        lock: Some(lock),
+                        journal: Some(journal),
+                    },
+                    projector,
+                    #[cfg(test)]
+                    manual,
+                };
+                session.projector.saved = true;
+                if thread_model && let Some(warning) = session.restore_model(&totals) {
+                    warnings.push(warning);
+                    host_effort = true;
+                }
+                if repair.truncated_bytes > 0 {
+                    let saved = repair
+                        .saved_to
+                        .as_ref()
+                        .map(|path| format!("; the cut-off lines are in {}", path.display()))
+                        .unwrap_or_default();
+                    warnings.push(format!(
+                        "⚠ The end of this thread's journal was damaged and cut off ({} bytes{saved})",
+                        repair.truncated_bytes
+                    ));
+                }
+                // Usage, web requests and approval ids come from the same events the client replays
+                for record in &records {
+                    if let RecordBody::Approval {
+                        approval_id: Some(id),
+                        ..
+                    } = record.body
+                    {
+                        session.next_approval = session.next_approval.max(id);
+                    }
+                    if let Some(event) = session.projector.project(record) {
+                        session.fold(&event);
+                        if replay {
+                            let _ = session.events.send(Envelope {
+                                seq: Some(record.seq),
+                                event,
+                            });
+                        }
+                    }
+                }
+                session
+            }
         };
-        if let Some(level) = effort {
+        if host_effort && let Some(level) = effort {
             session.set_effort(level);
         }
         let snapshot = session.snapshot(warnings);
-        // The MCP channel is a std one: a small thread moves its notices into the inbox
         if let Some(notices) = notices {
-            let inbox = inbox.clone();
-            std::thread::spawn(move || {
-                for notice in notices {
-                    if inbox.send(Inbox::Mcp(notice)).is_err() {
-                        break;
-                    }
-                }
-            });
+            notices.attach(&inbox);
         }
         runtime.spawn(session.run(inbox_rx));
         Client {
@@ -627,13 +861,37 @@ impl Session {
         }
     }
 
+    /// A resumed thread goes on with the model and effort it had. A model that is not configured any more falls
+    /// back to the default, with a warning
+    fn restore_model(&mut self, totals: &thread::journal::Totals) -> Option<String> {
+        let name = totals.model.as_deref()?;
+        let Some(model) = self.projector.find(name) else {
+            return Some(format!(
+                "⚠ This thread used `{name}`, which is not configured any more; using `{}`",
+                self.model.name()
+            ));
+        };
+        self.model = model;
+        if let Some(level) = totals
+            .effort
+            .as_deref()
+            .and_then(|effort| model.efforts.iter().copied().find(|&l| l == effort))
+        {
+            self.set_effort(level);
+        }
+        None
+    }
+
     fn snapshot(&self, warnings: Vec<String>) -> Snapshot {
+        let journal = self.thread.journal.as_ref();
         Snapshot {
+            thread_id: journal.map(|_| self.thread.id),
+            last_seq: journal.and_then(|j| j.next_seq().checked_sub(1)),
             workspace_root: self.prompt.workspace_root().to_path_buf(),
             project_dir: self.prompt.history_dir(),
             state: self.state(),
             model: self.model_info(self.model),
-            usage: self.usage_rows(),
+            usage: self.usage.clone(),
             web_requests: self.web_requests,
             skills: self
                 .skills
@@ -656,18 +914,6 @@ impl Session {
         }
     }
 
-    fn usage_rows(&self) -> Vec<UsageRow> {
-        self.usage
-            .iter()
-            .map(|(model, usage)| UsageRow {
-                model: model.name(),
-                id: model.id.clone(),
-                usage: *usage,
-                price: model.price,
-            })
-            .collect()
-    }
-
     async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Inbox>) {
         enum Next {
             Agent(Option<AgentEvent>),
@@ -683,6 +929,12 @@ impl Session {
             match next {
                 Next::Agent(event) => self.on_agent(event).await,
                 Next::Inbox(None) => break,
+                Next::Inbox(Some(Inbox::Close(reply))) => {
+                    self.drain_agent().await;
+                    self.close().await;
+                    let _ = reply.send(());
+                    return;
+                }
                 Next::Inbox(Some(message)) => {
                     // Whatever the agent sent before this message arrived happened before it: fold it in first,
                     // so a cancel still counts the usage already reported and a reply sees the latest state
@@ -692,11 +944,19 @@ impl Session {
             }
         }
         // Every client is gone: nobody will see the rest of the turn
-        if let Some(running) = self.running.take()
-            && let Some(handle) = running.handle
-        {
-            handle.abort();
+        self.close().await;
+    }
+
+    /// The end of the session: a running turn is cancelled (and recorded so), the journal flushed and the lock
+    /// released when the session is dropped right after
+    async fn close(&mut self) {
+        self.stop(Outcome::Cancelled, None, "Cancelled by the user")
+            .await;
+        if let Some(journal) = &mut self.thread.journal {
+            let _ = journal.sync();
         }
+        self.thread.journal = None;
+        self.thread.lock = None;
     }
 
     async fn drain_agent(&mut self) {
@@ -720,6 +980,10 @@ impl Session {
                 let _ = reply.send(result);
             }
             Inbox::Mcp(notice) => self.emit(mcp_notice(notice)),
+            // Handled by the loop
+            Inbox::Close(reply) => {
+                let _ = reply.send(());
+            }
             #[cfg(test)]
             Inbox::Test(op) => self.on_test(op),
         }
@@ -810,15 +1074,153 @@ impl Session {
                 data: image.data.clone(),
             });
         }
+        // The thread comes into being with its first message
+        self.ensure_thread();
         let turn = self.begin_turn();
+        let shown = shown_text(&text, &images);
+        self.durable(
+            |journal| journal.user_message(turn, client_msg_id.clone(), &shown, &content),
+            || {
+                RecordBody::UserMessage(thread::journal::UserMessage {
+                    turn,
+                    client_msg_id: client_msg_id.clone(),
+                    shown: shown.clone(),
+                    content: Vec::new(),
+                })
+            },
+        );
         self.history.push(Message::User(content));
-        self.emit(Event::UserMessage {
-            turn,
-            shown: shown_text(&text, &images),
-            client_msg_id,
-        });
         self.start_run();
         Ok(Response::Turn { turn })
+    }
+
+    /// Create the thread's journal (and take its lock) if it has none yet. When it can't be written, the thread
+    /// goes on without being saved and the client is told once
+    fn ensure_thread(&mut self) {
+        if self.thread.journal.is_some() {
+            return;
+        }
+        let id = self.thread.id;
+        let started = ThreadStarted::new(id, &self.prompt, self.skills.skills());
+        let mut problem = None;
+        let journal = match self.thread.store.as_ref().filter(|store| store.persists()) {
+            Some(store) => {
+                let created = store
+                    .lock(id)
+                    .and_then(|lock| Ok((store.create(&lock, started.clone())?, lock)));
+                match created {
+                    Ok((journal, lock)) => {
+                        self.thread.lock = Some(lock);
+                        self.projector.saved = true;
+                        Some(journal)
+                    }
+                    Err(e) => {
+                        problem = Some(e);
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let journal = journal.unwrap_or_else(|| {
+            let mut journal = Journal::detached(id, ThreadMeta::new(&started), 0);
+            // A detached journal only fails on a record over the line limit; thread_started never is one
+            let _ = journal.append(RecordBody::ThreadStarted(Box::new(started.clone())));
+            journal
+        });
+        let first = Record {
+            seq: 0,
+            ts: thread::now_ms(),
+            body: RecordBody::ThreadStarted(Box::new(started)),
+        };
+        self.thread.journal = Some(journal);
+        if let Some(e) = problem {
+            self.not_saved(&e);
+        }
+        if let Some(event) = self.projector.project(&first) {
+            self.emit_seq(Some(0), event);
+        }
+    }
+
+    /// Writing the thread failed: say so, and carry on with a journal that keeps nothing
+    fn not_saved(&mut self, error: &thread::Error) {
+        self.emit(Event::Notice {
+            level: Level::Warn,
+            show: Show::Toast,
+            text: format!("Couldn't save this thread ({error}); it can't be resumed"),
+        });
+    }
+
+    /// Record a durable event, then emit what the written record projects to. `write` appends it to the journal;
+    /// `fallback` is the record when there is no journal yet (or it refused the record): it is emitted without a seq
+    fn durable(
+        &mut self,
+        write: impl Fn(&mut Journal) -> Result<Record, thread::Error>,
+        fallback: impl FnOnce() -> RecordBody,
+    ) {
+        let written = match &mut self.thread.journal {
+            None => None,
+            Some(journal) => match write(journal) {
+                Ok(record) => Some(record),
+                Err(e) if journal.is_persistent() => {
+                    // Keep going without the file: the conversation matters more than its copy on disk
+                    let mut detached =
+                        Journal::detached(journal.id(), journal.meta().clone(), journal.next_seq());
+                    let retried = write(&mut detached).ok();
+                    self.thread.journal = Some(detached);
+                    self.projector.saved = false;
+                    self.not_saved(&e);
+                    retried
+                }
+                Err(_) => None,
+            },
+        };
+        let (seq, record) = match written {
+            Some(record) => (Some(record.seq), record),
+            None => (
+                None,
+                Record {
+                    seq: 0,
+                    ts: thread::now_ms(),
+                    body: fallback(),
+                },
+            ),
+        };
+        if let Some(event) = self.projector.project(&record) {
+            self.fold(&event);
+            self.emit_seq(seq, event);
+        }
+    }
+
+    /// A durable record that needs nothing from the journal but appending
+    fn record(&mut self, body: RecordBody) {
+        let fallback = body.clone();
+        self.durable(|journal| journal.append(body.clone()), || fallback);
+    }
+
+    /// Fold an event into the totals the session keeps from its events: usage and billed web requests
+    fn fold(&mut self, event: &Event) {
+        if let Event::Usage {
+            model,
+            id,
+            usage,
+            web_requests,
+            price,
+        } = event
+        {
+            self.web_requests += web_requests;
+            if !usage.is_empty() {
+                match self.usage.iter_mut().find(|row| row.model == *model) {
+                    Some(row) => row.usage.add(*usage),
+                    None => self.usage.push(UsageRow {
+                        model: model.clone(),
+                        id: id.clone(),
+                        usage: *usage,
+                        price: *price,
+                    }),
+                }
+            }
+        }
     }
 
     /// Open a turn on the current model and announce it
@@ -836,14 +1238,14 @@ impl Session {
             events,
             handle: None,
             error: None,
-            calls: HashMap::new(),
             unfinished: Vec::new(),
             denied: HashMap::new(),
             denied_this_run: false,
+            refused: None,
             denials: 0,
             approval: None,
         });
-        self.emit(Event::TurnStarted {
+        self.record(RecordBody::TurnStarted {
             turn,
             model: self.model.name(),
             effort: effort.map(str::to_string),
@@ -864,6 +1266,7 @@ impl Session {
         let (tx, events) = mpsc::unbounded_channel();
         running.events = events;
         running.denied_this_run = false;
+        running.refused = None;
         running.error = None;
         #[cfg(test)]
         if let Some(manual) = manual {
@@ -930,27 +1333,22 @@ impl Session {
             // Thinking isn't sent: clients show a timer. Done never reaches here: the agent sends Reply
             AgentEvent::Stream(StreamEvent::ThinkingDelta(_) | StreamEvent::Done(_)) => {}
             AgentEvent::Reply(reply) => {
-                let tool_calls = reply
-                    .tool_calls()
-                    .map(|call| CallInfo {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                        title: tools::describe(call),
-                    })
-                    .collect();
                 for call in reply.tool_calls() {
                     running.unfinished.push(call.id.clone());
-                    running.calls.insert(call.id.clone(), call.clone());
                 }
-                let event = Event::Reply {
-                    text: reply.text(),
-                    stop: stop_name(&reply.stop).to_string(),
-                    tool_calls,
-                };
+                // The journal counts a turn's requests from 0
+                let request = running.requests.saturating_sub(1);
+                let stored: thread::journal::StoredAssistant = (&reply).into();
+                self.durable(
+                    |journal| journal.assistant_message(turn, request, &reply),
+                    || RecordBody::AssistantMessage {
+                        turn,
+                        request,
+                        message: stored.clone(),
+                    },
+                );
                 // The history keeps the full reply (including thinking); the next request must send it back unchanged
                 self.history.push(Message::Assistant(reply));
-                self.emit(event);
             }
             AgentEvent::Approve {
                 call,
@@ -966,19 +1364,41 @@ impl Session {
                     result.content = denial_message(reason);
                 }
                 running.unfinished.retain(|id| *id != result.call_id);
-                let call = running.calls.get(&result.call_id);
-                let event = Event::ToolResult {
-                    call_id: result.call_id.clone(),
-                    is_error: result.is_error,
-                    summary: call.map(|call| tools::summarize(call, &result)),
-                    detail: call.and_then(|call| tools::detail(call, &result)),
+                let synthetic = match &running.refused {
+                    Some(id) if *id == result.call_id => Some(Synthetic::Denied),
+                    Some(_) => Some(Synthetic::Skipped),
+                    None => None,
                 };
+                self.tool_result(turn, &result, synthetic);
                 self.history.push(Message::ToolResult(result));
-                self.emit(event);
             }
             AgentEvent::Error(error) => running.error = Some(error),
             AgentEvent::Done => self.run_done(),
         }
+    }
+
+    /// Record a tool result and tell the clients (a cancelled one is kept out of the events by the projection)
+    fn tool_result(&mut self, turn: u64, result: &ToolResult, synthetic: Option<Synthetic>) {
+        self.durable(
+            |journal| journal.tool_result(turn, result, synthetic),
+            || {
+                RecordBody::ToolResult(StoredToolResult {
+                    turn,
+                    call_id: result.call_id.clone(),
+                    content: result.content.clone(),
+                    is_error: result.is_error,
+                    images: result
+                        .images
+                        .iter()
+                        .map(|image| thread::journal::BlobImage {
+                            mime: image.mime.clone(),
+                            blob: String::new(),
+                        })
+                        .collect(),
+                    synthetic,
+                })
+            },
+        );
     }
 
     /// An agent run finished: end the turn, or (deny-continue) give the model another run to adapt
@@ -1023,6 +1443,7 @@ impl Session {
                 running.approval = Some(PendingApproval {
                     id: approval_id,
                     call_id: call.id,
+                    reason,
                     reply,
                 });
                 return;
@@ -1031,17 +1452,21 @@ impl Session {
             ApprovalPolicy::DenyContinue => {
                 running.denied.insert(call.id.clone(), reason);
                 running.denied_this_run = true;
+                running.refused = Some(call.id.clone());
                 running.denials += 1;
                 false
             }
         };
         // If the agent has already gone, nobody needs the answer
         let _ = reply.send(allowed);
-        self.emit(Event::ApprovalResolved {
-            approval_id,
+        let turn = running.turn;
+        self.record(RecordBody::Approval {
+            turn,
+            approval_id: Some(approval_id),
             call_id: call.id,
+            reason: Some(reason.to_string()),
             allowed,
-            by: AnsweredBy::Policy,
+            by: ApprovalBy::Policy,
         });
     }
 
@@ -1051,19 +1476,25 @@ impl Session {
             .running
             .as_mut()
             .and_then(|running| running.approval.take_if(|a| a.id == approval_id));
-        let Some(pending) = pending else {
+        let (Some(pending), Some(running)) = (pending, self.running.as_mut()) else {
             return Err(CommandError::new(
                 ErrorCode::Stale,
                 "this approval was already answered",
             ));
         };
+        if !allow {
+            running.refused = Some(pending.call_id.clone());
+        }
+        let turn = running.turn;
         // If the agent is already gone (it ended with an error), sending fails; ignore it
         let _ = pending.reply.send(allow);
-        self.emit(Event::ApprovalResolved {
-            approval_id,
+        self.record(RecordBody::Approval {
+            turn,
+            approval_id: Some(approval_id),
             call_id: pending.call_id,
+            reason: Some(pending.reason.to_string()),
             allowed: allow,
-            by: AnsweredBy::Client,
+            by: ApprovalBy::Client,
         });
         Ok(Response::Empty {})
     }
@@ -1084,13 +1515,17 @@ impl Session {
         let Some(running) = &mut self.running else {
             return;
         };
+        let turn = running.turn;
         for call_id in std::mem::take(&mut running.unfinished) {
-            self.history.push(Message::ToolResult(ToolResult {
+            let result = ToolResult {
                 call_id,
                 content: unfinished.to_string(),
                 is_error: true,
                 images: Vec::new(),
-            }));
+            };
+            // Journalled so a resumed history is valid, but no event: clients mark these calls at turn_ended
+            self.tool_result(turn, &result, Some(Synthetic::Cancelled));
+            self.history.push(Message::ToolResult(result));
         }
         self.end(outcome, error);
     }
@@ -1099,9 +1534,14 @@ impl Session {
         let Some(running) = self.running.take() else {
             return;
         };
-        self.emit(Event::TurnEnded {
+        self.record(RecordBody::TurnEnded {
             turn: running.turn,
-            outcome,
+            outcome: match outcome {
+                Outcome::Completed => TurnOutcome::Completed,
+                Outcome::Failed => TurnOutcome::Failed,
+                Outcome::Cancelled => TurnOutcome::Cancelled,
+                Outcome::Interrupted => TurnOutcome::Interrupted,
+            },
             error,
         });
     }
@@ -1110,7 +1550,8 @@ impl Session {
         if self.running.is_some() {
             return Err(CommandError::busy());
         }
-        let Some(model) = self.registry.find(name) else {
+        // The registry's models, and the one the session started with (a scripted test model, say)
+        let Some(model) = self.projector.find(name) else {
             return Err(CommandError::new(
                 ErrorCode::UnknownModel,
                 format!("No model named `{name}`"),
@@ -1143,12 +1584,12 @@ impl Session {
             .then(|| self.registry.save_choice(model, self.effort_for(model)))
             .and_then(Result::err)
             .map(|e| e.to_string());
-        let info = self.model_info(model);
-        self.emit(Event::ModelChanged {
-            model: info.clone(),
+        self.record(RecordBody::ModelChanged {
+            model: model.name(),
+            effort: self.effort_for(model).map(str::to_string),
         });
         Ok(Response::ModelSet(ModelSet {
-            model: info,
+            model: self.model_info(model),
             key: key_status(model),
             save_error,
         }))
@@ -1185,29 +1626,25 @@ impl Session {
         if delta.is_empty() && web_requests == 0 {
             return;
         }
-        self.web_requests += web_requests;
-        if !delta.is_empty() {
-            match self
-                .usage
-                .iter_mut()
-                .find(|(existing, _)| std::ptr::eq(*existing, model))
-            {
-                Some((_, usage)) => usage.add(delta),
-                None => self.usage.push((model, delta)),
-            }
-        }
-        self.emit(Event::Usage {
+        let Some(turn) = self.running.as_ref().map(|running| running.turn) else {
+            return;
+        };
+        self.record(RecordBody::Usage {
+            turn,
             model: model.name(),
-            id: model.id.clone(),
-            usage: delta,
+            usage: delta.into(),
             web_requests,
-            price: model.price,
         });
     }
 
+    /// A live-only event: no seq
     fn emit(&self, event: Event) {
+        self.emit_seq(None, event);
+    }
+
+    fn emit_seq(&self, seq: Option<u64>, event: Event) {
         // The client may be gone; the session keeps going until its inbox closes
-        let _ = self.events.send(event);
+        let _ = self.events.send(Envelope { seq, event });
     }
 }
 
@@ -1312,7 +1749,7 @@ impl Session {
                 let _ = reply.send(self.prompt.render(self.model));
             }
             TestOp::Usage(reply) => {
-                let _ = reply.send((self.usage_rows(), self.web_requests));
+                let _ = reply.send((self.usage.clone(), self.web_requests));
             }
             TestOp::State(reply) => {
                 let _ = reply.send(self.state());
@@ -1362,9 +1799,17 @@ impl Client {
 
     /// Every event queued so far
     pub fn drain(&mut self) -> Vec<Event> {
+        self.drain_envelopes()
+            .into_iter()
+            .map(|envelope| envelope.event)
+            .collect()
+    }
+
+    /// The same with their seq
+    pub fn drain_envelopes(&mut self) -> Vec<Envelope> {
         let mut events = Vec::new();
-        while let Ok(event) = self.events.try_recv() {
-            events.push(event);
+        while let Ok(envelope) = self.events.try_recv() {
+            events.push(envelope);
         }
         events
     }

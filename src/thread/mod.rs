@@ -1,7 +1,7 @@
 //! Threads on disk (design section 3): ids, the append-only journal and the store that lists, locks, opens and
 //! prunes them.
 //!
-//! How the session uses it (not wired yet; phase 1b's second half):
+//! How the session uses it (`session.rs`):
 //!
 //! ```text
 //! let store = ThreadStore::new(Home::from_env()?);            // .with_persist(false) for [threads] persist = false
@@ -19,9 +19,7 @@
 //! let opened = store.open(&lock)?;     // repairs a torn line or an unfinished turn, rebuilds the history
 //! ```
 
-// The thread store is a library for the session to use; nothing outside the tests calls it yet
-#![allow(dead_code)]
-
+pub mod command;
 pub mod journal;
 pub mod store;
 #[cfg(test)]
@@ -35,11 +33,11 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-// The API the session will use
-#[allow(unused_imports)]
 pub use journal::{ApprovalBy, Journal, Record, RecordBody, Synthetic, ThreadStarted, TurnOutcome};
-#[allow(unused_imports)]
-pub use store::{Opened, PruneReport, Repair, ThreadLock, ThreadMeta, ThreadStore, ThreadSummary};
+pub use store::{Opened, ThreadLock, ThreadMeta, ThreadStore, ThreadSummary};
+
+/// Hex digits of the short id shown in listings, the header and messages
+const SHORT_LEN: usize = 12;
 
 /// A thread's id: a UUIDv7, so ids sort by creation time. Written in the hyphenated lower-case form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -53,9 +51,10 @@ impl ThreadId {
         Self(Uuid::now_v7())
     }
 
-    /// The first 8 hex digits, as shown to the user
+    /// The first 12 hex digits, as shown to the user: the whole millisecond timestamp of a UUIDv7. (The first 8
+    /// are its top 32 bits, which change only every 65 seconds, so threads started within a minute shared them.)
     pub fn short(&self) -> String {
-        self.0.simple().to_string()[..8].to_string()
+        self.0.simple().to_string()[..SHORT_LEN].to_string()
     }
 
     /// Does `prefix` (any case, hyphens optional) start this id?
@@ -120,7 +119,8 @@ impl fmt::Display for Error {
             }
             Error::NotFound(what) => write!(f, "no thread {what}"),
             Error::Ambiguous(prefix, ids) => {
-                let ids: Vec<String> = ids.iter().map(ThreadId::short).collect();
+                // Whole ids: the short forms may be the very prefix that is ambiguous
+                let ids: Vec<String> = ids.iter().map(ThreadId::to_string).collect();
                 write!(f, "{prefix} fits several threads: {}", ids.join(", "))
             }
             Error::NewerFormat { found, known } => write!(
@@ -153,6 +153,32 @@ impl From<io::Error> for Error {
     }
 }
 
+/// The thread `-c` or `--resume ID` names. Ok(None): `-c` in a project without threads
+pub fn pick(
+    store: &ThreadStore,
+    project_dir: &std::path::Path,
+    id: Option<&str>,
+) -> Result<Option<ThreadId>, Error> {
+    match id {
+        Some(prefix) => store.resolve(prefix).map(Some),
+        None => Ok(store
+            .list_project(project_dir)?
+            .first()
+            .map(|row| row.meta.id)),
+    }
+}
+
+/// How long ago `then_ms` was, for listings: "just now", "5m ago", "3h ago", "12d ago"
+pub fn ago(then_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(then_ms) / 1000;
+    match seconds {
+        0..60 => "just now".to_string(),
+        60..3600 => format!("{}m ago", seconds / 60),
+        3600..86400 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86400),
+    }
+}
+
 /// Unix time in milliseconds
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -174,12 +200,27 @@ mod id_tests {
         let text = a.to_string();
         assert_eq!(text.len(), 36);
         assert_eq!(text.parse::<ThreadId>().unwrap(), a);
-        assert_eq!(a.short(), text[..8]);
+        assert_eq!(a.short(), text[..8].to_string() + &text[9..13]);
+        // Ids a millisecond apart already differ in their short form
+        assert_ne!(a.short(), b.short());
         assert_eq!(serde_json::to_string(&a).unwrap(), format!("\"{text}\""));
         assert_eq!(
             serde_json::from_str::<ThreadId>(&format!("\"{text}\"")).unwrap(),
             a
         );
+    }
+
+    #[test]
+    fn ago_reads_like_a_listing() {
+        let now = 10_000_000_000;
+        assert_eq!(ago(now, now), "just now");
+        assert_eq!(ago(now - 59_000, now), "just now");
+        assert_eq!(ago(now - 60_000, now), "1m ago");
+        assert_eq!(ago(now - 3_599_000, now), "59m ago");
+        assert_eq!(ago(now - 3_600_000, now), "1h ago");
+        assert_eq!(ago(now - 86_400_000 * 3, now), "3d ago");
+        // A clock that went backwards is "just now", not a panic
+        assert_eq!(ago(now + 5_000, now), "just now");
     }
 
     #[test]

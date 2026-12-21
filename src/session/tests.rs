@@ -40,6 +40,7 @@ impl Harness {
                 .await
                 .expect("an event in time")
                 .expect("the session is running")
+                .event
         })
     }
 
@@ -144,6 +145,7 @@ fn a_turn_runs_tools_and_keeps_the_history() {
     assert_eq!(
         names(&events),
         [
+            "thread_started",
             "turn_started",
             "user_message",
             "request_started",
@@ -160,7 +162,7 @@ fn a_turn_runs_tools_and_keeps_the_history() {
         ]
     );
     assert_eq!(
-        events[1],
+        events[2],
         Event::UserMessage {
             turn: 1,
             shown: "what's here?".into(),
@@ -171,9 +173,9 @@ fn a_turn_runs_tools_and_keeps_the_history() {
         text,
         stop,
         tool_calls,
-    } = &events[6]
+    } = &events[7]
     else {
-        panic!("{:?}", events[6]);
+        panic!("{:?}", events[7]);
     };
     assert_eq!((text.as_str(), stop.as_str()), ("Let me look.", "tool_use"));
     assert_eq!(tool_calls.len(), 1);
@@ -185,9 +187,9 @@ fn a_turn_runs_tools_and_keeps_the_history() {
         is_error,
         summary,
         ..
-    } = &events[7]
+    } = &events[8]
     else {
-        panic!("{:?}", events[7]);
+        panic!("{:?}", events[8]);
     };
     assert_eq!((call_id.as_str(), *is_error), ("c1", false));
     assert!(summary.is_some());
@@ -593,6 +595,10 @@ fn the_turn_uses_the_effort_chosen_for_its_model() {
     let mut h = Harness::new(config);
     assert_eq!(h.client.snapshot.model.effort.as_deref(), Some("high"));
     h.send("hi").unwrap();
+    assert!(matches!(
+        h.next(),
+        Event::ThreadStarted { saved: false, .. }
+    ));
     assert_eq!(
         h.next(),
         Event::TurnStarted {
@@ -652,7 +658,7 @@ fn images_are_labelled_on_screen_and_sent_to_the_model() {
     };
     h.client.blocking(Command::TurnSend(send)).unwrap();
     let events = h.turn();
-    assert!(matches!(&events[1],
+    assert!(matches!(&events[2],
         Event::UserMessage { shown, .. } if shown == "what's this? [image 3×4]"));
     let history = h.client.history();
     let Message::User(content) = &history[0] else {
@@ -705,7 +711,7 @@ fn a_skill_invocation_is_expanded_for_the_model_only() {
 
     h.send("/review src/main.rs").unwrap();
     let events = h.turn();
-    assert!(matches!(&events[1],
+    assert!(matches!(&events[2],
         Event::UserMessage { shown, .. } if shown == "/review src/main.rs"));
     assert_eq!(ended(&events), (Outcome::Completed, None), "{events:?}");
     let history = h.client.history();
@@ -907,4 +913,497 @@ fn commands_and_events_have_the_protocol_shape() {
     ] {
         assert_eq!(parse_stop(stop_name(&stop)), stop);
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Threads: journalling, resume, locks. Every store is on a temporary directory
+
+use crate::paths::Home;
+use crate::thread::{self as threads, ThreadStore};
+
+fn temp_store() -> (tempfile::TempDir, ThreadStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ThreadStore::new(Home::new(dir.path().join("capy")));
+    (dir, store)
+}
+
+fn in_store(model: &'static Model, store: &ThreadStore) -> Config {
+    let mut config = config(model);
+    config.store = Some(store.clone());
+    config
+}
+
+/// A session continuing thread `id`, its events replayed
+fn reopen(model: &'static Model, store: &ThreadStore, id: ThreadId) -> Harness {
+    let mut config = in_store(model, store);
+    config.resume = Some(open(store, id).unwrap());
+    Harness::new(config)
+}
+
+impl Harness {
+    fn next_envelope(&mut self) -> Envelope {
+        let events = &mut self.client.events;
+        self.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), events.recv())
+                .await
+                .expect("an event in time")
+                .expect("the session is running")
+        })
+    }
+
+    /// Envelopes up to the end of the turn
+    fn turn_envelopes(&mut self) -> Vec<Envelope> {
+        let mut envelopes = Vec::new();
+        loop {
+            let envelope = self.next_envelope();
+            let last = matches!(envelope.event, Event::TurnEnded { .. });
+            envelopes.push(envelope);
+            if last {
+                return envelopes;
+            }
+        }
+    }
+
+    /// End the session as the TUI does when it quits
+    fn close(self) {
+        self.client.close_blocking();
+    }
+
+    /// End it as a crash would: the session is gone without closing anything
+    fn crash(self) {
+        let Harness { runtime, client } = self;
+        drop(runtime);
+        drop(client);
+    }
+
+    fn thread_id(&mut self) -> ThreadId {
+        let id = self.client.snapshot.thread_id;
+        id.unwrap_or_else(|| panic!("no thread in the snapshot"))
+    }
+}
+
+/// The durable events of a list: what a journal replays
+fn durable(envelopes: &[Envelope]) -> Vec<Envelope> {
+    envelopes
+        .iter()
+        .filter(|e| e.seq.is_some())
+        .cloned()
+        .collect()
+}
+
+fn thread_of(envelopes: &[Envelope]) -> ThreadId {
+    envelopes
+        .iter()
+        .find_map(|e| match e.event {
+            Event::ThreadStarted { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("a thread_started event")
+}
+
+fn record_types(store: &ThreadStore, id: ThreadId) -> Vec<String> {
+    let text = std::fs::read_to_string(store.home().journal_file(id)).unwrap();
+    text.lines()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            value["type"].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+fn tool_turn() -> String {
+    script(&[
+        json!({"events": [
+            {"text": "Let me look."},
+            {"tool_call": {"id": "c1", "name": "bash", "arguments": {"command": "echo hi"}}},
+            {"usage": {"input": 100, "output": 10}},
+        ]}),
+        json!({"expect": {"tool_results": ["c1"]}, "events": [
+            {"text": "It says hi."},
+            {"usage": {"input": 200, "output": 5, "cache_read": 50}},
+        ]}),
+        // The second turn, after the thread is reopened: the whole history is sent again
+        json!({"expect": {"last_user_text": "and now?", "messages": 5}, "events": [{"text": "Still hi."}]}),
+    ])
+}
+
+#[test]
+fn durable_events_are_journalled_first_and_carry_their_seq() {
+    let (_dir, store) = temp_store();
+    let model = leak(scripted::model(&tool_turn()).unwrap());
+    let mut h = Harness::new(in_store(model, &store));
+    assert_eq!(h.client.snapshot.thread_id, None);
+    h.send("what's here?").unwrap();
+    let envelopes = h.turn_envelopes();
+    let id = thread_of(&envelopes);
+    // Durable events and only those have a seq, counting up from thread_started's 0
+    for envelope in &envelopes {
+        assert_eq!(
+            envelope.seq.is_some(),
+            envelope.event.is_durable(),
+            "{envelope:?}"
+        );
+    }
+    let seqs: Vec<u64> = envelopes.iter().filter_map(|e| e.seq).collect();
+    assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
+    assert!(matches!(
+        envelopes[0],
+        Envelope {
+            seq: Some(0),
+            event: Event::ThreadStarted { saved: true, .. }
+        }
+    ));
+    assert_eq!(
+        record_types(&store, id),
+        [
+            "thread_started",
+            "turn_started",
+            "user_message",
+            "usage",
+            "assistant_message",
+            "tool_result",
+            "usage",
+            "assistant_message",
+            "turn_ended",
+        ]
+    );
+    // The session holds the thread's lock until it ends
+    assert!(store.is_live(id));
+    let meta = &store.list().unwrap()[0].meta;
+    assert_eq!(meta.title, "what's here?");
+    assert_eq!(meta.model.as_deref(), Some(model.name().as_str()));
+    h.close();
+    assert!(!store.is_live(id));
+}
+
+#[test]
+fn a_session_nobody_typed_into_leaves_nothing_behind() {
+    let (_dir, store) = temp_store();
+    let mut model = scripted::model("{}").unwrap();
+    model.efforts = &["low", "high"];
+    model.effort = Some("low");
+    let model = leak(model);
+    let mut h = Harness::new(in_store(model, &store));
+    // A switch before the first message has no thread to go to: its event has no seq
+    h.client
+        .blocking(Command::SetModel {
+            model: model.name(),
+            effort: Some("high".into()),
+            save: false,
+        })
+        .unwrap();
+    let events = h.client.drain_envelopes();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Envelope {
+                seq: None,
+                event: Event::ModelChanged { .. }
+            }]
+        ),
+        "{events:?}"
+    );
+    h.close();
+    assert!(!store.home().root().exists());
+}
+
+#[test]
+fn a_reopened_thread_replays_what_was_shown_live() {
+    let (_dir, store) = temp_store();
+    let model = leak(scripted::model(&tool_turn()).unwrap());
+    let mut h = Harness::new(in_store(model, &store));
+    h.send("what's here?").unwrap();
+    let live = h.turn_envelopes();
+    let id = thread_of(&live);
+    let history = h.client.history();
+    let system = h.client.system_prompt();
+    let usage = h.client.usage();
+    let model_info = h.client.snapshot.model.clone();
+    h.close();
+
+    let mut h = reopen(model, &store, id);
+    assert_eq!(h.client.drain_envelopes(), durable(&live));
+    let snapshot = h.client.snapshot.clone();
+    assert_eq!(snapshot.thread_id, Some(id));
+    assert_eq!(snapshot.last_seq, live.last().unwrap().seq);
+    assert_eq!((snapshot.usage.clone(), snapshot.web_requests), usage);
+    assert_eq!(snapshot.model, model_info);
+    assert!(snapshot.warnings.is_empty(), "{:?}", snapshot.warnings);
+    assert_eq!(format!("{:?}", h.client.history()), format!("{history:?}"));
+    // Byte-identical, so the provider's prompt cache still applies
+    assert_eq!(h.client.system_prompt(), system);
+
+    // The thread goes on where it was: turn 2, the next seq, the whole history sent (the script checks it)
+    assert_eq!(h.send("and now?"), Ok(Response::Turn { turn: 2 }));
+    let next = h.turn_envelopes();
+    assert_eq!(
+        ended(&next.iter().map(|e| e.event.clone()).collect::<Vec<_>>()).0,
+        Outcome::Completed
+    );
+    assert_eq!(
+        next.iter().find_map(|e| e.seq),
+        Some(live.last().unwrap().seq.unwrap() + 1)
+    );
+}
+
+#[test]
+fn cancelled_results_are_journalled_but_never_replayed() {
+    let (dir, store) = temp_store();
+    let model = leak(
+        scripted::model(&script(&[
+            bash_call("r1", &risky_command(&dir)),
+            json!({"expect": {"tool_results": ["r1"], "tool_result_contains": "Cancelled by the user"}}),
+        ]))
+        .unwrap(),
+    );
+    let mut h = Harness::new(in_store(model, &store));
+    h.send("clean up").unwrap();
+    let mut live = Vec::new();
+    loop {
+        let envelope = h.next_envelope();
+        let asked = matches!(envelope.event, Event::ApprovalRequested { .. });
+        live.push(envelope);
+        if asked {
+            break;
+        }
+    }
+    h.client.blocking(Command::TurnCancel).unwrap();
+    live.extend(h.client.drain_envelopes());
+    // Live: no tool_result for the cancelled call; the turn_ended says it
+    assert!(
+        !live
+            .iter()
+            .any(|e| matches!(e.event, Event::ToolResult { .. }))
+    );
+    let id = thread_of(&live);
+    h.close();
+    let journal = std::fs::read_to_string(store.home().journal_file(id)).unwrap();
+    assert!(journal.contains(r#""synthetic":"cancelled""#), "{journal}");
+
+    let mut h = reopen(model, &store, id);
+    assert_eq!(h.client.drain_envelopes(), durable(&live));
+    assert_eq!(
+        results(&h.client.history()),
+        [("r1".to_string(), "Cancelled by the user".to_string())]
+    );
+    // The history is valid for the next request
+    h.send("never mind").unwrap();
+    assert_eq!(ended(&h.turn()), (Outcome::Completed, None));
+}
+
+#[test]
+fn an_interrupted_turn_is_repaired_when_the_thread_is_opened() {
+    let (_dir, store) = temp_store();
+    let model = leak(
+        scripted::model(&script(&[json!({
+            "expect": {"tool_results": ["c1"], "tool_result_contains": "Interrupted: capy stopped"},
+            "events": [{"text": "Let's check first."}],
+        })]))
+        .unwrap(),
+    );
+    // The first process runs a tool call by hand and dies while it runs
+    let mut config = in_store(model, &store);
+    let (manual, runs) = std::sync::mpsc::channel();
+    config.manual = Some(manual);
+    let mut h = Harness::new(config);
+    h.send("deploy").unwrap();
+    let agent = runs.try_recv().unwrap().events;
+    agent.send(AgentEvent::RequestStart).unwrap();
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "bash".into(),
+        arguments: json!({"command": "./deploy.sh"}),
+    };
+    agent
+        .send(AgentEvent::Reply(llm::AssistantMessage {
+            content: vec![llm::AssistantContent::ToolCall(call)],
+            stop: StopReason::ToolUse,
+        }))
+        .unwrap();
+    h.client.sync();
+    let id = h.thread_id_from_events();
+    h.crash();
+    assert!(!store.is_live(id));
+
+    let mut h = reopen(model, &store, id);
+    let replay: Vec<Event> = h.client.drain();
+    let n = replay.len();
+    assert!(
+        matches!(&replay[n - 2], Event::ToolResult { call_id, is_error: true, summary: Some(summary), .. }
+            if call_id == "c1" && summary.starts_with("✗ Interrupted")),
+        "{replay:?}"
+    );
+    assert_eq!(
+        replay[n - 1],
+        Event::TurnEnded {
+            turn: 1,
+            outcome: Outcome::Interrupted,
+            error: None
+        }
+    );
+    assert_eq!(results(&h.client.history()).len(), 1);
+    // Nothing is re-run; the next message goes out with a valid history
+    assert_eq!(h.send("what happened?"), Ok(Response::Turn { turn: 2 }));
+    assert_eq!(ended(&h.turn()), (Outcome::Completed, None));
+}
+
+impl Harness {
+    /// The thread id from the events so far (they are left out of later reads)
+    fn thread_id_from_events(&mut self) -> ThreadId {
+        thread_of(&self.client.drain_envelopes())
+    }
+}
+
+#[test]
+fn two_sessions_cannot_hold_one_thread() {
+    let (_dir, store) = temp_store();
+    let model = leak(scripted::model("{}\n{}").unwrap());
+    let mut a = Harness::new(in_store(model, &store));
+    a.send("hi").unwrap();
+    let id = thread_of(&a.turn_envelopes());
+    let refused = open(&store, id).err().expect("refused");
+    assert!(matches!(refused, threads::Error::Locked(locked) if locked == id));
+    assert_eq!(
+        refused.to_string(),
+        format!("thread {} is in use by another capy process", id.short())
+    );
+    a.close();
+    // Released: another session can take it, and then it is that one's
+    let mut b = reopen(model, &store, id);
+    assert_eq!(b.thread_id(), id);
+    assert!(matches!(open(&store, id), Err(threads::Error::Locked(_))));
+    b.send("again").unwrap();
+    assert_eq!(ended(&b.turn()), (Outcome::Completed, None));
+}
+
+#[test]
+fn pruning_skips_the_thread_a_session_holds() {
+    let (_dir, store) = temp_store();
+    let model = leak(scripted::model("{}\n{}").unwrap());
+    let mut old = Harness::new(in_store(model, &store));
+    old.send("old").unwrap();
+    let old_id = thread_of(&old.turn_envelopes());
+    old.close();
+    let mut live = Harness::new(in_store(model, &store));
+    live.send("live").unwrap();
+    let live_id = thread_of(&live.turn_envelopes());
+    let later = std::time::SystemTime::now() + Duration::from_secs(3 * 24 * 3600);
+    let report = store.prune(1, later).unwrap();
+    assert_eq!(report.removed, [old_id]);
+    assert_eq!(report.skipped_live, [live_id]);
+    assert!(store.exists(live_id) && !store.exists(old_id));
+}
+
+#[test]
+fn persist_false_writes_nothing() {
+    let (_dir, store) = temp_store();
+    let store = store.with_persist(false);
+    let model = leak(scripted::model(&tool_turn()).unwrap());
+    let mut h = Harness::new(in_store(model, &store));
+    h.send("what's here?").unwrap();
+    let envelopes = h.turn_envelopes();
+    // Records still get their seq, but the thread says it isn't saved, and nothing is on disk
+    assert!(matches!(
+        envelopes[0].event,
+        Event::ThreadStarted { saved: false, .. }
+    ));
+    assert!(
+        envelopes
+            .iter()
+            .filter(|e| e.event.is_durable())
+            .all(|e| e.seq.is_some())
+    );
+    assert!(h.client.drain().is_empty());
+    h.close();
+    assert!(!store.home().root().exists());
+}
+
+#[test]
+fn continue_picks_the_newest_thread_of_the_project() {
+    let (dir, store) = temp_store();
+    let model = leak(scripted::model("{}\n{}\n{}").unwrap());
+    let project = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        SessionPrompt::capture_in(path).unwrap()
+    };
+    let (one, two) = (project("one"), project("two"));
+    let thread_in = |prompt: &SessionPrompt| {
+        let mut config = in_store(model, &store);
+        config.prompt = prompt.clone();
+        let mut h = Harness::new(config);
+        h.send("hi").unwrap();
+        let id = thread_of(&h.turn_envelopes());
+        h.close();
+        std::thread::sleep(Duration::from_millis(5));
+        id
+    };
+    let first = thread_in(&one);
+    let second = thread_in(&one);
+    let other = thread_in(&two);
+    assert_eq!(
+        threads::pick(&store, &one.history_dir(), None).unwrap(),
+        Some(second)
+    );
+    assert_eq!(
+        threads::pick(&store, &two.history_dir(), None).unwrap(),
+        Some(other)
+    );
+    let empty = dir.path().join("three");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert_eq!(threads::pick(&store, &empty, None).unwrap(), None);
+    // An id prefix names a thread from any project
+    let prefix = first.short();
+    assert_eq!(
+        threads::pick(&store, &empty, Some(&prefix)).unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
+fn a_reopened_thread_keeps_its_model_and_effort_or_says_why_not() {
+    let (_dir, store) = temp_store();
+    let mut model = scripted::model("{}\n{}").unwrap();
+    model.efforts = &["low", "high"];
+    model.effort = Some("low");
+    let model = leak(model);
+    let mut h = Harness::new(in_store(model, &store));
+    h.send("hi").unwrap();
+    let id = thread_of(&h.turn_envelopes());
+    h.client
+        .blocking(Command::SetModel {
+            model: model.name(),
+            effort: Some("high".into()),
+            save: false,
+        })
+        .unwrap();
+    // Journalled, with the next seq
+    assert!(matches!(
+        h.client.drain_envelopes().as_slice(),
+        [Envelope {
+            seq: Some(_),
+            event: Event::ModelChanged { .. }
+        }]
+    ));
+    h.close();
+
+    // Another default model: the thread's own wins, with the effort it was left at
+    let other = leak(scripted::model("{}").unwrap());
+    let mut config = in_store(other, &store);
+    config.model = model;
+    config.effort = None;
+    config.resume = Some(open(&store, id).unwrap());
+    let h = Harness::new(config);
+    assert_eq!(h.client.snapshot.model.id, model.id);
+    assert_eq!(h.client.snapshot.model.effort.as_deref(), Some("high"));
+    h.close();
+
+    // A model that is not configured any more: the default, and a warning
+    let mut config = in_store(other, &store);
+    config.resume = Some(open(&store, id).unwrap());
+    let h = Harness::new(config);
+    assert_eq!(h.client.snapshot.model.id, other.id);
+    let warnings = h.client.snapshot.warnings.join("\n");
+    assert!(warnings.contains("not configured any more"), "{warnings}");
+    h.close();
 }

@@ -293,7 +293,7 @@ for unfinished calls on cancel. That logic moves, it is not rewritten.
 
 | Field | Notes |
 | --- | --- |
-| `id` | UUIDv7 (time-sortable). Shown as its first 8 hex digits. CLI accepts a unique prefix. |
+| `id` | UUIDv7 (time-sortable). Shown as its first 12 hex digits (see 10, phase 1b as built). CLI accepts a unique prefix. |
 | `workspace_root` | The launch directory, canonical. Fixed for the thread. |
 | `project_dir` | Git top-level or the workspace root. Groups threads for listings, as input history does. |
 | `title` | First line of the first user message, cut to 80 characters. |
@@ -474,8 +474,7 @@ from it:
   write nothing (no journal, meta or blobs; records still get their `seq`).
   Locks still work. Threads already on disk open as usual.
 - **Not done in this slice:** parsing `[threads] keep_days` and `persist` in
-  `llm/config.rs` (the phase 4 config change adds the new tables; the store
-  takes both as arguments). `config.toml`, `history.jsonl` and `skills/` still
+  `llm/config.rs` (done in phase 1c, see 10). `config.toml`, `history.jsonl` and `skills/` still
   build `~/.capy` from `HOME` and ignore `CAPY_HOME`. Moving them to
   `paths::Home` changes behaviour in shared files, so it is left for the
   wiring step.
@@ -1253,6 +1252,64 @@ Phase 1a rewrites how `ui::App` and `headless.rs` drive the agent, and phase
   processes cannot hold one thread. Retention pruning skips locked threads.
 - Crates: `uuid` (v7 ids; already in `Cargo.lock` as a transitive dependency).
 - Ships: conversations survive quitting. Useful on its own.
+
+As built (phase 1c wired the 1b storage library into the session):
+
+- **The thread starts at the first message.** The session makes its id up
+  front but takes `run/<id>.lock` and creates the directory and journal only
+  at the first `turn.send`, so starting and quitting without typing leaves
+  nothing. A resumed thread is locked before the session starts and held for
+  its lifetime. With `persist = false` no lock is taken for a new thread
+  (nothing on disk could be shared) and the journal is a detached in-memory
+  one that still numbers records. If creating or appending fails, the session
+  switches to a detached journal and says once, in a toast, that the thread
+  can't be resumed; the turn goes on.
+- **Write ahead, then emit.** Every durable event is a journal record first,
+  and the event the UI sees is projected from that record by
+  `session/project.rs`, the same code that projects a reopened journal. So
+  replay equals live by construction; the tests compare the rendered message
+  list of a live turn and of the reopened thread. Events travel in an
+  `Envelope { seq, event }`; durable events carry the record's `seq`, others
+  `None`. `Snapshot` gained `thread_id` and `last_seq`; the UI treats
+  replayed `usage` and `model_changed` (`seq <= last_seq`) as already counted.
+- **New event `thread_started { id, saved }`**, projected from record 0. The
+  TUI header shows the short id when `saved`.
+- **Records:** `approval` gained an optional `approval_id`. Results the session
+  adds itself are marked `synthetic`: `cancelled` (Esc or quit; kept in the
+  history for the model, never projected, since live they were never shown
+  as results), `denied` and `skipped` (projected as usual). Model and effort
+  switches, usage and billed web requests are journalled; fsync follows 3.3.
+- **Resume** locks, repairs, rebuilds history, restores model and effort
+  (an unconfigured model falls back to the startup one with a warning),
+  usage, and uses the stored prompt snapshot as is, so the system prompt is
+  byte-identical. Skills come from the snapshot too. The journal is projected
+  and fed through the normal UI path; an interrupted turn shows
+  "interrupted: capy stopped before this turn finished". A thread locked by
+  another process is refused with an error that names it.
+- **Short ids are 12 hex digits, not 8.** The first 8 hex digits of a UUIDv7
+  are the top 32 bits of its millisecond timestamp, which change only every
+  ~65 s, so threads started a minute apart shared a short id. 12 digits
+  change every 16 ms. An ambiguous prefix lists the full ids.
+- **Quitting with a reply running cancels it** (journalled as cancelled) until
+  phase 2 can detach it. A new `Inbox::Close` / `Client::close` cancels,
+  syncs the journal and drops journal and lock before the TUI exits, which
+  then prints `Thread <short> saved. Continue: capy -c`.
+- **`/new` and `/resume`** build a new session from the startup prompt and
+  skills and the current model; both are refused while a turn runs. MCP
+  notices reach whichever session is current through a relay that holds only
+  a weak sender. `set_model` resolves names through the projector, so a
+  resumed thread's model works even when only the thread knows it.
+- **Headless** (`capy -p … -c | --resume ID`) does not replay and picks the
+  model itself (the thread's unless `-m`/`--effort`). The `json` result names
+  `thread_id` when the thread is saved.
+- **Config and CLI:** `[threads] keep_days` (default 90, 0 keeps all) and
+  `persist` (default true) in `llm/config.rs`. The TUI prunes at startup;
+  a failure is a warning line. `capy threads [--all] [--json]`, `rm ID` and
+  `prune` live in `thread/command.rs`.
+- **Left for phase 2:** `seq` on the socket (the envelope already has it),
+  broadcast to several clients, detach instead of cancel on quit, `attach`,
+  `threads stop`. `config.toml`, `history.jsonl` and `skills/` still use
+  `HOME`, not `paths::Home`.
 
 ### Phase 2: protocol and daemon process (opt-in)
 

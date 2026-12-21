@@ -214,3 +214,140 @@ fn ctrl_c_during_a_long_pause_stops_the_run() {
     assert_eq!(last["type"], "result");
     assert_eq!(last["error"], "interrupted");
 }
+
+impl Sandbox {
+    /// capy without -p (`capy threads …`), same clean environment
+    fn bare(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_capy"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &self.home)
+            .current_dir(&self.work)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// Each process reads the script from its first line, so every run gets its own
+    fn script(&self, script: &str) {
+        std::fs::write(&self.script, script).unwrap();
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn headless_runs_are_threads_that_continue_and_list() {
+    let sandbox = Sandbox::new(r#"{"expect":{"messages":1},"events":[{"text":"First answer."}]}"#);
+    let (output, result) = sandbox.run_json("remember the number 7");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let id = result["thread_id"]
+        .as_str()
+        .expect("a thread id")
+        .to_string();
+    let journal = sandbox
+        .home
+        .join(".capy/threads")
+        .join(&id)
+        .join("journal.jsonl");
+    assert!(journal.is_file());
+
+    // -c: the newest thread of this project, with its history sent again
+    sandbox.script(r#"{"expect":{"messages":3,"last_user_text":"which number?"},"events":[{"text":"It was 7."}]}"#);
+    let output = sandbox
+        .capy(&["which number?", "-c", "--output-format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let result: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(result["thread_id"], id.as_str());
+    assert_eq!(result["result"], "It was 7.");
+    // Only this run's turns are reported
+    assert_eq!(result["turns"], 1);
+
+    // --resume with a prefix of the id
+    sandbox.script(r#"{"expect":{"messages":5},"events":[{"text":"Still 7."}]}"#);
+    let short = &id[..13];
+    let output = sandbox
+        .capy(&["again", "--resume", short])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "Still 7.");
+
+    // capy threads: the table and the JSON
+    let output = sandbox.bare(&["threads"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let table = stdout(&output);
+    let short_id: String = id.chars().filter(|c| *c != '-').take(12).collect();
+    assert!(table.starts_with(&short_id), "{table}");
+    assert!(
+        table.contains("remember the number 7") && table.contains("test/scripted"),
+        "{table}"
+    );
+    let output = sandbox.bare(&["threads", "--json"]);
+    let rows: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(rows[0]["id"], id.as_str());
+    assert_eq!(rows[0]["turns"], 3);
+    assert_eq!(rows[0]["live"], false);
+    assert_eq!(rows[0]["last_outcome"], "completed");
+
+    // rm, then nothing is left
+    let output = sandbox.bare(&["threads", "rm", &short_id]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!journal.exists());
+    assert_eq!(
+        stdout(&sandbox.bare(&["threads"])).trim(),
+        "No threads in this project yet"
+    );
+}
+
+#[test]
+fn headless_thread_flags_are_checked() {
+    let sandbox = Sandbox::new(r#"{"events":[{"text":"New."}]}"#);
+    // -c without a thread starts a new one and says so
+    let output = sandbox.capy(&["go", "-c"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("no earlier thread in this project"),
+        "{}",
+        stderr(&output)
+    );
+    // -r needs an id with -p; an unknown one is a usage error
+    let output = sandbox.capy(&["go", "-r"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--resume needs a thread id with -p"));
+    let output = sandbox
+        .capy(&["go", "--resume", "ffffffff"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("no thread ffffffff"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn persist_false_keeps_no_thread() {
+    let sandbox = Sandbox::new(r#"{"events":[{"text":"Not kept."}]}"#);
+    std::fs::create_dir_all(sandbox.home.join(".capy")).unwrap();
+    std::fs::write(
+        sandbox.home.join(".capy/config.toml"),
+        "[threads]\npersist = false\n",
+    )
+    .unwrap();
+    let (output, result) = sandbox.run_json("hello");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(result.get("thread_id").is_none(), "{result}");
+    assert!(!sandbox.home.join(".capy/threads").exists());
+    assert!(!sandbox.home.join(".capy/run").exists());
+}

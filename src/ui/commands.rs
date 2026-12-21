@@ -77,6 +77,23 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "/new",
+        description: "Start a new thread",
+        listed: true,
+        takes_args: false,
+        run: |app, _, _| app.new_thread(),
+    },
+    Command {
+        name: "/resume",
+        description: "Resume an earlier thread",
+        listed: true,
+        takes_args: true,
+        run: |app, args, _| match args {
+            None => app.open_thread_picker(),
+            Some(prefix) => app.resume_by_prefix(prefix),
+        },
+    },
+    Command {
         name: "/md",
         description: "Markdown rendering demo",
         listed: false,
@@ -236,6 +253,11 @@ mod tests {
         assert_eq!(parse("/skills").unwrap().0.name, "/skills");
         assert!(parse("/skills extra").is_none());
         assert_eq!(parse("/md").unwrap().0.name, "/md");
+        assert_eq!(parse("/new").unwrap().0.name, "/new");
+        assert!(parse("/new thread please").is_none());
+        let (command, args) = parse("/resume 0193a5b2").unwrap();
+        assert_eq!((command.name, args), ("/resume", Some("0193a5b2")));
+        assert_eq!(parse("/resume").unwrap().1, None);
         // A command without arguments only counts on its own, and only exact names count
         assert!(parse("/config please").is_none());
         assert!(parse("/con").is_none());
@@ -254,9 +276,13 @@ mod tests {
         };
         assert_eq!(
             names("/"),
-            ["/model", "/effort", "/config", "/skills", "/mcp"]
+            [
+                "/model", "/effort", "/config", "/skills", "/mcp", "/new", "/resume"
+            ]
         );
         assert_eq!(names("/m"), ["/model", "/mcp"]);
+        assert_eq!(names("/n"), ["/new"]);
+        assert_eq!(names("/r"), ["/resume"]);
         assert_eq!(names("/E"), ["/effort"]);
         assert_eq!(names("/s"), ["/skills"]);
         assert!(names("/model ").is_empty());
@@ -283,14 +309,15 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "/model", "/effort", "/config", "/skills", "/mcp", "/alpha", "/review"
+                "/model", "/effort", "/config", "/skills", "/mcp", "/new", "/resume", "/alpha",
+                "/review"
             ]
         );
-        assert_eq!(items[5].description, "Short description");
-        assert!(items[6].description.ends_with('…'));
-        assert!(items[6].description.len() <= SKILL_DESCRIPTION_WIDTH + '…'.len_utf8());
+        assert_eq!(items[7].description, "Short description");
+        assert!(items[8].description.ends_with('…'));
+        assert!(items[8].description.len() <= SKILL_DESCRIPTION_WIDTH + '…'.len_utf8());
         assert_eq!(
-            completions("/R", &catalog)
+            completions("/Rev", &catalog)
                 .into_iter()
                 .map(|i| i.label)
                 .collect::<Vec<_>>(),

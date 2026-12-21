@@ -126,6 +126,14 @@ impl Default for WalkLimits {
     }
 }
 
+/// The project a directory belongs to: its Git top level, or the directory itself (canonical). The same as
+/// [`SessionPrompt::history_dir`] without capturing a whole snapshot; threads are grouped by it
+pub fn project_dir(cwd: &Path) -> PathBuf {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let dir = detect_git(&cwd).map_or_else(|| cwd.clone(), |git| PathBuf::from(git.root));
+    dir.canonicalize().unwrap_or(dir)
+}
+
 impl SessionPrompt {
     /// Capture the session snapshot for the process's current working directory.
     pub fn capture() -> std::io::Result<Self> {

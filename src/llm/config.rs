@@ -53,6 +53,8 @@ pub struct Registry {
     status: &'static str,
     /// Whether to scan borrowed skill folders (`.agents/skills`, `.claude/skills`).
     external_skills: bool,
+    /// `[threads]`: how conversations are kept on disk
+    threads: ThreadsConfig,
 }
 
 /// Read the whole file before applying any settings so a bad entry can't leave a partial configuration.
@@ -76,6 +78,8 @@ struct Config {
     _update: Option<toml::Value>,
     /// Skill discovery settings (`[skills]`).
     skills: SkillsConfig,
+    /// Thread storage settings (`[threads]`).
+    threads: ThreadsConfig,
 }
 
 /// Skill discovery settings under `[skills]`.
@@ -84,6 +88,25 @@ struct Config {
 struct SkillsConfig {
     /// Also scan `.agents/skills` and `.claude/skills` (project and user). Default: true.
     external: bool,
+}
+
+/// Thread storage settings under `[threads]`.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThreadsConfig {
+    /// Delete threads with no activity for this many days when the TUI starts. 0 keeps everything. Default: 90.
+    pub keep_days: u32,
+    /// Write conversations to disk, so they can be resumed and recovered. Default: true.
+    pub persist: bool,
+}
+
+impl Default for ThreadsConfig {
+    fn default() -> Self {
+        Self {
+            keep_days: crate::thread::store::DEFAULT_KEEP_DAYS,
+            persist: true,
+        }
+    }
 }
 
 impl Default for SkillsConfig {
@@ -135,6 +158,7 @@ struct BuiltConfig {
     startup: Option<String>,
     effort: Option<String>,
     external_skills: bool,
+    threads: ThreadsConfig,
 }
 
 impl Registry {
@@ -152,6 +176,7 @@ impl Registry {
             file: path.map(Path::to_path_buf),
             status: "no HOME, not loaded",
             external_skills: true,
+            threads: ThreadsConfig::default(),
         };
         let Some(path) = path else { return registry };
         let text = match fs::read_to_string(path) {
@@ -178,10 +203,12 @@ impl Registry {
                 startup,
                 effort,
                 external_skills,
+                threads,
             }) => {
                 registry.models = models;
                 registry.web = web;
                 registry.external_skills = external_skills;
+                registry.threads = threads;
                 registry.status = "exists, loaded";
                 if let Some(name) = startup {
                     if registry.find(&name).is_some() {
@@ -243,6 +270,11 @@ impl Registry {
         self.external_skills
     }
 
+    /// `[threads] keep_days` and `persist`
+    pub fn threads(&self) -> ThreadsConfig {
+        self.threads
+    }
+
     /// Remember a pick for the next start: set `model`, and `effort` when it differs from the model's default
     /// (otherwise remove it, so a later change to the default applies). The rest of the file, comments and
     /// formatting included, stays as it is. Without a file path (no HOME, tests) nothing is written
@@ -276,6 +308,14 @@ impl Registry {
         }
         if !self.external_skills {
             text.push_str("\nExternal skills off (`.agents`, `.claude` disabled in config)\n");
+        }
+        let threads = self.threads;
+        if !threads.persist {
+            text.push_str("\nThreads not saved (`[threads] persist = false`)\n");
+        } else if threads.keep_days == 0 {
+            text.push_str("\nThreads kept forever (`keep_days = 0`)\n");
+        } else {
+            text.push_str(&format!("\nThreads kept {} days\n", threads.keep_days));
         }
         // A provider may have different endpoints or key sources on individual models.
         let mut groups = BTreeMap::new();
@@ -482,6 +522,7 @@ impl Config {
             startup: self.model,
             effort: self.effort,
             external_skills: self.skills.external,
+            threads: self.threads,
         })
     }
 }
@@ -957,6 +998,59 @@ mod tests {
             assert!(registry.external_skills());
             assert!(registry.describe().contains("exists, not loaded"));
             assert!(registry.warning.is_some());
+        }
+    }
+
+    #[test]
+    fn threads_config_defaults_values_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let defaults = ThreadsConfig {
+            keep_days: 90,
+            persist: true,
+        };
+        assert_eq!(Registry::load(Some(&path)).threads(), defaults);
+        assert_eq!(Registry::load(None).threads(), defaults);
+
+        fs::write(&path, "[threads]\n").unwrap();
+        let registry = Registry::load(Some(&path));
+        assert!(registry.warning.is_none(), "{:?}", registry.warning);
+        assert_eq!(registry.threads(), defaults);
+        assert!(registry.describe().contains("Threads kept 90 days"));
+
+        fs::write(&path, "[threads]\nkeep_days = 0\npersist = false\n").unwrap();
+        let registry = Registry::load(Some(&path));
+        assert!(registry.warning.is_none(), "{:?}", registry.warning);
+        assert_eq!(
+            registry.threads(),
+            ThreadsConfig {
+                keep_days: 0,
+                persist: false
+            }
+        );
+        assert!(registry.describe().contains("Threads not saved"));
+
+        fs::write(&path, "[threads]\nkeep_days = 7\n").unwrap();
+        let registry = Registry::load(Some(&path));
+        assert_eq!(registry.threads().keep_days, 7);
+        assert!(registry.threads().persist);
+
+        // Saving a model choice keeps the table
+        let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+        registry.save_choice(opus, None).unwrap();
+        assert_eq!(Registry::load(Some(&path)).threads().keep_days, 7);
+
+        // A bad value or an unknown key rejects the file, like the other tables
+        for bad in [
+            "[threads]\nkeep_days = -1\n",
+            "[threads]\nkeep_days = 'forever'\n",
+            "[threads]\npersist = 'no'\n",
+            "[threads]\nkeep = 3\n",
+        ] {
+            fs::write(&path, bad).unwrap();
+            let registry = Registry::load(Some(&path));
+            assert_eq!(registry.threads(), defaults, "{bad}");
+            assert!(registry.warning.is_some(), "{bad}");
         }
     }
 }

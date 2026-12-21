@@ -78,6 +78,8 @@ pub struct Header {
     pub model: String,
     /// The working directory, with the home directory shown as ~
     pub dir: String,
+    /// The thread's short id once it is saved, shown dimmed after the version
+    pub thread: Option<String>,
     /// Which splash frame to draw; LAST_FRAME is the finished header
     pub frame: u8,
 }
@@ -706,6 +708,13 @@ fn scene(header: &Header, width: i32) -> Grid {
     if f >= 16 {
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         grid.put(x + 6, NAME_ROW, &fit(&version, room - 6), dim);
+        // The thread id after the version, only when it fits whole
+        let after = 6 + version.chars().count() as i32 + 2;
+        if let Some(thread) = &header.thread
+            && after + thread.chars().count() as i32 <= room
+        {
+            grid.put(x + after, NAME_ROW, thread, dim);
+        }
     }
     if f >= 15 {
         grid.put(
@@ -766,6 +775,7 @@ pub(crate) mod tests {
         Header {
             model: "claude-opus-5-5".to_string(),
             dir: "~/github/musicq/capy".to_string(),
+            thread: None,
             frame,
         }
     }
@@ -794,6 +804,23 @@ pub(crate) mod tests {
         assert!(wide[4].ends_with("────╌╌╌╌┄┄┄┄"));
         assert_eq!(wide[..4], FULL_80[..4]);
         assert_eq!(wide[5], FULL_80[5]);
+    }
+
+    #[test]
+    fn the_thread_id_follows_the_version_when_it_fits() {
+        let mut h = header(LAST_FRAME);
+        h.thread = Some("0193a5b2".to_string());
+        let rows = show_header(&h, 80);
+        assert_eq!(rows[1], "              ╭─╮         capy  v0.1.0  0193a5b2");
+        assert_eq!(rows[2..], FULL_80[2..]);
+        // Where it doesn't fit it is left out rather than cut
+        let mut left_out = false;
+        for width in 10..60 {
+            let text = show_header(&h, width).join("\n");
+            assert_eq!(text.contains("0193"), text.contains("0193a5b2"), "{text}");
+            left_out |= !text.contains("0193");
+        }
+        assert!(left_out);
     }
 
     #[test]

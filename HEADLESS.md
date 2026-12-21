@@ -25,7 +25,16 @@ capy -p "summarise the last commit" --output-format json | jq -r .result
 | `--allow-risky` | Run actions that would ask for approval in the TUI. |
 | `--max-turns <n>` | Stop with an error before model request `n + 1`. |
 | `--verbose` | In text mode, print progress on stderr: tool calls as one-liners, their result summaries, and text the model writes alongside tool calls. |
+| `-c`, `--continue` | Continue the newest thread of the project instead of starting a new one. If the project has none, the run starts a new thread and stderr says so. |
+| `-r`, `--resume <ID>` | Continue the thread with this id, or a unique prefix of it (as `capy threads` shows them). An unknown or ambiguous id, or no id at all, is a usage error. |
 | `-V`, `--version`, `-h`, `--help` | |
+
+Every run is a thread, saved like a TUI conversation (see `[threads]` in
+[CONFIG.md](CONFIG.md)), so `capy -p "next step" -c` picks up where the last
+run, or the last TUI session, in this project left off, and the TUI can
+`capy -c` into a headless run. A continued run keeps the thread's system
+prompt and skills, and its model and effort unless `-m` or `--effort` says
+otherwise. A thread that another capy has open is refused with exit code 1.
 
 The headless flags need `-p`. Without it, `capy --model x` is a usage error.
 
@@ -83,7 +92,8 @@ One object at the end, on a single line:
   "usage": { "input": 812, "output": 95, "cache_read": 10240, "cache_write": 0 },
   "cost_usd": 0.000419,
   "duration_ms": 5123,
-  "is_error": false
+  "is_error": false,
+  "thread_id": "0193c4a2-7f1e-7b3c-9d2e-4f5a6b7c8d9e"
 }
 ```
 
@@ -91,6 +101,7 @@ One object at the end, on a single line:
 - `usage` is in tokens, summed over the run.
 - `cost_usd` is an estimate from list prices. It is left out when the model's prices don't cover every token type used.
 - `effort` is `null` for models without effort levels.
+- `thread_id` is the full id of the run's thread, for a later `--resume`. It is left out when the thread was not saved (`persist = false`, or the write failed).
 - When `is_error` is `true`, `error` holds the message, e.g. `"stopped: reached --max-turns 3"` or `"interrupted"`. `result` is still the last reply text.
 
 The object is printed for failed runs too, and the exit code is still 1 or 130.
