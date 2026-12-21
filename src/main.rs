@@ -2,6 +2,7 @@ mod agent;
 mod attachment;
 mod llm;
 mod prompt;
+mod skills;
 mod tools;
 mod ui;
 

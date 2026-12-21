@@ -40,6 +40,7 @@ use crate::agent::{self, AgentEvent};
 use crate::attachment::{self, Attachment};
 use crate::llm::{self, Message, Model, StreamEvent, ToolResult, Usage, UserContent};
 use crate::prompt::SessionPrompt;
+use crate::skills::{self, SkillCatalog};
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
 use command_popup::CommandPopup;
@@ -106,6 +107,8 @@ struct App {
     history: Vec<Message>,
     /// Frozen session-start environment and project guidance; re-rendered only for the active model
     prompt: SessionPrompt,
+    /// Frozen session-start Agent Skills discovered from project and user roots
+    skills: SkillCatalog,
     /// What the user sent before in this project, for Up/Down in the input box. Not the conversation (that's history)
     inputs: History,
     registry: &'static llm::Registry,
@@ -179,6 +182,23 @@ impl App {
 
     fn with_registry(registry: &'static llm::Registry) -> io::Result<Self> {
         let prompt = SessionPrompt::capture()?;
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        // Tests build whole Apps; they must never read or write the real ~/.capy
+        let skills = if cfg!(test) {
+            SkillCatalog::default()
+        } else {
+            SkillCatalog::discover(prompt.workspace_root(), home.as_deref())
+        };
+        Self::with_registry_and_skills(registry, prompt, home.as_deref(), skills)
+    }
+
+    fn with_registry_and_skills(
+        registry: &'static llm::Registry,
+        mut prompt: SessionPrompt,
+        home: Option<&std::path::Path>,
+        skills: SkillCatalog,
+    ) -> io::Result<Self> {
+        prompt.set_skills_section(skills.render_prompt_section());
         // Tests build whole Apps; they must never read or write the real ~/.capy
         let path = if cfg!(test) {
             None
@@ -186,8 +206,7 @@ impl App {
             History::default_path()
         };
         let inputs = History::load(path, &prompt.history_dir());
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let header_dir = header::shown_dir(prompt.workspace_root(), home.as_deref());
+        let header_dir = header::shown_dir(prompt.workspace_root(), home);
         // No splash in tests (they look at the finished header), nor with CAPY_NO_SPLASH set to anything
         let splash =
             Splash::new(!cfg!(test) && header::splash_wanted(std::env::var_os("CAPY_NO_SPLASH")));
@@ -200,6 +219,7 @@ impl App {
             exit: false,
             history: Vec::new(),
             prompt,
+            skills,
             inputs,
             registry,
             model: registry.startup(),
@@ -222,6 +242,9 @@ impl App {
         }
         if let Some(warning) = &registry.warning {
             app.messages.push(Role::Assistant, warning.clone());
+        }
+        if let Some(warning) = app.skills.warning() {
+            app.messages.push(Role::Assistant, warning.to_string());
         }
         app.update_header();
         Ok(app)
@@ -361,7 +384,7 @@ impl App {
             Some(line) if !self.is_asking() && self.picker.is_none() => line,
             _ => "",
         };
-        let items = commands::completions(line);
+        let items = commands::completions(line, &self.skills);
         let open = self.command_popup.sync(line, &items);
         if open { items } else { Vec::new() }
     }
@@ -614,11 +637,29 @@ impl App {
             return;
         }
 
+        // Slash skill invocation: send the skill's SKILL.md body (plus folder path and args) to the model
+        // while keeping the short typed command on screen.
+        let model_text = if let Some((skill, args)) =
+            skills::parse_invocation(&text, &self.skills, commands::is_builtin)
+        {
+            match skills::load_invocation_message(skill, args) {
+                Ok(expanded) => expanded,
+                Err(e) => {
+                    let message = format!("Couldn't load skill {}: {e:#}", skill.name);
+                    self.input.restore(Submission { text, images });
+                    self.toast.show(ToastKind::Error, message);
+                    return;
+                }
+            }
+        } else {
+            text.clone()
+        };
+
         // The text shown on screen: images are replaced by a one-line label; the real images go into the history for the model
         self.messages.push(Role::User, shown_text(&text, &images));
         let mut content = Vec::new();
-        if !text.is_empty() {
-            content.push(UserContent::Text(text));
+        if !model_text.is_empty() {
+            content.push(UserContent::Text(model_text));
         }
         for image in &images {
             content.push(UserContent::Image {
@@ -2025,18 +2066,22 @@ mod tests {
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
         // Right above the input box, from its left edge; the input box stays where it was
-        assert!(rows[14].starts_with("╭──"), "{rows:#?}");
+        assert!(rows[13].starts_with("╭──"), "{rows:#?}");
         assert_eq!(
-            rows[15].trim_end(),
+            rows[14].trim_end(),
             "│ › /model   Switch model                │"
         );
         assert_eq!(
-            rows[16].trim_end(),
+            rows[15].trim_end(),
             "│   /effort  Change thinking effort      │"
         );
         assert_eq!(
-            rows[17].trim_end(),
+            rows[16].trim_end(),
             "│   /config  Show config and key sources │"
+        );
+        assert_eq!(
+            rows[17].trim_end(),
+            "│   /skills  List loaded skills          │"
         );
         assert!(rows[18].starts_with("╰ ↑↓ choose · Enter select · Esc close ──╯"));
         assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
@@ -2060,14 +2105,14 @@ mod tests {
         typed(&mut app, "/");
         // Up from the first wraps to the last; the input box keeps its text
         key(&mut app, KeyCode::Up);
-        assert!(popup_rows(&mut app)[2].contains("› /config"));
+        assert!(popup_rows(&mut app)[3].contains("› /skills"));
         key(&mut app, KeyCode::Down);
         assert!(popup_rows(&mut app)[0].contains("› /model"));
         ctrl(&mut app, 'n');
         assert!(popup_rows(&mut app)[1].contains("› /effort"));
         ctrl(&mut app, 'p');
         ctrl(&mut app, 'p');
-        assert!(popup_rows(&mut app)[2].contains("› /config"));
+        assert!(popup_rows(&mut app)[3].contains("› /skills"));
         assert_eq!(app.input.command_line(), Some("/"));
         // A recalled command isn't offered: Up and Down keep going through the history
         let mut app = App::new().unwrap();
@@ -2244,11 +2289,12 @@ mod tests {
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
         let config = popup_row_of(&rows, "/config");
+        let skills_row = popup_row_of(&rows, "/skills");
         mouse(&mut app, MouseEventKind::Moved, 6, config);
         assert_eq!(app.pointer, Pointer::Hand);
         assert!(popup_rows(&mut app)[2].contains("› /config"));
         // The border is the popup's too: an arrow, and it doesn't start a selection in the message area
-        mouse(&mut app, MouseEventKind::Moved, 6, config + 1);
+        mouse(&mut app, MouseEventKind::Moved, 6, skills_row + 1);
         assert_eq!(app.pointer, Pointer::Arrow);
         // A command runs
         click(&mut app, 6, config);
@@ -2555,6 +2601,88 @@ mod tests {
             screen(&mut app, 80, 24)
                 .join("\n")
                 .contains("Session usage")
+        );
+    }
+
+    fn app_with_temp_skills() -> (App, tempfile::TempDir, tempfile::TempDir) {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let project_skill = workspace.path().join(".capy/skills/review");
+        std::fs::create_dir_all(&project_skill).unwrap();
+        std::fs::write(
+            project_skill.join("SKILL.md"),
+            "---\nname: review\ndescription: Review code for bugs and edge cases.\n---\n# Review\nRun `scripts/check.sh`.\n",
+        )
+        .unwrap();
+        // A broken skill in home produces a single startup warning
+        let bad_skill = home.path().join(".capy/skills/broken");
+        std::fs::create_dir_all(&bad_skill).unwrap();
+        std::fs::write(bad_skill.join("SKILL.md"), "---\nname: broken\n---\n").unwrap();
+
+        let catalog = SkillCatalog::discover(workspace.path(), Some(home.path()));
+        let prompt = SessionPrompt::capture_in(workspace.path().to_path_buf()).unwrap();
+        let app = App::with_registry_and_skills(&llm::REGISTRY, prompt, Some(home.path()), catalog)
+            .unwrap();
+        (app, workspace, home)
+    }
+
+    #[test]
+    fn skills_appear_in_popup_list_warning_prompt_and_slash_invocation() {
+        let (mut app, workspace, _home) = app_with_temp_skills();
+
+        // Startup warning is shown for invalid skills without entering model history
+        let startup = screen(&mut app, 140, 40).join("\n");
+        assert!(
+            startup.contains("Skipped 1 skill issue(s) at startup"),
+            "{startup}"
+        );
+        assert!(app.history.is_empty());
+
+        // System prompt includes metadata and absolute path, never the body
+        let rendered = app.prompt.render(app.model);
+        assert!(rendered.contains("# Skills"));
+        assert!(rendered.contains("<name>review</name>"));
+        assert!(rendered.contains("SKILL.md"));
+        assert!(!rendered.contains("Run `scripts/check.sh`."));
+
+        // Slash popup lists /review after the built-in commands
+        typed(&mut app, "/");
+        let rows = popup_rows(&mut app);
+        assert_eq!(rows.len(), 5, "{rows:#?}");
+        assert!(rows[3].contains("/skills"));
+        assert!(rows[4].contains("/review"));
+        assert!(rows[4].contains("Review code for bugs"));
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Backspace);
+
+        // /skills prints loaded skills with source and path, staying out of history
+        send(&mut app, "/skills");
+        assert!(app.history.is_empty());
+        let text = screen(&mut app, 160, 40).join("\n");
+        assert!(text.contains("Loaded skills (1):"), "{text}");
+        assert!(text.contains("/review"), "{text}");
+        assert!(text.contains("project (.capy/skills)"), "{text}");
+
+        // Typing /review with args expands SKILL.md body + folder path into model history
+        send(&mut app, "/review src/main.rs");
+        app.cancel();
+        assert_eq!(app.history.len(), 1);
+        let Message::User(parts) = &app.history[0] else {
+            panic!("expected user message in history");
+        };
+        let UserContent::Text(sent) = &parts[0] else {
+            panic!("expected text content");
+        };
+        let expected_dir = workspace.path().join(".capy/skills/review");
+        assert!(sent.contains(&expected_dir.display().to_string()), "{sent}");
+        assert!(sent.contains("Run `scripts/check.sh`."), "{sent}");
+        assert!(sent.ends_with("src/main.rs"), "{sent}");
+        // The screen shows the short command, not the expanded body
+        let screen_text = screen(&mut app, 120, 40).join("\n");
+        assert!(screen_text.contains("/review src/main.rs"), "{screen_text}");
+        assert!(
+            !screen_text.contains("Run `scripts/check.sh`."),
+            "{screen_text}"
         );
     }
 }

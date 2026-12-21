@@ -129,3 +129,64 @@ defaults for the others.
 | `claude-opus-5-5` | high | default |
 | `claude-sonnet-5-5` | high | default |
 | `claude-haiku-5-5` | medium | unsupported |
+
+## Skills
+
+Capy supports [Agent Skills](https://agentskills.io): folders containing a
+`SKILL.md` file (with optional sibling resources such as `scripts/`,
+`references/`, or `assets/`). Skills are discovered once at session start and
+stay frozen for the session so the prompt cache holds.
+
+### Where to put skills
+
+Capy scans `*/SKILL.md` in these directories, in precedence order:
+
+1. `<workspace>/.capy/skills/` (project)
+2. `<workspace>/.agents/skills/` (project, cross-agent compatibility)
+3. `<workspace>/.claude/skills/` (project, Claude compatibility)
+4. `~/.capy/skills/` (user)
+
+Project skills take precedence over user skills. When two skills share a name,
+the first one in the order above wins and Capy shows one startup warning
+listing any shadowed duplicates or invalid skills. Capy loads up to 100 skills
+per session and skips `SKILL.md` files larger than 128 KiB.
+
+### `SKILL.md` format
+
+Each skill lives in its own folder `<name>/SKILL.md` and starts with YAML
+frontmatter followed by Markdown instructions:
+
+```markdown
+---
+name: pdf-processing
+description: Extract text, fill forms, and merge PDF documents. Use when working with PDF files.
+---
+
+# PDF Processing
+Follow these steps using `scripts/extract.py`...
+```
+
+Frontmatter rules (per the Agent Skills specification):
+
+- `name` (required): 1–64 characters, lowercase alphanumeric characters and
+  hyphens (`-`) only, no leading/trailing `-`, no consecutive `--`, and must
+  match the parent folder name.
+- `description` (required): non-empty, up to 1,024 characters. Describe both
+  what the skill does and when to use it.
+- Optional fields (such as `license`, `compatibility`, `metadata`, or
+  `allowed-tools`) are accepted.
+
+### How to invoke
+
+- **Automatic (progressive disclosure)**: Capy includes only each skill's
+  `name`, `description`, and absolute `SKILL.md` path in the system prompt—never
+  the bodies. When a task matches a skill, the model reads its `SKILL.md` with
+  `read_file` and resolves relative paths from that skill's folder.
+- **Explicit slash command**: Type `/<skill-name> [args]` (or pick a skill from
+  the `/` popup, where skills appear after built-in commands). Capy sends the
+  skill's `SKILL.md` body, its folder path, and your arguments to the model
+  while keeping the short `/<skill-name> [args]` line on screen. Built-in
+  command names (`/model`, `/effort`, `/config`, `/skills`, `/md`) always win
+  over skills with the same name.
+- **Inspect loaded skills**: Run `/skills` to list every loaded skill with its
+  source and path.

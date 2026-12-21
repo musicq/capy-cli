@@ -230,7 +230,10 @@ fn row_line(item: &Item, selected: bool, label_width: usize) -> Line<'static> {
     if !item.description.is_empty() {
         let pad = label_width.saturating_sub(item.label.width());
         spans.push(Span::raw(format!("{}{GAP}", " ".repeat(pad))));
-        spans.push(Span::styled(item.description, Style::new().fg(MODEL_LABEL)));
+        spans.push(Span::styled(
+            item.description.clone(),
+            Style::new().fg(MODEL_LABEL),
+        ));
     }
     Line::from(spans)
 }
@@ -242,7 +245,7 @@ mod tests {
     fn item(label: &str, matched: std::ops::Range<usize>) -> Item {
         Item {
             label: label.into(),
-            description: "",
+            description: String::new(),
             matched,
         }
     }

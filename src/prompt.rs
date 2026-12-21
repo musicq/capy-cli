@@ -63,6 +63,7 @@ pub struct SessionPrompt {
     git: Option<GitInfo>,
     date: Option<String>,
     guidance: ProjectGuidance,
+    skills_section: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +151,13 @@ impl SessionPrompt {
             git,
             date,
             guidance,
+            skills_section: None,
         })
+    }
+
+    /// Attach the frozen session-start `# Skills` section rendered by `skills::SkillCatalog`.
+    pub fn set_skills_section(&mut self, section: Option<String>) {
+        self.skills_section = section;
     }
 
     /// Render the full system prompt for the active model.
@@ -229,6 +236,10 @@ impl SessionPrompt {
                 out.push('\n');
             }
             out.push_str("</agents_md>");
+        }
+        if let Some(skills) = &self.skills_section {
+            out.push_str("\n\n");
+            out.push_str(skills);
         }
         out
     }
@@ -634,6 +645,7 @@ mod tests {
             git,
             date: Some("2026-12-21".to_string()),
             guidance: ProjectGuidance::default(),
+            skills_section: None,
         }
     }
 
@@ -994,6 +1006,7 @@ mod tests {
             }),
             date: detect_date(),
             guidance,
+            skills_section: None,
         };
         let model = llm::find(llm::DEFAULT_MODEL).unwrap();
         let rendered = snap.render_session_part(model);
@@ -1017,5 +1030,22 @@ mod tests {
         assert!(root_pos < cwd_pos, "outermost file must come first");
         assert!(rendered.contains("Use cargo clippy before finishing.\n</agents_md>"));
         assert!(rendered.contains("Keep public API minimal.\n</agents_md>"));
+    }
+
+    #[test]
+    fn render_includes_frozen_skills_section_stably() {
+        let mut snap = sample_snapshot("linux", None);
+        snap.set_skills_section(Some(
+            "# Skills\n<available_skills>\n</available_skills>".into(),
+        ));
+        let flash = llm::find("deepseek/deepseek-flash").unwrap();
+        let claude = llm::find("anthropic/claude-opus-5-5").unwrap();
+
+        let r1 = snap.render(flash);
+        let r2 = snap.render(flash);
+        assert_eq!(r1, r2);
+        assert!(r1.ends_with("\n\n# Skills\n<available_skills>\n</available_skills>"));
+        let rc = snap.render(claude);
+        assert!(rc.ends_with("\n\n# Skills\n<available_skills>\n</available_skills>"));
     }
 }

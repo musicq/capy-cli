@@ -7,6 +7,10 @@ use super::messages::Role;
 use super::model_picker::ModelPicker;
 use super::toast::ToastKind;
 use super::{App, MARKDOWN_DEMO};
+use crate::skills::{self, SkillCatalog};
+
+/// Maximum terminal columns for a skill description in the slash popup.
+const SKILL_DESCRIPTION_WIDTH: usize = 56;
 
 pub struct Command {
     /// With the slash, e.g. "/model"
@@ -49,6 +53,17 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "/skills",
+        description: "List loaded skills",
+        listed: true,
+        takes_args: false,
+        run: |app, _, text| {
+            app.messages.push(Role::User, text);
+            app.messages
+                .push(Role::Assistant, app.skills.describe(is_builtin));
+        },
+    },
+    Command {
         name: "/md",
         description: "Markdown rendering demo",
         listed: false,
@@ -60,6 +75,12 @@ pub const COMMANDS: &[Command] = &[
         },
     },
 ];
+
+/// Whether `slash_name` (including leading `/`) is a built-in command name.
+/// Built-in commands always take precedence over skills with the same name.
+pub fn is_builtin(slash_name: &str) -> bool {
+    COMMANDS.iter().any(|command| command.name == slash_name)
+}
 
 /// The command a sent message runs, with its arguments, or None when it's an ordinary message.
 /// A command that takes no arguments only counts on its own: "/config please" goes to the model as today
@@ -112,19 +133,20 @@ fn run_effort(app: &mut App, args: Option<&str>, _text: String) {
     }
 }
 
-/// One row of the popup: a command. Tab, Enter and a click all run it as if typed
+/// One row of the popup: a command or skill. Tab, Enter and a click all run it as if typed
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     /// The command's name, "/model": also what choosing it sends
     pub label: String,
-    pub description: &'static str,
+    pub description: String,
     /// The part of label that matches what was typed (a char range), highlighted
     pub matched: Range<usize>,
 }
 
-/// The popup's rows for the input box's first line: the listed commands whose name starts with what's typed.
+/// The popup's rows for the input box's first line: the listed built-in commands whose name starts with what's typed,
+/// followed by matching loaded skills (skipping any skill whose name collides with a built-in command).
 /// Empty means the popup is closed, including once a space follows the name (arguments are typed by hand)
-pub fn completions(line: &str) -> Vec<Item> {
+pub fn completions(line: &str, catalog: &SkillCatalog) -> Vec<Item> {
     let Some(typed) = line.strip_prefix('/') else {
         return Vec::new();
     };
@@ -132,20 +154,46 @@ pub fn completions(line: &str) -> Vec<Item> {
         return Vec::new();
     }
     let typed = typed.to_lowercase();
-    COMMANDS
+    let matched = 0..1 + typed.chars().count();
+    let mut items: Vec<Item> = COMMANDS
         .iter()
         .filter(|command| command.listed && command.name[1..].starts_with(&typed))
         .map(|command| Item {
             label: command.name.to_string(),
-            description: command.description,
-            matched: 0..1 + typed.chars().count(),
+            description: command.description.to_string(),
+            matched: matched.clone(),
         })
-        .collect()
+        .collect();
+    for skill in catalog.skills() {
+        let label = format!("/{}", skill.name);
+        if is_builtin(&label) || !skill.name.starts_with(&typed) {
+            continue;
+        }
+        items.push(Item {
+            label,
+            description: skills::truncate_description(&skill.description, SKILL_DESCRIPTION_WIDTH),
+            matched: matched.clone(),
+        });
+    }
+    items
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::skills::{Skill, SkillSource};
+
+    fn skill(name: &str, description: &str) -> Skill {
+        Skill {
+            name: name.into(),
+            description: description.into(),
+            source: SkillSource::ProjectCapy,
+            path: PathBuf::from(format!("/repo/.capy/skills/{name}/SKILL.md")),
+            dir: PathBuf::from(format!("/repo/.capy/skills/{name}")),
+        }
+    }
 
     #[test]
     fn parse_finds_commands_and_their_arguments() {
@@ -156,6 +204,8 @@ mod tests {
             (command.name, args),
             ("/model", Some("anthropic/claude-opus-5-5"))
         );
+        assert_eq!(parse("/skills").unwrap().0.name, "/skills");
+        assert!(parse("/skills extra").is_none());
         assert_eq!(parse("/md").unwrap().0.name, "/md");
         // A command without arguments only counts on its own, and only exact names count
         assert!(parse("/config please").is_none());
@@ -166,17 +216,53 @@ mod tests {
 
     #[test]
     fn the_popup_lists_commands_only() {
+        let empty = SkillCatalog::default();
         let names = |line| {
-            completions(line)
+            completions(line, &empty)
                 .into_iter()
                 .map(|item| item.label)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names("/"), ["/model", "/effort", "/config"]);
+        assert_eq!(names("/"), ["/model", "/effort", "/config", "/skills"]);
         assert_eq!(names("/E"), ["/effort"]);
+        assert_eq!(names("/s"), ["/skills"]);
         assert!(names("/model ").is_empty());
         assert!(names("/effort m").is_empty());
         assert!(names("/md").is_empty());
         assert!(names("model").is_empty());
+    }
+
+    #[test]
+    fn the_popup_lists_skills_after_builtins_with_truncation_and_collision_skip() {
+        let long_desc = "A very long skill description that definitely exceeds fifty-six display columns in the popup";
+        let catalog = SkillCatalog::from_skills(
+            vec![
+                skill("review", long_desc),
+                skill("alpha", "Short\n  description"),
+                // Collides with built-in commands (both listed and unlisted)
+                skill("config", "Should be hidden"),
+                skill("md", "Should also be hidden"),
+            ],
+            None,
+        );
+        let items = completions("/", &catalog);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "/model", "/effort", "/config", "/skills", "/alpha", "/review"
+            ]
+        );
+        assert_eq!(items[4].description, "Short description");
+        assert!(items[5].description.ends_with('…'));
+        assert!(items[5].description.len() <= SKILL_DESCRIPTION_WIDTH + '…'.len_utf8());
+        assert_eq!(
+            completions("/R", &catalog)
+                .into_iter()
+                .map(|i| i.label)
+                .collect::<Vec<_>>(),
+            ["/review"]
+        );
+        assert!(completions("/md", &catalog).is_empty());
     }
 }
