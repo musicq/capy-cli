@@ -71,6 +71,9 @@ struct Config {
     /// so a bad server entry can't take the models down with it.
     #[serde(rename = "mcp_servers")]
     _mcp_servers: Option<toml::Value>,
+    /// `[update]` belongs to crate::update, which reads it on its own
+    #[serde(rename = "update")]
+    _update: Option<toml::Value>,
     /// Skill discovery settings (`[skills]`).
     skills: SkillsConfig,
 }

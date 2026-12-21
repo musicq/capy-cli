@@ -1,0 +1,1231 @@
+//! Self-update: check for a new release, verify it, install it next to the running one, roll back.
+//! Sections 6.3 and 7 of docs/design/daemon.md.
+//!
+//! - check.rs: the machine-wide check (one GET of `latest.json` and its signature, at most every 6 hours)
+//! - manifest.rs: what a release manifest is and every rule it must pass
+//! - install.rs: `~/.capy/versions/<v>/capy`, the atomic `current` flip, rollback, clean-up, `--install-self`
+//! - keys.rs: the release public keys compiled in
+//!
+//! Nothing here replaces a file that may be running: a version directory is complete before it is renamed into
+//! place and is never written again, and "switching" is one `rename` of the `current` symlink.
+//!
+//! Only installs under `~/.capy/versions/` are updated. Homebrew, cargo, npm and other installs are only told
+//! how to update; development builds don't check in the background at all.
+
+mod check;
+mod install;
+mod keys;
+mod manifest;
+
+use std::io::{self, IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use clap::Args;
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+pub use check::Outcome;
+use manifest::Release;
+
+/// Where releases come from. `CAPY_UPDATE_URL` replaces it (mirrors, tests); the signature is still required
+pub const DEFAULT_BASE_URL: &str = "https://github.com/musicq/capy-cli/releases";
+const DEFAULT_INTERVAL_HOURS: u64 = 6;
+
+/// The target triple of the release archive that fits this build. Linux uses the static musl build whatever
+/// libc this binary was built against
+pub const TARGET: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    Some("aarch64-apple-darwin")
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    Some("x86_64-apple-darwin")
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some("x86_64-unknown-linux-musl")
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    Some("aarch64-unknown-linux-musl")
+} else {
+    None
+};
+
+/// `capy update`
+#[derive(Args, Debug, Default, Clone, PartialEq, Eq)]
+#[group(multiple = false)]
+pub struct UpdateArgs {
+    /// Only check for a new version and say what `capy update` would do
+    #[arg(long)]
+    pub check: bool,
+    /// Switch back to the version installed before the current one
+    #[arg(long)]
+    pub rollback: bool,
+    /// Show the installed versions and the last check
+    #[arg(long)]
+    pub status: bool,
+    /// Install this executable into ~/.capy (used by install.sh)
+    #[arg(long, hide = true)]
+    pub install_self: bool,
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Settings
+
+/// `[update] mode`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Download and stage new versions in the background; the next start uses them
+    #[default]
+    Auto,
+    /// Only say that a new version exists
+    Notify,
+    /// No background checks. `capy update` still works
+    Off,
+}
+
+/// The `[update]` table of config.toml
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub mode: Mode,
+    pub check_interval: Duration,
+    /// Stay on (or go to) exactly this version
+    pub pin: Option<Version>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Auto,
+            check_interval: Duration::from_secs(DEFAULT_INTERVAL_HOURS * 3600),
+            pin: None,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawSettings {
+    mode: Option<Mode>,
+    check_interval_hours: Option<u64>,
+    pin: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ConfigFile {
+    update: Option<toml::Value>,
+}
+
+impl Settings {
+    /// Read `[update]` from a config file's text. Everything else in the file belongs to other modules and is
+    /// ignored here. A bad table falls back to the defaults with a warning, so a typo can't break startup
+    pub fn parse(text: &str) -> (Self, Option<String>) {
+        let file: ConfigFile = match toml::from_str(text) {
+            Ok(file) => file,
+            // The llm config reports a broken file already
+            Err(_) => return (Self::default(), None),
+        };
+        let Some(table) = file.update else {
+            return (Self::default(), None);
+        };
+        let raw: RawSettings = match table.try_into() {
+            Ok(raw) => raw,
+            Err(e) => return (Self::default(), Some(format!("[update]: {}", e.message()))),
+        };
+        let mut settings = Self::default();
+        let mut warnings = Vec::new();
+        if let Some(mode) = raw.mode {
+            settings.mode = mode;
+        }
+        match raw.check_interval_hours {
+            Some(0) => {
+                warnings.push("[update] check_interval_hours must be at least 1".to_string())
+            }
+            Some(hours) => {
+                settings.check_interval = Duration::from_secs(hours.min(24 * 365) * 3600)
+            }
+            None => {}
+        }
+        if let Some(pin) = raw.pin {
+            match Version::parse(pin.trim().trim_start_matches('v')) {
+                Ok(version) => settings.pin = Some(version),
+                Err(e) => warnings.push(format!("[update] pin `{pin}`: {e}")),
+            }
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+        (settings, warning)
+    }
+
+    fn load(home: &Path) -> (Self, Option<String>) {
+        match std::fs::read_to_string(home.join("config.toml")) {
+            Ok(text) => Self::parse(&text),
+            Err(_) => (Self::default(), None),
+        }
+    }
+}
+
+/// The environment variables of section 7.6 that concern updates
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvSettings {
+    /// `CAPY_NO_UPDATE` set to anything but empty or `0`: no network at all, not even `capy update`
+    pub no_update: bool,
+    /// `CI` set: no background checks (an explicit `capy update` still runs)
+    pub ci: bool,
+    /// `CAPY_UPDATE_URL`
+    pub base_url: Option<String>,
+}
+
+impl EnvSettings {
+    pub fn from_env() -> Self {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
+        let set = |name: &str| var(name).is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+        Self {
+            no_update: set("CAPY_NO_UPDATE"),
+            ci: set("CI"),
+            base_url: var("CAPY_UPDATE_URL").filter(|v| !v.trim().is_empty()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Where we are
+
+/// `~/.capy`, or `$CAPY_HOME`
+pub fn home() -> Option<PathBuf> {
+    crate::paths::Home::from_env().map(|home| home.root().to_path_buf())
+}
+
+/// How this executable was installed, which decides whether capy may replace it (section 6.3)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallKind {
+    /// `~/.capy/versions/<v>/capy`: capy installs updates itself
+    Managed,
+    /// Under a `target/` directory of a cargo project, or a debug build: never checks on its own
+    Dev,
+    Homebrew,
+    Cargo,
+    Npm,
+    /// Somewhere else, e.g. copied by hand
+    Other,
+}
+
+impl InstallKind {
+    /// Decide from the executable's real path (symlinks resolved)
+    pub fn detect(exe: &Path, home: &Path, debug_build: bool) -> Self {
+        let versions = home.join("versions");
+        let real = versions.canonicalize().unwrap_or_else(|_| versions.clone());
+        let parent = exe.parent().and_then(Path::parent);
+        if (parent == Some(versions.as_path()) || parent == Some(real.as_path()))
+            && exe.file_name().is_some_and(|name| name == "capy")
+        {
+            return Self::Managed;
+        }
+        if debug_build || in_cargo_target(exe) {
+            return Self::Dev;
+        }
+        let text = exe.to_string_lossy();
+        if text.contains("/Cellar/") || text.contains("/homebrew/") || text.contains("/.linuxbrew/")
+        {
+            return Self::Homebrew;
+        }
+        if text.contains("/node_modules/") {
+            return Self::Npm;
+        }
+        if text.contains("/.cargo/bin/")
+            || std::env::var_os("CARGO_HOME")
+                .is_some_and(|cargo| exe.starts_with(Path::new(&cargo).join("bin")))
+        {
+            return Self::Cargo;
+        }
+        Self::Other
+    }
+
+    /// What to tell the user instead of installing
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Self::Managed => "run `capy update`",
+            Self::Dev => "this is a development build; rebuild it",
+            Self::Homebrew => "brew upgrade capy",
+            Self::Cargo => "cargo install capy-cli",
+            Self::Npm => "update it with npm",
+            Self::Other => {
+                "update it the way you installed it, or reinstall with https://github.com/musicq/capy-cli/releases/latest/download/install.sh"
+            }
+        }
+    }
+}
+
+/// `…/target/<profile>/capy` (or `…/target/<triple>/<profile>/capy`) inside a directory with a Cargo.toml
+fn in_cargo_target(exe: &Path) -> bool {
+    exe.ancestors().skip(1).take(3).any(|dir| {
+        dir.file_name().is_some_and(|n| n == "target") && dir.with_file_name("Cargo.toml").is_file()
+    })
+}
+
+/// Everything the update code needs to know about this machine. Built from the environment by `Context::new`;
+/// tests build one by hand around a temporary directory and a test key
+pub struct Context {
+    pub home: PathBuf,
+    /// `…/releases`, no trailing slash
+    pub base_url: String,
+    pub keys: Vec<minisign_verify::PublicKey>,
+    pub running: Version,
+    /// This executable's real path
+    pub exe: Option<PathBuf>,
+    pub kind: InstallKind,
+    pub target: Option<&'static str>,
+    pub settings: Settings,
+    pub env: EnvSettings,
+    /// `[update]` problems, shown once
+    pub warning: Option<String>,
+    /// Where `--install-self` puts the `capy` link
+    pub bin_dir: Option<PathBuf>,
+}
+
+impl Context {
+    /// None without a home directory
+    pub fn new() -> Option<Self> {
+        let home = home()?;
+        let env = EnvSettings::from_env();
+        let (settings, warning) = Settings::load(&home);
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.canonicalize().ok());
+        let kind = exe.as_deref().map_or(InstallKind::Other, |exe| {
+            InstallKind::detect(exe, &home, cfg!(debug_assertions))
+        });
+        let bin_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".local/bin"));
+        Some(Self {
+            base_url: env
+                .base_url
+                .clone()
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            keys: keys::release_keys(),
+            running: running_version(),
+            exe,
+            kind,
+            target: TARGET,
+            settings,
+            env,
+            warning,
+            bin_dir,
+            home,
+        })
+    }
+
+    /// The manifest of the newest release, or of one version (a pin)
+    fn manifest_url(&self, version: Option<&Version>) -> String {
+        match version {
+            None => format!("{}/latest/download/latest.json", self.base_url),
+            Some(v) => format!("{}/download/v{v}/latest.json", self.base_url),
+        }
+    }
+
+    /// Every asset URL in a manifest must start with this
+    fn url_prefix(&self) -> String {
+        format!("{}/download/", self.base_url)
+    }
+
+    /// Whether a background check may run at all (it may still not be due)
+    pub fn background_allowed(&self) -> bool {
+        !self.env.no_update
+            && !self.env.ci
+            && self.settings.mode != Mode::Off
+            && self.kind != InstallKind::Dev
+            && self.target.is_some()
+    }
+}
+
+pub fn running_version() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("the package version is semver")
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// update.json
+
+/// The update check cache and install state, shared by every capy on the machine. Written whole to a temporary
+/// file and renamed, under update.lock. Unknown fields are dropped; missing ones default
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    /// Unix seconds of the last check, successful or not
+    pub last_check: Option<u64>,
+    /// The newest version a verified manifest offered
+    pub latest: Option<Version>,
+    /// What `current` was flipped to by capy
+    pub installed: Option<Version>,
+    /// What `current` pointed to before, for rollback
+    pub previous: Option<Version>,
+    /// The highest version any verified manifest offered: an older manifest after it is a replay
+    pub highest_seen: Option<Version>,
+    /// Versions rolled back from; a newer release clears them
+    pub skip: Vec<Version>,
+    /// Versions whose daemon failed to start (phase 5a fills this)
+    pub bad: Vec<Version>,
+    pub last_error: Option<String>,
+}
+
+impl State {
+    fn path(home: &Path) -> PathBuf {
+        home.join("update.json")
+    }
+
+    pub fn load(home: &Path) -> Self {
+        std::fs::read(Self::path(home))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, home: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        install::write_atomic(&Self::path(home), &bytes)
+    }
+
+    /// Remember a verified manifest's version
+    fn saw(&mut self, version: &Version) {
+        if self.highest_seen.as_ref().is_none_or(|seen| version > seen) {
+            self.highest_seen = Some(version.clone());
+        }
+        if self.latest.as_ref().is_none_or(|latest| version > latest) {
+            self.latest = Some(version.clone());
+        }
+    }
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The TUI hook
+
+/// Start the background check for the TUI: at most one network request per interval per machine, nothing when
+/// updates are off, in CI or for development builds. The receiver gets one line to show, at most once, e.g.
+/// "capy 0.4.0 is available — run `capy update`". In `auto` mode a managed install is staged first, so the line
+/// says it is installed and the next start uses it
+pub fn spawn_background(runtime: &tokio::runtime::Handle) -> Option<mpsc::Receiver<String>> {
+    let ctx = Context::new()?;
+    if !ctx.background_allowed() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    runtime.spawn(async move {
+        if let Some(text) = background(&ctx).await {
+            let _ = tx.send(text);
+        }
+    });
+    Some(rx)
+}
+
+/// One background round: check if due, stage in `auto` mode, and say what the user should know
+pub async fn background(ctx: &Context) -> Option<String> {
+    let mut state = State::load(&ctx.home);
+    let due = state.last_check.is_none_or(|last| {
+        now_secs().saturating_sub(last) >= ctx.settings.check_interval.as_secs()
+    });
+    let mut release = None;
+    if due && let Ok(Outcome::Available(found)) = check::check(ctx, false).await {
+        release = Some(found);
+    }
+    // Another TUI may have checked (and installed) already
+    state = State::load(&ctx.home);
+    let version = match (&release, &ctx.settings.pin) {
+        (Some(release), _) => release.version.clone(),
+        (None, Some(_)) => return None,
+        (None, None) => {
+            let latest = state.latest.clone()?;
+            if latest <= ctx.running || state.skip.contains(&latest) || state.bad.contains(&latest)
+            {
+                return None;
+            }
+            latest
+        }
+    };
+    if ctx.kind != InstallKind::Managed {
+        return Some(format!("capy {version} is available: {}", ctx.kind.hint()));
+    }
+    if install::current_version(&ctx.home).as_ref() == Some(&version) {
+        return Some(format!(
+            "capy {version} is installed. Restart capy to use it."
+        ));
+    }
+    match (ctx.settings.mode, release) {
+        (Mode::Auto, Some(release)) => match install::install(ctx, &release).await {
+            Ok(_) => Some(format!(
+                "capy {version} is installed. Restart capy to use it."
+            )),
+            // Recorded in update.json; the user can see it with `capy update`
+            Err(_) => Some(format!("capy {version} is available — run `capy update`")),
+        },
+        _ => Some(format!("capy {version} is available — run `capy update`")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// `capy update`
+
+/// Run `capy update [--check | --rollback | --status]`
+pub fn command(args: &UpdateArgs) -> ExitCode {
+    let Some(ctx) = Context::new() else {
+        eprintln!("capy: no home directory (set HOME or CAPY_HOME)");
+        return ExitCode::FAILURE;
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("capy: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut out = io::stdout();
+    match runtime.block_on(run_command(&ctx, args, &mut out)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = out.flush();
+            eprintln!("capy: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_command(
+    ctx: &Context,
+    args: &UpdateArgs,
+    out: &mut dyn io::Write,
+) -> anyhow::Result<()> {
+    if let Some(warning) = &ctx.warning {
+        writeln!(out, "⚠ config.toml: {warning}")?;
+    }
+    if args.status {
+        return status(ctx, out);
+    }
+    if args.install_self {
+        let report = install::install_self(ctx)?;
+        writeln!(
+            out,
+            "Installed capy {} to {}",
+            ctx.running,
+            report.exe.display()
+        )?;
+        if let Some(link) = &report.link {
+            writeln!(
+                out,
+                "Linked {} → {}",
+                link.display(),
+                ctx.home.join("current/capy").display()
+            )?;
+        }
+        for note in &report.notes {
+            writeln!(out, "{note}")?;
+        }
+        return Ok(());
+    }
+    if args.rollback {
+        let (from, to) = install::rollback(ctx)?;
+        writeln!(
+            out,
+            "Switched from capy {from} back to {to}. {from} will be skipped until a newer release."
+        )?;
+        writeln!(
+            out,
+            "Running capy processes keep their version until they restart."
+        )?;
+        return Ok(());
+    }
+    if ctx.env.no_update {
+        anyhow::bail!("updates are disabled by CAPY_NO_UPDATE");
+    }
+    let spinner = io::stderr().is_terminal();
+    if spinner {
+        eprint!("Checking for a new version of capy…\r");
+    }
+    let outcome = check::check(ctx, true).await;
+    if spinner {
+        eprint!("\x1b[2K");
+    }
+    let release = match outcome? {
+        Outcome::UpToDate => {
+            writeln!(out, "capy {} is up to date.", ctx.running)?;
+            return Ok(());
+        }
+        Outcome::Held(why) => {
+            writeln!(out, "capy {} stays: {why}.", ctx.running)?;
+            return Ok(());
+        }
+        Outcome::NoInfo(why) => anyhow::bail!("couldn't check for updates: {why}"),
+        Outcome::Available(release) => release,
+    };
+    if args.check || ctx.kind != InstallKind::Managed {
+        describe(ctx, &release, out)?;
+        return Ok(());
+    }
+    if install::current_version(&ctx.home).as_ref() == Some(&release.version) {
+        writeln!(
+            out,
+            "capy {} is already installed. Restart capy to use it.",
+            release.version
+        )?;
+        return Ok(());
+    }
+    writeln!(out, "Downloading capy {}…", release.version)?;
+    let version = install::install(ctx, &release).await?;
+    writeln!(
+        out,
+        "Installed capy {version}. New capy processes use it; running ones keep {}.",
+        ctx.running
+    )?;
+    Ok(())
+}
+
+fn describe(ctx: &Context, release: &Release, out: &mut dyn io::Write) -> io::Result<()> {
+    let direction = if release.version > ctx.running {
+        "available"
+    } else {
+        "pinned"
+    };
+    writeln!(
+        out,
+        "capy {} is {direction} (running {}).",
+        release.version, ctx.running
+    )?;
+    if let Some(notes) = &release.notes {
+        writeln!(out, "Release notes: {notes}")?;
+    }
+    if ctx.kind == InstallKind::Managed {
+        writeln!(out, "Install it with `capy update`.")
+    } else {
+        writeln!(
+            out,
+            "This capy isn't installed by capy's installer, so it won't update itself: {}",
+            ctx.kind.hint()
+        )
+    }
+}
+
+fn status(ctx: &Context, out: &mut dyn io::Write) -> anyhow::Result<()> {
+    let state = State::load(&ctx.home);
+    let show = |v: &Option<Version>| {
+        v.as_ref()
+            .map_or_else(|| "-".to_string(), Version::to_string)
+    };
+    writeln!(
+        out,
+        "running:   {} ({:?} install{})",
+        ctx.running,
+        ctx.kind,
+        ctx.exe
+            .as_ref()
+            .map(|e| format!(", {}", e.display()))
+            .unwrap_or_default()
+    )?;
+    writeln!(
+        out,
+        "current:   {}",
+        show(&install::current_version(&ctx.home))
+    )?;
+    writeln!(out, "previous:  {}", show(&state.previous))?;
+    writeln!(
+        out,
+        "installed: {}",
+        match install::installed_versions(&ctx.home).as_slice() {
+            [] => "-".to_string(),
+            versions => versions
+                .iter()
+                .map(Version::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    )?;
+    writeln!(out, "latest:    {}", show(&state.latest))?;
+    let mode = if ctx.env.no_update {
+        "off (CAPY_NO_UPDATE)".to_string()
+    } else {
+        format!("{:?}", ctx.settings.mode).to_lowercase()
+    };
+    writeln!(
+        out,
+        "mode:      {mode}{}",
+        ctx.settings
+            .pin
+            .as_ref()
+            .map(|p| format!(", pinned to {p}"))
+            .unwrap_or_default()
+    )?;
+    let last = state.last_check.map_or_else(
+        || "never".to_string(),
+        |t| format!("{} min ago", now_secs().saturating_sub(t) / 60),
+    );
+    writeln!(out, "checked:   {last}")?;
+    if !state.skip.is_empty() {
+        writeln!(
+            out,
+            "skipped:   {}",
+            state
+                .skip
+                .iter()
+                .map(Version::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )?;
+    }
+    if let Some(error) = &state.last_error {
+        writeln!(out, "last error: {error}")?;
+    }
+    if ctx.keys.is_empty() {
+        writeln!(
+            out,
+            "note:      this build has no release key, so it can't verify updates"
+        )?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test support: a key pair, signing, a release archive, a local HTTP server
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// A throwaway minisign key pair, made fresh for each test. Ed25519: SLH-DSA signing is slow in debug builds
+    pub struct TestKey {
+        pair: minisign::KeyPair,
+    }
+
+    impl TestKey {
+        pub fn new() -> Self {
+            let pair =
+                minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                    .unwrap();
+            Self { pair }
+        }
+
+        pub fn public_base64(&self) -> String {
+            self.pair.pk.to_base64()
+        }
+
+        pub fn public(&self) -> minisign_verify::PublicKey {
+            minisign_verify::PublicKey::from_base64(&self.public_base64()).unwrap()
+        }
+
+        pub fn sign(&self, body: &[u8]) -> String {
+            minisign::sign(Some(&self.pair.pk), &self.pair.sk, body, Some("test"), None)
+                .unwrap()
+                .to_string()
+        }
+    }
+
+    /// A gzip'd tar like dist makes: `capy-cli-<target>/capy`, here a script that prints `capy <version>`
+    pub fn archive(target: &str, version: &str) -> Vec<u8> {
+        archive_printing(target, &format!("capy {version}"))
+    }
+
+    pub fn archive_printing(target: &str, says: &str) -> Vec<u8> {
+        let script = format!("#!/bin/sh\necho '{says}'\n");
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut add = |path: String, body: &[u8], mode| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            builder.append_data(&mut header, path, body).unwrap();
+        };
+        add(format!("capy-cli-{target}/README.md"), b"readme", 0o644);
+        add(format!("capy-cli-{target}/capy"), script.as_bytes(), 0o755);
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    pub fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Serves fixed bodies by path over plain HTTP on 127.0.0.1, `404` for anything else.
+    /// Counts requests so tests can see that a check was (or wasn't) made
+    pub struct Server {
+        pub base: String,
+        files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        pub hits: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Server {
+        pub fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/releases", listener.local_addr().unwrap());
+            let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+            let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (served, seen) = (files.clone(), hits.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).is_err() {
+                        continue;
+                    }
+                    // Drain the headers
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                        line.clear();
+                    }
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    let body = served.lock().unwrap().get(&path).cloned();
+                    let response = match body {
+                        Some(body) => {
+                            let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+                            r.extend_from_slice(&body);
+                            r
+                        }
+                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    };
+                    let _ = std::io::Write::write_all(&mut stream, &response);
+                    let _ = stream.read(&mut [0; 1]);
+                }
+            });
+            Self { base, files, hits }
+        }
+
+        pub fn put(&self, path: &str, body: impl Into<Vec<u8>>) {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), body.into());
+        }
+
+        pub fn remove(&self, path: &str) {
+            self.files.lock().unwrap().remove(path);
+        }
+
+        pub fn hits(&self) -> Vec<String> {
+            self.hits.lock().unwrap().clone()
+        }
+
+        /// Publish a signed release: its archive and `latest.json` under both the version's and the latest URL
+        pub fn publish(
+            &self,
+            key: &TestKey,
+            target: &str,
+            version: &str,
+            archive: &[u8],
+        ) -> manifest::Manifest {
+            let file = format!("capy-cli-{target}.tar.gz");
+            let path = format!("/releases/download/v{version}/{file}");
+            self.put(&path, archive.to_vec());
+            let mut assets = std::collections::BTreeMap::new();
+            assets.insert(
+                target.to_string(),
+                manifest::Asset {
+                    url: format!("{}/download/v{version}/{file}", self.base),
+                    sha256: sha256_hex(archive),
+                    size: archive.len() as u64,
+                },
+            );
+            let manifest = manifest::Manifest {
+                schema: 1,
+                version: version.into(),
+                published: None,
+                notes: None,
+                protocol: None,
+                assets,
+            };
+            self.publish_manifest(key, version, &manifest);
+            manifest
+        }
+
+        pub fn publish_manifest(
+            &self,
+            key: &TestKey,
+            version: &str,
+            manifest: &manifest::Manifest,
+        ) {
+            let body = serde_json::to_vec(manifest).unwrap();
+            let signature = key.sign(&body);
+            for dir in [
+                "latest/download".to_string(),
+                format!("download/v{version}"),
+            ] {
+                self.put(&format!("/releases/{dir}/latest.json"), body.clone());
+                self.put(
+                    &format!("/releases/{dir}/latest.json.minisig"),
+                    signature.clone(),
+                );
+            }
+        }
+    }
+
+    pub const TEST_TARGET: &str = "x86_64-unknown-linux-musl";
+
+    /// A managed install of `running` in a temporary home, served by `server`, trusting `key`
+    pub fn context(home: &Path, server: &Server, key: &TestKey, running: &str) -> Context {
+        let exe = home.join("versions").join(running).join("capy");
+        Context {
+            home: home.to_path_buf(),
+            base_url: server.base.clone(),
+            keys: vec![key.public()],
+            running: Version::parse(running).unwrap(),
+            exe: Some(exe),
+            kind: InstallKind::Managed,
+            target: Some(TEST_TARGET),
+            settings: Settings::default(),
+            env: EnvSettings::default(),
+            warning: None,
+            bin_dir: Some(home.join("bin")),
+        }
+    }
+
+    #[test]
+    fn the_model_config_accepts_the_update_table() {
+        // llm/config.rs denies unknown tables; [update] must not cost the user their model settings
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "model = 'deepseek/deepseek-flash'\n[update]\nmode = 'notify'\npin = '0.3.2'\n",
+        )
+        .unwrap();
+        let registry = crate::llm::Registry::load(Some(&path));
+        assert!(registry.warning.is_none(), "{:?}", registry.warning);
+    }
+
+    #[test]
+    fn settings_parse_with_defaults_and_warnings() {
+        assert_eq!(Settings::parse(""), (Settings::default(), None));
+        assert_eq!(
+            Settings::parse("model = 'x'\n[mcp_servers.a]\ncommand = 'y'\n").0,
+            Settings::default()
+        );
+        let (s, warning) = Settings::parse(
+            "[update]\nmode = 'notify'\ncheck_interval_hours = 24\npin = 'v0.3.2'\n",
+        );
+        assert_eq!(warning, None);
+        assert_eq!(s.mode, Mode::Notify);
+        assert_eq!(s.check_interval, Duration::from_secs(24 * 3600));
+        assert_eq!(s.pin, Some(Version::parse("0.3.2").unwrap()));
+        assert_eq!(
+            Settings::parse("[update]\nmode = 'off'\n").0.mode,
+            Mode::Off
+        );
+
+        // Bad tables fall back to the defaults and say why
+        let (s, warning) = Settings::parse("[update]\nmode = 'sometimes'\n");
+        assert_eq!(s, Settings::default());
+        assert!(warning.unwrap().contains("[update]"));
+        let (s, warning) = Settings::parse("[update]\nmodes = 'auto'\n");
+        assert_eq!(s, Settings::default());
+        assert!(warning.unwrap().contains("modes"));
+        let (s, warning) = Settings::parse("[update]\npin = 'latest'\ncheck_interval_hours = 0\n");
+        assert_eq!(s, Settings::default());
+        let warning = warning.unwrap();
+        assert!(
+            warning.contains("pin") && warning.contains("at least 1"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn environment_switches() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            EnvSettings::from_vars(move |name| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(vars(&[]), EnvSettings::default());
+        assert!(vars(&[("CAPY_NO_UPDATE", "1")]).no_update);
+        assert!(!vars(&[("CAPY_NO_UPDATE", "0")]).no_update);
+        assert!(!vars(&[("CAPY_NO_UPDATE", "")]).no_update);
+        assert!(vars(&[("CI", "true")]).ci);
+        assert_eq!(
+            vars(&[("CAPY_UPDATE_URL", "http://x/releases")])
+                .base_url
+                .as_deref(),
+            Some("http://x/releases")
+        );
+    }
+
+    #[test]
+    fn background_checks_only_where_allowed() {
+        let home = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        let key = TestKey::new();
+        let mut ctx = context(home.path(), &server, &key, "0.3.0");
+        assert!(ctx.background_allowed());
+        for change in [
+            (|c: &mut Context| c.env.no_update = true) as fn(&mut Context),
+            |c| c.env.ci = true,
+            |c| c.settings.mode = Mode::Off,
+            |c| c.kind = InstallKind::Dev,
+            |c| c.target = None,
+        ] {
+            let mut changed = context(home.path(), &server, &key, "0.3.0");
+            change(&mut changed);
+            assert!(!changed.background_allowed());
+        }
+        ctx.settings.mode = Mode::Notify;
+        assert!(ctx.background_allowed());
+    }
+
+    #[test]
+    fn install_kinds() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        std::fs::create_dir_all(h.join("versions/0.4.0")).unwrap();
+        let managed = h.join("versions/0.4.0/capy");
+        let real_home = h.canonicalize().unwrap();
+        assert_eq!(
+            InstallKind::detect(&real_home.join("versions/0.4.0/capy"), h, false),
+            InstallKind::Managed
+        );
+        assert_eq!(
+            InstallKind::detect(&managed, h, false),
+            InstallKind::Managed
+        );
+        // A debug build is a development build wherever it is
+        assert_eq!(
+            InstallKind::detect(&real_home.join("versions/0.4.0/capy"), h, true),
+            InstallKind::Managed
+        );
+        assert_eq!(
+            InstallKind::detect(Path::new("/usr/local/bin/capy"), h, true),
+            InstallKind::Dev
+        );
+
+        // cargo build: target/release/capy next to a Cargo.toml
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("Cargo.toml"), "").unwrap();
+        let built = project.path().join("target/release/capy");
+        assert_eq!(InstallKind::detect(&built, h, false), InstallKind::Dev);
+        let cross = project
+            .path()
+            .join("target/x86_64-unknown-linux-musl/dist/capy");
+        assert_eq!(InstallKind::detect(&cross, h, false), InstallKind::Dev);
+        // A `target` directory that isn't a cargo project's
+        assert_eq!(
+            InstallKind::detect(Path::new("/srv/target/capy"), h, false),
+            InstallKind::Other
+        );
+
+        assert_eq!(
+            InstallKind::detect(
+                Path::new("/opt/homebrew/Cellar/capy/0.4.0/bin/capy"),
+                h,
+                false
+            ),
+            InstallKind::Homebrew
+        );
+        assert_eq!(
+            InstallKind::detect(Path::new("/usr/local/Cellar/capy/0.4.0/bin/capy"), h, false),
+            InstallKind::Homebrew
+        );
+        assert_eq!(
+            InstallKind::detect(Path::new("/home/u/.linuxbrew/bin/capy"), h, false),
+            InstallKind::Homebrew
+        );
+        assert_eq!(
+            InstallKind::detect(Path::new("/Users/u/.cargo/bin/capy"), h, false),
+            InstallKind::Cargo
+        );
+        assert_eq!(
+            InstallKind::detect(
+                Path::new("/usr/lib/node_modules/capy-cli-darwin-arm64/bin/capy"),
+                h,
+                false
+            ),
+            InstallKind::Npm
+        );
+        assert_eq!(
+            InstallKind::detect(Path::new("/usr/local/bin/capy"), h, false),
+            InstallKind::Other
+        );
+        // Not `versions/<v>/capy` exactly
+        assert_eq!(
+            InstallKind::detect(&real_home.join("versions/capy"), h, false),
+            InstallKind::Other
+        );
+        assert_eq!(
+            InstallKind::detect(&real_home.join("versions/0.4.0/bin/capy"), h, false),
+            InstallKind::Other
+        );
+    }
+
+    #[test]
+    fn state_round_trips_and_tolerates_junk() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(State::load(home.path()), State::default());
+        let mut state = State {
+            last_check: Some(5),
+            skip: vec![Version::parse("0.4.0").unwrap()],
+            ..State::default()
+        };
+        state.saw(&Version::parse("0.5.0").unwrap());
+        state.saw(&Version::parse("0.4.5").unwrap());
+        assert_eq!(state.highest_seen, Some(Version::parse("0.5.0").unwrap()));
+        state.save(home.path()).unwrap();
+        assert_eq!(State::load(home.path()), state);
+        std::fs::write(
+            home.path().join("update.json"),
+            "{\"last_check\": 7, \"future\": 1}",
+        )
+        .unwrap();
+        assert_eq!(State::load(home.path()).last_check, Some(7));
+        std::fs::write(home.path().join("update.json"), "garbage").unwrap();
+        assert_eq!(State::load(home.path()), State::default());
+    }
+
+    fn run(ctx: &Context, args: UpdateArgs) -> (anyhow::Result<()>, String) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut out = Vec::new();
+        let result = runtime.block_on(run_command(ctx, &args, &mut out));
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn the_update_command_end_to_end() {
+        let home = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        let key = TestKey::new();
+        let ctx = context(home.path(), &server, &key, "0.3.0");
+
+        // Nothing published yet: no information is an error for the explicit command
+        let (result, _) = run(&ctx, UpdateArgs::default());
+        assert!(result.unwrap_err().to_string().contains("couldn't check"));
+
+        server.publish(&key, TEST_TARGET, "0.4.0", &archive(TEST_TARGET, "0.4.0"));
+        let (result, out) = run(
+            &ctx,
+            UpdateArgs {
+                check: true,
+                ..UpdateArgs::default()
+            },
+        );
+        result.unwrap();
+        assert!(
+            out.contains("capy 0.4.0 is available (running 0.3.0)"),
+            "{out}"
+        );
+        assert!(
+            !home.path().join("versions/0.4.0").exists(),
+            "--check installs nothing"
+        );
+
+        let (result, out) = run(&ctx, UpdateArgs::default());
+        result.unwrap();
+        assert!(out.contains("Installed capy 0.4.0"), "{out}");
+        assert_eq!(
+            install::current_version(home.path()),
+            Some(Version::parse("0.4.0").unwrap())
+        );
+        let (result, out) = run(&ctx, UpdateArgs::default());
+        result.unwrap();
+        assert!(out.contains("already installed"), "{out}");
+
+        let (result, out) = run(
+            &ctx,
+            UpdateArgs {
+                status: true,
+                ..UpdateArgs::default()
+            },
+        );
+        result.unwrap();
+        assert!(
+            out.contains("current:   0.4.0") && out.contains("latest:    0.4.0"),
+            "{out}"
+        );
+
+        // An install capy doesn't manage is only told
+        let mut brew = context(home.path(), &server, &key, "0.3.0");
+        brew.kind = InstallKind::Homebrew;
+        std::fs::remove_file(home.path().join("update.json")).unwrap();
+        let (result, out) = run(&brew, UpdateArgs::default());
+        result.unwrap();
+        assert!(out.contains("brew upgrade capy"), "{out}");
+
+        // CAPY_NO_UPDATE stops even the explicit command, before any request
+        let before = server.hits().len();
+        let mut off = context(home.path(), &server, &key, "0.3.0");
+        off.env.no_update = true;
+        assert!(
+            run(&off, UpdateArgs::default())
+                .0
+                .unwrap_err()
+                .to_string()
+                .contains("CAPY_NO_UPDATE")
+        );
+        assert_eq!(server.hits().len(), before);
+    }
+
+    #[test]
+    fn background_round_notifies_stages_and_respects_the_interval() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        let key = TestKey::new();
+        server.publish(&key, TEST_TARGET, "0.4.0", &archive(TEST_TARGET, "0.4.0"));
+
+        // notify: says so, installs nothing
+        let mut ctx = context(home.path(), &server, &key, "0.3.0");
+        ctx.settings.mode = Mode::Notify;
+        let text = runtime.block_on(background(&ctx)).unwrap();
+        assert_eq!(text, "capy 0.4.0 is available — run `capy update`");
+        assert!(install::current_version(home.path()).is_none());
+        let checks = server.hits().len();
+        // Not due again: no request, the cached answer is repeated
+        assert_eq!(runtime.block_on(background(&ctx)).unwrap(), text);
+        assert_eq!(server.hits().len(), checks);
+
+        // auto: stages it (after the interval)
+        let mut state = State::load(home.path());
+        state.last_check = Some(0);
+        state.save(home.path()).unwrap();
+        ctx.settings.mode = Mode::Auto;
+        let text = runtime.block_on(background(&ctx)).unwrap();
+        assert_eq!(text, "capy 0.4.0 is installed. Restart capy to use it.");
+        assert_eq!(
+            install::current_version(home.path()),
+            Some(Version::parse("0.4.0").unwrap())
+        );
+
+        // Unmanaged installs get the hint
+        let mut cargo = context(home.path(), &server, &key, "0.3.0");
+        cargo.kind = InstallKind::Cargo;
+        assert_eq!(
+            runtime.block_on(background(&cargo)).unwrap(),
+            "capy 0.4.0 is available: cargo install capy-cli"
+        );
+
+        // The new version itself has nothing to say
+        let new = context(home.path(), &server, &key, "0.4.0");
+        assert_eq!(runtime.block_on(background(&new)), None);
+    }
+}

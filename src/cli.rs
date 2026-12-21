@@ -9,7 +9,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::llm::{Model, Registry};
 
@@ -18,9 +18,14 @@ use crate::llm::{Model, Registry};
     name = "capy",
     version,
     about = "A coding agent in your terminal",
-    after_help = "Without -p, capy opens the interactive TUI."
+    after_help = "Without -p, capy opens the interactive TUI.",
+    // `capy -p update` is a prompt, not the subcommand
+    args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Run one task without the TUI, print the result and exit
     #[arg(short = 'p', long = "print")]
     pub print: bool,
@@ -63,6 +68,12 @@ pub struct Cli {
     /// With -p in text mode, report tool calls and approvals on stderr as they happen
     #[arg(long, requires = "print")]
     pub verbose: bool,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Install the newest capy release, or check for one, or go back to the previous version
+    Update(crate::update::UpdateArgs),
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +268,29 @@ mod tests {
         ] {
             assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
         }
+    }
+
+    #[test]
+    fn update_subcommand() {
+        use crate::update::UpdateArgs;
+        let update = |args: &[&str]| match parse(args).unwrap().command {
+            Some(Command::Update(update)) => update,
+            None => panic!("no subcommand in {args:?}"),
+        };
+        assert_eq!(update(&["update"]), UpdateArgs::default());
+        assert!(update(&["update", "--check"]).check);
+        assert!(update(&["update", "--rollback"]).rollback);
+        assert!(update(&["update", "--status"]).status);
+        assert!(update(&["update", "--install-self"]).install_self);
+        // One at a time
+        let error = parse(&["update", "--check", "--rollback"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        // After -p, `update` is the prompt
+        let cli = parse(&["-p", "update"]).unwrap();
+        assert!(cli.print && cli.command.is_none());
+        assert_eq!(cli.prompt.as_deref(), Some("update"));
+        assert!(parse(&["-p", "update the docs"]).unwrap().command.is_none());
+        assert!(parse(&[]).unwrap().command.is_none());
     }
 
     #[test]

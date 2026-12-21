@@ -300,3 +300,49 @@ when it exits.
 A bad entry is skipped with a startup warning that names the server and
 the problem without quoting values. Other servers and the model settings
 in the file still apply.
+
+## Updates
+
+Capy installed with `install.sh` lives in `~/.capy/versions/<version>/capy`;
+`~/.capy/current` points at the version new processes start, and
+`~/.local/bin/capy` links to it. `capy update` installs the newest release
+next to the running one and moves `current`. Running capy processes keep
+their version until they restart.
+
+```toml
+[update]
+mode = "auto"              # "auto": download and install in the background; "notify": only say so; "off"
+check_interval_hours = 6   # background checks, at most this often per machine
+# pin = "0.3.2"            # stay on (or go to) exactly this version
+```
+
+- `capy update`: check now and install if there is a newer version.
+- `capy update --check`: only check.
+- `capy update --rollback`: go back to the version installed before. The one
+  you left is skipped until a newer release comes out.
+- `capy update --status`: installed versions, the last check and its error.
+
+The TUI checks in the background when it starts. When a new version is
+ready it says so in a toast and a line in the message area ("capy 0.4.0 is
+installed. Restart capy to use it."). In `notify` mode, or if the background
+install failed, the line says to run `capy update`. `capy -p` never checks.
+
+Every release manifest is signed with capy's release key and checked
+before anything is downloaded; the archive must match the signed size and
+SHA-256, and the new binary must report the expected version before
+`current` moves. Capy never installs an older version than the one running,
+except with `pin` or `--rollback`.
+
+Installs capy doesn't manage (Homebrew, `cargo install`, npm, a copy
+elsewhere) are never replaced: capy only tells you how to update them.
+Development builds (`cargo build`, `cargo run`) don't check on their own.
+
+| Variable | Effect |
+| --- | --- |
+| `CAPY_NO_UPDATE=1` | No check and no download, not even `capy update`. |
+| `CI` | No background check (an explicit `capy update` still runs). |
+| `CAPY_UPDATE_URL` | Release base URL instead of `https://github.com/musicq/capy-cli/releases` (mirrors, tests). The signature is still required. |
+| `CAPY_HOME` | The update files live here instead of `~/.capy`. |
+
+A bad `[update]` table falls back to the defaults with a warning from
+`capy update`; the rest of the file is unaffected.

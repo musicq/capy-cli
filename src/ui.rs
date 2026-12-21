@@ -148,6 +148,9 @@ struct App {
     header_dir: String,
     /// Keep waking to show MCP notices until then (see next_wakeup)
     mcp_awake_until: Instant,
+    /// The background update check's one line ("capy 0.4.0 is available — run `capy update`"), if it runs.
+    /// Client side: it is about this executable, not the session
+    update_notice: Option<std::sync::mpsc::Receiver<String>>,
     /// Agent runs the session hands to tests instead of running the agent; kept so they stay open
     #[cfg(test)]
     _manual_runs: std::sync::mpsc::Receiver<session::ManualRun>,
@@ -286,6 +289,12 @@ impl App {
             Splash::new(!cfg!(test) && header::splash_wanted(std::env::var_os("CAPY_NO_SPLASH")));
         let mut usage_meter = UsageMeter::default();
         usage_meter.web_requests = snapshot.web_requests;
+        // Tests build whole Apps; they must never check for updates or touch ~/.capy
+        let update_notice = if cfg!(test) {
+            None
+        } else {
+            crate::update::spawn_background(runtime.handle())
+        };
         let mut app = App {
             messages: MessageList::default(),
             input: InputBox::default(),
@@ -321,6 +330,7 @@ impl App {
             splash,
             header_dir,
             mcp_awake_until: Instant::now(),
+            update_notice,
             #[cfg(test)]
             _manual_runs: manual_runs,
         };
@@ -345,6 +355,9 @@ impl App {
                 self.mcp_awake_until = Instant::now() + Duration::from_secs(1);
             }
             if self.receive_events() {
+                redraw = true;
+            }
+            if self.receive_update_notice() {
                 redraw = true;
             }
             // A new splash frame is due, or the model changed: the header changed, draw it.
@@ -390,11 +403,17 @@ impl App {
         // the last one can arrive a moment after the last server is done: keep waking a little longer
         let connecting = (crate::mcp::connecting() || Instant::now() < self.mcp_awake_until)
             .then_some(Duration::from_millis(200));
+        // And until the update check has answered
+        let checking = self
+            .update_notice
+            .is_some()
+            .then_some(Duration::from_millis(500));
         [
             self.toast.next_frame(),
             self.messages.next_tick(),
             waiting,
             connecting,
+            checking,
             self.splash.next_frame(),
         ]
         .into_iter()
@@ -983,6 +1002,26 @@ impl App {
                     messages.push(Role::Assistant, text);
                 }
             },
+        }
+    }
+
+    /// The update check's line, once: a toast, and a note in the message area that stays (never sent to the model)
+    fn receive_update_notice(&mut self) -> bool {
+        let Some(receiver) = &self.update_notice else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(text) => {
+                self.update_notice = None;
+                self.toast.show(ToastKind::Success, text.clone());
+                self.messages.push(Role::Assistant, format!("↑ {text}"));
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_notice = None;
+                false
+            }
         }
     }
 

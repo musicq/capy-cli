@@ -1,0 +1,5 @@
+# Public keys that may sign capy's release manifest (latest.json), one base64 minisign key per line.
+# Read by src/update/keys.rs (compiled into capy) and by examples/release_manifest.rs (CI checks its
+# signature against these before uploading). Two lines allow rotation: ship the next key one release
+# before signing with it. See docs/release.md for how the key is made. Empty: this build trusts no
+# release, so `capy update` refuses every manifest.

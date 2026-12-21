@@ -11,6 +11,7 @@ mod skills;
 mod thread;
 mod tools;
 mod ui;
+mod update;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
@@ -29,6 +30,9 @@ fn main() -> ExitCode {
     {
         eprintln!("capy: {e}");
         return Exit::Usage.into();
+    }
+    if let Some(cli::Command::Update(args)) = &cli.command {
+        return update::command(args);
     }
     if cli.print {
         return print(cli).into();

@@ -13,9 +13,11 @@ anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 base64 = "0.22.1"
 clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1"
 ignore = "0.4.35"
 # Only PNG and JPEG: clipboard images are encoded as PNG, photos as JPEG
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+minisign-verify = "0.3"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = "0.30.2"
 ratatui-textarea = "0.9.5"
@@ -23,11 +25,13 @@ regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 # MCP client: stdio servers and streamable HTTP (on the reqwest above, so no second TLS stack)
 rmcp = { version = "3.16", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+semver = { version = "1", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-# Image blobs of a thread are named by their SHA-256
+# Image blobs of a thread and release downloads are checked by their SHA-256
 sha2 = "0.10.9"
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1.54.1", features = ["full"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 toml_edit = "0.25.22"
@@ -41,4 +45,6 @@ uuid = { version = "1.29.3", features = ["v7", "serde"] }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
+minisign = "0.11"
 tempfile = { version = "3", default-features = false }
+
