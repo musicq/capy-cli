@@ -109,7 +109,16 @@ pub fn describe(call: &ToolCall) -> String {
             .and_then(Value::as_str)
             .unwrap_or("")
     };
-    let path = call.arguments.get("path").and_then(Value::as_str);
+    let cwd = std::env::current_dir().ok();
+    let path = call
+        .arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .map(|path| match &cwd {
+            Some(cwd) => display_path(path, cwd),
+            None => path.to_string(),
+        });
+    let path = path.as_deref();
     match call.name.as_str() {
         "read_file" | "write_file" => format!("{}  {}", call.name, path.unwrap_or("")),
         "edit_file" => match edit_file::edit_count(&call.arguments) {
@@ -132,6 +141,20 @@ pub fn describe(call: &ToolCall) -> String {
     }
 }
 
+/// A path for a title: relative to the working directory when it's inside it (the model often passes absolute paths,
+/// which push the interesting part off the row), otherwise as given. Display only; the tool still gets the original
+fn display_path(path: &str, cwd: &std::path::Path) -> String {
+    let full = std::path::Path::new(path);
+    if !full.is_absolute() {
+        return path.to_string();
+    }
+    match full.strip_prefix(cwd) {
+        Ok(rest) if rest.as_os_str().is_empty() => ".".to_string(),
+        Ok(rest) => rest.display().to_string(),
+        Err(_) => path.to_string(),
+    }
+}
+
 /// Result summary for the UI (the full result only goes to the model)
 pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
     if result.is_error {
@@ -142,15 +165,20 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
         // Every line of file content is "line number\tcontent"; the trailing note line doesn't count
         "read_file" => {
             let lines = result.content.lines().filter(|line| line.contains('\t'));
-            format!("read {} lines", lines.count())
+            match lines.count() {
+                1 => "1 line".to_string(),
+                n => format!("{n} lines"),
+            }
         }
         "ls" | "glob" | "grep" => summarize_search(&call.name, &result.content),
         "edit_file" => edit_file::summarize(&result.content),
         "write_file" => "written".to_string(),
-        // Command output only says how many lines; expand to see the content
+        // Command output only says how many lines; expand to see the content.
+        // Kept short: the status sits after the title on the same row
         "bash" => match result.content.trim_end().lines().count() {
-            0 => "(no output)".to_string(),
-            n => format!("{n} lines of output"),
+            0 => "no output".to_string(),
+            1 => "1 line".to_string(),
+            n => format!("{n} lines"),
         },
         _ => String::new(),
     }
@@ -478,5 +506,71 @@ mod tests {
         assert_eq!(summarize(&multi, &res), "edited (2 replacements)");
         let det = detail(&multi, &res).unwrap();
         assert!(det.contains("── edit 1/2 ──") && det.contains("── edit 2/2 ──"));
+    }
+
+    #[test]
+    fn summaries_are_short() {
+        let call = |name: &str| ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: json!({}),
+        };
+        let result = |content: &str, is_error| ToolResult {
+            call_id: "c".into(),
+            content: content.into(),
+            is_error,
+        };
+        let bash = call("bash");
+        assert_eq!(summarize(&bash, &result("", false)), "no output");
+        assert_eq!(summarize(&bash, &result("a\n", false)), "1 line");
+        assert_eq!(summarize(&bash, &result("a\nb\nc", false)), "3 lines");
+        let read = call("read_file");
+        assert_eq!(summarize(&read, &result("1\ta\n2\tb", false)), "2 lines");
+        assert_eq!(summarize(&bash, &result("boom\nmore", true)), "✗ boom");
+    }
+
+    #[test]
+    fn titles_show_paths_relative_to_cwd() {
+        let cwd = std::path::Path::new("/home/me/wren");
+        assert_eq!(
+            display_path("/home/me/wren/src/agent.rs", cwd),
+            "src/agent.rs"
+        );
+        assert_eq!(display_path("/home/me/wren", cwd), ".");
+        assert_eq!(display_path("/home/me/wren/", cwd), ".");
+        // Outside, or only a name prefix in common, or already relative: unchanged
+        assert_eq!(
+            display_path("/home/me/other/a.rs", cwd),
+            "/home/me/other/a.rs"
+        );
+        assert_eq!(
+            display_path("/home/me/wrenx/a.rs", cwd),
+            "/home/me/wrenx/a.rs"
+        );
+        assert_eq!(display_path("src/a.rs", cwd), "src/a.rs");
+
+        // describe uses the real working directory
+        let here = std::env::current_dir().unwrap();
+        let call = |name: &str, arguments: Value| ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments,
+        };
+        let inside = here.join("src/agent.rs").display().to_string();
+        assert_eq!(
+            describe(&call("read_file", json!({"path": inside}))),
+            "read_file  src/agent.rs"
+        );
+        assert_eq!(
+            describe(&call(
+                "grep",
+                json!({"pattern": "fn", "path": here.display().to_string()})
+            )),
+            "grep  fn  in ."
+        );
+        assert_eq!(
+            describe(&call("ls", json!({"path": "/definitely/elsewhere"}))),
+            "ls  /definitely/elsewhere"
+        );
     }
 }

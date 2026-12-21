@@ -511,7 +511,7 @@ impl App {
             }
         }
         if done {
-            self.turn.done();
+            self.turn.done(&mut self.messages);
             self.running = None;
         }
         received

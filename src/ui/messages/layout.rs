@@ -13,7 +13,10 @@ use unicode_width::UnicodeWidthStr;
 
 use super::markdown;
 use super::{Message, Role};
-use crate::ui::theme::{ACCENT, MUTED, TOOL, USER_TEXT};
+use crate::ui::theme::{
+    ACCENT, DETAIL_TEXT, DIFF_ADD, DIFF_DEL, ERROR, MUTED, TOOL, TOOL_DIM, TOOL_DONE, TOOL_NAME,
+    TOOL_OK, USER_TEXT,
+};
 
 /// Role markers and continuation indents both take 2 cells
 const PREFIX_WIDTH: usize = 2;
@@ -34,13 +37,22 @@ pub struct Piece {
     pub source: Option<usize>,
 }
 
+/// What clicking a line expands or collapses
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Toggle {
+    /// The message's own detail (a tool call's output or diff)
+    Detail,
+    /// The folded run of tool calls that starts at this message
+    Fold,
+}
+
 /// One screen line after wrapping
 pub struct VisualLine {
     /// Which message it belongs to
     pub msg: usize,
     pub pieces: Vec<Piece>,
-    /// Clicking this line expands/collapses its message (the title line of a tool call)
-    pub toggle: bool,
+    /// Clicking this line expands/collapses something of its message: a tool call's title, or a run's summary line
+    pub toggle: Option<Toggle>,
     /// This line is expanded tool content that scrolls on its own: the furthest it can scroll. None = not scrollable
     pub scroll_max: Option<usize>,
 }
@@ -106,28 +118,56 @@ pub struct Document {
 }
 
 impl Document {
-    /// Lay out all messages into screen lines for a width. User messages are shown as is, assistant messages rendered as markdown
+    /// Lay out all messages into screen lines for a width. User messages are shown as is, assistant messages rendered as markdown.
+    ///
+    /// A folded run of tool calls draws its summary line on the first message of the run; while it's closed, the other
+    /// messages of the run get no lines and an empty text, so nothing hidden can be selected or copied
     pub fn build(messages: &[Message], width: u16) -> Self {
         let mut doc = Document::default();
         // Width available for content = total width - the role marker/indent in front
         let text_width = usize::from(width).saturating_sub(PREFIX_WIDTH);
-        for (msg_index, msg) in messages.iter().enumerate() {
+        let mut msg_index = 0;
+        // End (exclusive) of the opened fold being drawn: its rows are nested under the summary line
+        let mut fold_end = 0;
+        while let Some(msg) = messages.get(msg_index) {
             let mut builder = MessageBuilder::new(msg_index, &msg.role, text_width);
+            // The first message after what this iteration draws
+            let mut next = msg_index + 1;
             match msg.role {
                 Role::User => render_plain(&mut builder, &msg.text),
                 Role::Assistant => markdown::render(&mut builder, &msg.text),
-                Role::Tool => render_tool(&mut builder, msg),
+                Role::Tool => match msg.fold {
+                    Some(fold) => {
+                        let run = &messages[msg_index..(msg_index + fold.len).min(messages.len())];
+                        render_fold(&mut builder, run, fold.expanded);
+                        if fold.expanded {
+                            fold_end = msg_index + run.len();
+                            // The same gap as between the rows, so the first row isn't glued to the summary
+                            builder.next_marker = Some(("", Style::new()));
+                            builder.push_line(Vec::new(), false);
+                            render_tool(&mut builder, msg, true);
+                        } else {
+                            next = msg_index + run.len();
+                        }
+                    }
+                    None => render_tool(&mut builder, msg, msg_index < fold_end),
+                },
             }
             let (text, lines) = builder.finish();
             doc.texts.push(text);
             doc.lines.extend(lines);
-            // An empty line between messages. It belongs to no message's text
+            // Hidden messages of a closed run: keep texts indexed by message
+            doc.texts
+                .extend(std::iter::repeat_n(String::new(), next - msg_index - 1));
+            // An empty line between messages, tool calls included: rows packed tight were hard to tell apart.
+            // It belongs to no message's text
             doc.lines.push(VisualLine {
                 msg: msg_index,
                 pieces: Vec::new(),
-                toggle: false,
+                toggle: None,
                 scroll_max: None,
             });
+            msg_index = next;
         }
         doc
     }
@@ -144,45 +184,192 @@ fn render_plain(builder: &mut MessageBuilder, text: &str) {
 /// Expanded content takes at most this many rows; more scrolls within that height
 const DETAIL_HEIGHT: usize = 10;
 
-/// Tool call. The first line of text is what was called, the rest is the status (running, read N lines...), shown together on one line.
-/// With detail, the marker becomes ▸ / ▾; clicking the title expands it and the content is shown indented below
-fn render_tool(builder: &mut MessageBuilder, msg: &Message) {
-    let muted = Style::new().fg(MUTED);
-    let (title, status) = msg.text.split_once('\n').unwrap_or((&msg.text, ""));
-    let mut runs = vec![(title.to_string(), Style::new())];
+/// A tool message's text: the title (what was called) on the first line, the status after it
+fn tool_parts(msg: &Message) -> (&str, &str) {
+    msg.text.split_once('\n').unwrap_or((&msg.text, ""))
+}
+
+/// The status of a failed call starts with ✗ (an error result, cancelled, abandoned)
+fn tool_failed(msg: &Message) -> bool {
+    tool_parts(msg).1.starts_with('✗')
+}
+
+/// The tool name: the title up to the first space (describe() puts two spaces before the arguments)
+fn tool_name(msg: &Message) -> &str {
+    let title = tool_parts(msg).0;
+    title.split(' ').next().unwrap_or(title)
+}
+
+/// Tool call, as `name  args  · status` on one line. The name is bold in its own hue, the arguments in the
+/// terminal's own foreground (they're the information), the status green when it worked and red when it failed.
+/// A running call keeps the bright ◆; a finished one gets a darker marker, ▸ / ▾ when it has detail to expand.
+/// nested = it's a row of an opened fold, drawn 2 cells further right so it reads as part of the summary line above
+fn render_tool(builder: &mut MessageBuilder, msg: &Message, nested: bool) {
+    let (title, status) = tool_parts(msg);
+    let failed = tool_failed(msg);
+    let name = tool_name(msg);
+    let args = &title[name.len()..];
+    let mut runs = vec![(
+        name.to_string(),
+        Style::new().fg(TOOL_NAME).add_modifier(Modifier::BOLD),
+    )];
+    if !args.is_empty() {
+        runs.push((args.to_string(), Style::new()));
+    }
     if !status.is_empty() {
-        runs.push((format!("  {}", status.replace('\n', " ")), muted));
+        let status_color = match (msg.done, failed) {
+            (_, true) => ERROR,
+            // Not final yet: running…, waiting for you
+            (false, false) => TOOL_DIM,
+            (true, false) => TOOL_OK,
+        };
+        runs.push(("  · ".to_string(), Style::new().fg(TOOL_DIM)));
+        runs.push((status.replace('\n', " "), Style::new().fg(status_color)));
     }
-    if msg.detail.is_some() {
-        let arrow = if msg.expanded { "▾ " } else { "▸ " };
-        builder.marker = (arrow, Style::new().fg(TOOL));
+    let marker_style = Style::new().fg(match (msg.done, failed) {
+        (false, _) => TOOL,
+        (true, true) => ERROR,
+        (true, false) => TOOL_DONE,
+    });
+    let marker = match (msg.detail.is_some(), msg.expanded) {
+        (false, _) => "◆ ",
+        (true, false) => "▸ ",
+        (true, true) => "▾ ",
+    };
+    let first = builder.lines.len();
+    if nested {
+        // The builder's marker slot holds the extra indent; the call's own marker follows it as decoration
+        builder.next_marker = Some(("  ", Style::new()));
+        let lead = [Part::Decor(marker.to_string(), marker_style)];
+        builder.paragraph(&runs, &lead, &[Part::Decor("  ".to_string(), Style::new())]);
+    } else {
+        builder.next_marker = Some((marker, marker_style));
+        builder.paragraph(&runs, &[], &[]);
     }
-    builder.paragraph(&runs, &[], &[]);
     // The title may wrap into several lines; all of them are clickable
     if msg.detail.is_some() {
-        for line in &mut builder.lines {
-            line.toggle = true;
+        for line in &mut builder.lines[first..] {
+            line.toggle = Some(Toggle::Detail);
         }
     }
 
     if let Some(detail) = msg.detail.as_ref().filter(|_| msg.expanded) {
-        render_detail(builder, detail, msg.detail_scroll);
+        let kind = match name {
+            "edit_file" | "write_file" => DetailKind::Diff,
+            _ => DetailKind::Output,
+        };
+        // One level deeper than the call's text: group → call → output
+        let indent = if nested { 4 } else { 2 };
+        render_detail(builder, detail, msg.detail_scroll, kind, indent);
+    }
+}
+
+/// The summary line of a folded run: `▸ 6 tool calls · bash ×4, read_file, edit_file · 1 failed`.
+/// It's the run's first message's copyable text, like a title. Open (▾), the individual rows follow it, indented
+fn render_fold(builder: &mut MessageBuilder, run: &[Message], expanded: bool) {
+    // Tool names in order of first use, with how often each was called
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for msg in run {
+        let name = tool_name(msg);
+        match counts.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((name, 1)),
+        }
+    }
+    let names: Vec<String> = counts
+        .iter()
+        .map(|&(name, count)| match count {
+            1 => name.to_string(),
+            n => format!("{name} ×{n}"),
+        })
+        .collect();
+    let mut runs = vec![
+        (
+            format!("{} tool calls", run.len()),
+            Style::new().fg(TOOL_NAME).add_modifier(Modifier::BOLD),
+        ),
+        (
+            format!(" · {}", names.join(", ")),
+            Style::new().fg(TOOL_DIM),
+        ),
+    ];
+    let failed = run.iter().filter(|msg| tool_failed(msg)).count();
+    if failed > 0 {
+        runs.push((" · ".to_string(), Style::new().fg(TOOL_DIM)));
+        runs.push((format!("{failed} failed"), Style::new().fg(ERROR)));
+    }
+    let marker = if expanded { "▾ " } else { "▸ " };
+    builder.next_marker = Some((marker, Style::new().fg(TOOL_DONE)));
+    let first = builder.lines.len();
+    builder.paragraph(&runs, &[], &[]);
+    for line in &mut builder.lines[first..] {
+        line.toggle = Some(Toggle::Fold);
+    }
+}
+
+/// How expanded content is coloured
+#[derive(Clone, Copy)]
+enum DetailKind {
+    /// A tool's output. Lines shaped "number<tab>text" (read_file) get the number dimmed
+    Output,
+    /// An edit's hunks or a write's preview: "+ " lines green, "- " lines red, the rest as context
+    Diff,
+}
+
+/// One source line of expanded content as styled runs. Tabs have no fixed width in a terminal, so they become spaces
+fn detail_runs(line: &str, kind: DetailKind) -> Runs {
+    let text = Style::new().fg(DETAIL_TEXT);
+    match kind {
+        DetailKind::Output => match line.split_once('\t') {
+            Some((number, rest))
+                if !number.trim().is_empty()
+                    && number.trim().chars().all(|c| c.is_ascii_digit()) =>
+            {
+                // DIM fades toward the background on light and dark terminals alike, which no fixed colour can do
+                let number_style = text.add_modifier(Modifier::DIM);
+                vec![
+                    (number.to_string(), number_style),
+                    (format!("  {}", rest.replace('\t', "  ")), text),
+                ]
+            }
+            _ => vec![(line.replace('\t', "  "), text)],
+        },
+        DetailKind::Diff => {
+            let color = if line.starts_with("+ ") {
+                DIFF_ADD
+            } else if line.starts_with("- ") {
+                DIFF_DEL
+            } else if line.starts_with("── ") {
+                TOOL_DIM
+            } else {
+                DETAIL_TEXT
+            };
+            vec![(line.replace('\t', "  "), Style::new().fg(color))]
+        }
     }
 }
 
 /// Expanded content: wrap all of it first, then show only DETAIL_HEIGHT rows starting at scroll.
-/// When it's taller than that, a small scrollbar is drawn on the right, and the wheel over the content scrolls it
-fn render_detail(builder: &mut MessageBuilder, detail: &str, scroll: usize) {
+/// When it's taller than that, a small scrollbar is drawn on the right, and the wheel over the content scrolls it.
+/// indent = cells in front of the └ corner (after the builder's own 2), so the content sits one level under its call
+fn render_detail(
+    builder: &mut MessageBuilder,
+    detail: &str,
+    scroll: usize,
+    kind: DetailKind,
+    indent: usize,
+) {
     let muted = Style::new().fg(MUTED);
-    // 2 cells of indent on the left; 2 cells reserved on the right (a space + the scrollbar), with or without a scrollbar, so wrapping doesn't change
-    let width = builder.width.saturating_sub(4);
-    // Each screen row: its text, and whether it starts a new source line (wrapped continuations get no newline when copied)
-    let mut rows: Vec<(String, bool)> = Vec::new();
+    // indent + 2 cells of corner on the left; 2 cells reserved on the right (a space + the scrollbar),
+    // with or without a scrollbar, so wrapping doesn't change
+    let width = builder.width.saturating_sub(indent + 4);
+    // Each screen row: its styled text, and whether it starts a new source line (wrapped continuations get no newline when copied)
+    let mut rows: Vec<(Runs, bool)> = Vec::new();
     for line in detail.trim_end().lines() {
-        // Tabs have no fixed width in a terminal (read_file puts one after each line number), so replace them with spaces
-        let line = line.replace('\t', "  ");
-        for (i, range) in wrap(&line, width).into_iter().enumerate() {
-            rows.push((line[range].to_string(), i == 0));
+        let runs = detail_runs(line, kind);
+        let joined: String = runs.iter().map(|(text, _)| text.as_str()).collect();
+        for (i, range) in wrap(&joined, width).into_iter().enumerate() {
+            rows.push((slice_runs(&runs, range), i == 0));
         }
     }
 
@@ -199,12 +386,18 @@ fn render_detail(builder: &mut MessageBuilder, detail: &str, scroll: usize) {
     for (i, (row, new_line)) in visible.iter().enumerate() {
         // The first row has a corner, showing it belongs to the call above. The corner, indent and scrollbar are decoration and never copied
         let lead = if i == 0 { "└ " } else { "  " };
-        let mut parts = vec![
-            Part::Decor(lead.to_string(), muted),
-            Part::Text(row.clone(), muted),
-        ];
+        let mut parts = vec![Part::Decor(format!("{}{lead}", " ".repeat(indent)), muted)];
+        if row.is_empty() {
+            // Empty lines get an empty piece of content too, so a click on one can be located here
+            parts.push(Part::Text(String::new(), Style::new()));
+        }
+        parts.extend(
+            row.iter()
+                .map(|(text, style)| Part::Text(text.clone(), *style)),
+        );
         if let Some(thumb) = &thumb {
-            let pad = width.saturating_sub(row.width()) + 1;
+            let row_width: usize = row.iter().map(|(text, _)| text.width()).sum();
+            let pad = width.saturating_sub(row_width) + 1;
             let (bar, style) = if thumb.contains(&i) {
                 ("┃", Style::new().fg(TOOL))
             } else {
@@ -252,8 +445,9 @@ pub fn parts_width(parts: &[Part]) -> usize {
 /// and at the same time builds the message's copyable text (the one in Document.texts)
 pub struct MessageBuilder {
     msg: usize,
-    /// Marker in front of the first line
-    marker: (&'static str, Style),
+    /// Marker in front of the next line pushed, then taken. Starts as the role marker for the first line;
+    /// a folded run sets it again so the first call's row under the summary line gets its own marker
+    next_marker: Option<(&'static str, Style)>,
     /// What goes in front of the other lines
     continuation: (&'static str, Style),
     /// Width available for content (the 2 cells of the role marker already taken off)
@@ -280,7 +474,7 @@ impl MessageBuilder {
         };
         MessageBuilder {
             msg,
-            marker,
+            next_marker: Some(marker),
             continuation,
             width,
             text: String::new(),
@@ -300,11 +494,7 @@ impl MessageBuilder {
         if new_line && !self.lines.is_empty() {
             self.pending_newlines += 1;
         }
-        let (marker, marker_style) = if self.lines.is_empty() {
-            self.marker
-        } else {
-            self.continuation
-        };
+        let (marker, marker_style) = self.next_marker.take().unwrap_or(self.continuation);
         let mut pieces = vec![Piece {
             text: marker.to_string(),
             style: marker_style,
@@ -335,7 +525,7 @@ impl MessageBuilder {
         self.lines.push(VisualLine {
             msg: self.msg,
             pieces,
-            toggle: false,
+            toggle: None,
             scroll_max: None,
         });
     }
@@ -451,7 +641,7 @@ pub fn wrap(text: &str, width: usize) -> Vec<Range<usize>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn rows(text: &str, width: usize) -> Vec<&str> {
@@ -481,40 +671,150 @@ mod tests {
         assert_eq!(rows("", 10), [""]);
     }
 
+    /// Each laid-out line as plain text: what the screen shows, markers included
+    pub(crate) fn text(doc: &Document) -> Vec<String> {
+        doc.lines
+            .iter()
+            .map(|l| l.pieces.iter().map(|p| p.text.as_str()).collect())
+            .collect()
+    }
+
+    fn tool(text: &str, done: bool) -> Message {
+        let mut msg = Message::new(Role::Tool, text);
+        msg.done = done;
+        msg
+    }
+
     #[test]
     fn tool_detail_folds() {
-        let text = |doc: &Document| -> Vec<String> {
-            doc.lines
-                .iter()
-                .map(|l| l.pieces.iter().map(|p| p.text.as_str()).collect())
-                .collect()
-        };
-        let mut msg = Message::new(Role::Tool, "bash  ls\n2 lines of output");
+        let mut msg = tool("bash  ls\n2 lines", true);
         msg.detail = Some("a\nb".to_string());
         // Collapsed: just one title line (plus the empty line after the message), clickable
         let doc = Document::build(std::slice::from_ref(&msg), 40);
-        assert_eq!(text(&doc), ["▸ bash  ls  2 lines of output", ""]);
-        assert!(doc.lines[0].toggle);
-        // Expanded: content indented below, content lines aren't clickable
+        assert_eq!(text(&doc), ["▸ bash  ls  · 2 lines", ""]);
+        assert_eq!(doc.lines[0].toggle, Some(Toggle::Detail));
+        // Expanded: content one level under the call's text, content lines aren't clickable
         msg.expanded = true;
         let doc = Document::build(std::slice::from_ref(&msg), 40);
         assert_eq!(
             text(&doc),
-            ["▾ bash  ls  2 lines of output", "  └ a", "    b", ""]
+            ["▾ bash  ls  · 2 lines", "    └ a", "      b", ""]
         );
-        assert!(!doc.lines[1].toggle);
+        assert_eq!(doc.lines[1].toggle, None);
+        // The indent and corner are decoration: only the output is copied
+        assert_eq!(doc.texts[0], "bash  ls  · 2 lines\na\nb");
         // Within the maximum height: not scrollable, no scrollbar
         assert_eq!(doc.lines[1].scroll_max, None);
     }
 
     #[test]
-    fn long_detail_scrolls() {
-        let text = |doc: &Document| -> Vec<String> {
-            doc.lines
+    fn tool_rows_have_gaps() {
+        let messages = [
+            Message::new(Role::User, "hi"),
+            tool("ls  .\n3 entries", true),
+            tool("read_file  a.rs\n9 lines", true),
+            Message::new(Role::Assistant, "done"),
+        ];
+        let doc = Document::build(&messages, 40);
+        // One empty line after every message, between consecutive calls too
+        assert_eq!(
+            text(&doc),
+            [
+                "▎ hi",
+                "",
+                "◆ ls  .  · 3 entries",
+                "",
+                "◆ read_file  a.rs  · 9 lines",
+                "",
+                "● done",
+                ""
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_row_styles() {
+        let style = |doc: &Document, piece: usize| doc.lines[0].pieces[piece].style;
+        let fg = |doc: &Document, piece: usize| style(doc, piece).fg;
+        // Running: the bright marker; the name bold in its hue, the arguments in the terminal's own colour
+        let doc = Document::build(&[tool("bash  ls -la\nrunning…", false)], 40);
+        assert_eq!(text(&doc)[0], "◆ bash  ls -la  · running…");
+        assert_eq!(fg(&doc, 0), Some(TOOL));
+        assert_eq!(
+            style(&doc, 1),
+            Style::new().fg(TOOL_NAME).add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(style(&doc, 2), Style::new());
+        assert_eq!(fg(&doc, 3), Some(TOOL_DIM));
+        // A status that isn't final yet is neutral
+        assert_eq!(fg(&doc, 4), Some(TOOL_DIM));
+        // Finished: a darker marker, the status green
+        let doc = Document::build(&[tool("bash  ls -la\n9 lines", true)], 40);
+        assert_eq!(fg(&doc, 0), Some(TOOL_DONE));
+        assert_eq!(fg(&doc, 4), Some(TOOL_OK));
+        // Failed: marker and status in red
+        let doc = Document::build(&[tool("bash  false\n✗ exit 1", true)], 40);
+        assert_eq!(text(&doc)[0], "◆ bash  false  · ✗ exit 1");
+        assert_eq!(fg(&doc, 0), Some(ERROR));
+        assert_eq!(fg(&doc, 4), Some(ERROR));
+    }
+
+    #[test]
+    fn detail_styles() {
+        // The pieces after the 2-cell continuation and the indent/corner decoration
+        let content = |line: &VisualLine| -> Vec<(String, Style)> {
+            line.pieces[2..]
                 .iter()
-                .map(|l| l.pieces.iter().map(|p| p.text.as_str()).collect())
+                .map(|p| (p.text.clone(), p.style))
                 .collect()
         };
+        let grey = Style::new().fg(DETAIL_TEXT);
+        // read_file output: the line number dimmer than the text
+        let mut read = tool("read_file  a.rs\n2 lines", true);
+        read.detail = Some("1\tfn main() {\n2\t}".to_string());
+        read.expanded = true;
+        let doc = Document::build(&[read], 40);
+        assert_eq!(text(&doc)[1], "    └ 1  fn main() {");
+        assert_eq!(
+            content(&doc.lines[1]),
+            [
+                ("1".to_string(), grey.add_modifier(Modifier::DIM)),
+                ("  fn main() {".to_string(), grey),
+            ]
+        );
+        // Line numbers aren't lost in the copy, only the tab becomes spaces
+        assert_eq!(
+            doc.texts[0],
+            "read_file  a.rs  · 2 lines\n1  fn main() {\n2  }"
+        );
+        // An edit: added lines green, removed red, context grey, the header neutral
+        let mut edit = tool("edit_file  a.rs\nedited", true);
+        edit.detail = Some("── edit 1/1 ──\n  keep\n- old\n+ new".to_string());
+        edit.expanded = true;
+        let doc = Document::build(&[edit], 40);
+        let fgs: Vec<_> = doc.lines[1..5]
+            .iter()
+            .map(|l| l.pieces.last().unwrap().style.fg)
+            .collect();
+        assert_eq!(
+            fgs,
+            [
+                Some(TOOL_DIM),
+                Some(DETAIL_TEXT),
+                Some(DIFF_DEL),
+                Some(DIFF_ADD)
+            ]
+        );
+        // The same "- " in plain command output is just output
+        let mut bash = tool("bash  cat notes\n1 line", true);
+        bash.detail = Some("- a list item".to_string());
+        bash.expanded = true;
+        let doc = Document::build(&[bash], 40);
+        assert_eq!(doc.lines[1].pieces.last().unwrap().style, grey);
+    }
+
+    #[test]
+    fn long_detail_scrolls() {
         let mut msg = Message::new(Role::Tool, "seq 20");
         msg.detail = Some(
             (1..=20)
@@ -523,17 +823,17 @@ mod tests {
                 .join("\n"),
         );
         msg.expanded = true;
-        // Text width 10: content 6 cells + space + scrollbar
-        let doc = Document::build(std::slice::from_ref(&msg), 12);
+        // Text width 12: 4 cells of indent and corner, content 6 cells + space + scrollbar
+        let doc = Document::build(std::slice::from_ref(&msg), 14);
         // Title + 10 content rows + empty line
         assert_eq!(doc.lines.len(), 12);
-        assert_eq!(text(&doc)[1], "  └ 1      ┃");
+        assert_eq!(text(&doc)[1], "    └ 1      ┃");
         assert_eq!(doc.lines[1].scroll_max, Some(10));
         // Scrolled to the end: rows 11..20 are shown, the thumb is at the bottom
         msg.detail_scroll = 99;
-        let doc = Document::build(std::slice::from_ref(&msg), 12);
-        assert_eq!(text(&doc)[1], "  └ 11     │");
-        assert_eq!(text(&doc)[10], "    20     ┃");
+        let doc = Document::build(std::slice::from_ref(&msg), 14);
+        assert_eq!(text(&doc)[1], "    └ 11     │");
+        assert_eq!(text(&doc)[10], "      20     ┃");
         // Only the visible rows are copied
         assert!(doc.texts[0].ends_with("19\n20"));
     }

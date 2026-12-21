@@ -18,8 +18,9 @@ pub struct TurnView {
     thinking_since: Option<Instant>,
     /// Reply text being streamed: (message index, text received)
     text: Option<(usize, String)>,
-    /// Tool calls already started in this request, message indexes in order
-    started_tools: Vec<usize>,
+    /// Tool calls already started in this request: message index and tool name, in order.
+    /// The name is kept so a call that never completes still says which tool it was (a folded run counts calls by name)
+    started_tools: Vec<(usize, String)>,
     /// Tool calls without a result yet: call id -> (message index, the call)
     running_tools: HashMap<String, (usize, ToolCall)>,
 }
@@ -58,7 +59,7 @@ impl TurnView {
             StreamEvent::ToolCallStart { name } => {
                 self.thinking_since = None;
                 let index = messages.push(Role::Tool, format!("{name} …"));
-                self.started_tools.push(index);
+                self.started_tools.push((index, name));
             }
             // Done never reaches the UI: when the agent gets it, it sends Reply
             StreamEvent::Done(_) => {}
@@ -86,7 +87,7 @@ impl TurnView {
         for (i, call) in reply.tool_calls().enumerate() {
             let description = tools::describe(call);
             let index = match started.get(i) {
-                Some(&index) => {
+                Some(&(index, _)) => {
                     messages.set_text(index, description);
                     index
                 }
@@ -96,8 +97,9 @@ impl TurnView {
                 .insert(call.id.clone(), (index, call.clone()));
         }
         // Tool calls started in the stream but missing from the reply (Claude drops earlier ones when another model takes over after a refusal)
-        for &index in started.iter().skip(reply.tool_calls().count()) {
-            messages.set_text(index, "✗ abandoned".to_string());
+        for (index, name) in started.iter().skip(reply.tool_calls().count()) {
+            messages.set_text(*index, format!("{name}\n✗ abandoned"));
+            messages.finish(*index);
         }
     }
 
@@ -124,13 +126,16 @@ impl TurnView {
         let mut unfinished = Vec::new();
         for (id, (index, call)) in self.running_tools.drain() {
             messages.set_text(index, format!("{}\n✗ cancelled", tools::describe(&call)));
+            messages.finish(index);
             unfinished.push(id);
         }
         // Tool calls still being written (arguments not complete) get marked too
-        for &index in &self.started_tools {
-            messages.set_text(index, "✗ cancelled".to_string());
+        for (index, name) in &self.started_tools {
+            messages.set_text(*index, format!("{name}\n✗ cancelled"));
+            messages.finish(*index);
         }
         messages.push(Role::Assistant, "⚠ cancelled".to_string());
+        messages.fold_tool_runs();
         *self = TurnView::default();
         unfinished
     }
@@ -140,6 +145,7 @@ impl TurnView {
         if let Some((index, call)) = self.running_tools.remove(&result.call_id) {
             let summary = tools::summarize(&call, result);
             messages.set_text(index, format!("{}\n{summary}", tools::describe(&call)));
+            messages.finish(index);
             if let Some(detail) = tools::detail(&call, result) {
                 messages.set_detail(index, detail);
             }
@@ -151,8 +157,10 @@ impl TurnView {
         messages.push(Role::Assistant, format!("⚠ request failed: {error}"));
     }
 
-    /// The turn is over
-    pub fn done(&mut self) {
+    /// The turn is over (after an error too: the agent always sends Done last).
+    /// Its runs of tool calls fold into summary lines now that nobody is watching them progress
+    pub fn done(&mut self, messages: &mut MessageList) {
+        messages.fold_tool_runs();
         *self = TurnView::default();
     }
 }

@@ -13,7 +13,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::widgets::Widget;
 
-use layout::{Document, VisualLine};
+use layout::{Document, Toggle, VisualLine};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
 use selection::{ClickCounter, Hit, Selection};
 
@@ -37,6 +37,25 @@ pub struct Message {
     pub expanded: bool,
     /// When the expanded content is taller than the maximum, how many rows it's scrolled down
     pub detail_scroll: usize,
+    /// A tool call that has its final status (a result came back, or it was cancelled or abandoned).
+    /// Until then it's drawn bright, so the call being waited on stands out from the finished ones
+    pub done: bool,
+    /// Set only on the first message of a folded run of tool calls; see Fold
+    pub fold: Option<Fold>,
+}
+
+/// A run of consecutive tool calls from a finished turn, shown as one summary line until it's clicked open.
+///
+/// It lives on the run's first message rather than in a separate list in MessageList: messages are only ever appended,
+/// so a run's first index and length never change, and Document::build walks the messages in order and meets the fold
+/// exactly where it has to draw it. A side table would need its own lookup and could drift from the messages it points at.
+/// Runs are folded only when their turn ends (MessageList::fold_tool_runs), so the turn in progress always shows each call
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fold {
+    /// How many messages the run has, counting this one
+    pub len: usize,
+    /// Opened back up to its individual rows
+    pub expanded: bool,
 }
 
 impl Message {
@@ -47,6 +66,8 @@ impl Message {
             detail: None,
             expanded: false,
             detail_scroll: 0,
+            done: false,
+            fold: None,
         }
     }
 }
@@ -88,7 +109,7 @@ pub struct MessageList {
     /// When the next auto-scroll happens. None = no auto-scroll needed now
     next_autoscroll: Option<Instant>,
     /// Whether the press landed on an expandable title; if nothing was selected on release, expand/collapse it
-    pressed_toggle: Option<usize>,
+    pressed_toggle: Option<(usize, Toggle)>,
     /// The top position to keep on the next render after expanding/collapsing
     keep_top: Option<u16>,
 }
@@ -120,15 +141,51 @@ impl MessageList {
         }
     }
 
-    /// Expand or collapse a message. The clicked line stays put on screen:
+    /// A tool call got its final status: draw it as finished from now on
+    pub fn finish(&mut self, index: usize) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.done = true;
+            self.layout = None;
+        }
+    }
+
+    /// A turn ended: fold every run of two or more consecutive tool calls that isn't folded yet into one summary line.
+    /// Runs from earlier turns already have their fold and keep its open/closed state; a turn always starts with a user
+    /// message, so an old run can't grow. A single call isn't folded: a summary line would save nothing
+    pub fn fold_tool_runs(&mut self) {
+        let mut i = 0;
+        while i < self.messages.len() {
+            let len = self.messages[i..]
+                .iter()
+                .take_while(|m| matches!(m.role, Role::Tool))
+                .count();
+            if len >= 2 && self.messages[i].fold.is_none() {
+                self.messages[i].fold = Some(Fold {
+                    len,
+                    expanded: false,
+                });
+                self.layout = None;
+            }
+            i += len.max(1);
+        }
+    }
+
+    /// Expand or collapse a message's detail, or a folded run of tool calls. The clicked line stays put on screen:
     /// scroll_up counts from the bottom, so content below growing or shrinking would move everything above it; remember the current top,
     /// and convert back on the next render, once the layout is done and the new total is known
-    fn toggle(&mut self, index: usize) {
-        if let Some(msg) = self.messages.get_mut(index) {
-            msg.expanded = !msg.expanded;
-            self.layout = None;
-            self.keep_top = Some(self.top());
+    fn toggle(&mut self, index: usize, what: Toggle) {
+        let Some(msg) = self.messages.get_mut(index) else {
+            return;
+        };
+        match what {
+            Toggle::Detail => msg.expanded = !msg.expanded,
+            Toggle::Fold => match &mut msg.fold {
+                Some(fold) => fold.expanded = !fold.expanded,
+                None => return,
+            },
         }
+        self.layout = None;
+        self.keep_top = Some(self.top());
     }
 
     /// Which laid-out line is at this screen position
@@ -141,10 +198,11 @@ impl MessageList {
         doc.lines.get(row)
     }
 
-    /// Whether this screen position is a title that can be expanded/collapsed; if so, return the message index
-    fn toggle_at(&self, pos: Position) -> Option<usize> {
+    /// Whether this screen position is a title (or a run's summary line) that can be expanded/collapsed;
+    /// if so, return the message index and what clicking it toggles
+    fn toggle_at(&self, pos: Position) -> Option<(usize, Toggle)> {
         let line = self.line_at(pos)?;
-        line.toggle.then_some(line.msg)
+        Some((line.msg, line.toggle?))
     }
 
     /// Mouse wheel over expanded tool content: scroll the content itself. Returns false when it's not over scrollable content,
@@ -265,8 +323,8 @@ impl MessageList {
                     Some(text) => return MouseResult::Copy(text),
                     None => {
                         let released = self.toggle_at(Position::new(mouse.column, mouse.row));
-                        if let Some(index) = pressed.filter(|&i| released == Some(i)) {
-                            self.toggle(index);
+                        if let Some((index, what)) = pressed.filter(|&p| released == Some(p)) {
+                            self.toggle(index, what);
                         }
                         true
                     }
@@ -410,5 +468,225 @@ impl Widget for &mut MessageList {
 
         self.scrollbar
             .render(scrollbar_area, buf, self.total_lines, top, self.page_height);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::ERROR;
+
+    fn lines(list: &MessageList) -> Vec<String> {
+        layout::tests::text(&Document::build(&list.messages, 60))
+    }
+
+    /// A user message, then a turn with three tool calls (one still running) and nothing else yet
+    fn running_turn() -> MessageList {
+        let mut list = MessageList::default();
+        list.push(Role::User, "tidy up".to_string());
+        for (text, detail) in [
+            ("bash  ls -la\n9 lines", Some("a\nb")),
+            ("read_file  src/main.rs\n120 lines", Some("1\tfn main() {}")),
+            ("bash  cargo test\nrunning…", None),
+        ] {
+            let i = list.push(Role::Tool, text.to_string());
+            if let Some(detail) = detail {
+                list.set_detail(i, detail.to_string());
+                list.finish(i);
+            }
+        }
+        list
+    }
+
+    /// The same turn after the last call came back and the model answered
+    fn finished_turn() -> MessageList {
+        let mut list = running_turn();
+        list.set_text(3, "bash  cargo test\n4 lines".to_string());
+        list.set_detail(3, "ok".to_string());
+        list.finish(3);
+        list.push(Role::Assistant, "All tidy.".to_string());
+        list
+    }
+
+    #[test]
+    fn running_turn_is_not_folded() {
+        let list = running_turn();
+        let shown = lines(&list);
+        println!("running turn:\n{}\n", shown.join("\n"));
+        assert_eq!(
+            shown,
+            [
+                "▎ tidy up",
+                "",
+                "▸ bash  ls -la  · 9 lines",
+                "",
+                "▸ read_file  src/main.rs  · 120 lines",
+                "",
+                "◆ bash  cargo test  · running…",
+                "",
+            ]
+        );
+    }
+
+    #[test]
+    fn finished_run_folds_and_expands() {
+        let mut list = finished_turn();
+        list.fold_tool_runs();
+        let shown = lines(&list);
+        println!("finished (folded):\n{}\n", shown.join("\n"));
+        assert_eq!(
+            shown,
+            [
+                "▎ tidy up",
+                "",
+                "▸ 3 tool calls · bash ×2, read_file",
+                "",
+                "● All tidy.",
+                "",
+            ]
+        );
+        let doc = Document::build(&list.messages, 60);
+        assert_eq!(doc.lines[2].toggle, Some(Toggle::Fold));
+        // Hidden rows have no copyable text; the summary is the first call's text
+        assert_eq!(doc.texts[1], "3 tool calls · bash ×2, read_file");
+        assert_eq!((doc.texts[2].as_str(), doc.texts[3].as_str()), ("", ""));
+
+        // Click the summary: the three rows come back indented under it, each still expandable on its own
+        list.toggle(1, Toggle::Fold);
+        let shown = lines(&list);
+        println!("folded run expanded:\n{}\n", shown.join("\n"));
+        assert_eq!(
+            shown,
+            [
+                "▎ tidy up",
+                "",
+                "▾ 3 tool calls · bash ×2, read_file",
+                "",
+                "  ▸ bash  ls -la  · 9 lines",
+                "",
+                "  ▸ read_file  src/main.rs  · 120 lines",
+                "",
+                "  ▸ bash  cargo test  · 4 lines",
+                "",
+                "● All tidy.",
+                "",
+            ]
+        );
+        let doc = Document::build(&list.messages, 60);
+        let toggles: Vec<_> = [2, 4, 6, 8]
+            .iter()
+            .map(|&i| (doc.lines[i].msg, doc.lines[i].toggle))
+            .collect();
+        assert_eq!(
+            toggles,
+            [
+                (1, Some(Toggle::Fold)),
+                (1, Some(Toggle::Detail)),
+                (2, Some(Toggle::Detail)),
+                (3, Some(Toggle::Detail)),
+            ]
+        );
+        // The indented marker is decoration: the copy holds the summary, then the first call's title
+        assert_eq!(
+            doc.texts[1],
+            "3 tool calls · bash ×2, read_file\nbash  ls -la  · 9 lines"
+        );
+
+        // Open one call's detail: group → call → output are three indent levels
+        list.toggle(2, Toggle::Detail);
+        let shown = lines(&list);
+        println!(
+            "folded run expanded, read_file detail open:\n{}\n",
+            shown.join("\n")
+        );
+        assert_eq!(
+            shown[2..10],
+            [
+                "▾ 3 tool calls · bash ×2, read_file",
+                "",
+                "  ▸ bash  ls -la  · 9 lines",
+                "",
+                "  ▾ read_file  src/main.rs  · 120 lines",
+                "      └ 1  fn main() {}",
+                "",
+                "  ▸ bash  cargo test  · 4 lines",
+            ]
+        );
+        // The first row shares its message with the summary line; expanding it still opens its own detail
+        list.toggle(2, Toggle::Detail);
+        list.toggle(1, Toggle::Detail);
+        assert_eq!(lines(&list)[5], "      └ a");
+
+        // Click the summary again: folded back up
+        list.toggle(1, Toggle::Fold);
+        assert_eq!(lines(&list)[2], "▸ 3 tool calls · bash ×2, read_file");
+    }
+
+    #[test]
+    fn earlier_runs_stay_folded() {
+        let mut list = finished_turn();
+        list.fold_tool_runs();
+        list.toggle(1, Toggle::Fold);
+        // The next turn: its own run folds at its end, the first keeps the state the user left it in
+        list.push(Role::User, "again".to_string());
+        for _ in 0..2 {
+            let i = list.push(Role::Tool, "ls  .\n2 entries".to_string());
+            list.finish(i);
+        }
+        list.fold_tool_runs();
+        assert_eq!(
+            list.messages[1].fold,
+            Some(Fold {
+                len: 3,
+                expanded: true
+            })
+        );
+        assert_eq!(
+            list.messages[6].fold,
+            Some(Fold {
+                len: 2,
+                expanded: false
+            })
+        );
+    }
+
+    #[test]
+    fn single_call_is_not_folded() {
+        let mut list = MessageList::default();
+        list.push(Role::User, "look".to_string());
+        let i = list.push(Role::Tool, "ls  .\n2 entries".to_string());
+        list.finish(i);
+        list.push(Role::Assistant, "Two files.".to_string());
+        list.fold_tool_runs();
+        assert!(list.messages[i].fold.is_none());
+        assert_eq!(lines(&list)[2], "◆ ls  .  · 2 entries");
+    }
+
+    #[test]
+    fn failed_calls_are_counted() {
+        let mut list = MessageList::default();
+        list.push(Role::User, "build".to_string());
+        for text in [
+            "bash  cargo build\n✗ exit status 101",
+            "read_file  src/lib.rs\n40 lines",
+        ] {
+            let i = list.push(Role::Tool, text.to_string());
+            list.finish(i);
+        }
+        list.push(Role::Assistant, "It failed.".to_string());
+        list.fold_tool_runs();
+        let shown = lines(&list);
+        println!("run with a failed call:\n{}\n", shown.join("\n"));
+        assert_eq!(shown[2], "▸ 2 tool calls · bash, read_file · 1 failed");
+        let doc = Document::build(&list.messages, 60);
+        let failed = doc.lines[2].pieces.last().unwrap();
+        assert_eq!(
+            (failed.text.as_str(), failed.style.fg),
+            ("1 failed", Some(ERROR))
+        );
+        list.toggle(1, Toggle::Fold);
+        let shown = lines(&list);
+        println!("run with a failed call, expanded:\n{}\n", shown.join("\n"));
+        assert_eq!(shown[4], "  ◆ bash  cargo build  · ✗ exit status 101");
     }
 }
