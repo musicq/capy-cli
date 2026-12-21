@@ -12,8 +12,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget};
 
 use super::theme::{ACCENT, MUTED, TOOL};
-use crate::llm::ToolCall;
-use crate::tools;
 
 /// Show at most this many preview lines, more are elided
 const MAX_PREVIEW_LINES: usize = 12;
@@ -66,14 +64,14 @@ pub struct ApprovalPrompt {
 }
 
 impl ApprovalPrompt {
-    pub fn new(call: &ToolCall, reason: &str) -> Self {
-        let preview = tools::preview(call);
+    /// title and preview are the session's (tools::describe and tools::preview of the call)
+    pub fn new(title: String, reason: &str, preview: &str) -> Self {
         let options = vec![
             OptionRow::new(Choice::Allow, "Allow", 'y'),
             OptionRow::new(Choice::Deny, "Deny", 'n'),
         ];
         ApprovalPrompt {
-            title: tools::describe(call),
+            title,
             reason: reason.to_string(),
             preview: preview.lines().map(str::to_string).collect(),
             options,
@@ -216,11 +214,18 @@ fn preview_style(line: &str) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::ToolCall;
+    use crate::tools;
     use ratatui::crossterm::event::KeyModifiers;
     use serde_json::json;
 
+    /// The panel for a call, with the session's title and preview
+    fn for_call(call: &ToolCall, reason: &str) -> ApprovalPrompt {
+        ApprovalPrompt::new(tools::describe(call), reason, &tools::preview(call))
+    }
+
     fn prompt() -> ApprovalPrompt {
-        ApprovalPrompt::new(
+        for_call(
             &ToolCall {
                 id: "1".to_string(),
                 name: "bash".to_string(),
@@ -310,7 +315,7 @@ mod tests {
 
     #[test]
     fn the_reason_comes_before_the_preview() {
-        let mut p = ApprovalPrompt::new(
+        let mut p = for_call(
             &ToolCall {
                 id: "2".into(),
                 name: "write_file".into(),

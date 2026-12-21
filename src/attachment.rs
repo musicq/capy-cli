@@ -27,11 +27,9 @@ pub struct Attachment {
     pub height: u32,
 }
 
-impl Attachment {
-    /// The label shown on screen for this image
-    pub fn label(&self) -> String {
-        format!("[image {}×{}]", self.width, self.height)
-    }
+/// The label shown on screen for an image of this size
+pub fn label(width: u32, height: u32) -> String {
+    format!("[image {width}×{height}]")
 }
 
 /// Raw clipboard pixels (RGBA) -> attachment
@@ -171,7 +169,7 @@ mod tests {
         assert_eq!((attachment.width, attachment.height), (2, 2));
         let bytes = STANDARD.decode(&attachment.data).unwrap();
         assert_eq!(&bytes[..4], b"\x89PNG");
-        assert_eq!(attachment.label(), "[image 2×2]");
+        assert_eq!(label(attachment.width, attachment.height), "[image 2×2]");
     }
 
     #[test]

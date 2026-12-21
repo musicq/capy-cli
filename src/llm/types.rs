@@ -163,7 +163,7 @@ pub struct Context {
 /// Token counts reported by one model request. Adapters emit deltas as they arrive
 /// (Anthropic sends input/cache counts in message_start and output in message_delta;
 /// OpenAI-compatible streams report everything on the final chunk)
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     /// Non-cached input tokens (cache misses on DeepSeek; tokens after the last breakpoint on Anthropic)
     pub input: u64,

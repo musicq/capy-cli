@@ -15,10 +15,10 @@ mod toast;
 mod turn;
 pub(crate) mod usage_meter;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -33,13 +33,14 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame};
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
-use crate::agent::{self, AgentEvent};
 use crate::attachment::{self, Attachment};
-use crate::llm::{self, Message, Model, StreamEvent, ToolResult, Usage, UserContent};
+use crate::llm::{self, Price, Usage};
 use crate::prompt::SessionPrompt;
+use crate::session::{
+    self, Client, Command, ErrorCode, ImageIn, Level, ModelInfo, Outcome, Response, Session, Show,
+    SkillInfo, State, Topic, TurnSend,
+};
 use crate::skills::{self, SkillCatalog};
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
@@ -57,7 +58,13 @@ use toast::{Toast, ToastKind};
 use turn::TurnView;
 use usage_meter::{ModelUsage, UsageMeter};
 
-/// The only function the ui module exposes
+/// Whether a slash name ("/model") is one of the TUI's own commands. They win over a skill of the same name,
+/// so the session leaves such a message unexpanded
+pub(crate) fn is_builtin_command(slash_name: &str) -> bool {
+    commands::is_builtin(slash_name)
+}
+
+/// The TUI: draws one session and sends it what the user does
 pub fn run() -> io::Result<()> {
     let mut app = App::new()?;
     let result = ratatui::run(|terminal| {
@@ -105,36 +112,31 @@ struct App {
     toast: Toast,
     exit: bool,
 
-    /// The conversation history sent to the model. Kept apart from messages (what's on screen):
-    /// the screen may show error notices, the /md demo and other things that shouldn't go to the model
-    history: Vec<Message>,
-    /// Frozen session-start environment and project guidance; re-rendered only for the active model
-    prompt: SessionPrompt,
-    /// Frozen session-start Agent Skills discovered from project and user roots
-    skills: SkillCatalog,
-    /// What the user sent before in this project, for Up/Down in the input box. Not the conversation (that's history)
+    /// The session owns the conversation: the history sent to the model, the prompt snapshot, the skills, the
+    /// model and its efforts, usage, the agent. The App only sends it commands and draws its events
+    client: Client,
+    /// The loaded skills' names and descriptions, for the command popup
+    skills: Vec<SkillInfo>,
+    /// What the user sent before in this project, for Up/Down in the input box. Not the conversation (the session has it)
     inputs: History,
-    registry: &'static llm::Registry,
-    /// The current model. Switching models only changes this; no other code needs to change
-    model: &'static Model,
-    /// Session overrides by provider and model id. The shared registry keeps its defaults.
-    efforts: HashMap<(&'static str, &'static str), &'static str>,
-    /// Connection results of the MCP servers starting in the background, shown as toasts
-    mcp_notices: Receiver<crate::mcp::Notice>,
+    /// The current model, as the session last reported it
+    model: CurrentModel,
     /// The current model on the input box's bottom border: click to open the model picker
     model_label: ModelLabel,
     /// The model or effort picker replaces the input box while open.
     picker: Option<ModelPicker>,
+    /// The models the open model picker lists, in its row order, so a pick can be named to the session
+    picker_models: Vec<ModelInfo>,
     /// The slash-command popup above the input box. Its rows follow the input box's text; this keeps the selection
     command_popup: CommandPopup,
-    /// Token totals accumulated this session, one entry per model in order of first use
-    usage: Vec<(&'static Model, Usage)>,
+    /// Token totals accumulated this session from its usage events, one entry per model in order of first use
+    usage: Vec<(UsageModel, Usage)>,
     /// The usage meter on the input box's top border: click to toggle tokens/cost, hover for the breakdown
     usage_meter: UsageMeter,
-    /// tokio runtime: network requests are async and run on it.
-    /// The UI loop itself stays synchronous and just hands requests to it to run on background threads
+    /// tokio runtime: the session and its network requests run on it.
+    /// The UI loop itself stays synchronous and only exchanges messages with the session
     runtime: tokio::runtime::Runtime,
-    /// The turn that's running. None = idle, a new message can be sent
+    /// A turn is running. None = idle, a new message can be sent
     running: Option<RunningTurn>,
     /// How the running turn is shown
     turn: TurnView,
@@ -144,40 +146,72 @@ struct App {
     splash: Splash,
     /// The working directory as the header shows it (home as ~). Fixed for the session
     header_dir: String,
+    /// Keep waking to show MCP notices until then (see next_wakeup)
+    mcp_awake_until: Instant,
+    /// Agent runs the session hands to tests instead of running the agent; kept so they stay open
+    #[cfg(test)]
+    _manual_runs: std::sync::mpsc::Receiver<session::ManualRun>,
 }
 
-/// An agent turn running in the background
+/// A turn the session is running
+#[derive(Default)]
 struct RunningTurn {
-    /// The model serving this turn, so streamed usage is attributed to the right model
-    model: &'static Model,
-    /// The agent tells the UI loop what happens through this. A new channel per turn:
-    /// on cancel it's dropped, so whatever the cancelled task still sends goes nowhere and can't mix with the next turn
-    events: Receiver<AgentEvent>,
-    /// Handle of the background task; abort() can stop it midway
-    handle: JoinHandle<()>,
-    /// The agent is waiting for the user's approval
+    /// The session is waiting for the user's approval
     approval: Option<Approval>,
-}
-
-impl RunningTurn {
-    fn new(model: &'static Model, events: Receiver<AgentEvent>, handle: JoinHandle<()>) -> Self {
-        Self {
-            model,
-            events,
-            handle,
-            approval: None,
-        }
-    }
 }
 
 /// An approval waiting for the user's answer
 struct Approval {
+    /// The session's id for it, to answer with
+    id: u64,
     /// Which tool call
     call_id: String,
-    /// The sender to answer with
-    reply: oneshot::Sender<bool>,
     /// The panel shown in place of the input box
     prompt: ApprovalPrompt,
+}
+
+/// The current model, from the session's ModelInfo. The label, picker and popup take effort levels as
+/// &'static str, so they're interned
+struct CurrentModel {
+    provider: String,
+    id: String,
+    effort: Option<&'static str>,
+    efforts: &'static [&'static str],
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the session checks vision; tests look at it")
+    )]
+    vision: bool,
+}
+
+impl CurrentModel {
+    fn new(info: &ModelInfo) -> Self {
+        Self {
+            provider: info.provider.clone(),
+            id: info.id.clone(),
+            effort: info.effort.as_deref().map(intern),
+            efforts: intern_levels(&info.efforts),
+            vision: info.vision,
+        }
+    }
+
+    /// provider/id
+    fn name(&self) -> String {
+        format!("{}/{}", self.provider, self.id)
+    }
+
+    fn is(&self, info: &ModelInfo) -> bool {
+        self.provider == info.provider && self.id == info.id
+    }
+}
+
+/// A model in the usage table
+#[derive(Clone)]
+struct UsageModel {
+    /// provider/id
+    name: String,
+    id: String,
+    price: Price,
 }
 
 impl App {
@@ -210,24 +244,48 @@ impl App {
 
     fn with_registry_and_skills(
         registry: &'static llm::Registry,
-        mut prompt: SessionPrompt,
+        prompt: SessionPrompt,
         home: Option<&std::path::Path>,
         skills: SkillCatalog,
     ) -> io::Result<Self> {
-        prompt.set_skills_section(skills.render_prompt_section());
+        let runtime = tokio::runtime::Runtime::new()?;
+        // MCP is process-wide: it starts here, in the process that hosts the session, and the session passes its
+        // notices on
+        let mcp = crate::mcp::start(runtime.handle());
+        let warnings = [
+            registry.warning.clone(),
+            skills.warning().map(str::to_string),
+            mcp.warning,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut config = session::Config::new(registry, prompt, skills);
+        config.warnings = warnings;
+        config.notices = Some(mcp.notices);
+        // Tests never run the agent from an App: the session hands each run to them instead
+        #[cfg(test)]
+        let manual_runs = {
+            let (manual, runs) = std::sync::mpsc::channel();
+            config.manual = Some(manual);
+            runs
+        };
+        let client = Session::spawn(config, runtime.handle());
+        let snapshot = client.snapshot.clone();
+
         // Tests build whole Apps; they must never read or write the real ~/.capy
         let path = if cfg!(test) {
             None
         } else {
             History::default_path()
         };
-        let inputs = History::load(path, &prompt.history_dir());
-        let header_dir = header::shown_dir(prompt.workspace_root(), home);
+        let inputs = History::load(path, &snapshot.project_dir);
+        let header_dir = header::shown_dir(&snapshot.workspace_root, home);
         // No splash in tests (they look at the finished header), nor with CAPY_NO_SPLASH set to anything
         let splash =
             Splash::new(!cfg!(test) && header::splash_wanted(std::env::var_os("CAPY_NO_SPLASH")));
-        let runtime = tokio::runtime::Runtime::new()?;
-        let mcp = crate::mcp::start(runtime.handle());
+        let mut usage_meter = UsageMeter::default();
+        usage_meter.web_requests = snapshot.web_requests;
         let mut app = App {
             messages: MessageList::default(),
             input: InputBox::default(),
@@ -235,37 +293,38 @@ impl App {
             clipboard: Clipboard::default(),
             toast: Toast::default(),
             exit: false,
-            history: Vec::new(),
-            prompt,
-            skills,
+            client,
+            skills: snapshot.skills,
             inputs,
-            registry,
-            model: registry.startup(),
-            efforts: HashMap::new(),
-            mcp_notices: mcp.notices,
+            model: CurrentModel::new(&snapshot.model),
             model_label: ModelLabel::default(),
             picker: None,
+            picker_models: Vec::new(),
             command_popup: CommandPopup::default(),
-            usage: Vec::new(),
-            usage_meter: UsageMeter::default(),
+            usage: snapshot
+                .usage
+                .into_iter()
+                .map(|row| {
+                    let model = UsageModel {
+                        name: row.model,
+                        id: row.id,
+                        price: row.price,
+                    };
+                    (model, row.usage)
+                })
+                .collect(),
+            usage_meter,
             runtime,
-            running: None,
+            running: (snapshot.state != State::Idle).then(RunningTurn::default),
             turn: TurnView::default(),
             drawn_thinking: None,
             splash,
             header_dir,
+            mcp_awake_until: Instant::now(),
+            #[cfg(test)]
+            _manual_runs: manual_runs,
         };
-        // The effort saved with the startup model last time
-        if let Some(level) = registry.startup_effort() {
-            app.set_effort(level);
-        }
-        if let Some(warning) = &registry.warning {
-            app.messages.push(Role::Assistant, warning.clone());
-        }
-        if let Some(warning) = app.skills.warning() {
-            app.messages.push(Role::Assistant, warning.to_string());
-        }
-        if let Some(warning) = mcp.warning {
+        for warning in snapshot.warnings {
             app.messages.push(Role::Assistant, warning);
         }
         app.update_header();
@@ -282,10 +341,10 @@ impl App {
             // Auto-scroll while drag-selecting at the edge runs on time: check every round whether it's due.
             // It's here rather than only on "event wait timed out", because with the mouse moving events keep coming and the timeout never happens
             self.messages.on_tick();
-            if self.receive_events() {
-                redraw = true;
+            if crate::mcp::connecting() {
+                self.mcp_awake_until = Instant::now() + Duration::from_secs(1);
             }
-            if self.receive_mcp_notices() {
+            if self.receive_events() {
                 redraw = true;
             }
             // A new splash frame is due, or the model changed: the header changed, draw it.
@@ -324,11 +383,13 @@ impl App {
 
     /// The longest wait before waking up to redraw. None = nothing timed, wait for events
     fn next_wakeup(&self) -> Option<Duration> {
-        // While waiting for a reply, wake every 50ms to check the channel.
+        // While a turn runs, wake every 50ms to check for the session's events.
         // That's the simplest approach; switching to tokio's select! later would wake us as soon as a reply arrives
         let waiting = self.running.is_some().then_some(Duration::from_millis(50));
-        // Same while MCP servers are still connecting, to show how it went
-        let connecting = crate::mcp::connecting().then_some(Duration::from_millis(200));
+        // Same while MCP servers are still connecting, to show how it went. The session passes their notices on, so
+        // the last one can arrive a moment after the last server is done: keep waking a little longer
+        let connecting = (crate::mcp::connecting() || Instant::now() < self.mcp_awake_until)
+            .then_some(Duration::from_millis(200));
         [
             self.toast.next_frame(),
             self.messages.next_tick(),
@@ -631,7 +692,15 @@ impl App {
             .show(ToastKind::Success, format!("Added image {number} ({size})"));
     }
 
-    /// Send a user message: record it in the history and request the model in the background
+    /// Send a command to the session and wait for its reply, then take in the events it sent meanwhile, so the
+    /// screen and the App's state are up to date when this returns
+    fn request(&mut self, command: Command) -> session::CommandResult {
+        let result = self.client.blocking(command);
+        self.receive_events();
+        result
+    }
+
+    /// Send a user message: the session checks it, records it and starts the agent
     fn send(&mut self, submission: Submission) {
         // The previous reply isn't back yet, so don't send: put the text and images back in the input box so nothing is lost
         if self.running.is_some() {
@@ -650,65 +719,26 @@ impl App {
             return;
         }
 
-        // A switch can also leave images in the conversation sent on the next turn.
-        if !self.model.vision && (!images.is_empty() || self.history.iter().any(|message| {
-            matches!(message, Message::User(content) if content.iter().any(|part| matches!(part, UserContent::Image { .. })))
-        })) {
-            self.input.restore(Submission { text, images });
-            self.toast.show(
-                ToastKind::Error,
-                format!(
-                    "{} can't see images; use /model to switch to a model with vision",
-                    self.model.id
-                ),
-            );
-            return;
-        }
-
-        // Slash skill invocation: send the skill's SKILL.md body (plus folder path and args) to the model
-        // while keeping the short typed command on screen.
-        let model_text = if let Some((skill, args)) =
-            skills::parse_invocation(&text, &self.skills, commands::is_builtin)
-        {
-            match skills::load_invocation_message(skill, args) {
-                Ok(expanded) => expanded,
-                Err(e) => {
-                    let message = format!("Couldn't load skill {}: {e:#}", skill.name);
-                    self.input.restore(Submission { text, images });
-                    self.toast.show(ToastKind::Error, message);
-                    return;
-                }
-            }
-        } else {
-            text.clone()
+        // The session refuses images a text-only model can't see, and expands a /skill invocation. It echoes the
+        // message as the screen shows it (images as labels) in its user_message event
+        let send = TurnSend {
+            client_msg_id: None,
+            text: text.clone(),
+            images: images
+                .iter()
+                .map(|image| ImageIn {
+                    mime: image.mime.to_string(),
+                    data: image.data.clone(),
+                    width: image.width,
+                    height: image.height,
+                })
+                .collect(),
+            expand_skills: true,
         };
-
-        // The text shown on screen: images are replaced by a one-line label; the real images go into the history for the model
-        self.messages.push(Role::User, shown_text(&text, &images));
-        let mut content = Vec::new();
-        if !model_text.is_empty() {
-            content.push(UserContent::Text(model_text));
+        if let Err(e) = self.request(Command::TurnSend(send)) {
+            self.input.restore(Submission { text, images });
+            self.toast.show(ToastKind::Error, e.message);
         }
-        for image in &images {
-            content.push(UserContent::Image {
-                mime: image.mime.to_string(),
-                data: image.data.clone(),
-            });
-        }
-        self.history.push(Message::User(content));
-        // The background task needs its own copy of the data ('static): clone the history and give it the Sender.
-        // model is &'static, so it can just be passed in
-        let (events_tx, events) = mpsc::channel();
-        let system = self.prompt.render(self.model);
-        let handle = self.runtime.spawn(agent::run_turn(
-            self.model,
-            self.effort_for(self.model),
-            system,
-            self.history.clone(),
-            self.prompt.workspace_root().to_path_buf(),
-            events_tx,
-        ));
-        self.running = Some(RunningTurn::new(self.model, events, handle));
     }
 
     /// Levels offered by the /effort picker, in cycling order.
@@ -716,32 +746,28 @@ impl App {
         self.model.efforts
     }
 
-    fn effort_for(&self, model: &Model) -> Option<&'static str> {
-        self.efforts
-            .get(&(model.provider.as_str(), model.id.as_str()))
-            .copied()
-            .or(model.effort)
-    }
-
-    fn set_effort(&mut self, level: &'static str) {
-        self.efforts
-            .insert((&self.model.provider, &self.model.id), level);
-    }
-
+    /// Set the current model's effort, and save it for the next start
     fn confirm_effort(&mut self, level: &'static str) {
-        self.set_effort(level);
-        self.toast
-            .show(ToastKind::Success, format!("Effort: {level}"));
-        self.save_choice();
+        let command = Command::SetModel {
+            model: self.model.name(),
+            effort: Some(level.to_string()),
+            save: true,
+        };
+        match self.request(command) {
+            Ok(Response::ModelSet(set)) => {
+                self.toast
+                    .show(ToastKind::Success, format!("Effort: {level}"));
+                self.saved(set.save_error);
+            }
+            Ok(_) => {}
+            Err(e) => self.toast.show(ToastKind::Error, e.message),
+        }
     }
 
-    /// Save the model and effort in use to the config file, for the next start. A failure only costs the next
-    /// start its default, so it's a toast, over the one saying what changed
-    fn save_choice(&mut self) {
-        if let Err(e) = self
-            .registry
-            .save_choice(self.model, self.effort_for(self.model))
-        {
+    /// The session saves the model and effort in use to the config file, for the next start. A failure only costs
+    /// the next start its default, so it's a toast, over the one saying what changed
+    fn saved(&mut self, error: Option<String>) {
+        if let Some(e) = error {
             self.toast
                 .show(ToastKind::Error, format!("Couldn't save the choice: {e}"));
         }
@@ -755,25 +781,27 @@ impl App {
                 .show(ToastKind::Error, "Wait until this reply finishes");
             return;
         }
-        let rows = self
-            .registry
-            .models
+        let rows = match self.request(Command::ModelsList) {
+            Ok(Response::Models { models }) => models,
+            Ok(_) => return,
+            Err(e) => return self.toast.show(ToastKind::Error, e.message),
+        };
+        let current = rows
             .iter()
-            .map(|model| PickerRow {
-                provider: model.provider.clone(),
-                id: model.id.clone(),
-                effort: self.effort_for(model),
-                efforts: model.efforts,
-                vision: model.vision,
-                key: key_status(model),
+            .position(|row| self.model.is(&row.model))
+            .unwrap_or(0);
+        self.picker_models = rows.iter().map(|row| row.model.clone()).collect();
+        let rows = rows
+            .into_iter()
+            .map(|row| PickerRow {
+                effort: row.model.effort.as_deref().map(intern),
+                efforts: intern_levels(&row.model.efforts),
+                provider: row.model.provider,
+                id: row.model.id,
+                vision: row.model.vision,
+                key: picker_key(row.key),
             })
             .collect();
-        let current = self
-            .registry
-            .models
-            .iter()
-            .position(|model| std::ptr::eq(model, self.model))
-            .unwrap_or(0);
         self.picker = Some(ModelPicker::new(rows, current));
     }
 
@@ -786,16 +814,24 @@ impl App {
             PickerAction::Effort(level) => return self.confirm_effort(level),
             PickerAction::Switch(index, effort) => (index, effort),
         };
-        let model = &self.registry.models[index];
-        if std::ptr::eq(model, self.model) && effort == self.effort_for(model) {
+        let Some(model) = self.picker_models.get(index).cloned() else {
+            return;
+        };
+        if self.model.is(&model) && effort == self.model.effort {
             return;
         }
-        self.model = model;
-        if let Some(level) = effort {
-            self.set_effort(level);
-        }
+        let command = Command::SetModel {
+            model: format!("{}/{}", model.provider, model.id),
+            effort: effort.map(str::to_string),
+            save: true,
+        };
+        let set = match self.request(command) {
+            Ok(Response::ModelSet(set)) => set,
+            Ok(_) => return,
+            Err(e) => return self.toast.show(ToastKind::Error, e.message),
+        };
         // Say it now if there's no key, rather than when the first request fails
-        let key = match key_status(model) {
+        let key = match picker_key(set.key) {
             KeyStatus::Found => "",
             KeyStatus::AntLogin => " (no key: will try ant login)",
             KeyStatus::Missing => " (no key)",
@@ -805,98 +841,152 @@ impl App {
             .unwrap_or_default();
         self.toast.show(
             ToastKind::Success,
-            format!("Switched to {}{suffix}{key}", model.name()),
+            format!(
+                "Switched to {}/{}{suffix}{key}",
+                set.model.provider, set.model.id
+            ),
         );
-        self.save_choice();
+        self.saved(set.save_error);
     }
 
     /// /model provider/id: switch to that model and carry on with the same conversation
     fn switch_model(&mut self, name: &str) {
-        let reply = if let Some(model) = self.registry.find(name) {
-            self.model = model;
-            self.save_choice();
-            format!("Switched to `{name}`")
-        } else {
-            format!("⚠ No model named `{name}`; type /model to choose one")
+        let command = Command::SetModel {
+            model: name.to_string(),
+            effort: None,
+            save: true,
+        };
+        let reply = match self.request(command) {
+            Ok(Response::ModelSet(set)) => {
+                self.saved(set.save_error);
+                format!("Switched to `{name}`")
+            }
+            Ok(_) => return,
+            Err(e) if e.code == ErrorCode::UnknownModel => {
+                format!("⚠ No model named `{name}`; type /model to choose one")
+            }
+            Err(e) => format!("⚠ {}", e.message),
         };
         self.messages.push(Role::Assistant, reply);
     }
 
-    /// Check whether the agent has sent anything. try_recv doesn't block: it returns right away if there's nothing.
-    /// Display is left to TurnView; here we only store replies and tool results in the history. Returns true if anything arrived
+    /// The markdown /config, /skills or /mcp shows: the session's view, which is the one in effect
+    fn info(&mut self, topic: Topic) -> String {
+        match self.request(Command::InfoGet { topic }) {
+            Ok(Response::Info { markdown }) => markdown,
+            Ok(_) => String::new(),
+            Err(e) => format!("⚠ {}", e.message),
+        }
+    }
+
+    /// Take in what the session has sent. try_recv doesn't block: it returns right away if there's nothing.
+    /// Returns true if anything arrived
     fn receive_events(&mut self) -> bool {
-        let Some(running) = &mut self.running else {
-            return false;
-        };
         let mut received = false;
-        let mut done = false;
-        while let Ok(event) = running.events.try_recv() {
+        while let Ok(event) = self.client.events.try_recv() {
             received = true;
-            let messages = &mut self.messages;
-            match event {
-                AgentEvent::RequestStart => self.turn.request_start(),
-                AgentEvent::Stream(StreamEvent::Usage(usage)) => {
-                    record_usage(&mut self.usage, running.model, usage);
-                }
-                AgentEvent::Stream(event) => self.turn.stream(messages, event),
-                AgentEvent::Reply(reply) => {
-                    self.turn.reply(messages, &reply);
-                    // The history keeps the full reply (including thinking); the next request must send it back unchanged
-                    self.history.push(Message::Assistant(reply));
-                }
-                AgentEvent::Approve {
-                    call,
-                    reason,
-                    reply,
-                } => {
-                    self.turn.ask_approval(messages, &call);
+            self.on_event(event);
+        }
+        received
+    }
+
+    /// One event from the session. The display of a turn is left to TurnView
+    fn on_event(&mut self, event: session::Event) {
+        use session::Event;
+        let messages = &mut self.messages;
+        match event {
+            Event::TurnStarted { .. } => self.running = Some(RunningTurn::default()),
+            Event::UserMessage { shown, .. } => {
+                messages.push(Role::User, shown);
+            }
+            Event::RequestStarted { .. } => self.turn.request_start(),
+            Event::TextDelta { text } => self.turn.text_delta(messages, text),
+            Event::ToolCallStarted { name } => self.turn.tool_call_start(messages, name),
+            Event::Reply {
+                text,
+                stop,
+                tool_calls,
+            } => {
+                let stop = session::parse_stop(&stop);
+                self.turn.reply(messages, &text, &stop, &tool_calls);
+            }
+            Event::ApprovalRequested {
+                approval_id,
+                call_id,
+                title,
+                reason,
+                preview,
+            } => {
+                self.turn.ask_approval(messages, &call_id);
+                if let Some(running) = &mut self.running {
                     running.approval = Some(Approval {
-                        prompt: ApprovalPrompt::new(&call, reason),
-                        call_id: call.id,
-                        reply,
+                        id: approval_id,
+                        prompt: ApprovalPrompt::new(title, &reason, &preview),
+                        call_id,
                     });
                 }
-                AgentEvent::WebRequest => self.usage_meter.web_requests += 1,
-                AgentEvent::ToolResult(result) => {
-                    self.turn.tool_result(messages, &result);
-                    self.history.push(Message::ToolResult(result));
-                }
-                AgentEvent::Error(e) => self.turn.error(messages, &e),
-                AgentEvent::Done => done = true,
             }
-        }
-        if done {
-            self.turn.done(&mut self.messages);
-            self.running = None;
-        }
-        received
-    }
-
-    /// Toast each MCP server as it connects or fails. Returns true if anything arrived
-    fn receive_mcp_notices(&mut self) -> bool {
-        let mut received = false;
-        while let Ok(notice) = self.mcp_notices.try_recv() {
-            received = true;
-            match notice {
-                crate::mcp::Notice::Connected { server, tools } => {
-                    let noun = if tools == 1 { "tool" } else { "tools" };
-                    self.toast.show(
-                        ToastKind::Success,
-                        format!("MCP {server} connected · {tools} {noun}"),
-                    );
-                }
-                crate::mcp::Notice::Failed { server, reason } => {
-                    self.toast.show(
-                        ToastKind::Error,
-                        format!("MCP {server} failed: {reason} (see /mcp)"),
-                    );
+            Event::ApprovalResolved {
+                approval_id,
+                call_id,
+                allowed,
+                ..
+            } => {
+                self.turn.answered(messages, &call_id, allowed);
+                if let Some(running) = &mut self.running {
+                    running.approval.take_if(|a| a.id == approval_id);
                 }
             }
+            Event::ToolResult {
+                call_id,
+                summary,
+                detail,
+                ..
+            } => self.turn.tool_result(messages, &call_id, summary, detail),
+            Event::Usage {
+                model,
+                id,
+                usage,
+                web_requests,
+                price,
+            } => {
+                let model = UsageModel {
+                    name: model,
+                    id,
+                    price,
+                };
+                record_usage(&mut self.usage, model, usage);
+                self.usage_meter.web_requests += web_requests;
+            }
+            Event::TurnEnded { outcome, error, .. } => {
+                match outcome {
+                    Outcome::Cancelled => self.turn.cancel(messages),
+                    _ => {
+                        if let Some(error) = error {
+                            self.turn.error(messages, &error);
+                        }
+                        self.turn.done(messages);
+                    }
+                }
+                self.running = None;
+            }
+            Event::ModelChanged { model } => self.model = CurrentModel::new(&model),
+            Event::Notice { level, show, text } => match show {
+                Show::Toast => {
+                    let kind = match level {
+                        Level::Info => ToastKind::Success,
+                        Level::Warn | Level::Error => ToastKind::Error,
+                    };
+                    self.toast.show(kind, text);
+                }
+                Show::Message => {
+                    messages.push(Role::Assistant, text);
+                }
+            },
         }
-        received
     }
 
-    /// The agent is waiting for the user's approval
+    /// The session is waiting for the user's approval
     fn is_asking(&self) -> bool {
         self.running
             .as_ref()
@@ -907,45 +997,33 @@ impl App {
         self.running.as_mut()?.approval.as_mut()
     }
 
-    /// The user made a choice: tell the agent and close the panel
+    /// The user made a choice: tell the session, which resolves the approval and closes the panel
     fn answer(&mut self, choice: Choice) {
         let allowed = choice.allowed();
-        if let Some(running) = &mut self.running
-            && let Some(approval) = running.approval.take()
+        let Some(approval) = self.approval_mut() else {
+            return;
+        };
+        let (id, call_id) = (approval.id, approval.call_id.clone());
+        let command = Command::ApprovalAnswer {
+            approval_id: id,
+            allow: allowed,
+        };
+        // Already resolved or the turn is over: close the panel anyway
+        if self.request(command).is_err()
+            && let Some(running) = &mut self.running
+            && running.approval.take_if(|a| a.id == id).is_some()
         {
-            self.turn
-                .answered(&mut self.messages, &approval.call_id, allowed);
-            // If the agent is already gone (e.g. it ended with an error), sending fails; ignore it
-            let _ = approval.reply.send(allowed);
+            self.turn.answered(&mut self.messages, &call_id, allowed);
         }
     }
 
-    /// Cancel the running turn
+    /// Cancel the running turn. The session stops the agent, counts any usage already reported and gives
+    /// unfinished calls their "cancelled" results; its turn_ended marks them on screen
     fn cancel(&mut self) {
-        let Some(running) = self.running.take() else {
+        if self.running.is_none() {
             return;
-        };
-        // abort makes the background task stop at its next await. Everything it holds gets dropped:
-        // the network reply being read, a running bash process (kill_on_drop)
-        running.handle.abort();
-        // Count any usage already sent before the cancel took effect
-        while let Ok(event) = running.events.try_recv() {
-            match event {
-                AgentEvent::Stream(StreamEvent::Usage(usage)) => {
-                    record_usage(&mut self.usage, running.model, usage)
-                }
-                AgentEvent::WebRequest => self.usage_meter.web_requests += 1,
-                _ => {}
-            }
         }
-        for call_id in self.turn.cancel(&mut self.messages) {
-            self.history.push(Message::ToolResult(ToolResult {
-                call_id,
-                content: "Cancelled by the user".to_string(),
-                is_error: true,
-                images: Vec::new(),
-            }));
-        }
+        let _ = self.request(Command::TurnCancel);
     }
 
     // &mut self: the message area fixes its own scroll position while drawing
@@ -1000,7 +1078,7 @@ impl App {
             let model = ModelName {
                 provider: &self.model.provider,
                 id: &self.model.id,
-                effort: self.effort_for(self.model),
+                effort: self.model.effort,
             };
             self.model_label.render(&model, border, frame.buffer_mut());
             // The request status and elapsed seconds sit on the left of the top border.
@@ -1012,7 +1090,7 @@ impl App {
             );
             self.drawn_thinking = self.turn.thinking_seconds();
             let meter_border = if let Some(seconds) = self.drawn_thinking {
-                let title = request_title(seconds, self.effort_for(self.model));
+                let title = request_title(seconds, self.model.effort);
                 let used = (title.width() as u16).saturating_add(1);
                 frame.render_widget(title, top_border);
                 Rect::new(
@@ -1072,14 +1150,40 @@ fn draw(terminal: &mut DefaultTerminal, render: impl FnOnce(&mut Frame)) -> io::
     result
 }
 
-/// Whether a model has a key, as the picker and its toast show it. key_source looks at the config and env vars only;
-/// whether ant login works isn't known until a request tries it
-fn key_status(model: &Model) -> KeyStatus {
-    match model.key_source() {
-        Some(_) => KeyStatus::Found,
-        None if model.can_use_ant() => KeyStatus::AntLogin,
-        None => KeyStatus::Missing,
+/// The session's key status as the picker shows it
+fn picker_key(key: session::KeyStatus) -> KeyStatus {
+    match key {
+        session::KeyStatus::Found => KeyStatus::Found,
+        session::KeyStatus::AntLogin => KeyStatus::AntLogin,
+        session::KeyStatus::Missing => KeyStatus::Missing,
     }
+}
+
+/// Effort levels arrive from the session as strings, while the label, picker and popup keep `&'static str`.
+/// The vocabulary is a handful of words, so each distinct one is leaked once
+fn intern(level: &str) -> &'static str {
+    static SEEN: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&known) = seen.get(level) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(level.to_string().into_boxed_str());
+    seen.insert(leaked);
+    leaked
+}
+
+/// The same for a model's list of levels; models share a few lists
+fn intern_levels(levels: &[String]) -> &'static [&'static str] {
+    type Lists = HashMap<Vec<String>, &'static [&'static str]>;
+    static SEEN: LazyLock<Mutex<Lists>> = LazyLock::new(Mutex::default);
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&known) = seen.get(levels) {
+        return known;
+    }
+    let list: Vec<&'static str> = levels.iter().map(|level| intern(level)).collect();
+    let leaked: &'static [&'static str] = Box::leak(list.into_boxed_slice());
+    seen.insert(levels.to_vec(), leaked);
+    leaked
 }
 
 /// The markdown rendering demo, shown when you send /md
@@ -1102,14 +1206,14 @@ fn request_title(seconds: u64, effort: Option<&str>) -> Line<'static> {
     ])
 }
 
-/// Accumulate a usage delta into the session's per-model table, keeping order of first use
-fn record_usage(totals: &mut Vec<(&'static Model, Usage)>, model: &'static Model, delta: Usage) {
+/// Accumulate a usage delta into the per-model table, keeping order of first use
+fn record_usage(totals: &mut Vec<(UsageModel, Usage)>, model: UsageModel, delta: Usage) {
     if delta.is_empty() {
         return;
     }
     if let Some((_, usage)) = totals
         .iter_mut()
-        .find(|(existing, _)| std::ptr::eq(*existing, model))
+        .find(|(existing, _)| existing.name == model.name)
     {
         usage.add(delta);
     } else {
@@ -1118,7 +1222,7 @@ fn record_usage(totals: &mut Vec<(&'static Model, Usage)>, model: &'static Model
 }
 
 /// Short model names for the usage tooltip: use the model id unless two used models share an id
-fn usage_display_names(totals: &[(&'static Model, Usage)]) -> Vec<String> {
+fn usage_display_names(totals: &[(UsageModel, Usage)]) -> Vec<String> {
     totals
         .iter()
         .map(|(model, _)| {
@@ -1128,7 +1232,7 @@ fn usage_display_names(totals: &[(&'static Model, Usage)]) -> Vec<String> {
                 .count()
                 > 1;
             if duplicate_id {
-                model.name()
+                model.name.clone()
             } else {
                 model.id.clone()
             }
@@ -1136,37 +1240,37 @@ fn usage_display_names(totals: &[(&'static Model, Usage)]) -> Vec<String> {
         .collect()
 }
 
-/// The text of a user message shown on screen: the original text followed by a label per image
-fn shown_text(text: &str, images: &[Attachment]) -> String {
-    let mut shown = text.to_string();
-    for image in images {
-        if !shown.is_empty() {
-            shown.push(' ');
-        }
-        shown.push_str(&image.label());
-    }
-    shown
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentEvent;
+    use crate::llm::{Message, StreamEvent, UserContent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc::UnboundedSender;
+    use tokio::sync::oneshot;
 
-    /// Drive the UI through the agent's channel without making model requests or running tools.
-    fn start_turn(app: &mut App) -> mpsc::Sender<AgentEvent> {
+    /// Drive the UI through the agent's channel without making model requests or running tools:
+    /// the session starts a turn whose agent events come from the returned sender
+    fn start_turn(app: &mut App) -> UnboundedSender<AgentEvent> {
         assert!(app.running.is_none());
-        let (tx, events) = mpsc::channel();
-        app.running = Some(RunningTurn::new(
-            app.model,
-            events,
-            app.runtime.spawn(async {}),
-        ));
+        let tx = app.client.start_test_turn();
+        app.receive_events();
         tx
     }
 
-    fn ask(app: &mut App, tx: &mpsc::Sender<AgentEvent>, name: &str) -> oneshot::Receiver<bool> {
+    /// The registry's default effort for the current model (sessions keep their own choice)
+    fn registry_effort(app: &App) -> Option<&'static str> {
+        llm::REGISTRY.find(&app.model.name()).unwrap().effort
+    }
+
+    /// Let the session handle what the test sent its agent channel, then take in its events
+    fn pump(app: &mut App) -> bool {
+        app.client.sync();
+        app.receive_events()
+    }
+
+    fn ask(app: &mut App, tx: &UnboundedSender<AgentEvent>, name: &str) -> oneshot::Receiver<bool> {
         ask_with(
             app,
             tx,
@@ -1178,7 +1282,7 @@ mod tests {
 
     fn ask_with(
         app: &mut App,
-        tx: &mpsc::Sender<AgentEvent>,
+        tx: &UnboundedSender<AgentEvent>,
         name: &str,
         arguments: serde_json::Value,
         reason: &'static str,
@@ -1195,7 +1299,7 @@ mod tests {
             reply,
         })
         .unwrap();
-        assert!(app.receive_events());
+        assert!(pump(app));
         answer
     }
 
@@ -1267,7 +1371,7 @@ mod tests {
             } else {
                 tx.send(AgentEvent::Error("failed".into())).unwrap();
                 tx.send(AgentEvent::Done).unwrap();
-                app.receive_events();
+                pump(&mut app);
             }
             assert!(app.running.is_none());
             assert!(!app.is_asking());
@@ -1395,7 +1499,7 @@ mod tests {
         assert!(text.contains("Startup model custom/extra/model"), "{text}");
         assert!(text.contains("https://custom.example"));
         assert_eq!(app.model.id, "claude-haiku-5-5");
-        assert!(app.history.is_empty() && app.running.is_none());
+        assert!(app.client.history().is_empty() && app.running.is_none());
         // /config shows how this session started; the switch is saved for the next one, the rest of the file kept
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -1406,17 +1510,18 @@ mod tests {
     #[test]
     fn text_only_model_does_not_receive_images_from_history() {
         let mut app = App::new().unwrap();
-        app.history.push(Message::User(vec![UserContent::Image {
-            mime: "image/png".into(),
-            data: "AA".into(),
-        }]));
+        app.client
+            .push_history(Message::User(vec![UserContent::Image {
+                mime: "image/png".into(),
+                data: "AA".into(),
+            }]));
         app.switch_model("deepseek/deepseek-v4-pro");
         app.send(Submission {
             text: "follow up".into(),
             images: vec![],
         });
         assert!(app.running.is_none());
-        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.client.history().len(), 1);
         app.send(Submission {
             text: "/model anthropic/claude-opus-5-5".into(),
             images: vec![],
@@ -1435,15 +1540,16 @@ mod tests {
         let text = screen(&mut app, 140, 30).join("\n");
         assert_eq!(text.matches("config.toml").count(), 1);
         assert!(text.contains("line 1"));
-        assert!(app.history.is_empty());
+        assert!(app.client.history().is_empty());
     }
 
     #[test]
     fn header_follows_the_model() {
         let mut app = App::new().unwrap();
-        let start = app.model.id.as_str();
+        let start = app.model.id.clone();
+        let start = start.as_str();
         assert!(screen(&mut app, 80, 24)[2].contains(start));
-        let other = app.registry.models.iter().find(|m| m.id != start).unwrap();
+        let other = llm::REGISTRY.models.iter().find(|m| m.id != start).unwrap();
         app.switch_model(&format!("{}/{}", other.provider, other.id));
         app.update_header();
         let rows = screen(&mut app, 80, 24);
@@ -1595,7 +1701,7 @@ mod tests {
                 .iter()
                 .any(|row| row.starts_with("> /model") || row.contains("│ /model"))
         );
-        assert!(app.history.is_empty() && app.running.is_none());
+        assert!(app.client.history().is_empty() && app.running.is_none());
     }
 
     #[test]
@@ -1655,7 +1761,7 @@ mod tests {
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Esc);
-        assert_eq!(app.effort_for(app.model), Some("low"));
+        assert_eq!(app.model.effort, Some("low"));
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Left);
         key(&mut app, KeyCode::Enter);
@@ -1665,7 +1771,8 @@ mod tests {
                 .unwrap()
                 .starts_with("Switched to anthropic/claude-haiku-5-5 · max")
         );
-        assert_eq!(app.model.effort, Some("medium"));
+        // The shared registry keeps the model's default
+        assert_eq!(registry_effort(&app), Some("medium"));
     }
 
     #[test]
@@ -1695,7 +1802,7 @@ mod tests {
         key(&mut app, KeyCode::Down);
         assert!(screen(&mut app, 80, 24)[21].contains("›   xhigh"));
         key(&mut app, KeyCode::Esc);
-        assert_eq!(app.effort_for(app.model), Some("high"));
+        assert_eq!(app.model.effort, Some("high"));
 
         send(&mut app, "/effort");
         key(&mut app, KeyCode::Char('X'));
@@ -1706,7 +1813,7 @@ mod tests {
         let after = screen(&mut app, 80, 24);
         assert_eq!(before[6..19], after[6..19]);
         assert!(after[23].contains("claude-opus-5-5 · xhigh"));
-        assert!(app.history.is_empty() && app.running.is_none());
+        assert!(app.client.history().is_empty() && app.running.is_none());
     }
 
     #[test]
@@ -1721,7 +1828,7 @@ mod tests {
         assert_eq!(app.toast.text(), Some("Effort: max"));
         assert!(app.picker.is_none());
         use_model(&mut app, "anthropic/claude-haiku-5-5");
-        assert_eq!(app.effort_for(app.model), Some("medium"));
+        assert_eq!(app.model.effort, Some("medium"));
         send(&mut app, "/effort low");
         use_model(&mut app, "anthropic/claude-opus-5-5");
         assert!(bottom_row(&mut app, 80).contains("claude-opus-5-5 · max"));
@@ -1733,8 +1840,8 @@ mod tests {
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.id, "claude-haiku-5-5");
-        assert_eq!(app.effort_for(app.model), Some("low"));
-        assert!(app.history.is_empty() && app.running.is_none());
+        assert_eq!(app.model.effort, Some("low"));
+        assert!(app.client.history().is_empty() && app.running.is_none());
     }
 
     /// The App and the directory of its config file. Keep the directory alive for the test: picks save into it
@@ -1773,8 +1880,8 @@ mod tests {
         let _tx = start_turn(&mut app);
         send(&mut app, "/effort max");
         assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
-        assert_eq!(app.effort_for(app.model), Some("high"));
-        assert!(app.history.is_empty());
+        assert_eq!(app.model.effort, Some("high"));
+        assert!(app.client.history().is_empty());
     }
 
     #[test]
@@ -1814,7 +1921,7 @@ mod tests {
         app.on_paste("sonnet".into());
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Enter);
-        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        assert_eq!(app.model.effort, Some("xhigh"));
         let text = std::fs::read_to_string(&path).unwrap();
         // New top-level keys go before the first table; the comment stays with the table it sat above
         assert!(
@@ -1830,16 +1937,16 @@ mod tests {
 
         let mut app = start();
         assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
-        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        assert_eq!(app.model.effort, Some("xhigh"));
         assert!(bottom_row(&mut app, 80).contains("claude-sonnet-5-5 · xhigh"));
-        assert!(app.registry.warning.is_none());
+        assert!(app.client.snapshot.warnings.is_empty());
         // /effort back to the default drops the line; /model by name saves too
         send(&mut app, "/effort high");
         assert!(!std::fs::read_to_string(&path).unwrap().contains("effort"));
         send(&mut app, "/model anthropic/claude-haiku-5-5");
         let app = start();
         assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
-        assert_eq!(app.effort_for(app.model), Some("medium"));
+        assert_eq!(app.model.effort, Some("medium"));
     }
 
     #[test]
@@ -1854,7 +1961,7 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_none());
         assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
-        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        assert_eq!(app.model.effort, Some("xhigh"));
         assert!(bottom_row(&mut app, 80).contains("claude-opus-5-5 · xhigh"));
     }
 
@@ -1875,7 +1982,7 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_none());
         assert_eq!(app.model.id, "plain");
-        assert_eq!(app.effort_for(app.model), None);
+        assert_eq!(app.model.effort, None);
     }
 
     #[test]
@@ -1901,7 +2008,7 @@ mod tests {
             assert!(row(&mut app).contains("‹ max ›"));
             key(&mut app, KeyCode::Enter);
             assert_eq!(app.model.id, id);
-            assert_eq!(app.effort_for(app.model), Some("max"));
+            assert_eq!(app.model.effort, Some("max"));
         }
     }
 
@@ -1911,11 +2018,11 @@ mod tests {
         send(&mut app, "/effort none");
         assert_eq!(app.toast.text(), Some("Effort: none"));
         assert!(bottom_row(&mut app, 80).starts_with("╰─ deepseek/deepseek-flash · none ─"));
-        assert!(app.history.is_empty());
+        assert!(app.client.history().is_empty());
 
         let tx = start_turn(&mut app);
         tx.send(AgentEvent::RequestStart).unwrap();
-        app.receive_events();
+        pump(&mut app);
         assert!(input_top_row(&mut app, 80).contains("waiting"));
         tx.send(AgentEvent::Stream(StreamEvent::TextDelta("hello".into())))
             .unwrap();
@@ -1925,7 +2032,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentEvent::Done).unwrap();
-        app.receive_events();
+        pump(&mut app);
         let rows = screen(&mut app, 80, 24);
         let body: Vec<_> = rows[6..19]
             .iter()
@@ -1964,7 +2071,7 @@ mod tests {
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
-        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        assert_eq!(app.model.effort, Some("xhigh"));
         assert!(
             app.toast
                 .text()
@@ -1990,7 +2097,7 @@ mod tests {
         click(&mut app, 20, sonnet);
         assert!(app.picker.is_none());
         assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
-        assert_eq!(app.effort_for(app.model), Some("high"));
+        assert_eq!(app.model.effort, Some("high"));
     }
 
     #[test]
@@ -2226,12 +2333,12 @@ mod tests {
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.text(), Some("Effort: xhigh"));
-        assert_eq!(app.model.effort, Some("high"));
+        assert_eq!(registry_effort(&app), Some("high"));
         typed(&mut app, "/effort");
         key(&mut app, KeyCode::Enter);
         let text = screen(&mut app, 80, 24).join("\n");
         assert!(text.contains("› ● xhigh"), "{text}");
-        assert!(app.history.is_empty() && app.running.is_none());
+        assert!(app.client.history().is_empty() && app.running.is_none());
     }
 
     #[test]
@@ -2241,7 +2348,7 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         let text = screen(&mut app, 140, 50).join("\n");
         assert!(text.contains("Startup model"), "{text}");
-        assert!(app.history.is_empty() && app.running.is_none());
+        assert!(app.client.history().is_empty() && app.running.is_none());
         // It went into the input history as typed by hand would
         assert_eq!(
             app.inputs.entries().last().map(String::as_str),
@@ -2373,7 +2480,7 @@ mod tests {
         assert_eq!(app.input.command_line(), Some(""));
     }
 
-    fn send_usage(tx: &mpsc::Sender<AgentEvent>, usage: Usage) {
+    fn send_usage(tx: &UnboundedSender<AgentEvent>, usage: Usage) {
         tx.send(AgentEvent::Stream(StreamEvent::Usage(usage)))
             .unwrap();
     }
@@ -2402,7 +2509,7 @@ mod tests {
                 output: 1,
             },
         );
-        assert!(app.receive_events());
+        assert!(pump(&mut app));
         // Live update while thinking is still shown on the left
         let row = input_top_row(&mut app, 80);
         assert!(row.contains("thinking"), "{row}");
@@ -2427,7 +2534,7 @@ mod tests {
             },
         );
         tx.send(AgentEvent::Done).unwrap();
-        assert!(app.receive_events());
+        assert!(pump(&mut app));
         assert_eq!(app.usage.len(), 1);
         assert_eq!(
             app.usage[0].1,
@@ -2485,7 +2592,7 @@ mod tests {
             },
         );
         tx.send(AgentEvent::Done).unwrap();
-        app.receive_events();
+        pump(&mut app);
 
         // Tokens view on top-right of the input box (row 19)
         let rows = screen(&mut app, 80, 24);
@@ -2525,7 +2632,7 @@ mod tests {
         assert!(!app.usage_meter.contains(Position::new(74, 19)));
         app.answer(Choice::Deny);
         tx.send(AgentEvent::Done).unwrap();
-        app.receive_events();
+        pump(&mut app);
         assert!(input_top_row(&mut app, 80).ends_with("─ $0.42 ─╮"));
     }
 
@@ -2542,7 +2649,7 @@ mod tests {
                 ..Usage::default()
             },
         );
-        app.receive_events();
+        pump(&mut app);
 
         // Wide enough for both "thinking" and the meter with at least one border cell between them
         let wide = input_top_row(&mut app, 80);
@@ -2566,7 +2673,7 @@ mod tests {
             }
         }
         tx.send(AgentEvent::Done).unwrap();
-        app.receive_events();
+        pump(&mut app);
         // Without thinking, " 48.2k tokens " (14 cells) needs 18 columns (2 corners + 2 dashes + 14)
         assert!(!input_top_row(&mut app, 17).contains("48.2k"));
         assert_eq!(input_top_row(&mut app, 18), "╭─ 48.2k tokens ─╮");
@@ -2587,7 +2694,7 @@ mod tests {
             },
         );
         tx.send(AgentEvent::Done).unwrap();
-        app.receive_events();
+        pump(&mut app);
 
         let tokens_screen = screen(&mut app, 80, 24);
         assert!(tokens_screen[19].ends_with("─ 93.5k tokens ─╮"));
@@ -2635,7 +2742,7 @@ mod tests {
             },
         );
         tx.send(AgentEvent::Done).unwrap();
-        app.receive_events();
+        pump(&mut app);
 
         // Hover the usage meter so its tooltip shows
         let rows = screen(&mut app, 80, 24);
@@ -2711,10 +2818,10 @@ mod tests {
             "{startup}"
         );
         assert!(!startup.contains("duplicate skill"), "{startup}");
-        assert!(app.history.is_empty());
+        assert!(app.client.history().is_empty());
 
         // System prompt includes metadata and absolute path, never the body
-        let rendered = app.prompt.render(app.model);
+        let rendered = app.client.system_prompt();
         assert!(rendered.contains("# Skills"));
         assert!(rendered.contains("<name>review</name>"));
         assert!(rendered.contains("SKILL.md"));
@@ -2733,7 +2840,7 @@ mod tests {
 
         // /skills prints loaded skills with source, path, and shadowed duplicates, staying out of history
         send(&mut app, "/skills");
-        assert!(app.history.is_empty());
+        assert!(app.client.history().is_empty());
         let text = screen(&mut app, 180, 40).join("\n");
         assert!(text.contains("Loaded skills (1):"), "{text}");
         assert!(text.contains("/review"), "{text}");
@@ -2754,14 +2861,19 @@ mod tests {
         // Typing /review with args expands SKILL.md body + folder path into model history
         send(&mut app, "/review src/main.rs");
         app.cancel();
-        assert_eq!(app.history.len(), 1);
-        let Message::User(parts) = &app.history[0] else {
+        assert_eq!(app.client.history().len(), 1);
+        let history = app.client.history();
+        let Message::User(parts) = &history[0] else {
             panic!("expected user message in history");
         };
         let UserContent::Text(sent) = &parts[0] else {
             panic!("expected text content");
         };
-        let expected_dir = app.prompt.workspace_root().join(".capy/skills/review");
+        let expected_dir = app
+            .client
+            .snapshot
+            .workspace_root
+            .join(".capy/skills/review");
         assert!(sent.contains(&expected_dir.display().to_string()), "{sent}");
         assert!(sent.contains("Run `scripts/check.sh`."), "{sent}");
         assert!(sent.ends_with("src/main.rs"), "{sent}");

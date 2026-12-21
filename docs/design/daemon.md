@@ -1188,6 +1188,55 @@ Phase 1a rewrites how `ui::App` and `headless.rs` drive the agent, and phase
   skill expansion, usage totals.
 - Crates: none.
 
+**As built** (where the code differs from or adds to the text above):
+
+- `session::Client` is the in-process transport: `request(Command)` (async)
+  and `blocking(Command)` (the TUI loop) pair a command with its reply over a
+  oneshot, so request ids stay a socket concern. Events go to one consumer
+  over a `tokio::sync::mpsc` unbounded channel; the `broadcast` of 4.6 comes
+  with phase 2, when there can be several clients. The snapshot is
+  `Client::snapshot` (a subset of 4.5: workspace root, project dir, state,
+  model, usage, web requests, skills, warnings).
+- Events carry no `seq` yet. `Event::is_durable()` marks the durable ones;
+  the phase 1b journal assigns `seq` when it writes them.
+- Before handling any command the session folds in every agent event already
+  queued, so a cancel still counts usage the agent reported before it, and a
+  reply to a command reflects everything that happened before it was sent.
+  `turn.cancel` aborts the agent task and waits for it before replying, so
+  `capy -p` exits only after a running bash child is gone.
+- `turn.send` has `expand_skills` (default true). `capy -p` sends false: its
+  prompt goes to the model as typed, as before. The session computes `shown`
+  (image labels) itself.
+- `thread.set_model` returns `{model: {provider, id, effort, efforts,
+  vision}, key, save_error}`; `model_changed` carries the same `model`
+  object. Saving happens in the session; a save failure is reported, the
+  switch stands.
+- Results the session adds on cancel ("Cancelled by the user") go into the
+  history only, with no `tool_result` event: a client marks unfinished rows
+  when `turn_ended {outcome: "cancelled"}` arrives, as the TUI did. Phase 1b
+  should journal them as `tool_result` with `synthetic: "cancelled"` and keep
+  them out of the event projection, so replay still equals live.
+- A policy decision (`deny-continue`, `allow`) is announced with both
+  `approval_requested` and `approval_resolved {by: "policy"}`; `capy -p`
+  takes the reason from the first. Under `deny-continue` the session rewrites
+  the denied call's result to the "running non-interactively" text and starts
+  another agent run within the same turn. The error texts keep naming
+  `--max-turns` and `--allow-risky`, so `capy -p` output is unchanged.
+- MCP stays process-wide. The host (TUI) passes the notice channel to the
+  session, which turns notices into `notice` events with the TUI's texts.
+  `capy -p` still waits for its servers and prints its own warnings before it
+  starts the session. Startup warnings (config, skills, MCP config) travel in
+  `Snapshot::warnings`, supplied by the host.
+- The session asks `ui::is_builtin_command` which slash names are the TUI's
+  own (they win over a skill of the same name). Phase 2 should move that list
+  somewhere both sides share.
+- The TUI interns effort levels (`&'static str`) received as strings, so the
+  label, picker and popup are unchanged.
+- Tests use the scripted model (`llm::scripted`). `Config::manual` (test
+  builds only) hands each agent run to a test instead of running the agent;
+  the TUI and headless tests drive their scripted `AgentEvent`s through it,
+  so they go through the real session.
+
 ### Phase 1b: thread persistence and resume, in process
 
 - New `src/paths.rs`, `src/thread/{mod,journal,store}.rs`. `prompt.rs` and

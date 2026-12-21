@@ -1,0 +1,910 @@
+//! Session tests: real turns against the scripted model (llm::scripted), the real agent loop and real tools.
+//! Each test gets its own model and script, and nothing here reads or writes ~/.capy
+
+use std::time::Duration;
+
+use serde_json::json;
+
+use super::*;
+use crate::llm::{self, scripted};
+
+/// A session on its own runtime, and helpers to wait for what it emits
+struct Harness {
+    runtime: tokio::runtime::Runtime,
+    client: Client,
+}
+
+impl Harness {
+    fn new(config: Config) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let client = Session::spawn(config, runtime.handle());
+        Self { runtime, client }
+    }
+
+    /// A session on a scripted model, with the TUI's defaults otherwise
+    fn scripted(script: &str) -> (Self, &'static Model) {
+        let model = leak(scripted::model(script).unwrap());
+        (Self::new(config(model)), model)
+    }
+
+    fn send(&self, text: &str) -> CommandResult {
+        self.client
+            .blocking(Command::TurnSend(TurnSend::text(text)))
+    }
+
+    /// The next event, failing the test if none comes
+    fn next(&mut self) -> Event {
+        let events = &mut self.client.events;
+        self.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), events.recv())
+                .await
+                .expect("an event in time")
+                .expect("the session is running")
+        })
+    }
+
+    /// Events up to the first one that matches, included
+    fn until(&mut self, done: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        loop {
+            let event = self.next();
+            let last = done(&event);
+            events.push(event);
+            if last {
+                return events;
+            }
+        }
+    }
+
+    /// Events up to the end of the turn
+    fn turn(&mut self) -> Vec<Event> {
+        self.until(|event| matches!(event, Event::TurnEnded { .. }))
+    }
+}
+
+fn leak(model: Model) -> &'static Model {
+    Box::leak(Box::new(model))
+}
+
+fn config(model: &'static Model) -> Config {
+    let mut config = Config::new(
+        &llm::REGISTRY,
+        SessionPrompt::capture().unwrap(),
+        SkillCatalog::default(),
+    );
+    config.model = model;
+    config.effort = None;
+    config
+}
+
+/// The event names, for checking the order
+fn names(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| {
+            serde_json::to_value(event).unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+fn ended(events: &[Event]) -> (Outcome, Option<String>) {
+    match events.last() {
+        Some(Event::TurnEnded { outcome, error, .. }) => (*outcome, error.clone()),
+        other => panic!("the turn didn't end: {other:?}"),
+    }
+}
+
+/// The text of each tool result in a history
+fn results(history: &[Message]) -> Vec<(String, String)> {
+    history
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResult(result) => Some((result.call_id.clone(), result.content.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn script(lines: &[serde_json::Value]) -> String {
+    lines
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A reply that calls bash with this command
+fn bash_call(id: &str, command: &str) -> serde_json::Value {
+    json!({"events": [{"tool_call": {"id": id, "name": "bash", "arguments": {"command": command}}}]})
+}
+
+/// A command that asks for approval but would do nothing if it ran: the directory doesn't exist
+fn risky_command(dir: &tempfile::TempDir) -> String {
+    format!("rm -rf {}", dir.path().join("nothing-here").display())
+}
+
+#[test]
+fn a_turn_runs_tools_and_keeps_the_history() {
+    let (mut h, model) = Harness::scripted(&script(&[
+        json!({"expect": {"last_user_text": "what's here?"}, "events": [
+            {"text": "Let me look."},
+            {"tool_call": {"id": "c1", "name": "bash", "arguments": {"command": "echo hi"}}},
+            {"usage": {"input": 100, "output": 10}},
+        ]}),
+        json!({"expect": {"tool_results": ["c1"], "tool_result_contains": "hi"}, "events": [
+            {"text": "It says hi."},
+            {"usage": {"input": 200, "output": 5, "cache_read": 50}},
+        ]}),
+    ]));
+    assert_eq!(h.send("what's here?"), Ok(Response::Turn { turn: 1 }));
+    let events = h.turn();
+    assert_eq!(
+        names(&events),
+        [
+            "turn_started",
+            "user_message",
+            "request_started",
+            "text_delta",
+            "tool_call_started",
+            "usage",
+            "reply",
+            "tool_result",
+            "request_started",
+            "text_delta",
+            "usage",
+            "reply",
+            "turn_ended",
+        ]
+    );
+    assert_eq!(
+        events[1],
+        Event::UserMessage {
+            turn: 1,
+            shown: "what's here?".into(),
+            client_msg_id: None
+        }
+    );
+    let Event::Reply {
+        text,
+        stop,
+        tool_calls,
+    } = &events[6]
+    else {
+        panic!("{:?}", events[6]);
+    };
+    assert_eq!((text.as_str(), stop.as_str()), ("Let me look.", "tool_use"));
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0].name, "bash");
+    // Display text comes filled in, so clients never call the tools
+    assert!(tool_calls[0].title.contains("echo hi"), "{tool_calls:?}");
+    let Event::ToolResult {
+        call_id,
+        is_error,
+        summary,
+        ..
+    } = &events[7]
+    else {
+        panic!("{:?}", events[7]);
+    };
+    assert_eq!((call_id.as_str(), *is_error), ("c1", false));
+    assert!(summary.is_some());
+    assert_eq!(ended(&events), (Outcome::Completed, None));
+    assert_eq!(scripted::consumed(model), 2);
+
+    let history = h.client.history();
+    assert!(matches!(
+        history.as_slice(),
+        [
+            Message::User(_),
+            Message::Assistant(_),
+            Message::ToolResult(_),
+            Message::Assistant(_)
+        ]
+    ));
+    // Usage totals per model, as a reattaching client would get them
+    let (usage, web) = h.client.usage();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].model, model.name());
+    assert_eq!(
+        usage[0].usage,
+        Usage {
+            input: 300,
+            output: 15,
+            cache_read: 50,
+            cache_write: 0
+        }
+    );
+    assert_eq!(web, 0);
+    // Every event survives the wire format unchanged
+    for event in &events {
+        let line = serde_json::to_string(event).unwrap();
+        assert_eq!(
+            &serde_json::from_str::<Event>(&line).unwrap(),
+            event,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_second_message_waits_for_the_turn() {
+    let (mut h, _) = Harness::scripted(&script(&[
+        json!({"events": [{"text": "slow"}, {"pause_ms": 60_000}]}),
+    ]));
+    h.send("one").unwrap();
+    h.until(|event| matches!(event, Event::TextDelta { .. }));
+    let busy = h.send("two").unwrap_err();
+    assert_eq!(busy.code, ErrorCode::Busy);
+    assert_eq!(busy.message, "Wait until this reply finishes");
+    h.client.blocking(Command::TurnCancel).unwrap();
+}
+
+#[test]
+fn cancel_mid_stream_stops_the_request() {
+    let (mut h, _) = Harness::scripted(&script(&[
+        json!({"events": [{"text": "Thinking about"}, {"pause_ms": 60_000}, {"text": " never"}]}),
+        json!({"expect": {"messages": 2}, "events": [{"text": "again"}]}),
+    ]));
+    h.send("one").unwrap();
+    h.until(|event| matches!(event, Event::TextDelta { .. }));
+    assert_eq!(h.client.state(), State::Running);
+    assert_eq!(
+        h.client.blocking(Command::TurnCancel),
+        Ok(Response::Empty {})
+    );
+    let events = h.client.drain();
+    assert_eq!(ended(&events), (Outcome::Cancelled, None));
+    assert_eq!(h.client.state(), State::Idle);
+    // The half reply never reached the history
+    assert_eq!(h.client.history().len(), 1);
+    // Cancelling when idle does nothing
+    assert_eq!(
+        h.client.blocking(Command::TurnCancel),
+        Ok(Response::Empty {})
+    );
+    assert!(h.client.drain().is_empty());
+    // The next message goes out with the history so far: the first message and the new one
+    h.send("two").unwrap();
+    let events = h.turn();
+    assert_eq!(ended(&events).0, Outcome::Completed, "{events:?}");
+}
+
+#[test]
+fn cancel_gives_unfinished_calls_a_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut h, _) = Harness::scripted(&script(&[
+        bash_call("r1", &risky_command(&dir)),
+        json!({"expect": {"tool_results": ["r1"], "tool_result_contains": "Cancelled by the user"}}),
+    ]));
+    h.send("clean up").unwrap();
+    let events = h.until(|event| matches!(event, Event::ApprovalRequested { .. }));
+    let Some(Event::ApprovalRequested { approval_id, .. }) = events.last() else {
+        unreachable!()
+    };
+    let approval_id = *approval_id;
+    assert_eq!(h.client.state(), State::Approval);
+    h.client.blocking(Command::TurnCancel).unwrap();
+    assert_eq!(ended(&h.client.drain()), (Outcome::Cancelled, None));
+    assert_eq!(
+        results(&h.client.history()),
+        [("r1".to_string(), "Cancelled by the user".to_string())]
+    );
+    // The approval went with the turn
+    let stale = h
+        .client
+        .blocking(Command::ApprovalAnswer {
+            approval_id,
+            allow: true,
+        })
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::Stale);
+    // The history is valid for the next request: the script checks the result is there
+    h.send("never mind").unwrap();
+    assert_eq!(ended(&h.turn()), (Outcome::Completed, None));
+}
+
+#[test]
+fn a_denied_call_ends_the_turn_and_an_allowed_one_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = risky_command(&dir);
+    let (mut h, model) = Harness::scripted(&script(&[
+        json!({"events": [
+            {"tool_call": {"id": "r1", "name": "bash", "arguments": {"command": command}}},
+            {"tool_call": {"id": "r2", "name": "bash", "arguments": {"command": "echo after"}}},
+        ]}),
+        bash_call("r3", &command),
+        json!({"expect": {"tool_results": ["r3"]}, "events": [{"text": "done"}]}),
+    ]));
+
+    h.send("clean up").unwrap();
+    let events = h.until(|event| matches!(event, Event::ApprovalRequested { .. }));
+    let Some(Event::ApprovalRequested {
+        approval_id,
+        call_id,
+        title,
+        reason,
+        ..
+    }) = events.last().cloned()
+    else {
+        unreachable!()
+    };
+    assert_eq!(call_id, "r1");
+    assert_eq!(reason, "deletes files recursively");
+    assert!(title.contains("rm -rf"), "{title}");
+    // Only the pending approval's id counts
+    let wrong = Command::ApprovalAnswer {
+        approval_id: approval_id + 1,
+        allow: true,
+    };
+    assert_eq!(h.client.blocking(wrong).unwrap_err().code, ErrorCode::Stale);
+    h.client
+        .blocking(Command::ApprovalAnswer {
+            approval_id,
+            allow: false,
+        })
+        .unwrap();
+    let events = h.turn();
+    assert_eq!(
+        events[0],
+        Event::ApprovalResolved {
+            approval_id,
+            call_id: "r1".into(),
+            allowed: false,
+            by: AnsweredBy::Client
+        }
+    );
+    // A denial ends the turn: no second request
+    assert_eq!(ended(&events), (Outcome::Completed, None));
+    assert_eq!(scripted::consumed(model), 1);
+    assert_eq!(
+        results(&h.client.history()),
+        [
+            ("r1".to_string(), "The user denied this action".to_string()),
+            (
+                "r2".to_string(),
+                "Not run: the user denied an earlier action".to_string()
+            ),
+        ]
+    );
+
+    h.send("go ahead").unwrap();
+    let events = h.until(|event| matches!(event, Event::ApprovalRequested { .. }));
+    let Some(Event::ApprovalRequested { approval_id, .. }) = events.last() else {
+        unreachable!()
+    };
+    h.client
+        .blocking(Command::ApprovalAnswer {
+            approval_id: *approval_id,
+            allow: true,
+        })
+        .unwrap();
+    let events = h.turn();
+    assert_eq!(ended(&events), (Outcome::Completed, None), "{events:?}");
+    assert!(events.iter().any(|event| matches!(event,
+        Event::ToolResult { call_id, is_error: false, .. } if call_id == "r3")));
+}
+
+#[test]
+fn deny_continue_tells_the_model_and_carries_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = leak(
+        scripted::model(&script(&[
+            bash_call("r1", &risky_command(&dir)),
+            json!({
+                "expect": {"tool_results": ["r1"], "tool_result_contains": "Denied: capy is running non-interactively"},
+                "events": [{"text": "I can't delete it here."}],
+            }),
+        ]))
+        .unwrap(),
+    );
+    let mut config = config(model);
+    config.approval = ApprovalPolicy::DenyContinue;
+    let mut h = Harness::new(config);
+    h.send("clean up").unwrap();
+    let events = h.turn();
+    assert_eq!(ended(&events), (Outcome::Completed, None), "{events:?}");
+    let resolved = events
+        .iter()
+        .find(|event| matches!(event, Event::ApprovalResolved { .. }));
+    assert!(matches!(
+        resolved,
+        Some(Event::ApprovalResolved {
+            allowed: false,
+            by: AnsweredBy::Policy,
+            ..
+        })
+    ));
+    let requests = events
+        .iter()
+        .filter(|event| matches!(event, Event::RequestStarted { .. }))
+        .count();
+    assert_eq!(requests, 2);
+    let (_, denied) = &results(&h.client.history())[0];
+    assert!(denied.contains("(deletes files recursively)"), "{denied}");
+}
+
+#[test]
+fn deny_continue_gives_up_after_too_many_denials() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = bash_call("r", &risky_command(&dir));
+    let lines = vec![line; MAX_DENIALS as usize + 1];
+    let model = leak(scripted::model(&script(&lines)).unwrap());
+    let mut config = config(model);
+    config.approval = ApprovalPolicy::DenyContinue;
+    let mut h = Harness::new(config);
+    h.send("clean up").unwrap();
+    let events = h.turn();
+    assert_eq!(
+        ended(&events),
+        (
+            Outcome::Failed,
+            Some("stopped after 8 denied actions (use --allow-risky to run them)".into())
+        )
+    );
+    assert_eq!(scripted::consumed(model), MAX_DENIALS as usize);
+}
+
+#[test]
+fn allow_runs_risky_calls_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = leak(
+        scripted::model(&script(&[
+            bash_call("r1", &risky_command(&dir)),
+            json!({"expect": {"tool_results": ["r1"]}, "events": [{"text": "gone"}]}),
+        ]))
+        .unwrap(),
+    );
+    let mut config = config(model);
+    config.approval = ApprovalPolicy::Allow;
+    let mut h = Harness::new(config);
+    h.send("clean up").unwrap();
+    let events = h.turn();
+    assert_eq!(ended(&events), (Outcome::Completed, None), "{events:?}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::ApprovalResolved {
+            allowed: true,
+            by: AnsweredBy::Policy,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn max_requests_stops_before_the_next_request() {
+    let model = leak(
+        scripted::model(&script(&[
+            bash_call("c1", "echo one"),
+            json!({"events": [{"text": "never"}]}),
+        ]))
+        .unwrap(),
+    );
+    let mut config = config(model);
+    config.max_requests = Some(1);
+    let mut h = Harness::new(config);
+    h.send("go").unwrap();
+    let events = h.turn();
+    assert_eq!(
+        ended(&events),
+        (
+            Outcome::Failed,
+            Some("stopped: reached --max-turns 1".into())
+        )
+    );
+    let requests = events
+        .iter()
+        .filter(|event| matches!(event, Event::RequestStarted { .. }))
+        .count();
+    assert_eq!(requests, 1);
+    // The completed call kept its result; nothing was left without one
+    assert_eq!(results(&h.client.history()).len(), 1);
+}
+
+#[test]
+fn a_failed_request_ends_the_turn_with_its_error() {
+    let (mut h, _) = Harness::scripted(&script(&[
+        json!({"events": [{"text": "par"}], "error": {"status": 529, "message": "overloaded"}}),
+    ]));
+    h.send("hi").unwrap();
+    let (outcome, error) = ended(&h.turn());
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(error.unwrap().contains("overloaded"));
+    assert_eq!(h.client.state(), State::Idle);
+}
+
+#[test]
+fn model_and_effort_switches_are_per_model_and_checked() {
+    let mut h = Harness::new(Config::new(
+        &llm::REGISTRY,
+        SessionPrompt::capture().unwrap(),
+        SkillCatalog::default(),
+    ));
+    assert_eq!(h.client.snapshot.model.id, "deepseek-flash");
+    let set = |h: &Harness, model: &str, effort: Option<&str>| {
+        h.client.blocking(Command::SetModel {
+            model: model.into(),
+            effort: effort.map(str::to_string),
+            save: false,
+        })
+    };
+    let Ok(Response::ModelSet(opus)) = set(&h, "anthropic/claude-opus-5-5", Some("max")) else {
+        panic!("switch failed");
+    };
+    assert_eq!(opus.model.id, "claude-opus-5-5");
+    assert_eq!(opus.model.effort.as_deref(), Some("max"));
+    assert_eq!(
+        opus.model.efforts,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(opus.save_error, None);
+    assert_eq!(
+        h.next(),
+        Event::ModelChanged {
+            model: opus.model.clone()
+        }
+    );
+    // Haiku keeps its own default; Opus remembers max
+    let Ok(Response::ModelSet(haiku)) = set(&h, "anthropic/claude-haiku-5-5", None) else {
+        panic!("switch failed");
+    };
+    assert_eq!(haiku.model.effort.as_deref(), Some("medium"));
+    let Ok(Response::Models { models }) = h.client.blocking(Command::ModelsList) else {
+        panic!("no models");
+    };
+    let row = models
+        .iter()
+        .find(|row| row.model.id == "claude-opus-5-5")
+        .unwrap();
+    assert_eq!(row.model.effort.as_deref(), Some("max"));
+    // The shared registry keeps its default
+    assert_eq!(
+        llm::REGISTRY
+            .find("anthropic/claude-opus-5-5")
+            .unwrap()
+            .effort,
+        Some("high")
+    );
+
+    let bad = set(&h, "anthropic/claude-opus-5-5", Some("huge")).unwrap_err();
+    assert_eq!(bad.code, ErrorCode::BadEffort);
+    assert_eq!(
+        bad.message,
+        "Unknown effort. Choose low, medium, high, xhigh, max"
+    );
+    let unknown = set(&h, "nobody/nothing", None).unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::UnknownModel);
+    // Refused while a turn runs
+    let _agent = h.client.start_test_turn();
+    let busy = set(&h, "deepseek/deepseek-flash", None).unwrap_err();
+    assert_eq!(busy.code, ErrorCode::Busy);
+}
+
+#[test]
+fn the_turn_uses_the_effort_chosen_for_its_model() {
+    let mut model = scripted::model("{}").unwrap();
+    model.efforts = &["low", "high"];
+    model.effort = Some("low");
+    let model = leak(model);
+    let mut config = config(model);
+    config.effort = Some("high");
+    let mut h = Harness::new(config);
+    assert_eq!(h.client.snapshot.model.effort.as_deref(), Some("high"));
+    h.send("hi").unwrap();
+    assert_eq!(
+        h.next(),
+        Event::TurnStarted {
+            turn: 1,
+            model: model.name(),
+            effort: Some("high".into())
+        }
+    );
+}
+
+#[test]
+fn a_text_only_model_refuses_images() {
+    let mut model = scripted::model("{}").unwrap();
+    model.vision = false;
+    let model = leak(model);
+    let h = Harness::new(config(model));
+    let image = ImageIn {
+        mime: "image/png".into(),
+        data: "AA".into(),
+        width: 2,
+        height: 2,
+    };
+    let send = TurnSend {
+        images: vec![image],
+        ..TurnSend::text("look")
+    };
+    let error = h.client.blocking(Command::TurnSend(send)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::NoVision);
+    assert_eq!(
+        error.message,
+        format!(
+            "{} can't see images; use /model to switch to a model with vision",
+            model.id
+        )
+    );
+    // An image already in the history counts too
+    h.client
+        .push_history(Message::User(vec![UserContent::Image {
+            mime: "image/png".into(),
+            data: "AA".into(),
+        }]));
+    assert_eq!(h.send("and now?").unwrap_err().code, ErrorCode::NoVision);
+    assert_eq!(h.client.history().len(), 1);
+}
+
+#[test]
+fn images_are_labelled_on_screen_and_sent_to_the_model() {
+    let (mut h, _) = Harness::scripted("{}");
+    let send = TurnSend {
+        images: vec![ImageIn {
+            mime: "image/png".into(),
+            data: "AA".into(),
+            width: 3,
+            height: 4,
+        }],
+        ..TurnSend::text("what's this?")
+    };
+    h.client.blocking(Command::TurnSend(send)).unwrap();
+    let events = h.turn();
+    assert!(matches!(&events[1],
+        Event::UserMessage { shown, .. } if shown == "what's this? [image 3×4]"));
+    let history = h.client.history();
+    let Message::User(content) = &history[0] else {
+        panic!("{history:?}");
+    };
+    assert!(matches!(&content[1], UserContent::Image { mime, .. } if mime == "image/png"));
+}
+
+#[test]
+fn a_skill_invocation_is_expanded_for_the_model_only() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let skill = workspace.path().join(".capy/skills/review");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: review\ndescription: Review code.\n---\n# Review\nRun `scripts/check.sh`.\n",
+    )
+    .unwrap();
+    let prompt = SessionPrompt::capture_in(workspace.path().to_path_buf()).unwrap();
+    let catalog = SkillCatalog::discover(
+        prompt.workspace_root(),
+        prompt.git_root(),
+        Some(home.path()),
+        true,
+    );
+    let model = leak(
+        scripted::model(&script(&[
+            json!({"expect": {
+                "last_user_contains": "Run `scripts/check.sh`.",
+                "system_contains": "<name>review</name>",
+            }}),
+            json!({"expect": {"last_user_text": "/review as typed"}}),
+        ]))
+        .unwrap(),
+    );
+    let mut config = Config::new(&llm::REGISTRY, prompt, catalog);
+    config.model = model;
+    let mut h = Harness::new(config);
+    assert_eq!(
+        h.client.snapshot.skills,
+        [SkillInfo {
+            name: "review".into(),
+            description: "Review code.".into()
+        }]
+    );
+    // The metadata is in the system prompt, the body isn't
+    let system = h.client.system_prompt();
+    assert!(system.contains("<name>review</name>") && !system.contains("scripts/check.sh"));
+
+    h.send("/review src/main.rs").unwrap();
+    let events = h.turn();
+    assert!(matches!(&events[1],
+        Event::UserMessage { shown, .. } if shown == "/review src/main.rs"));
+    assert_eq!(ended(&events), (Outcome::Completed, None), "{events:?}");
+    let history = h.client.history();
+    let Message::User(content) = &history[0] else {
+        panic!("{history:?}");
+    };
+    let UserContent::Text(sent) = &content[0] else {
+        panic!("{content:?}");
+    };
+    assert!(sent.ends_with("src/main.rs"), "{sent}");
+
+    // capy -p sends its prompt as is
+    let send = TurnSend {
+        expand_skills: false,
+        ..TurnSend::text("/review as typed")
+    };
+    h.client.blocking(Command::TurnSend(send)).unwrap();
+    assert_eq!(ended(&h.turn()), (Outcome::Completed, None));
+
+    // A skill that can't be read is refused before anything is sent
+    std::fs::remove_file(skill.join("SKILL.md")).unwrap();
+    let error = h.send("/review again").unwrap_err();
+    assert_eq!(error.code, ErrorCode::SkillFailed);
+    assert!(
+        error.message.starts_with("Couldn't load skill review:"),
+        "{}",
+        error.message
+    );
+    assert_eq!(h.client.history().len(), 4);
+}
+
+#[test]
+fn usage_counts_per_model_and_web_requests() {
+    let (mut h, model) = Harness::scripted("{}");
+    let agent = h.client.start_test_turn();
+    let delta = Usage {
+        input: 10,
+        output: 2,
+        ..Usage::default()
+    };
+    for event in [
+        AgentEvent::Stream(StreamEvent::Usage(delta)),
+        AgentEvent::WebRequest,
+        AgentEvent::Stream(StreamEvent::Usage(delta)),
+        AgentEvent::Stream(StreamEvent::Usage(Usage::default())),
+        AgentEvent::Done,
+    ] {
+        agent.send(event).unwrap();
+    }
+    let events = h.turn();
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Usage {
+                usage,
+                web_requests,
+                ..
+            } => Some((*usage, *web_requests)),
+            _ => None,
+        })
+        .collect();
+    // An empty delta isn't worth an event; a web call is one with no tokens
+    assert_eq!(usage, [(delta, 0), (Usage::default(), 1), (delta, 0)]);
+    let (rows, web) = h.client.usage();
+    assert_eq!(web, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, model.id);
+    assert_eq!(rows[0].usage.input, 20);
+    assert_eq!(rows[0].price, model.price);
+}
+
+#[test]
+fn usage_reported_before_a_cancel_still_counts() {
+    let (mut h, _) = Harness::scripted("{}");
+    let agent = h.client.start_test_turn();
+    h.next();
+    agent.send(AgentEvent::RequestStart).unwrap();
+    let delta = Usage {
+        input: 7,
+        ..Usage::default()
+    };
+    agent
+        .send(AgentEvent::Stream(StreamEvent::Usage(delta)))
+        .unwrap();
+    // No wait in between: the cancel is handled after what the agent sent before it
+    h.client.blocking(Command::TurnCancel).unwrap();
+    let events = h.client.drain();
+    assert_eq!(names(&events), ["request_started", "usage", "turn_ended"]);
+    assert_eq!(h.client.usage().0[0].usage, delta);
+}
+
+#[test]
+fn info_and_ping() {
+    let h = Harness::new(Config::new(
+        &llm::REGISTRY,
+        SessionPrompt::capture().unwrap(),
+        SkillCatalog::default(),
+    ));
+    let Ok(Response::Info { markdown }) = h.client.blocking(Command::InfoGet {
+        topic: Topic::Config,
+    }) else {
+        panic!("no info");
+    };
+    assert!(markdown.contains("Startup model"), "{markdown}");
+    assert_eq!(h.client.blocking(Command::Ping), Ok(Response::Empty {}));
+}
+
+#[test]
+fn commands_and_events_have_the_protocol_shape() {
+    let send = Command::TurnSend(TurnSend::text("hi"));
+    assert_eq!(
+        serde_json::to_value(&send).unwrap(),
+        json!({"method": "turn.send", "params": {
+            "client_msg_id": null, "text": "hi", "images": [], "expand_skills": true,
+        }})
+    );
+    // Optional params can be left out, and unknown fields are ignored
+    let parsed: Command = serde_json::from_value(
+        json!({"method": "turn.send", "params": {"text": "hi", "later": 1}}),
+    )
+    .unwrap();
+    assert_eq!(parsed, send);
+    assert_eq!(
+        serde_json::to_value(Command::TurnCancel).unwrap(),
+        json!({"method": "turn.cancel"})
+    );
+    let parsed: Command = serde_json::from_value(json!({"method": "approval.answer",
+        "params": {"approval_id": 3, "allow": true}}))
+    .unwrap();
+    assert_eq!(
+        parsed,
+        Command::ApprovalAnswer {
+            approval_id: 3,
+            allow: true
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(Command::InfoGet { topic: Topic::Mcp }).unwrap(),
+        json!({"method": "info.get", "params": {"topic": "mcp"}})
+    );
+
+    assert_eq!(
+        serde_json::to_value(Event::TextDelta { text: "hi".into() }).unwrap(),
+        json!({"event": "text_delta", "data": {"text": "hi"}})
+    );
+    let parsed: Event = serde_json::from_value(
+        json!({"event": "turn_ended", "data": {"turn": 2, "outcome": "cancelled", "error": null, "new": 1}}),
+    )
+    .unwrap();
+    assert_eq!(
+        parsed,
+        Event::TurnEnded {
+            turn: 2,
+            outcome: Outcome::Cancelled,
+            error: None
+        }
+    );
+    assert!(parsed.is_durable());
+    assert!(
+        !Event::TextDelta {
+            text: String::new()
+        }
+        .is_durable()
+    );
+
+    assert_eq!(
+        serde_json::to_value(Response::Turn { turn: 1 }).unwrap(),
+        json!({"turn": 1})
+    );
+    assert_eq!(
+        serde_json::to_value(CommandError::busy()).unwrap(),
+        json!({"code": "busy", "message": "Wait until this reply finishes"})
+    );
+    assert_eq!(
+        serde_json::to_value(ApprovalPolicy::DenyContinue).unwrap(),
+        json!("deny-continue")
+    );
+    let row = ModelRow {
+        model: ModelInfo {
+            provider: "anthropic".into(),
+            id: "claude-opus-5-5".into(),
+            effort: Some("high".into()),
+            efforts: vec!["high".into()],
+            vision: true,
+        },
+        key: KeyStatus::AntLogin,
+    };
+    assert_eq!(
+        serde_json::to_value(&row).unwrap(),
+        json!({"provider": "anthropic", "id": "claude-opus-5-5", "effort": "high",
+               "efforts": ["high"], "vision": true, "key": "ant_login"})
+    );
+    for stop in [
+        StopReason::EndTurn,
+        StopReason::ToolUse,
+        StopReason::MaxTokens,
+        StopReason::Refusal,
+        StopReason::Other("pause".into()),
+    ] {
+        assert_eq!(parse_stop(stop_name(&stop)), stop);
+    }
+}

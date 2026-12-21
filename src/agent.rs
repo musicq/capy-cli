@@ -4,12 +4,13 @@
 //! The turn only ends when the model stops calling tools. That's the essential difference between a coding agent and a chatbot.
 //!
 //! The agent runs in a tokio background task and only knows llm's unified types, not which vendor is behind them;
-//! it doesn't know the UI's components either, and only tells the UI what happens (AgentEvent) through a channel
+//! it doesn't know who shows the conversation either, and only tells the session (session.rs) what happens
+//! (AgentEvent) through a channel
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, bail};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::llm::{
@@ -17,7 +18,11 @@ use crate::llm::{
 };
 use crate::tools;
 
-/// What the agent tells the UI
+/// Where the agent's events go: the session folds them into the history and tells its clients.
+/// Unbounded, so the agent never waits for anyone
+pub type Events = UnboundedSender<AgentEvent>;
+
+/// What the agent tells the session
 pub enum AgentEvent {
     /// A model request starts (the UI can show "thinking")
     RequestStart,
@@ -50,7 +55,7 @@ pub async fn run_turn(
     system: String,
     history: Vec<Message>,
     workspace_root: PathBuf,
-    events: Sender<AgentEvent>,
+    events: Events,
 ) {
     let ctx = Context {
         system,
@@ -70,7 +75,7 @@ async fn turn(
     model: &'static Model,
     mut ctx: Context,
     workspace_root: &Path,
-    events: &Sender<AgentEvent>,
+    events: &Events,
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
     let mut recoveries = 0;
@@ -105,7 +110,7 @@ async fn handle_reply(
     reply: AssistantMessage,
     messages: &mut Vec<Message>,
     workspace_root: &Path,
-    events: &Sender<AgentEvent>,
+    events: &Events,
     recoveries: &mut u8,
 ) -> anyhow::Result<bool> {
     let calls: Vec<_> = reply.tool_calls().cloned().collect();
@@ -160,7 +165,7 @@ async fn run_calls(
     calls: &[ToolCall],
     messages: &mut Vec<Message>,
     workspace_root: &Path,
-    events: &Sender<AgentEvent>,
+    events: &Events,
 ) -> anyhow::Result<bool> {
     for (i, call) in calls.iter().enumerate() {
         // Dry-run before approval so the user isn't prompted for an edit that is doomed to fail.
@@ -202,11 +207,7 @@ async fn run_calls(
 }
 
 /// Ask the user whether to run this tool call. If the UI closes without answering, treat it as denied
-async fn ask(
-    events: &Sender<AgentEvent>,
-    call: &ToolCall,
-    reason: &'static str,
-) -> anyhow::Result<bool> {
+async fn ask(events: &Events, call: &ToolCall, reason: &'static str) -> anyhow::Result<bool> {
     let (reply, answer) = oneshot::channel();
     emit(
         events,
@@ -219,9 +220,11 @@ async fn ask(
     Ok(answer.await.unwrap_or(false))
 }
 
-/// Send to the UI. If the UI is already gone, stop working
-fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> anyhow::Result<()> {
-    events.send(event).map_err(|_| anyhow!("the UI is closed"))
+/// Send to the session. If it's already gone, stop working
+fn emit(events: &Events, event: AgentEvent) -> anyhow::Result<()> {
+    events
+        .send(event)
+        .map_err(|_| anyhow!("the session is closed"))
 }
 
 #[cfg(test)]
@@ -229,6 +232,16 @@ mod tests {
     use super::*;
     use crate::llm::{AssistantContent, UserContent};
     use serde_json::json;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    /// Every event sent so far
+    fn drain(rx: &mut UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
 
     fn tool_reply(stop: StopReason) -> AssistantMessage {
         AssistantMessage {
@@ -250,7 +263,7 @@ mod tests {
 
     #[tokio::test]
     async fn cutoff_skips_the_whole_batch_and_retries_with_results() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut messages = Vec::new();
         let reply = tool_reply(StopReason::MaxTokens);
         let retry = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut 0)
@@ -276,7 +289,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_two_consecutive_cutoffs_are_retried() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut messages = Vec::new();
         let mut recoveries = 0;
         for _ in 0..2 {
@@ -294,7 +307,8 @@ mod tests {
         // The last reply still needs results in both histories.
         assert_eq!(messages.len(), 9);
         assert_eq!(
-            rx.try_iter()
+            drain(&mut rx)
+                .into_iter()
                 .filter(|e| matches!(e, AgentEvent::ToolResult(_)))
                 .count(),
             6
@@ -303,7 +317,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_tool_reply_resets_cutoff_count() {
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut messages = Vec::new();
         let mut recoveries = 2;
         let mut reply = tool_reply(StopReason::ToolUse);
@@ -317,7 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn text_cutoff_sends_the_ui_notice_and_stops() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = AssistantMessage {
             stop: StopReason::MaxTokens,
             content: vec![AssistantContent::Text("half writ".into())],
@@ -333,7 +347,7 @@ mod tests {
 
     #[tokio::test]
     async fn refusal_skips_calls_and_stops_without_retrying() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = tool_reply(StopReason::Refusal);
         let retry = handle_reply(reply, &mut Vec::new(), Path::new("."), &tx, &mut 0)
             .await
@@ -358,14 +372,14 @@ mod tests {
             }),
         };
         let mut messages = Vec::new();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
         let keep_going = run_calls(&[call], &mut messages, Path::new("."), &tx)
             .await
             .unwrap();
         assert!(keep_going);
 
-        let events: Vec<_> = rx.try_iter().collect();
+        let events: Vec<_> = drain(&mut rx);
         assert_eq!(events.len(), 1);
         match &events[0] {
             AgentEvent::ToolResult(result) => {
@@ -417,13 +431,13 @@ mod tests {
                 json!({"path": dir.path().join("b/c.txt"), "content": "x"}),
             ),
         ];
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut messages = Vec::new();
         let keep_going = run_calls(&calls, &mut messages, dir.path(), &tx)
             .await
             .unwrap();
         assert!(keep_going);
-        let events: Vec<_> = rx.try_iter().collect();
+        let events: Vec<_> = drain(&mut rx);
         assert_eq!(events.len(), 3);
         for (event, id) in events.iter().zip(["echo", "edit", "write"]) {
             match event {
@@ -449,7 +463,7 @@ mod tests {
             call("risky", "bash", json!({"command": command})),
             call("after", "bash", json!({"command": "echo after"})),
         ];
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let root = dir.path().to_path_buf();
         let task = tokio::spawn(async move {
             let mut messages = Vec::new();
@@ -471,8 +485,8 @@ mod tests {
         assert_eq!(reason, "deletes files recursively");
         reply.send(false).unwrap();
         assert!(!task.await.unwrap());
-        let results: Vec<_> = rx
-            .try_iter()
+        let results: Vec<_> = drain(&mut rx)
+            .into_iter()
             .map(|event| match event {
                 AgentEvent::ToolResult(r) => (r.call_id, r.content),
                 _ => panic!("only results after the denial"),
@@ -503,7 +517,7 @@ mod tests {
             "write_file",
             json!({"path": path, "content": "x"}),
         )];
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let root = project.path().to_path_buf();
         let task = tokio::spawn(async move {
             let mut messages = Vec::new();
@@ -536,13 +550,13 @@ mod tests {
             .render(model);
         let question = "Read Cargo.toml and tell me the package name. Answer with just the name.";
         let history = vec![Message::User(vec![UserContent::Text(question.to_string())])];
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let root = std::env::current_dir().unwrap();
         run_turn(model, None, system, history, root, tx).await;
 
         let mut used_tool = false;
         let mut answer = String::new();
-        for event in rx.try_iter() {
+        for event in drain(&mut rx) {
             match event {
                 AgentEvent::RequestStart => println!("-> request the model"),
                 AgentEvent::Stream(_) | AgentEvent::WebRequest => {}

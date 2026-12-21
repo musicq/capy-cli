@@ -7,7 +7,8 @@ use super::messages::Role;
 use super::model_picker::ModelPicker;
 use super::toast::ToastKind;
 use super::{App, MARKDOWN_DEMO};
-use crate::skills::{self, SkillCatalog};
+use crate::session::{SkillInfo, Topic};
+use crate::skills;
 
 /// Maximum terminal columns for a skill description in the slash popup.
 const SKILL_DESCRIPTION_WIDTH: usize = 56;
@@ -49,7 +50,8 @@ pub const COMMANDS: &[Command] = &[
         takes_args: false,
         run: |app, _, text| {
             app.messages.push(Role::User, text);
-            app.messages.push(Role::Assistant, app.registry.describe());
+            let markdown = app.info(Topic::Config);
+            app.messages.push(Role::Assistant, markdown);
         },
     },
     Command {
@@ -59,8 +61,8 @@ pub const COMMANDS: &[Command] = &[
         takes_args: false,
         run: |app, _, text| {
             app.messages.push(Role::User, text);
-            app.messages
-                .push(Role::Assistant, app.skills.describe(is_builtin));
+            let markdown = app.info(Topic::Skills);
+            app.messages.push(Role::Assistant, markdown);
         },
     },
     Command {
@@ -70,7 +72,8 @@ pub const COMMANDS: &[Command] = &[
         takes_args: false,
         run: |app, _, text| {
             app.messages.push(Role::User, text);
-            app.messages.push(Role::Assistant, crate::mcp::status());
+            let markdown = app.info(Topic::Mcp);
+            app.messages.push(Role::Assistant, markdown);
         },
     },
     Command {
@@ -124,7 +127,7 @@ fn run_model(app: &mut App, args: Option<&str>, text: String) {
 /// Open the effort picker or apply a level directly. Both stay out of the conversation.
 fn run_effort(app: &mut App, args: Option<&str>, _text: String) {
     let levels = app.effort_levels();
-    let Some(current) = app.effort_for(app.model) else {
+    let Some(current) = app.model.effort else {
         app.toast.show(
             ToastKind::Error,
             format!("{} has no effort setting", app.model.id),
@@ -156,7 +159,7 @@ pub struct Item {
 /// The popup's rows for the input box's first line: the listed built-in commands whose name starts with what's typed,
 /// followed by matching loaded skills (skipping any skill whose name collides with a built-in command).
 /// Empty means the popup is closed, including once a space follows the name (arguments are typed by hand)
-pub fn completions(line: &str, catalog: &SkillCatalog) -> Vec<Item> {
+pub fn completions(line: &str, skills: &[SkillInfo]) -> Vec<Item> {
     let Some(typed) = line.strip_prefix('/') else {
         return Vec::new();
     };
@@ -174,7 +177,7 @@ pub fn completions(line: &str, catalog: &SkillCatalog) -> Vec<Item> {
             matched: matched.clone(),
         })
         .collect();
-    for skill in catalog.skills() {
+    for skill in skills {
         let label = format!("/{}", skill.name);
         if is_builtin(&label) || !skill.name.starts_with(&typed) {
             continue;
@@ -193,7 +196,19 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::skills::{Skill, SkillKind, SkillSource};
+    use crate::skills::{Skill, SkillCatalog, SkillKind, SkillSource};
+
+    /// What the session tells the client about a catalog's skills
+    fn infos(catalog: &SkillCatalog) -> Vec<SkillInfo> {
+        catalog
+            .skills()
+            .iter()
+            .map(|skill| SkillInfo {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+            })
+            .collect()
+    }
 
     fn skill(name: &str, description: &str) -> Skill {
         Skill {
@@ -230,7 +245,7 @@ mod tests {
 
     #[test]
     fn the_popup_lists_commands_only() {
-        let empty = SkillCatalog::default();
+        let empty = infos(&SkillCatalog::default());
         let names = |line| {
             completions(line, &empty)
                 .into_iter()
@@ -253,7 +268,7 @@ mod tests {
     #[test]
     fn the_popup_lists_skills_after_builtins_with_truncation_and_collision_skip() {
         let long_desc = "A very long skill description that definitely exceeds fifty-six display columns in the popup";
-        let catalog = SkillCatalog::from_skills(
+        let catalog = infos(&SkillCatalog::from_skills(
             vec![
                 skill("review", long_desc),
                 skill("alpha", "Short\n  description"),
@@ -262,7 +277,7 @@ mod tests {
                 skill("md", "Should also be hidden"),
             ],
             None,
-        );
+        ));
         let items = completions("/", &catalog);
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(

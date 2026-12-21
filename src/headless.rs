@@ -1,36 +1,31 @@
 //! `capy -p`: run one task to completion without the TUI, for scripts and other agents.
 //!
-//! It drives the same agent loop as the TUI (agent::run_turn, same system prompt, tools and adapters) and only
-//! replaces the front end: instead of drawing AgentEvents, [`Run`] turns them into stdout/stderr output in one of
-//! three formats, and answers approval questions itself, since there's nobody to ask.
+//! It drives the same engine as the TUI (session::Session: same agent loop, system prompt, tools and adapters)
+//! and only replaces the front end: instead of drawing the session's events, [`Run`] turns them into
+//! stdout/stderr output in one of three formats.
 //!
-//! Approvals: a call that would ask in the TUI is denied unless `--allow-risky`. In the TUI a denial ends the
-//! turn so the user can say what to do instead; here nobody will, so the run carries on: the denied call's result
-//! is reworded to tell the model it can't be approved in this run, and the model gets another request to adapt.
-//! Every approval (tools::risk today, anything later that sends AgentEvent::Approve) goes through the same path.
+//! Approvals: nobody can answer them here, so the session runs with a policy instead of asking. A call that would
+//! ask in the TUI is denied unless `--allow-risky` (`deny-continue`): the denied call's result tells the model it
+//! can't be approved in this run, the model gets another request to adapt, and after 8 denials the turn fails.
+//! `--max-turns` is the session's `max_requests`.
 //!
-//! Run is a plain state machine over AgentEvents writing to any `Write`, so tests feed it scripted events;
-//! [`run`] wires it to the real agent, stdout/stderr and Ctrl+C
+//! Run is a plain state machine over session events writing to any `Write`, so tests feed it a session driven by
+//! scripted agent events; [`run`] wires it to a real session, stdout/stderr and Ctrl+C
 
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc;
 use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::agent::{self, AgentEvent};
 use crate::cli::OutputFormat;
-use crate::llm::{Message, Model, StopReason, StreamEvent, ToolCall, Usage, UserContent};
+use crate::llm::{Model, Usage};
 use crate::prompt::SessionPrompt;
-use crate::tools;
+use crate::session::{self, ApprovalPolicy, Client, Command, Session, TurnSend};
 use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, model_cost};
-
-/// After this many denied actions the model is clearly stuck on something it can't do here; stop paying for it
-const MAX_DENIALS: u32 = 8;
 
 /// How the process ends. 130 is the shell convention for "killed by SIGINT" (128 + 2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,27 +65,32 @@ pub struct Options {
     pub verbose: bool,
 }
 
-/// What the driver should do after an event
-#[derive(Debug, PartialEq, Eq)]
-pub enum Step {
-    /// Keep reading this turn's events
-    More,
-    /// The turn ended because of a denial: start another one with the history so far
-    Again,
-    /// The turn ended (successfully or with an error): print the result
-    Finished,
-    /// Stop the running turn now (--max-turns), then print the result
-    Stop,
+impl Options {
+    /// The session for this run: the chosen model and effort, and the policies that stand in for a user
+    fn config(
+        &self,
+        prompt: SessionPrompt,
+        skills: crate::skills::SkillCatalog,
+    ) -> session::Config {
+        let mut config = session::Config::new(&crate::llm::REGISTRY, prompt, skills);
+        config.model = self.model;
+        config.effort = self.effort;
+        config.approval = if self.allow_risky {
+            ApprovalPolicy::Allow
+        } else {
+            ApprovalPolicy::DenyContinue
+        };
+        config.max_requests = self.max_turns;
+        config
+    }
 }
 
-/// The state of one headless run: the conversation so far, counters for the result, and where output goes
+/// The state of one headless run: counters for the result, and where output goes
 pub struct Run<'a, O: Write, E: Write> {
     options: &'a Options,
     out: O,
     err: E,
     started: Instant,
-    /// The conversation, rebuilt from events the way the TUI does, so a run can continue after a denial
-    history: Vec<Message>,
     /// The text of the last reply: the result
     result: String,
     /// Model requests made
@@ -100,23 +100,19 @@ pub struct Run<'a, O: Write, E: Write> {
     web_requests: u64,
     usage: Usage,
     error: Option<String>,
-    /// Calls seen in replies, by id, to name and summarise their results
-    calls: HashMap<String, ToolCall>,
-    /// Calls we denied, by id, with the reason they needed approval
-    denied: HashMap<String, &'static str>,
-    /// A call was denied in the turn running now
-    denied_this_turn: bool,
-    denials: u32,
+    /// Tool names of the calls seen in replies, by id, to name their results
+    calls: HashMap<String, String>,
+    /// Why each approval was needed, by approval id
+    reasons: HashMap<u64, String>,
 }
 
 impl<'a, O: Write, E: Write> Run<'a, O, E> {
-    pub fn new(options: &'a Options, prompt: String, out: O, err: E) -> Self {
+    pub fn new(options: &'a Options, out: O, err: E) -> Self {
         Self {
             options,
             out,
             err,
             started: Instant::now(),
-            history: vec![Message::User(vec![UserContent::Text(prompt)])],
             result: String::new(),
             turns: 0,
             tool_calls: 0,
@@ -124,15 +120,8 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             usage: Usage::default(),
             error: None,
             calls: HashMap::new(),
-            denied: HashMap::new(),
-            denied_this_turn: false,
-            denials: 0,
+            reasons: HashMap::new(),
         }
-    }
-
-    /// The history to send for the next turn
-    pub fn history(&self) -> Vec<Message> {
-        self.history.clone()
     }
 
     /// The first stream-json event: what this run is using
@@ -145,40 +134,40 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
         });
     }
 
-    pub fn on_event(&mut self, event: AgentEvent) -> Step {
+    /// One session event. Returns true when the turn is over and the result can be printed
+    pub fn on_event(&mut self, event: &session::Event) -> bool {
         match event {
-            AgentEvent::RequestStart => {
-                if let Some(max) = self.options.max_turns
-                    && self.turns >= max
-                {
-                    self.error = Some(format!("stopped: reached --max-turns {max}"));
-                    return Step::Stop;
-                }
+            session::Event::RequestStarted { .. } => {
                 self.turns += 1;
                 self.stream(&Event::Request { turn: self.turns });
             }
-            AgentEvent::Stream(StreamEvent::Usage(usage)) => self.usage.add(usage),
-            // A billed DeepSeek search or fetch: part of the run's cost
-            AgentEvent::WebRequest => self.web_requests += 1,
-            // Text deltas, thinking and tool-call starts are for live display; the complete reply follows
-            AgentEvent::Stream(_) => {}
-            AgentEvent::Reply(reply) => {
-                let text = reply.text();
-                let calls: Vec<ToolCall> = reply.tool_calls().cloned().collect();
-                let stop = stop_name(&reply.stop);
+            session::Event::Usage {
+                usage,
+                web_requests,
+                ..
+            } => {
+                self.usage.add(*usage);
+                // A billed DeepSeek search or fetch: part of the run's cost
+                self.web_requests += web_requests;
+            }
+            session::Event::Reply {
+                text,
+                stop,
+                tool_calls,
+            } => {
                 if !text.is_empty() {
-                    self.stream(&Event::Assistant { text: &text, stop });
+                    self.stream(&Event::Assistant { text, stop });
                 }
                 if self.verbose() {
                     // The final reply goes to stdout; text alongside tool calls is progress
-                    if !calls.is_empty() && !text.trim().is_empty() {
+                    if !tool_calls.is_empty() && !text.trim().is_empty() {
                         let _ = writeln!(self.err, "{}", text.trim());
                     }
-                    if let Some(notice) = stop_notice(&reply.stop) {
+                    if let Some(notice) = stop_notice(stop) {
                         let _ = writeln!(self.err, "capy: {notice}");
                     }
                 }
-                for call in &calls {
+                for call in tool_calls {
                     self.tool_calls += 1;
                     self.stream(&Event::ToolCall {
                         id: &call.id,
@@ -186,53 +175,56 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
                         arguments: &call.arguments,
                     });
                     if self.verbose() {
-                        let _ = writeln!(self.err, "→ {}", one_line(&tools::describe(call)));
+                        let _ = writeln!(self.err, "→ {}", one_line(&call.title));
                     }
-                    self.calls.insert(call.id.clone(), call.clone());
+                    self.calls.insert(call.id.clone(), call.name.clone());
                 }
-                self.result = text;
-                self.history.push(Message::Assistant(reply));
+                self.result = text.clone();
             }
-            AgentEvent::Approve {
-                call,
+            session::Event::ApprovalRequested {
+                approval_id,
                 reason,
-                reply,
+                ..
             } => {
-                let allow = self.options.allow_risky;
-                // If the agent has already gone (cancelled), nobody needs the answer
-                let _ = reply.send(allow);
+                self.reasons.insert(*approval_id, reason.clone());
+            }
+            session::Event::ApprovalResolved {
+                approval_id,
+                call_id,
+                allowed,
+                ..
+            } => {
+                let reason = self.reasons.remove(approval_id).unwrap_or_default();
+                let name = self.calls.get(call_id).cloned().unwrap_or_default();
                 self.stream(&Event::Approval {
-                    id: &call.id,
-                    name: &call.name,
-                    reason,
-                    decision: if allow { "allowed" } else { "denied" },
+                    id: call_id,
+                    name: &name,
+                    reason: &reason,
+                    decision: if *allowed { "allowed" } else { "denied" },
                 });
-                if allow {
+                if *allowed {
                     if self.verbose() {
-                        let _ = writeln!(self.err, "capy: allowed {}: {reason}", call.name);
+                        let _ = writeln!(self.err, "capy: allowed {name}: {reason}");
                     }
                 } else {
                     let _ = writeln!(
                         self.err,
-                        "capy: denied {}: {reason} (use --allow-risky)",
-                        call.name
+                        "capy: denied {name}: {reason} (use --allow-risky)"
                     );
-                    self.denied.insert(call.id, reason);
-                    self.denied_this_turn = true;
-                    self.denials += 1;
                 }
             }
-            AgentEvent::ToolResult(mut result) => {
-                if let Some(reason) = self.denied.get(&result.call_id) {
-                    result.content = denial_message(reason);
-                }
-                let call = self.calls.get(&result.call_id);
-                let summary = call.map(|call| one_line(&tools::summarize(call, &result)));
-                let name = call.map(|call| call.name.clone());
+            session::Event::ToolResult {
+                call_id,
+                is_error,
+                summary,
+                ..
+            } => {
+                let summary = summary.as_deref().map(one_line);
+                let name = self.calls.get(call_id).cloned();
                 let event = Event::ToolResult {
-                    id: &result.call_id,
+                    id: call_id,
                     name: name.as_deref(),
-                    is_error: result.is_error,
+                    is_error: *is_error,
                     summary: summary.as_deref(),
                 };
                 self.stream(&event);
@@ -241,24 +233,17 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
                 {
                     let _ = writeln!(self.err, "  {summary}");
                 }
-                self.history.push(Message::ToolResult(result));
             }
-            AgentEvent::Error(error) => self.error = Some(error),
-            AgentEvent::Done => {
-                if self.error.is_some() || !std::mem::take(&mut self.denied_this_turn) {
-                    return Step::Finished;
+            session::Event::TurnEnded { error, .. } => {
+                if let Some(error) = error {
+                    self.error = Some(error.clone());
                 }
-                if self.denials >= MAX_DENIALS {
-                    self.error = Some(format!(
-                        "stopped after {} denied actions (use --allow-risky to run them)",
-                        self.denials
-                    ));
-                    return Step::Finished;
-                }
-                return Step::Again;
+                return true;
             }
+            // Text deltas and tool-call starts are for live display; the complete reply follows
+            _ => {}
         }
-        Step::More
+        false
     }
 
     /// Print the result and say how the process should exit
@@ -275,6 +260,12 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
     pub fn interrupted(mut self) -> Exit {
         self.error = Some("interrupted".into());
         self.report(Exit::Interrupted)
+    }
+
+    /// The run couldn't go on (the session refused the prompt or stopped)
+    fn failed(mut self, error: String) -> Exit {
+        self.error = Some(error);
+        self.report(Exit::Failed)
     }
 
     fn report(&mut self, exit: Exit) -> Exit {
@@ -403,30 +394,11 @@ fn to_line(event: &Event) -> String {
     serde_json::to_string(event).expect("events serialize")
 }
 
-/// What the model is told instead of the TUI's "The user denied this action": nobody can approve anything in
-/// this run, so asking again won't help, but another way of doing it might
-fn denial_message(reason: &str) -> String {
-    format!(
-        "Denied: capy is running non-interactively (capy -p) and this action needs approval ({reason}). \
-         Nobody can approve it in this run. Do the task another way if you can; otherwise finish and \
-         tell the user which command or change they need to run themselves."
-    )
-}
-
-fn stop_name(stop: &StopReason) -> &str {
+/// The notice for a reply that didn't end normally, by its stop reason's wire name
+fn stop_notice(stop: &str) -> Option<&'static str> {
     match stop {
-        StopReason::EndTurn => "end_turn",
-        StopReason::ToolUse => "tool_use",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::Refusal => "refusal",
-        StopReason::Other(reason) => reason,
-    }
-}
-
-fn stop_notice(stop: &StopReason) -> Option<&'static str> {
-    match stop {
-        StopReason::MaxTokens => Some("the reply hit the output limit and was cut off"),
-        StopReason::Refusal => Some("the model refused to answer"),
+        "max_tokens" => Some("the reply hit the output limit and was cut off"),
+        "refusal" => Some("the model refused to answer"),
         _ => None,
     }
 }
@@ -436,13 +408,7 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// What the driver loop waits on: the agent's events, or Ctrl+C
-enum Input {
-    Agent(AgentEvent),
-    Interrupt,
-}
-
-/// Run one task with the real agent, stdout, stderr and Ctrl+C
+/// Run one task with a real session, stdout, stderr and Ctrl+C
 pub fn run(options: Options, prompt: String, warning: Option<&str>) -> Exit {
     if let Some(warning) = warning {
         eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
@@ -454,8 +420,9 @@ pub fn run(options: Options, prompt: String, warning: Option<&str>) -> Exit {
             return Exit::Failed;
         }
     };
-    // MCP servers, like the TUI's. A one-shot run can't use a server that connects later, so wait until each has
-    // connected or failed (bounded by its startup_timeout_sec) before the first request
+    // MCP servers, like the TUI's: process-wide, started by the process that hosts the session. A one-shot run
+    // can't use a server that connects later, so wait until each has connected or failed (bounded by its
+    // startup_timeout_sec) before the first request
     let mcp = crate::mcp::start(runtime.handle());
     if let Some(warning) = &mcp.warning {
         eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
@@ -476,7 +443,7 @@ pub fn run(options: Options, prompt: String, warning: Option<&str>) -> Exit {
 
 /// The run itself, once the runtime and MCP servers are up
 fn drive(runtime: &tokio::runtime::Runtime, options: Options, prompt: String) -> Exit {
-    let mut session = match SessionPrompt::capture() {
+    let session_prompt = match SessionPrompt::capture() {
         Ok(session) => session,
         Err(e) => {
             eprintln!("capy: can't read the working directory: {e}");
@@ -490,72 +457,61 @@ fn drive(runtime: &tokio::runtime::Runtime, options: Options, prompt: String) ->
         std::env::var_os("CAPY_DISABLE_EXTERNAL_SKILLS").as_deref(),
     );
     let skills = crate::skills::SkillCatalog::discover(
-        session.workspace_root(),
-        session.git_root(),
+        session_prompt.workspace_root(),
+        session_prompt.git_root(),
         home.as_deref(),
         external,
     );
     if let Some(warning) = skills.warning() {
         eprintln!("capy: warning: {warning}");
     }
-    session.set_skills_section(skills.render_prompt_section());
-    let system = session.render(options.model);
-    let root: PathBuf = session.workspace_root().to_path_buf();
+    let mut client = Session::spawn(options.config(session_prompt, skills), runtime.handle());
+    let mut run = Run::new(&options, io::stdout(), io::stderr());
+    run.start(&client.snapshot.workspace_root);
+    runtime.block_on(follow(&mut client, run, prompt))
+}
 
-    // One channel for everything the loop waits on. The agent sends to its own channel (one per turn), and a
-    // small thread forwards into this one, so Ctrl+C can wake the same blocking recv without polling
-    let (tx, rx) = mpsc::channel();
-    let interrupt = tx.clone();
-    runtime.spawn(async move {
+/// Send the prompt and print the session's events until the turn ends or Ctrl+C
+async fn follow<O: Write, E: Write>(
+    client: &mut Client,
+    mut run: Run<'_, O, E>,
+    prompt: String,
+) -> Exit {
+    // Listen for Ctrl+C before the turn starts. If it can't be watched, the run just can't be interrupted
+    let (pressed, ctrl_c) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = interrupt.send(Input::Interrupt);
+            let _ = pressed.send(());
         }
     });
-
-    let mut run = Run::new(&options, prompt, io::stdout(), io::stderr());
-    run.start(session.workspace_root());
+    let interrupt = async {
+        if ctrl_c.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(interrupt);
+    // The prompt goes to the model as typed: -p doesn't expand /skill invocations
+    let send = TurnSend {
+        expand_skills: false,
+        ..TurnSend::text(prompt)
+    };
+    if let Err(e) = client.request(Command::TurnSend(send)).await {
+        return run.failed(e.message);
+    }
     loop {
-        let (events_tx, events) = mpsc::channel();
-        let handle = runtime.spawn(agent::run_turn(
-            options.model,
-            options.effort,
-            system.clone(),
-            run.history(),
-            root.clone(),
-            events_tx,
-        ));
-        let forward = tx.clone();
-        std::thread::spawn(move || {
-            for event in events {
-                if forward.send(Input::Agent(event)).is_err() {
-                    break;
-                }
-            }
-        });
-        let step = loop {
-            match rx.recv() {
-                Ok(Input::Agent(event)) => match run.on_event(event) {
-                    Step::More => {}
-                    step => break Some(step),
+        tokio::select! {
+            event = client.events.recv() => match event {
+                Some(event) => if run.on_event(&event) {
+                    return run.finish();
                 },
-                // The loop holds a sender itself, so recv only fails if that's gone; treat it like Ctrl+C
-                Ok(Input::Interrupt) | Err(_) => break None,
+                None => return run.failed("the session stopped".into()),
+            },
+            () = &mut interrupt => {
+                // Like Esc in the TUI. The session stops the agent and waits until it has dropped what it held,
+                // killing a running bash command (kill_on_drop), before it replies
+                let _ = client.request(Command::TurnCancel).await;
+                return run.interrupted();
             }
-        };
-        match step {
-            Some(Step::Again) => continue,
-            Some(Step::Finished) => return run.finish(),
-            Some(Step::Stop) | None => {
-                // Like Esc in the TUI: the task stops at its next await and drops what it holds, killing a
-                // running bash command (kill_on_drop). Wait for that before exiting
-                handle.abort();
-                let _ = runtime.block_on(handle);
-                return match step {
-                    None => run.interrupted(),
-                    _ => run.finish(),
-                };
-            }
-            Some(Step::More) => unreachable!("handled in the loop"),
         }
     }
 }
@@ -563,8 +519,14 @@ fn drive(runtime: &tokio::runtime::Runtime, options: Options, prompt: String) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{AssistantContent, AssistantMessage, ToolResult};
+    use crate::agent::AgentEvent;
+    use crate::llm::{
+        AssistantContent, AssistantMessage, Message, StopReason, StreamEvent, ToolCall, ToolResult,
+    };
+    use crate::session::{MAX_DENIALS, ManualRun};
+    use crate::skills::SkillCatalog;
     use serde_json::json;
+    use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::oneshot;
 
     fn options(format: OutputFormat) -> Options {
@@ -634,6 +596,91 @@ mod tests {
         ]
     }
 
+    /// What the session did after an agent event, as seen from outside
+    #[derive(Debug, PartialEq, Eq)]
+    enum Step {
+        /// Still in the same agent run
+        More,
+        /// The run ended because of a denial: the session started another one with the history so far
+        Again,
+        /// The turn ended (successfully or with an error): the result can be printed
+        Finished,
+        /// The session stopped the running agent (--max-turns) and ended the turn
+        Stop,
+    }
+
+    /// A real session for `options`, whose agent runs the test drives by hand, and a Run printing its events
+    struct Harness<'a, O: Write, E: Write> {
+        _runtime: tokio::runtime::Runtime,
+        client: Client,
+        runs: std::sync::mpsc::Receiver<ManualRun>,
+        /// The agent run in progress
+        agent: Option<UnboundedSender<AgentEvent>>,
+        run: Run<'a, O, E>,
+        finished: bool,
+    }
+
+    impl<'a, O: Write, E: Write> Harness<'a, O, E> {
+        /// Start the session and send it the prompt "task"
+        fn new(options: &'a Options, out: O, err: E) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let prompt = SessionPrompt::capture().unwrap();
+            let mut config = options.config(prompt, SkillCatalog::default());
+            let (manual, runs) = std::sync::mpsc::channel();
+            config.manual = Some(manual);
+            let client = Session::spawn(config, runtime.handle());
+            let send = TurnSend {
+                expand_skills: false,
+                ..TurnSend::text("task")
+            };
+            client.blocking(Command::TurnSend(send)).unwrap();
+            let agent = runs.try_recv().ok().map(|run| run.events);
+            let mut harness = Self {
+                _runtime: runtime,
+                client,
+                runs,
+                agent,
+                run: Run::new(options, out, err),
+                finished: false,
+            };
+            harness.forward();
+            harness
+        }
+
+        /// Hand the Run what the session has emitted. Returns true once the turn is over
+        fn forward(&mut self) -> bool {
+            while let Ok(event) = self.client.events.try_recv() {
+                self.finished |= self.run.on_event(&event);
+            }
+            self.finished
+        }
+
+        /// Send one event as the agent, and see what the session did with it
+        fn feed(&mut self, event: AgentEvent) -> Step {
+            if self.finished {
+                return Step::Finished;
+            }
+            let done = matches!(event, AgentEvent::Done);
+            if let Some(agent) = &self.agent {
+                let _ = agent.send(event);
+            }
+            self.client.sync();
+            if self.forward() {
+                return if done { Step::Finished } else { Step::Stop };
+            }
+            if !done {
+                return Step::More;
+            }
+            self.agent = self.runs.try_recv().ok().map(|run| run.events);
+            assert!(self.agent.is_some(), "the turn neither ended nor went on");
+            Step::Again
+        }
+
+        fn history(&self) -> Vec<Message> {
+            self.client.history()
+        }
+    }
+
     struct Output {
         exit: Exit,
         out: String,
@@ -641,18 +688,21 @@ mod tests {
         steps: Vec<Step>,
     }
 
-    /// Feed events to a Run until it says the turn is over, then finish it
+    /// Feed events to a session until it says the turn is over, then finish the Run
     fn drive(options: &Options, events: Vec<AgentEvent>) -> Output {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut run = Run::new(options, "task".into(), &mut out, &mut err);
+        let mut harness = Harness::new(options, &mut out, &mut err);
         let mut steps = Vec::new();
         for event in events {
-            let step = run.on_event(event);
+            if harness.finished {
+                break;
+            }
+            let step = harness.feed(event);
             if step != Step::More {
                 steps.push(step);
             }
         }
-        let exit = run.finish();
+        let exit = harness.run.finish();
         Output {
             exit,
             out: String::from_utf8(out).unwrap(),
@@ -757,7 +807,7 @@ mod tests {
     fn start_event_names_the_setup() {
         let options = options(OutputFormat::StreamJson);
         let mut out = Vec::new();
-        let mut run = Run::new(&options, "task".into(), &mut out, Vec::new());
+        let mut run = Run::new(&options, &mut out, Vec::new());
         run.start(std::path::Path::new("/work"));
         drop(run);
         assert_eq!(
@@ -790,20 +840,20 @@ mod tests {
         let options = options(OutputFormat::StreamJson);
         let (answer, decision) = oneshot::channel();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut run = Run::new(&options, "task".into(), &mut out, &mut err);
+        let mut run = Harness::new(&options, &mut out, &mut err);
         for event in risky_turn(answer) {
-            assert_eq!(run.on_event(event), Step::More);
+            assert_eq!(run.feed(event), Step::More);
         }
         assert_eq!(decision.blocking_recv(), Ok(false));
         // What run_calls sends after a denial
-        run.on_event(result("r1", "The user denied this action", true));
-        run.on_event(result(
+        run.feed(result("r1", "The user denied this action", true));
+        run.feed(result(
             "r2",
             "Not run: the user denied an earlier action",
             true,
         ));
         // The turn ended on a denial, so the model gets another request with the results
-        assert_eq!(run.on_event(AgentEvent::Done), Step::Again);
+        assert_eq!(run.feed(AgentEvent::Done), Step::Again);
         let history = run.history();
         assert_eq!(history.len(), 4);
         let Message::ToolResult(denied) = &history[2] else {
@@ -829,10 +879,10 @@ mod tests {
             AgentEvent::RequestStart,
             reply("I can't push here.", vec![]),
         ] {
-            run.on_event(event);
+            run.feed(event);
         }
-        assert_eq!(run.on_event(AgentEvent::Done), Step::Finished);
-        assert_eq!(run.finish(), Exit::Success);
+        assert_eq!(run.feed(AgentEvent::Done), Step::Finished);
+        assert_eq!(run.run.finish(), Exit::Success);
 
         let err = String::from_utf8(err).unwrap();
         assert_eq!(
@@ -883,14 +933,14 @@ mod tests {
     fn a_model_that_keeps_trying_is_stopped() {
         let options = options(OutputFormat::Text);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut run = Run::new(&options, "task".into(), &mut out, &mut err);
+        let mut run = Harness::new(&options, &mut out, &mut err);
         for round in 1..=MAX_DENIALS {
             let (answer, _decision) = oneshot::channel();
             for event in risky_turn(answer) {
-                run.on_event(event);
+                run.feed(event);
             }
-            run.on_event(result("r1", "The user denied this action", true));
-            let step = run.on_event(AgentEvent::Done);
+            run.feed(result("r1", "The user denied this action", true));
+            let step = run.feed(AgentEvent::Done);
             let expected = if round < MAX_DENIALS {
                 Step::Again
             } else {
@@ -898,7 +948,7 @@ mod tests {
             };
             assert_eq!(step, expected, "round {round}");
         }
-        assert_eq!(run.finish(), Exit::Failed);
+        assert_eq!(run.run.finish(), Exit::Failed);
         assert!(out.is_empty());
         let err = String::from_utf8(err).unwrap();
         assert!(
@@ -961,9 +1011,9 @@ mod tests {
     fn interrupt_reports_and_exits_130() {
         let options = options(OutputFormat::Json);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut run = Run::new(&options, "task".into(), &mut out, &mut err);
-        run.on_event(AgentEvent::RequestStart);
-        assert_eq!(run.interrupted(), Exit::Interrupted);
+        let mut run = Harness::new(&options, &mut out, &mut err);
+        run.feed(AgentEvent::RequestStart);
+        assert_eq!(run.run.interrupted(), Exit::Interrupted);
         assert_eq!(String::from_utf8(err).unwrap(), "capy: interrupted\n");
         let result = &lines(&String::from_utf8(out).unwrap())[0];
         assert_eq!(result["error"], "interrupted");

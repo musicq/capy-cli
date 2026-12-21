@@ -1,4 +1,4 @@
-//! Turns the agent's events into what the message area shows.
+//! Turns the session's events into what the message area shows.
 //!
 //! A model request grows on screen like this:
 //! the input box shows elapsed time until the first text or tool call. Thinking stays out of the message area
@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::messages::{MessageList, Role};
-use crate::llm::{AssistantMessage, StopReason, StreamEvent, ToolCall, ToolResult};
-use crate::tools;
+use crate::llm::StopReason;
+use crate::session::CallInfo;
 
 #[derive(Default)]
 pub struct TurnView {
@@ -21,8 +21,8 @@ pub struct TurnView {
     /// Tool calls already started in this request: message index and tool name, in order.
     /// The name is kept so a call that never completes still says which tool it was (a folded run counts calls by name)
     started_tools: Vec<(usize, String)>,
-    /// Tool calls without a result yet: call id -> (message index, the call)
-    running_tools: HashMap<String, (usize, ToolCall)>,
+    /// Tool calls without a result yet: call id -> (message index, the call's title)
+    running_tools: HashMap<String, (usize, String)>,
 }
 
 impl TurnView {
@@ -38,42 +38,41 @@ impl TurnView {
         Some(self.thinking_since?.elapsed().as_secs())
     }
 
-    pub fn stream(&mut self, messages: &mut MessageList, event: StreamEvent) {
-        match event {
-            // The thinking isn't shown (it's too long); the "thinking" above the input is the only sign.
-            // The full thinking is in Reply; App stores it in the history and it's sent back unchanged next time
-            StreamEvent::ThinkingDelta(_) => {}
-            StreamEvent::TextDelta(delta) => {
-                self.thinking_since = None;
-                match &mut self.text {
-                    Some((index, text)) => {
-                        text.push_str(&delta);
-                        messages.set_text(*index, text.clone());
-                    }
-                    None => {
-                        let index = messages.push(Role::Assistant, delta.clone());
-                        self.text = Some((index, delta));
-                    }
-                }
+    /// A piece of reply text. The thinking isn't shown (it's too long, and the session doesn't send it); the
+    /// "thinking" above the input is the only sign
+    pub fn text_delta(&mut self, messages: &mut MessageList, delta: String) {
+        self.thinking_since = None;
+        match &mut self.text {
+            Some((index, text)) => {
+                text.push_str(&delta);
+                messages.set_text(*index, text.clone());
             }
-            StreamEvent::ToolCallStart { name } => {
-                self.thinking_since = None;
-                let index = messages.push(Role::Tool, format!("{name} …"));
-                self.started_tools.push((index, name));
+            None => {
+                let index = messages.push(Role::Assistant, delta.clone());
+                self.text = Some((index, delta));
             }
-            // Usage is accumulated by App before events reach TurnView
-            StreamEvent::Usage(_) => {}
-            // Done never reaches the UI: when the agent gets it, it sends Reply
-            StreamEvent::Done(_) => {}
         }
     }
 
+    /// A tool call has started; its arguments are still on the way
+    pub fn tool_call_start(&mut self, messages: &mut MessageList, name: String) {
+        self.thinking_since = None;
+        let index = messages.push(Role::Tool, format!("{name} …"));
+        self.started_tools.push((index, name));
+    }
+
     /// The complete reply of one request arrived: add notices like truncation, replace tool calls with full descriptions
-    pub fn reply(&mut self, messages: &mut MessageList, reply: &AssistantMessage) {
+    pub fn reply(
+        &mut self,
+        messages: &mut MessageList,
+        reply_text: &str,
+        stop: &StopReason,
+        tool_calls: &[CallInfo],
+    ) {
         self.thinking_since = None;
 
-        let mut text = reply.text();
-        if let Some(notice) = stop_notice(&reply.stop) {
+        let mut text = reply_text.to_string();
+        if let Some(notice) = stop_notice(stop) {
             text.push_str(&format!("\n\n⚠ {notice}"));
         }
         match self.text.take() {
@@ -86,50 +85,47 @@ impl TurnView {
 
         // Calls already shown as "tool name ..." while streaming get the full description; others get a new entry
         let started = std::mem::take(&mut self.started_tools);
-        for (i, call) in reply.tool_calls().enumerate() {
-            let description = tools::describe(call);
+        for (i, call) in tool_calls.iter().enumerate() {
             let index = match started.get(i) {
                 Some(&(index, _)) => {
-                    messages.set_text(index, description);
+                    messages.set_text(index, call.title.clone());
                     index
                 }
-                None => messages.push(Role::Tool, description),
+                None => messages.push(Role::Tool, call.title.clone()),
             };
             self.running_tools
-                .insert(call.id.clone(), (index, call.clone()));
+                .insert(call.id.clone(), (index, call.title.clone()));
         }
         // Tool calls started in the stream but missing from the reply (Claude drops earlier ones when another model takes over after a refusal)
-        for (index, name) in started.iter().skip(reply.tool_calls().count()) {
+        for (index, name) in started.iter().skip(tool_calls.len()) {
             messages.set_text(*index, format!("{name}\n✗ abandoned"));
             messages.finish(*index);
         }
     }
 
     /// Ask the user to approve a tool call. The question itself is in the approval panel below; here we only mark the state
-    pub fn ask_approval(&mut self, messages: &mut MessageList, call: &ToolCall) {
-        if let Some((index, _)) = self.running_tools.get(&call.id) {
-            let text = format!("{}\nwaiting for you (see below)", tools::describe(call));
+    pub fn ask_approval(&mut self, messages: &mut MessageList, call_id: &str) {
+        if let Some((index, title)) = self.running_tools.get(call_id) {
+            let text = format!("{title}\nwaiting for you (see below)");
             messages.set_text(*index, text);
         }
     }
 
     /// The user answered: remove the question and show a state until the result comes back
     pub fn answered(&mut self, messages: &mut MessageList, call_id: &str, allowed: bool) {
-        if let Some((index, call)) = self.running_tools.get(call_id) {
+        if let Some((index, title)) = self.running_tools.get(call_id) {
             let state = if allowed { "running…" } else { "denied" };
-            messages.set_text(*index, format!("{}\n{state}", tools::describe(call)));
+            messages.set_text(*index, format!("{title}\n{state}"));
         }
     }
 
-    /// The user pressed Esc to cancel this turn. Returns the ids of tool calls without a result:
-    /// the history must get results for them, or the next API request fails
-    pub fn cancel(&mut self, messages: &mut MessageList) -> Vec<String> {
+    /// The turn was cancelled (Esc). The session gives the calls without a result their "cancelled" results;
+    /// here they're only marked
+    pub fn cancel(&mut self, messages: &mut MessageList) {
         self.thinking_since = None;
-        let mut unfinished = Vec::new();
-        for (id, (index, call)) in self.running_tools.drain() {
-            messages.set_text(index, format!("{}\n✗ cancelled", tools::describe(&call)));
+        for (_, (index, title)) in self.running_tools.drain() {
+            messages.set_text(index, format!("{title}\n✗ cancelled"));
             messages.finish(index);
-            unfinished.push(id);
         }
         // Tool calls still being written (arguments not complete) get marked too
         for (index, name) in &self.started_tools {
@@ -139,16 +135,21 @@ impl TurnView {
         messages.push(Role::Assistant, "⚠ cancelled".to_string());
         messages.fold_tool_runs();
         *self = TurnView::default();
-        unfinished
     }
 
-    /// A tool result came back; fill it in under its call
-    pub fn tool_result(&mut self, messages: &mut MessageList, result: &ToolResult) {
-        if let Some((index, call)) = self.running_tools.remove(&result.call_id) {
-            let summary = tools::summarize(&call, result);
-            messages.set_text(index, format!("{}\n{summary}", tools::describe(&call)));
+    /// A tool result came back; fill it in under its call. The session summarised it (tools::summarize, detail)
+    pub fn tool_result(
+        &mut self,
+        messages: &mut MessageList,
+        call_id: &str,
+        summary: Option<String>,
+        detail: Option<String>,
+    ) {
+        if let Some((index, title)) = self.running_tools.remove(call_id) {
+            let summary = summary.unwrap_or_default();
+            messages.set_text(index, format!("{title}\n{summary}"));
             messages.finish(index);
-            if let Some(detail) = tools::detail(&call, result) {
+            if let Some(detail) = detail {
                 messages.set_detail(index, detail);
             }
         }
@@ -159,7 +160,7 @@ impl TurnView {
         messages.push(Role::Assistant, format!("⚠ request failed: {error}"));
     }
 
-    /// The turn is over (after an error too: the agent always sends Done last).
+    /// The turn is over (after an error too: the session always ends a turn with turn_ended).
     /// Its runs of tool calls fold into summary lines now that nobody is watching them progress
     pub fn done(&mut self, messages: &mut MessageList) {
         messages.fold_tool_runs();

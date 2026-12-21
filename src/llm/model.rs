@@ -39,7 +39,7 @@ pub struct Compat {
 pub(super) const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Optional list prices in USD per million tokens. Any omitted component has an unknown cost.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Price {
     /// Base input tokens (cache misses on DeepSeek)
