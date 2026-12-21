@@ -435,7 +435,7 @@ mod tests {
         let ctx = Context {
             system: "you are capy".to_string(),
             messages: vec![user("hi"), Message::Assistant(reply), user("bye")],
-            tools: Vec::new(),
+            ..Context::default()
         };
         assert_eq!(
             request_body(deepseek(), &ctx)["messages"],
@@ -531,7 +531,6 @@ mod tests {
 
         // The next request: with the tool definitions, the calls just made and the tool results
         let ctx = Context {
-            system: String::new(),
             messages: vec![
                 Message::Assistant(reply),
                 Message::ToolResult(ToolResult {
@@ -545,6 +544,7 @@ mod tests {
                 description: "read a file".to_string(),
                 parameters: json!({"type": "object"}),
             }],
+            ..Context::default()
         };
         assert_eq!(
             request_body(deepseek(), &ctx),

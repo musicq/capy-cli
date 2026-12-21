@@ -32,6 +32,8 @@ pub struct Compat {
     pub refusal_fallbacks: bool,
 }
 
+pub(super) const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
 /// Everything an adapter needs after applying the config. Avoid Debug because a model can hold a key.
 pub struct Model {
     /// Groups models that share settings and distinguishes the same id on different services.
@@ -49,8 +51,10 @@ pub struct Model {
     pub(super) api_key_env: Option<String>,
     /// Output limit per request. Leave it out for the server default unless the API requires a limit.
     pub max_tokens: Option<u32>,
-    /// Thinking effort. None leaves the choice to the server and avoids unsupported parameters.
+    /// Default thinking effort. None leaves the choice to the server and avoids unsupported parameters.
     pub effort: Option<&'static str>,
+    /// In cycling order. Empty for models without an effort control.
+    pub efforts: &'static [&'static str],
     /// Stop images in the UI when the model can't see them, before the API rejects the request.
     pub vision: bool,
     /// Only enable the protocol extensions this particular model understands.
@@ -78,6 +82,7 @@ impl Model {
             api_key_env: None,
             max_tokens: None,
             effort: None,
+            efforts: &[],
             vision: false,
             compat: Compat::default(),
         }
@@ -137,6 +142,7 @@ pub(super) fn builtins() -> Vec<Model> {
     let claude = |id, effort, refusal_fallbacks| Model {
         max_tokens: Some(128_000),
         effort: Some(effort),
+        efforts: CLAUDE_EFFORTS,
         vision: true,
         compat: Compat {
             adaptive_thinking: true,

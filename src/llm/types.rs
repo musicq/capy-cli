@@ -120,6 +120,8 @@ pub enum StopReason {
 /// The full context sent to the model. Owned types, so the whole thing can be moved into a background task
 #[derive(Debug, Clone, Default)]
 pub struct Context {
+    /// Session choice for this turn, including requests after tool calls.
+    pub effort: Option<&'static str>,
     /// System prompt; not sent when empty
     pub system: String,
     pub messages: Vec<Message>,

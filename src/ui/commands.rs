@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use super::messages::Role;
+use super::model_picker::ModelPicker;
 use super::toast::ToastKind;
 use super::{App, MARKDOWN_DEMO};
 
@@ -46,7 +47,7 @@ pub const COMMANDS: &[Command] = &[
         listed: true,
         args: Some(Completer {
             values: effort_levels,
-            current: |app| app.model.effort.map(String::from),
+            current: |app| app.effort_for(app.model).map(String::from),
         }),
         run: run_effort,
     },
@@ -102,13 +103,26 @@ fn run_model(app: &mut App, args: Option<&str>, text: String) {
     }
 }
 
-/// TODO(merge): the /effort change implements this (no argument: open the effort picker; a level: switch to it).
-/// Until then it only says so, rather than sending "/effort" to the model
-fn run_effort(app: &mut App, _args: Option<&str>, _text: String) {
-    app.toast.show(
-        ToastKind::Error,
-        "/effort isn't available in this build yet",
-    );
+/// Open the effort picker or apply a level directly. Both stay out of the conversation.
+fn run_effort(app: &mut App, args: Option<&str>, _text: String) {
+    let levels = app.effort_levels();
+    let Some(current) = app.effort_for(app.model) else {
+        app.toast.show(
+            ToastKind::Error,
+            format!("{} has no effort setting", app.model.id),
+        );
+        return;
+    };
+    match args {
+        None => app.picker = Some(ModelPicker::efforts(levels, current)),
+        Some(argument) => match levels.iter().copied().find(|&level| level == argument) {
+            Some(level) => app.confirm_effort(level),
+            None => app.toast.show(
+                ToastKind::Error,
+                format!("Unknown effort. Choose {}", levels.join(", ")),
+            ),
+        },
+    }
 }
 
 /// Every model `/model` can switch to, by the name it takes
@@ -121,11 +135,12 @@ fn model_names(app: &App) -> Vec<String> {
 }
 
 /// The thinking effort levels the current model accepts.
-/// TODO(merge): the /effort change knows each model's levels; wire this to it. Until then, the five Claude levels
-fn effort_levels(_app: &App) -> Vec<String> {
-    ["low", "medium", "high", "xhigh", "max"]
+fn effort_levels(app: &App) -> Vec<String> {
+    app.effort_levels()
+        .iter()
+        .copied()
         .map(String::from)
-        .to_vec()
+        .collect()
 }
 
 /// One row of the popup

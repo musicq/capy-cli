@@ -1,8 +1,8 @@
 //! The model picker: `/model` (or a click on the model label) opens it in place of the input box, like the approval panel.
 //!
-//! While it's shown it takes all keys: ↑↓ (or Ctrl+P / Ctrl+N) move the cursor and wrap around, Enter switches to the
-//! highlighted model, Esc closes it, and typing filters the list. Hovering a row highlights it, a click on a row switches.
-//! It only gets plain rows, so it doesn't depend on the model table's types
+//! ↑↓ (or Ctrl+P / Ctrl+N) move the cursor, typing filters, and Enter or a click chooses a row.
+//! For adjustable models, ←→ preview the effort and choosing a row opens a second step to confirm it.
+//! Esc goes back one step. Standalone `/effort` uses the same effort list without a model step.
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -43,7 +43,8 @@ pub struct PickerRow {
     /// The model name, e.g. "claude-opus-5-5"
     pub id: String,
     /// Thinking effort, e.g. "high". None = not shown
-    pub effort: Option<String>,
+    pub effort: Option<&'static str>,
+    pub efforts: &'static [&'static str],
     /// Whether the model can see images
     pub vision: bool,
     pub key: KeyStatus,
@@ -59,17 +60,25 @@ impl PickerRow {
 /// What the user decided. Switch carries the index of the row in the list given to new
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PickerAction {
-    Switch(usize),
+    Switch(usize, Option<&'static str>),
+    Effort(&'static str),
     Cancel,
 }
 
+enum Rows {
+    Models(Vec<PickerRow>),
+    Efforts(&'static [&'static str]),
+}
+
 pub struct ModelPicker {
-    rows: Vec<PickerRow>,
-    /// Index into rows of the model in use now; it gets the "●" mark and the cursor starts on it
+    rows: Rows,
+    /// Retain the whole model list during the effort step so Esc restores its filter, scroll and previews.
+    back: Option<Box<ModelPicker>>,
+    /// The active model or effort level gets the "●" mark and the cursor starts on it
     current: usize,
     /// Indices into rows grouped by provider: providers in the order they first appear, models in registry order
     order: Vec<usize>,
-    /// What the user typed to filter, matched case-insensitively against provider/id
+    /// What the user typed to filter, matched against provider/id or effort
     filter: String,
     /// The rows that pass the filter, in display order (indices into rows)
     matches: Vec<usize>,
@@ -79,8 +88,8 @@ pub struct ModelPicker {
     scroll: usize,
     /// How many rows fit when last drawn; page keys and the wheel go by it
     visible: usize,
-    /// The left button was pressed on this row (an index into rows). Only counts as a click if released on the same row
-    pressed: Option<usize>,
+    /// Press and release must agree on both the row and arrow direction (zero for the row itself).
+    pressed: Option<(usize, isize)>,
     /// Column widths, worked out once from all rows so the columns don't jump while filtering
     provider_width: usize,
     id_width: usize,
@@ -101,12 +110,39 @@ impl ModelPicker {
             let provider = &rows[i].provider;
             order.extend((i..rows.len()).filter(|&j| rows[j].provider == *provider));
         }
-        let width = |f: fn(&PickerRow) -> usize| rows.iter().map(f).max().unwrap_or(0);
-        let provider_width = width(|r| r.provider.width());
-        let id_width = width(|r| r.id.width()).min(MAX_ID_WIDTH);
-        let effort_width = width(|r| r.effort.as_deref().map_or(0, str::width));
+        Self::panel(Rows::Models(rows), current, order)
+    }
+
+    pub fn efforts(levels: &'static [&'static str], current: &'static str) -> Self {
+        let index = levels
+            .iter()
+            .position(|&level| level == current)
+            .expect("supported effort");
+        Self::panel(Rows::Efforts(levels), index, (0..levels.len()).collect())
+    }
+
+    fn panel(rows: Rows, current: usize, order: Vec<usize>) -> Self {
+        let models: &[PickerRow] = match &rows {
+            Rows::Models(models) => models,
+            Rows::Efforts(_) => &[],
+        };
+        let provider_width = models.iter().map(|r| r.provider.width()).max().unwrap_or(0);
+        let id_width = models
+            .iter()
+            .map(|r| r.id.width())
+            .max()
+            .unwrap_or(0)
+            .min(MAX_ID_WIDTH);
+        // Reserve both arrow slots even on plain rows so the vision and key columns stay put.
+        let effort_width = models
+            .iter()
+            .flat_map(|r| r.efforts)
+            .map(|level| level.width() + 4)
+            .max()
+            .unwrap_or(0);
         let mut picker = ModelPicker {
             rows,
+            back: None,
             current,
             order,
             filter: String::new(),
@@ -130,15 +166,19 @@ impl ModelPicker {
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<PickerAction> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            KeyCode::Left => self.cycle(-1),
+            KeyCode::Right => self.cycle(1),
             KeyCode::Up => self.step(-1),
             KeyCode::Down => self.step(1),
             KeyCode::Char('p') if ctrl => self.step(-1),
             KeyCode::Char('n') if ctrl => self.step(1),
             KeyCode::PageUp => self.page(-1),
             KeyCode::PageDown => self.page(1),
-            // No match: nothing to switch to, Enter does nothing
-            KeyCode::Enter => return self.selected().map(PickerAction::Switch),
-            KeyCode::Esc => return Some(PickerAction::Cancel),
+            KeyCode::Enter => return self.choose(),
+            KeyCode::Esc => match self.back.take() {
+                Some(models) => *self = *models,
+                None => return Some(PickerAction::Cancel),
+            },
             KeyCode::Backspace => {
                 if self.filter.pop().is_some() {
                     self.refilter();
@@ -164,7 +204,7 @@ impl ModelPicker {
         self.refilter();
     }
 
-    /// Mouse: moving over a row highlights it, press and release on the same row switches to it,
+    /// Mouse: moving over a row highlights it, press and release on the same row chooses it,
     /// the wheel over the panel scrolls the list
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<PickerAction> {
         let pos = Position::new(mouse.column, mouse.row);
@@ -176,15 +216,20 @@ impl ModelPicker {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                self.pressed = row.map(|entry| self.matches[entry]);
+                self.pressed = row.map(|entry| self.target(entry, pos));
             }
             // Pressing, dragging to another row and releasing means the user changed their mind
             MouseEventKind::Up(MouseButton::Left) => {
                 let pressed = self.pressed.take();
                 if let Some(entry) = row
-                    && pressed == Some(self.matches[entry])
+                    && let Some((index, direction)) = pressed
+                    && self.target(entry, pos) == (index, direction)
                 {
-                    return pressed.map(PickerAction::Switch);
+                    if direction == 0 {
+                        self.cursor = entry;
+                        return self.choose();
+                    }
+                    self.cycle(direction);
                 }
             }
             MouseEventKind::ScrollUp if self.area.contains(pos) => self.scroll_by(-WHEEL_ROWS),
@@ -207,12 +252,78 @@ impl ModelPicker {
     /// Height of the panel: 2 border rows (title on top, keys at the bottom) + one row per model, at most MAX_ROWS.
     /// It goes by all models, not just the matching ones, so the panel doesn't jump while typing a filter
     pub fn height(&self) -> u16 {
-        2 + self.rows.len().clamp(1, MAX_ROWS) as u16
+        2 + self.order.len().clamp(1, MAX_ROWS) as u16
     }
 
     /// The highlighted row (an index into rows); None when nothing matches
     fn selected(&self) -> Option<usize> {
         self.matches.get(self.cursor).copied()
+    }
+
+    /// Only return a decision after the last step. A filter with no matches leaves the panel open.
+    fn choose(&mut self) -> Option<PickerAction> {
+        let index = self.selected()?;
+        match &self.rows {
+            Rows::Models(rows) => {
+                let row = &rows[index];
+                let Some(level) = row.effort.filter(|_| !row.efforts.is_empty()) else {
+                    return Some(PickerAction::Switch(index, row.effort));
+                };
+                let next = Self::efforts(row.efforts, level);
+                let models = std::mem::replace(self, next);
+                self.back = Some(Box::new(models));
+                None
+            }
+            Rows::Efforts(levels) => {
+                let level = levels[index];
+                Some(match &self.back {
+                    Some(models) => PickerAction::Switch(models.selected()?, Some(level)),
+                    None => PickerAction::Effort(level),
+                })
+            }
+        }
+    }
+
+    fn adjustable(&self) -> Option<&PickerRow> {
+        let Rows::Models(rows) = &self.rows else {
+            return None;
+        };
+        let row = &rows[self.selected()?];
+        (!row.efforts.is_empty()).then_some(row)
+    }
+
+    fn cycle(&mut self, direction: isize) {
+        let Some(i) = self.selected() else { return };
+        let Rows::Models(rows) = &mut self.rows else {
+            return;
+        };
+        let row = &mut rows[i];
+        if let Some(current) = row
+            .efforts
+            .iter()
+            .position(|&level| Some(level) == row.effort)
+        {
+            let next = (current as isize + direction).rem_euclid(row.efforts.len() as isize);
+            row.effort = Some(row.efforts[next as usize]);
+        }
+    }
+
+    fn target(&self, entry: usize, pos: Position) -> (usize, isize) {
+        let index = self.matches[entry];
+        if entry == self.cursor
+            && let Some(level) = self.adjustable().and_then(|r| r.effort)
+        {
+            // Cursor and current marks, provider, id, and two column gaps precede "‹ level ›".
+            let left = 4 + self.provider_width + self.id_width + 2 * GAP.width();
+            let x = usize::from(pos.x - self.list.x);
+            if x == left {
+                return (index, -1);
+            }
+            if x == left + level.width() + 3 {
+                return (index, 1);
+            }
+        }
+        (index, 0)
     }
 
     /// The entry of matches drawn at pos, if any
@@ -259,7 +370,10 @@ impl ModelPicker {
             .order
             .iter()
             .copied()
-            .filter(|&i| self.rows[i].name().to_lowercase().contains(&needle))
+            .filter(|&i| match &self.rows {
+                Rows::Models(rows) => rows[i].name().to_lowercase().contains(&needle),
+                Rows::Efforts(levels) => levels[i].contains(&needle),
+            })
             .collect();
         let at = |row: usize| self.matches.iter().position(|&i| i == row);
         self.cursor = before
@@ -269,16 +383,10 @@ impl ModelPicker {
         self.scroll = 0;
     }
 
-    /// One model row. The provider is only written on the first row of its group (and the first one shown),
+    /// One row. In the model list the provider is only written on the first row of its group (and the first one shown),
     /// so the groups stand apart
     fn row_line(&self, entry: usize, first_shown: bool) -> Line<'static> {
         let i = self.matches[entry];
-        let row = &self.rows[i];
-        let quiet = Style::new().fg(MODEL_LABEL);
-        let group_start = first_shown
-            || entry == 0
-            || self.rows[self.matches[entry - 1]].provider != row.provider;
-
         let mut spans = Vec::new();
         let id_style = if entry == self.cursor {
             spans.push(Span::styled("› ", Style::new().fg(ACCENT).bold()));
@@ -292,6 +400,18 @@ impl ModelPicker {
         } else {
             spans.push(Span::raw("  "));
         }
+        let rows = match &self.rows {
+            Rows::Efforts(levels) => {
+                spans.push(Span::styled(levels[i], id_style));
+                return Line::from(spans);
+            }
+            Rows::Models(rows) => rows,
+        };
+        let row = &rows[i];
+        let quiet = Style::new().fg(MODEL_LABEL);
+        let group_start =
+            first_shown || entry == 0 || rows[self.matches[entry - 1]].provider != row.provider;
+
         let provider = if group_start {
             row.provider.as_str()
         } else {
@@ -308,11 +428,13 @@ impl ModelPicker {
         ));
         if self.effort_width > 0 {
             spans.push(Span::raw(GAP));
-            let effort = row.effort.as_deref().unwrap_or("");
-            spans.push(Span::styled(
-                pad(effort, self.effort_width),
-                quiet.add_modifier(Modifier::DIM),
-            ));
+            let level = row.effort.unwrap_or("");
+            let (effort, style) = if entry == self.cursor && !row.efforts.is_empty() {
+                (format!("‹ {level} ›"), id_style)
+            } else {
+                (format!("  {level}"), quiet.add_modifier(Modifier::DIM))
+            };
+            spans.push(Span::styled(pad(&effort, self.effort_width), style));
         }
         spans.push(Span::raw(GAP));
         spans.push(Span::styled(
@@ -337,17 +459,28 @@ impl ModelPicker {
 /// &mut: drawing also fixes the scroll position and records where the rows are, for the mouse
 impl Widget for &mut ModelPicker {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        let (title, empty) = match &self.rows {
+            Rows::Models(_) => (" Switch model ".to_owned(), "    no matching model"),
+            Rows::Efforts(_) => {
+                let title = match self.back.as_ref().and_then(|models| models.adjustable()) {
+                    Some(row) => format!(" Effort for {} ", row.id),
+                    None => " Thinking effort ".to_owned(),
+                };
+                (title, "    no matching effort")
+            }
+        };
+        let keys = if self.back.is_some() {
+            " ↑↓ choose · Enter switch · Esc back · type to filter "
+        } else if self.adjustable().is_some() {
+            " ↑↓ choose · ←→ effort · Enter next · Esc cancel · type to filter "
+        } else {
+            " ↑↓ choose · Enter switch · Esc cancel · type to filter "
+        };
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(PICKER))
-            .title(Span::styled(
-                " Switch model ",
-                Style::new().fg(PICKER).bold(),
-            ))
-            .title_bottom(Span::styled(
-                " ↑↓ choose · Enter switch · Esc cancel · type to filter ",
-                Style::new().fg(MUTED),
-            ))
+            .title(Span::styled(title, Style::new().fg(PICKER).bold()))
+            .title_bottom(Span::styled(keys, Style::new().fg(MUTED)))
             .padding(Padding::horizontal(1));
         if !self.filter.is_empty() {
             block = block.title_top(
@@ -385,7 +518,7 @@ impl Widget for &mut ModelPicker {
 
         let lines: Vec<Line> = if len == 0 {
             vec![Line::from(Span::styled(
-                "    no matching model",
+                empty,
                 Style::new().fg(MUTED).italic(),
             ))]
         } else {
@@ -426,14 +559,19 @@ mod tests {
     fn row(
         provider: &str,
         id: &str,
-        effort: Option<&str>,
+        effort: Option<&'static str>,
         vision: bool,
         key: KeyStatus,
     ) -> PickerRow {
         PickerRow {
             provider: provider.into(),
             id: id.into(),
-            effort: effort.map(String::from),
+            effort,
+            efforts: if effort.is_some() {
+                &["low", "medium", "high", "xhigh", "max"]
+            } else {
+                &[]
+            },
             vision,
             key,
         }
@@ -529,10 +667,10 @@ mod tests {
         assert_eq!(p.selected(), Some(5));
         // Ctrl+P / Ctrl+N are keys, not filter text
         assert!(p.filter.is_empty());
-        assert_eq!(
-            p.handle_key(key(KeyCode::Enter)),
-            Some(PickerAction::Switch(5))
-        );
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), None);
+        assert_eq!(p.selected(), Some(1)); // Haiku starts at medium
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), None);
+        assert_eq!(p.selected(), Some(5));
         assert_eq!(p.handle_key(key(KeyCode::Esc)), Some(PickerAction::Cancel));
     }
 
@@ -543,7 +681,7 @@ mod tests {
         assert_eq!(rows.len(), 8);
         assert!(rows[0].starts_with("╭ Switch model ─"), "{rows:#?}");
         assert!(
-            rows[1].starts_with("│ › ● deepseek   deepseek-flash             vision"),
+            rows[1].starts_with("│ › ● deepseek   deepseek-flash                 vision"),
             "{rows:#?}"
         );
         // The provider only on the first row of its group
@@ -553,11 +691,11 @@ mod tests {
         );
         assert!(!rows[2].contains("vision"));
         assert!(
-            rows[3].contains("anthropic  claude-fable-5-2   high    vision  ant login"),
+            rows[3].contains("anthropic  claude-fable-5-2     high      vision  ant login"),
             "{rows:#?}"
         );
         assert!(
-            rows[6].contains("claude-haiku-5-5   medium  vision"),
+            rows[6].contains("claude-haiku-5-5     medium    vision"),
             "{rows:#?}"
         );
         assert!(rows[7].contains("↑↓ choose · Enter switch · Esc cancel · type to filter"));
@@ -672,7 +810,13 @@ mod tests {
         );
         assert_eq!(
             p.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 14)),
-            Some(PickerAction::Switch(3))
+            None
+        );
+        assert!(draw_full(&mut p)[0].contains("Effort for claude-opus-5-5"));
+        p.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 13));
+        assert_eq!(
+            p.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 13)),
+            Some(PickerAction::Switch(3, Some("high")))
         );
         // Press on one row, release on another: not a click
         p.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 14));
@@ -748,7 +892,7 @@ mod tests {
         p.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 11));
         assert_eq!(
             p.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 11)),
-            Some(PickerAction::Switch(8))
+            Some(PickerAction::Switch(8, None))
         );
     }
 

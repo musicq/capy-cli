@@ -62,6 +62,20 @@ Invalid configuration triggers a startup warning and restores the built-ins.
 An unknown startup model falls back to `deepseek/deepseek-flash` while
 keeping valid provider settings and model definitions.
 
+## Thinking effort
+
+In `/model`, select a supported model to choose its effort. Press Enter to
+apply both or Esc to return to the model list. Use ← or → in the model
+list to preview a level before opening the effort picker. For the current
+model, use `/effort` to choose a level or set it directly with
+`/effort xhigh`. Capy remembers each model's choice for this session.
+Changing effort mid-conversation restarts the Anthropic prompt cache once.
+
+The built-in Claude models support `low`, `medium`, `high`, `xhigh` and `max`.
+Custom `[[models]]` entries with `api = "anthropic"` can opt into these five
+levels by setting a default, for example `effort = "medium"`. Omit it for
+endpoints that do not support effort.
+
 ## Built-in Claude models
 
 All four support [vision and 128,000 output tokens](https://platform.claude.com/docs/en/models/overview).

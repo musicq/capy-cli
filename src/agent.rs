@@ -44,12 +44,20 @@ pub enum AgentEvent {
 /// project_root is where file edits may go without asking (the git top-level, or the working directory)
 pub async fn run_turn(
     model: &'static Model,
+    effort: Option<&'static str>,
     system: String,
     history: Vec<Message>,
     project_root: PathBuf,
     events: Sender<AgentEvent>,
 ) {
-    if let Err(e) = turn(model, system, history, &project_root, &events).await {
+    let ctx = Context {
+        system,
+        effort,
+        messages: history,
+        tools: tools::specs(),
+    };
+
+    if let Err(e) = turn(model, ctx, &project_root, &events).await {
         // {:#} prints the whole cause chain of an anyhow error
         let _ = events.send(AgentEvent::Error(format!("{e:#}")));
     }
@@ -58,18 +66,11 @@ pub async fn run_turn(
 
 async fn turn(
     model: &'static Model,
-    system: String,
-    history: Vec<Message>,
+    mut ctx: Context,
     project_root: &Path,
     events: &Sender<AgentEvent>,
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
-    let mut ctx = Context {
-        system,
-        messages: history,
-        tools: tools::specs(),
-    };
-
     let mut recoveries = 0;
     loop {
         emit(events, AgentEvent::RequestStart)?;
@@ -528,7 +529,7 @@ mod tests {
         let history = vec![Message::User(vec![UserContent::Text(question.to_string())])];
         let (tx, rx) = std::sync::mpsc::channel();
         let root = std::env::current_dir().unwrap();
-        run_turn(model, system, history, root, tx).await;
+        run_turn(model, None, system, history, root, tx).await;
 
         let mut used_tool = false;
         let mut answer = String::new();

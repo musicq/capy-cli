@@ -14,6 +14,7 @@ mod theme;
 mod toast;
 mod turn;
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -108,9 +109,11 @@ struct App {
     registry: &'static llm::Registry,
     /// The current model. Switching models only changes this; no other code needs to change
     model: &'static Model,
+    /// Session overrides by provider and model id. The shared registry keeps its defaults.
+    efforts: HashMap<(&'static str, &'static str), &'static str>,
     /// The current model on the input box's bottom border: click to open the model picker
     model_label: ModelLabel,
-    /// The model picker, shown in place of the input box after /model or a click on the model label. None = closed
+    /// The model or effort picker replaces the input box while open.
     picker: Option<ModelPicker>,
     /// The slash-command popup above the input box. Its rows follow the input box's text; this keeps the selection
     command_popup: CommandPopup,
@@ -191,6 +194,7 @@ impl App {
             inputs,
             registry,
             model: registry.startup(),
+            efforts: HashMap::new(),
             model_label: ModelLabel::default(),
             picker: None,
             command_popup: CommandPopup::default(),
@@ -604,12 +608,36 @@ impl App {
         let system = self.prompt.render(self.model);
         let handle = self.runtime.spawn(agent::run_turn(
             self.model,
+            self.effort_for(self.model),
             system,
             self.history.clone(),
             self.prompt.project_dir(),
             events_tx,
         ));
         self.running = Some(RunningTurn::new(events, handle));
+    }
+
+    /// Levels offered by /effort and command completion, in cycling order.
+    fn effort_levels(&self) -> &'static [&'static str] {
+        self.model.efforts
+    }
+
+    fn effort_for(&self, model: &Model) -> Option<&'static str> {
+        self.efforts
+            .get(&(model.provider.as_str(), model.id.as_str()))
+            .copied()
+            .or(model.effort)
+    }
+
+    fn set_effort(&mut self, level: &'static str) {
+        self.efforts
+            .insert((&self.model.provider, &self.model.id), level);
+    }
+
+    fn confirm_effort(&mut self, level: &'static str) {
+        self.set_effort(level);
+        self.toast
+            .show(ToastKind::Success, format!("Effort: {level}"));
     }
 
     /// Open the model picker in place of the input box (/model, or a click on the model label).
@@ -627,7 +655,8 @@ impl App {
             .map(|model| PickerRow {
                 provider: model.provider.clone(),
                 id: model.id.clone(),
-                effort: model.effort.map(String::from),
+                effort: self.effort_for(model),
+                efforts: model.efforts,
                 vision: model.vision,
                 key: key_status(model),
             })
@@ -645,23 +674,31 @@ impl App {
     /// No message goes into the conversation; the label and header show the new model, and a toast says so
     fn picked(&mut self, action: PickerAction) {
         self.picker = None;
-        let PickerAction::Switch(index) = action else {
-            return;
+        let (index, effort) = match action {
+            PickerAction::Cancel => return,
+            PickerAction::Effort(level) => return self.confirm_effort(level),
+            PickerAction::Switch(index, effort) => (index, effort),
         };
         let model = &self.registry.models[index];
-        if std::ptr::eq(model, self.model) {
+        if std::ptr::eq(model, self.model) && effort == self.effort_for(model) {
             return;
         }
         self.model = model;
+        if let Some(level) = effort {
+            self.set_effort(level);
+        }
         // Say it now if there's no key, rather than when the first request fails
         let key = match key_status(model) {
             KeyStatus::Found => "",
             KeyStatus::AntLogin => " (no key: will try ant login)",
             KeyStatus::Missing => " (no key)",
         };
+        let suffix = effort
+            .map(|level| format!(" · {level}"))
+            .unwrap_or_default();
         self.toast.show(
             ToastKind::Success,
-            format!("Switched to {}{key}", model.name()),
+            format!("Switched to {}{suffix}{key}", model.name()),
         );
     }
 
@@ -814,7 +851,7 @@ impl App {
             let model = ModelName {
                 provider: &self.model.provider,
                 id: &self.model.id,
-                effort: self.model.effort,
+                effort: self.effort_for(self.model),
             };
             self.model_label.render(&model, border, frame.buffer_mut());
             // Waiting for a reply or thinking: "thinking" and the seconds on the left of the input box's top border
@@ -1122,7 +1159,7 @@ mod tests {
         let text = screen(&mut app, 140, 50).join("\n");
         assert!(text.contains("› ● custom     extra/model"), "{text}");
         assert!(
-            text.contains("extra/model                vision  no key"),
+            text.contains("extra/model                    vision  no key"),
             "{text}"
         );
         key(&mut app, KeyCode::Esc);
@@ -1342,11 +1379,18 @@ mod tests {
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Enter);
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[17].contains("Effort for claude-haiku-5-5"));
+        assert!(rows[19].contains("› ● medium"));
+        assert!(rows[23].contains("Enter switch · Esc back"));
+        assert_eq!(app.model.id, "deepseek-flash");
+        assert!(app.toast.text().is_none());
+        key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_none());
         assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
         let toast = app.toast.text().unwrap();
         assert!(
-            toast.starts_with("Switched to anthropic/claude-haiku-5-5"),
+            toast.starts_with("Switched to anthropic/claude-haiku-5-5 · medium"),
             "{toast}"
         );
         let rows = screen(&mut app, 80, 24);
@@ -1364,6 +1408,137 @@ mod tests {
     }
 
     #[test]
+    fn model_picker_previews_effort_until_confirmed() {
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        key(&mut app, KeyCode::Right);
+        assert!(!screen(&mut app, 80, 24)[23].contains("←→ effort"));
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Left);
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[22].contains("‹ low ›"));
+        assert!(rows[23].contains("←→ effort · Enter next · Esc cancel"));
+        key(&mut app, KeyCode::Left);
+        assert!(screen(&mut app, 80, 24)[22].contains("‹ max ›"));
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 80, 24)[18].contains("› ● low"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.model.id, "claude-haiku-5-5");
+        assert!(bottom_row(&mut app, 80).contains("claude-haiku-5-5 · low"));
+
+        open_with_keys(&mut app);
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.effort_for(app.model), Some("low"));
+        open_with_keys(&mut app);
+        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Enter);
+        assert!(
+            app.toast
+                .text()
+                .unwrap()
+                .starts_with("Switched to anthropic/claude-haiku-5-5 · max")
+        );
+        assert_eq!(app.model.effort, Some("medium"));
+    }
+
+    #[test]
+    fn clicking_effort_arrows_keeps_the_picker_open() {
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        key(&mut app, KeyCode::Up);
+        for (arrow, expected) in [('›', "high"), ('‹', "medium")] {
+            let rows = screen(&mut app, 80, 24);
+            let x = rows[22].rsplit_once(arrow).unwrap().0.chars().count();
+            click(&mut app, x as u16, 22);
+            assert!(screen(&mut app, 80, 24)[22].contains(&format!("‹ {expected} ›")));
+        }
+    }
+
+    #[test]
+    fn effort_picker_marks_filters_and_confirms_without_a_message() {
+        let mut app = App::new().unwrap();
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        let before = screen(&mut app, 80, 24);
+        send(&mut app, "/effort");
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[17].starts_with("╭ Thinking effort "));
+        assert!(rows[20].contains("› ● high"));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Down);
+        assert!(screen(&mut app, 80, 24)[21].contains("›   xhigh"));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.effort_for(app.model), Some("high"));
+
+        send(&mut app, "/effort");
+        key(&mut app, KeyCode::Char('X'));
+        assert!(screen(&mut app, 80, 24)[18].contains("›   xhigh"));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_none());
+        assert_eq!(app.toast.text(), Some("Effort: xhigh"));
+        let after = screen(&mut app, 80, 24);
+        assert_eq!(before[6..19], after[6..19]);
+        assert!(after[23].contains("claude-opus-5-5 · xhigh"));
+        assert!(app.history.is_empty() && app.running.is_none());
+    }
+
+    #[test]
+    fn direct_effort_is_local_and_remembered_per_model() {
+        let mut app = App::new().unwrap();
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        assert_eq!(
+            app.effort_levels(),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        send(&mut app, "/effort max");
+        assert_eq!(app.toast.text(), Some("Effort: max"));
+        assert!(app.picker.is_none());
+        use_model(&mut app, "anthropic/claude-haiku-5-5");
+        assert_eq!(app.effort_for(app.model), Some("medium"));
+        send(&mut app, "/effort low");
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        assert!(bottom_row(&mut app, 80).contains("claude-opus-5-5 · max"));
+        open_with_keys(&mut app);
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[20].contains("‹ max ›"));
+        assert!(rows[22].contains("low"));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 80, 24)[18].contains("› ● low"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.effort_for(app.model), Some("low"));
+        assert!(app.history.is_empty() && app.running.is_none());
+    }
+
+    #[test]
+    fn effort_rejects_unsupported_invalid_and_busy_changes() {
+        let mut app = App::new().unwrap();
+        assert!(app.effort_levels().is_empty());
+        for command in ["/effort", "/effort max"] {
+            send(&mut app, command);
+            assert_eq!(
+                app.toast.text(),
+                Some("deepseek-flash has no effort setting")
+            );
+            assert!(app.picker.is_none());
+        }
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        for command in ["/effort huge", "/effort max low"] {
+            send(&mut app, command);
+            assert!(app.toast.text().unwrap().contains("Unknown effort"));
+        }
+        let _tx = start_turn(&mut app);
+        send(&mut app, "/effort max");
+        assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
+        assert_eq!(app.effort_for(app.model), Some("high"));
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
     fn esc_or_the_current_model_changes_nothing() {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
@@ -1377,6 +1552,48 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         assert!(app.picker.is_none());
         assert!(app.toast.text().is_none());
+    }
+
+    #[test]
+    fn back_restores_the_filtered_model_list_and_preview() {
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        app.on_paste("claude".into());
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Right);
+        let models = screen(&mut app, 80, 24);
+        assert!(models[18].contains("claude-opus-5-5") && models[18].contains("‹ xhigh ›"));
+        key(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 80, 24)[21].contains("› ● xhigh"));
+        key(&mut app, KeyCode::Char('m'));
+        key(&mut app, KeyCode::Down);
+        assert!(screen(&mut app, 80, 24)[19].contains("›   max"));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(screen(&mut app, 80, 24)[16..], models[16..]);
+        key(&mut app, KeyCode::Esc);
+        assert!(app.picker.is_none());
+        assert_eq!(app.model.id, "deepseek-flash");
+        assert!(app.efforts.is_empty());
+        assert!(app.toast.text().is_none());
+    }
+
+    #[test]
+    fn unchanged_effort_closes_quietly_and_deepseek_switches_directly() {
+        let mut app = App::new().unwrap();
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        open_with_keys(&mut app);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_some());
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_none());
+        assert!(app.toast.text().is_none());
+
+        open_with_keys(&mut app);
+        app.on_paste("flash".into());
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_none());
+        assert_eq!(app.model.id, "deepseek-flash");
+        assert_eq!(app.effort_for(app.model), None);
     }
 
     #[test]
@@ -1405,7 +1622,19 @@ mod tests {
         key(&mut app, KeyCode::Backspace);
         key(&mut app, KeyCode::Backspace);
         key(&mut app, KeyCode::Enter);
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[17].contains("Effort for claude-opus-5-5"));
+        assert!(rows[20].contains("› ● high"));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
+        assert_eq!(app.effort_for(app.model), Some("xhigh"));
+        assert!(
+            app.toast
+                .text()
+                .unwrap()
+                .starts_with("Switched to anthropic/claude-opus-5-5 · xhigh")
+        );
     }
 
     #[test]
@@ -1423,8 +1652,13 @@ mod tests {
         mouse(&mut app, MouseEventKind::Moved, 20, 16);
         assert_eq!(app.pointer, Pointer::Arrow);
         click(&mut app, 20, sonnet);
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[17].contains("Effort for claude-sonnet-5-5"));
+        assert_eq!(app.model.id, "deepseek-flash");
+        click(&mut app, 7, row_of(&rows, "xhigh"));
         assert!(app.picker.is_none());
         assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
+        assert_eq!(app.effort_for(app.model), Some("xhigh"));
     }
 
     #[test]
@@ -1640,6 +1874,34 @@ mod tests {
         let rows = popup_rows(&mut app);
         assert!(rows[2].starts_with("│ › ● high"), "{rows:#?}");
         assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn effort_popup_uses_supported_levels_and_the_session_choice() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/effort ");
+        assert!(popup_rows(&mut app).is_empty());
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.toast.text(),
+            Some("deepseek-flash has no effort setting")
+        );
+        assert!(app.picker.is_none());
+
+        use_model(&mut app, "anthropic/claude-opus-5-5");
+        typed(&mut app, "/effort");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_some());
+        key(&mut app, KeyCode::Esc);
+        typed(&mut app, "/effort ");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.toast.text(), Some("Effort: xhigh"));
+        assert_eq!(app.model.effort, Some("high"));
+        typed(&mut app, "/effort ");
+        let rows = popup_rows(&mut app);
+        assert!(rows[3].starts_with("│ › ● xhigh"), "{rows:#?}");
+        assert!(app.history.is_empty() && app.running.is_none());
     }
 
     #[test]

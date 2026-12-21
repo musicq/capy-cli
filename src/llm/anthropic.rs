@@ -177,7 +177,11 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     if !ctx.tools.is_empty() {
         body["tools"] = ctx.tools.iter().map(tool_json).collect();
     }
-    if let Some(effort) = model.effort {
+    if let Some(effort) = ctx
+        .effort
+        .filter(|level| model.efforts.contains(level))
+        .or(model.effort)
+    {
         body["output_config"] = json!({"effort": effort});
     }
     if model.compat.refusal_fallbacks {
@@ -459,9 +463,26 @@ mod tests {
     }
 
     #[test]
+    fn session_effort_overrides_the_default_for_this_turn_only() {
+        let ctx = Context {
+            effort: Some("xhigh"),
+            ..Context::default()
+        };
+        assert_eq!(
+            request_body(claude(), &ctx)["output_config"]["effort"],
+            "xhigh"
+        );
+        assert_eq!(
+            request_body(claude(), &Context::default())["output_config"]["effort"],
+            "high"
+        );
+    }
+
+    #[test]
     fn compatible_endpoints_get_no_optional_claude_extensions() {
         let model = Model::new("compatible", "custom", Api::AnthropicMessages);
         let ctx = Context {
+            effort: Some("max"),
             messages: vec![Message::Assistant(AssistantMessage {
                 content: vec![
                     AssistantContent::Thinking {
@@ -565,7 +586,7 @@ data: {"type":"message_stop"}
                 }),
                 Message::User(vec![UserContent::Text("go on".to_string())]),
             ],
-            tools: Vec::new(),
+            ..Context::default()
         };
         let body = request_body(claude(), &ctx);
         assert_eq!(body["system"], "you are capy");

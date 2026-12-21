@@ -79,6 +79,8 @@ struct Entry {
     api_key_env: Option<String>,
     /// Cap the reply if the service needs a different limit from the adapter's default.
     max_tokens: Option<u32>,
+    /// Opt into the Messages effort control with this initial level.
+    effort: Option<String>,
     /// Require an explicit opt-in before sending images to an unfamiliar model.
     vision: Option<bool>,
 }
@@ -235,6 +237,19 @@ impl Config {
                 "invalid model provider or id"
             );
             let mut model = Model::new(&entry.provider, &entry.id, entry.api);
+            if let Some(level) = entry.effort {
+                ensure!(
+                    model.api == Api::AnthropicMessages,
+                    "effort requires the anthropic API"
+                );
+                model.efforts = model::CLAUDE_EFFORTS;
+                model.effort = model.efforts.iter().copied().find(|&value| value == level);
+                ensure!(
+                    model.effort.is_some(),
+                    "expected effort to be one of {}",
+                    model.efforts.join(", ")
+                );
+            }
             model.max_tokens = entry.max_tokens;
             model.vision = entry.vision.unwrap_or_default();
             Self::apply_provider(&self.providers, &mut model);
@@ -325,6 +340,26 @@ mod tests {
         assert_eq!(registry.startup().name(), DEFAULT_MODEL);
         assert!(registry.find("deepseek-flash").is_none());
         assert!(registry.find("openai/deepseek-flash").is_none());
+    }
+
+    #[test]
+    fn only_anthropic_entries_can_opt_into_supported_efforts() {
+        let build = |api: &str, extra: &str| {
+            parse(&format!(
+                "[[models]]\nprovider='anthropic'\nid='custom'\napi='{api}'\n{extra}"
+            ))
+            .unwrap()
+            .build()
+            .map(|(mut models, _)| models.pop().unwrap())
+        };
+        assert!(build("anthropic", "").unwrap().efforts.is_empty());
+        assert!(build("openai", "effort='high'").is_err());
+        assert!(build("anthropic", "effort='extra'").is_err());
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            let custom = build("anthropic", &format!("effort='{level}'")).unwrap();
+            assert_eq!(custom.effort, Some(level));
+            assert_eq!(custom.efforts, model::CLAUDE_EFFORTS);
+        }
     }
 
     #[test]
