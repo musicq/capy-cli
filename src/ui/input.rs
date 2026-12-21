@@ -250,8 +250,30 @@ impl InputBox {
         true
     }
 
+    /// The first line, while the cursor is on it: what the command popup completes. None while the cursor is on a
+    /// later line, or while an unedited earlier input is shown, so Up/Down keep going through the history
+    pub fn command_line(&self) -> Option<&str> {
+        let DataCursor(row, _) = self.textarea.cursor();
+        let lines = self.textarea.lines();
+        let browsing = self
+            .browsing
+            .as_ref()
+            .is_some_and(|b| b.text == lines.join("\n"));
+        (row == 0 && !browsing).then(|| lines[0].as_str())
+    }
+
+    /// Replace the first line (a completion from the command popup) and put the cursor at its end. The rest of the
+    /// text stays, and it's one edit that Ctrl+Z can undo
+    pub fn replace_first_line(&mut self, text: &str) {
+        self.textarea.move_cursor(CursorMove::Jump(0, 0));
+        self.textarea.start_selection();
+        self.textarea.move_cursor(CursorMove::End);
+        // insert_str replaces the selection
+        self.textarea.insert_str(text);
+    }
+
     /// Take all the text and clear the input box (the images go along). Blank content isn't sent
-    fn submit(&mut self) -> Option<Submission> {
+    pub fn submit(&mut self) -> Option<Submission> {
         if self
             .textarea
             .lines()
@@ -748,6 +770,32 @@ mod tests {
         assert_eq!(text(&input), "");
         arrow(&mut input, &history, true);
         assert_eq!(text(&input), "two");
+    }
+
+    #[test]
+    fn command_line_and_replacing_it() {
+        let mut input = InputBox::default();
+        input.paste("/mo");
+        assert_eq!(input.command_line(), Some("/mo"));
+        input.replace_first_line("/model ");
+        assert_eq!(text(&input), "/model ");
+        assert_eq!(cursor(&input), (0, 7));
+        // A later line stays, and the cursor on it hides the first line
+        input.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        input.paste("more");
+        assert_eq!(input.command_line(), None);
+        input.textarea.move_cursor(CursorMove::Top);
+        assert_eq!(input.command_line(), Some("/model "));
+        input.replace_first_line("/model a/b");
+        assert_eq!(text(&input), "/model a/b\nmore");
+        assert_eq!(cursor(&input), (0, 10));
+        // A recalled entry isn't offered until it's edited
+        let history = entries(&["/config"]);
+        let mut input = InputBox::default();
+        arrow(&mut input, &history, true);
+        assert_eq!(input.command_line(), None);
+        input.handle_key(key(KeyCode::Backspace));
+        assert_eq!(input.command_line(), Some("/confi"));
     }
 
     #[test]

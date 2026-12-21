@@ -1,5 +1,7 @@
 mod approval;
 mod clipboard;
+mod command_popup;
+mod commands;
 mod header;
 mod highlight;
 mod history;
@@ -38,6 +40,8 @@ use crate::llm::{self, Message, Model, ToolResult, UserContent};
 use crate::prompt::SessionPrompt;
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
+use command_popup::CommandPopup;
+use commands::Item;
 use header::{Header, Splash};
 use history::History;
 use input::{InputBox, Submission};
@@ -108,6 +112,8 @@ struct App {
     model_label: ModelLabel,
     /// The model picker, shown in place of the input box after /model or a click on the model label. None = closed
     picker: Option<ModelPicker>,
+    /// The slash-command popup above the input box. Its rows follow the input box's text; this keeps the selection
+    command_popup: CommandPopup,
     /// tokio runtime: network requests are async and run on it.
     /// The UI loop itself stays synchronous and just hands requests to it to run on background threads
     runtime: tokio::runtime::Runtime,
@@ -187,6 +193,7 @@ impl App {
             model: registry.startup(),
             model_label: ModelLabel::default(),
             picker: None,
+            command_popup: CommandPopup::default(),
             runtime: tokio::runtime::Runtime::new()?,
             running: None,
             turn: TurnView::default(),
@@ -292,6 +299,9 @@ impl App {
                     self.picked(action);
                 }
             }
+            // While the command popup is open it takes ↑↓, Ctrl+P/N, Tab, Enter and Esc, ahead of the history and of
+            // Esc's cancel; everything else, typing included, still goes to the input box
+            _ if self.popup_key(key) => {}
             // Ctrl+V pastes an image. ⌘V, handled by the terminal itself, only sends the clipboard's text;
             // when the clipboard holds an image the terminal sends nothing, so we ask the system clipboard ourselves
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -311,11 +321,61 @@ impl App {
             // All other keys go to the input box
             _ => {
                 if let Some(submission) = self.input.handle_key(key) {
-                    // Recorded when sent, even if send then refuses it (a reply still running): it was typed and sent
-                    self.inputs.record(&submission.text);
-                    self.send(submission);
+                    self.submit(submission);
                 }
             }
+        }
+    }
+
+    /// Send what the input box gave up. Recorded when sent, even if send then refuses it (a reply still running):
+    /// it was typed and sent
+    fn submit(&mut self, submission: Submission) {
+        self.inputs.record(&submission.text);
+        self.send(submission);
+    }
+
+    /// The command popup's rows for the input box as it is now, and whether it's open. Empty = closed: the text
+    /// doesn't start with "/", the cursor isn't on the first line, nothing matches, Esc closed it, or the approval
+    /// panel or the model picker is up
+    fn sync_popup(&mut self) -> Vec<Item> {
+        let line = match self.input.command_line() {
+            Some(line) if !self.is_asking() && self.picker.is_none() => line,
+            _ => "",
+        };
+        let items = commands::completions(self, line);
+        let open = self.command_popup.sync(line, &items);
+        if open { items } else { Vec::new() }
+    }
+
+    /// A key for the open command popup. Returns false when it's closed or the key isn't one of its keys
+    fn popup_key(&mut self, key: KeyEvent) -> bool {
+        let items = self.sync_popup();
+        if items.is_empty() {
+            return false;
+        }
+        let plain = key.modifiers.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let item = &items[self.command_popup.selected()];
+        match key.code {
+            KeyCode::Up if plain => self.command_popup.step(-1),
+            KeyCode::Down if plain => self.command_popup.step(1),
+            KeyCode::Char('p') if ctrl => self.command_popup.step(-1),
+            KeyCode::Char('n') if ctrl => self.command_popup.step(1),
+            KeyCode::Tab if plain => self.input.replace_first_line(&item.completion),
+            // Shift+Enter still inserts a newline
+            KeyCode::Enter if plain => self.run_item(item),
+            KeyCode::Esc => self.command_popup.dismiss(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Enter on a popup row: complete it and send it as if typed. "/con" runs /config, an argument runs
+    /// "/model <name>", and a command that takes arguments runs without any ("/model" opens its picker)
+    fn run_item(&mut self, item: &Item) {
+        self.input.replace_first_line(item.run_text());
+        if let Some(submission) = self.input.submit() {
+            self.submit(submission);
         }
     }
 
@@ -326,6 +386,19 @@ impl App {
         // While a panel is up the label isn't shown, its area is empty and it gets no clicks
         if self.model_label.handle_mouse(mouse) {
             self.open_picker();
+        }
+        // The command popup lies over the message area: over it, the mouse is the popup's, unless a selection drag
+        // in the message area is going on. A click on a row completes it like Tab, or runs it when that's complete
+        let items = self.sync_popup();
+        let pos = Position::new(mouse.column, mouse.row);
+        let over_popup = self.command_popup.contains(pos) && !self.messages.is_dragging();
+        if let Some(entry) = self.command_popup.handle_mouse(mouse) {
+            let item = &items[entry];
+            if item.runs_on_click() {
+                self.run_item(item);
+            } else {
+                self.input.replace_first_line(&item.completion);
+            }
         }
         // The approval panel covers the input box's place; then the mouse belongs to the panel and the input box ignores it
         let used_by_input = if self.is_asking() {
@@ -348,14 +421,15 @@ impl App {
         } else {
             self.input.handle_mouse(mouse)
         };
-        let used_by_messages = match self.messages.handle_mouse(mouse) {
-            MouseResult::Ignored => false,
-            MouseResult::Handled => true,
-            MouseResult::Copy(text) => {
-                self.copy(&text);
-                true
-            }
-        };
+        let used_by_messages = over_popup
+            || match self.messages.handle_mouse(mouse) {
+                MouseResult::Ignored => false,
+                MouseResult::Handled => true,
+                MouseResult::Copy(text) => {
+                    self.copy(&text);
+                    true
+                }
+            };
 
         if !used_by_input && !used_by_messages {
             // Wheel scrolls 3 lines per notch. The wheel over the input box was already used by the input box;
@@ -377,6 +451,8 @@ impl App {
 
     /// Pick the pointer shape from the mouse position and drag state. Dragging wins, and holds even when the mouse leaves the area
     fn update_pointer(&mut self, pos: Position) -> io::Result<()> {
+        // A click may just have run a command and closed the popup: then it has no rows for the hand pointer
+        self.sync_popup();
         // (over the panel, over a row that can be clicked) while the approval panel or the model picker is shown.
         // Approval wins if both were somehow up, as it does for drawing and keys
         let approval = self.running.as_ref().and_then(|r| r.approval.as_ref());
@@ -401,7 +477,12 @@ impl App {
             }
         } else if self.input.is_resizing() || self.input.on_top_border(pos) {
             Pointer::ResizeVertical
-        } else if self.messages.is_dragging() || self.messages.on_scrollbar(pos) {
+        } else if self.messages.is_dragging() {
+            Pointer::Arrow
+        } else if self.command_popup.on_row(pos) {
+            // The popup's rows can be clicked; the rest of it is a panel like the picker's
+            Pointer::Hand
+        } else if self.command_popup.contains(pos) || self.messages.on_scrollbar(pos) {
             Pointer::Arrow
         } else if self.messages.on_toggle(pos) || self.model_label.contains(pos) {
             Pointer::Hand
@@ -480,32 +561,13 @@ impl App {
             return;
         }
         let Submission { text, images } = submission;
-        // Local commands stay out of the conversation sent to the model.
-        if images.is_empty() {
-            let mut words = text.split_whitespace();
-            if words.next() == Some("/model") {
-                // Without a name: open the picker, and nothing goes into the conversation
-                match words.next() {
-                    None => self.open_picker(),
-                    Some(name) => {
-                        self.messages.push(Role::User, text.clone());
-                        self.switch_model(name);
-                    }
-                }
-                return;
-            }
-            if text.trim() == "/config" {
-                self.messages.push(Role::User, text);
-                self.messages
-                    .push(Role::Assistant, self.registry.describe());
-                return;
-            }
-            if text.trim() == "/md" {
-                self.messages.push(Role::User, text);
-                self.messages
-                    .push(Role::Assistant, MARKDOWN_DEMO.to_string());
-                return;
-            }
+        // Local commands stay out of the conversation sent to the model. They run from the same table the command
+        // popup lists, so the two can't drift apart
+        if images.is_empty()
+            && let Some((command, args)) = commands::parse(&text)
+        {
+            commands::run(self, command, args, text.clone());
+            return;
         }
 
         // A switch can also leave images in the conversation sent on the next turn.
@@ -731,6 +793,8 @@ impl App {
         if self.is_asking() || self.picker.is_some() {
             self.model_label.hide();
         }
+        // With the approval panel or the picker up, the popup isn't drawn: this also forgets where it was, for the mouse
+        self.sync_popup();
         if let Some(approval) = self.approval_mut() {
             // No cursor during approval: typing doesn't go into the input box then
             frame.render_widget(&mut approval.prompt, bottom_area);
@@ -764,6 +828,10 @@ impl App {
                 );
                 frame.render_widget(thinking_title(seconds), title);
             }
+            // The command popup goes above the input box, over the message area
+            let items = self.sync_popup();
+            self.command_popup
+                .render(&items, bottom_area, screen, frame.buffer_mut());
             // The real cursor can only be set through Frame: the input box computes the position, and it's placed here
             if let Some(pos) = self.input.cursor_position(bottom_area) {
                 frame.set_cursor_position(pos);
@@ -1447,5 +1515,276 @@ mod tests {
         send(&mut app, "/model nope/nope");
         let text = screen(&mut app, 80, 24).join("\n");
         assert!(text.contains("type /model to choose one"), "{text}");
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        for c in text.chars() {
+            key(app, KeyCode::Char(c));
+        }
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    /// The popup's rows on an 80×24 screen: everything between its top border and the input box (row 19)
+    fn popup_rows(app: &mut App) -> Vec<String> {
+        let rows = screen(app, 80, 24);
+        let Some(top) = rows[..19].iter().rposition(|row| row.starts_with("╭")) else {
+            return Vec::new();
+        };
+        rows[top + 1..18]
+            .iter()
+            .map(|row| row.trim_end().to_string())
+            .collect()
+    }
+
+    /// The row of the screen with text, searching up from the input box: the popup's row rather than a message's
+    fn popup_row_of(rows: &[String], text: &str) -> u16 {
+        rows[..19]
+            .iter()
+            .rposition(|row| row.contains(text))
+            .unwrap() as u16
+    }
+
+    #[test]
+    fn slash_lists_the_commands_and_typing_narrows_them() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/");
+        let rows = screen(&mut app, 80, 24);
+        // Right above the input box, from its left edge; the input box stays where it was
+        assert!(rows[14].starts_with("╭──"), "{rows:#?}");
+        assert_eq!(
+            rows[15].trim_end(),
+            "│ › /model   Switch model                │"
+        );
+        assert_eq!(
+            rows[16].trim_end(),
+            "│   /effort  Change thinking effort      │"
+        );
+        assert_eq!(
+            rows[17].trim_end(),
+            "│   /config  Show config and key sources │"
+        );
+        assert!(rows[18].starts_with("╰ Tab complete · Enter run · Esc close ──╯"));
+        assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
+        // /md still runs, but isn't offered
+        assert!(!rows.iter().any(|row| row.contains("/md")));
+        typed(&mut app, "C");
+        assert_eq!(
+            popup_rows(&mut app),
+            ["│ › /config  Show config and key sources │"]
+        );
+        key(&mut app, KeyCode::Backspace);
+        typed(&mut app, "x");
+        assert!(popup_rows(&mut app).is_empty());
+        assert!(!app.command_popup.contains(Position::new(3, 17)));
+    }
+
+    #[test]
+    fn arrows_move_the_selection_ahead_of_the_history() {
+        let mut app = App::new().unwrap();
+        app.inputs.record("older");
+        typed(&mut app, "/");
+        // Up from the first wraps to the last; the input box keeps its text
+        key(&mut app, KeyCode::Up);
+        assert!(popup_rows(&mut app)[2].contains("› /config"));
+        key(&mut app, KeyCode::Down);
+        assert!(popup_rows(&mut app)[0].contains("› /model"));
+        ctrl(&mut app, 'n');
+        assert!(popup_rows(&mut app)[1].contains("› /effort"));
+        ctrl(&mut app, 'p');
+        ctrl(&mut app, 'p');
+        assert!(popup_rows(&mut app)[2].contains("› /config"));
+        assert_eq!(app.input.command_line(), Some("/"));
+        // A recalled command isn't offered: Up and Down keep going through the history
+        let mut app = App::new().unwrap();
+        app.inputs.record("older");
+        app.inputs.record("/config");
+        key(&mut app, KeyCode::Up);
+        assert!(popup_rows(&mut app).is_empty());
+        key(&mut app, KeyCode::Up);
+        assert!(screen(&mut app, 80, 24)[20].starts_with("│ older "));
+    }
+
+    #[test]
+    fn tab_completes_a_command_then_its_argument() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/mo");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.command_line(), Some("/model "));
+        // The arguments now: every model, the current one marked and selected
+        let rows = popup_rows(&mut app);
+        assert_eq!(rows.len(), 6, "{rows:#?}");
+        assert!(
+            rows[0].starts_with("│ › ● deepseek/deepseek-flash"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[3].starts_with("│     anthropic/claude-opus-5-5"),
+            "{rows:#?}"
+        );
+        typed(&mut app, "opus");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(
+            app.input.command_line(),
+            Some("/model anthropic/claude-opus-5-5")
+        );
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
+        assert_eq!(app.input.command_line(), Some(""));
+        assert!(popup_rows(&mut app).is_empty());
+        // /effort completes to its levels too
+        typed(&mut app, "/ef");
+        key(&mut app, KeyCode::Tab);
+        let rows = popup_rows(&mut app);
+        assert!(rows[2].starts_with("│ › ● high"), "{rows:#?}");
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn enter_runs_the_selection() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/con");
+        key(&mut app, KeyCode::Enter);
+        let text = screen(&mut app, 140, 50).join("\n");
+        assert!(text.contains("Startup model"), "{text}");
+        assert!(app.history.is_empty() && app.running.is_none());
+        // It went into the input history as typed by hand would
+        assert_eq!(
+            app.inputs.entries().last().map(String::as_str),
+            Some("/config")
+        );
+        // A command that takes arguments runs without: /model opens the picker
+        typed(&mut app, "/mo");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_some());
+        key(&mut app, KeyCode::Esc);
+        // An argument runs "/model <name>"
+        typed(&mut app, "/model ");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.model.name(), "deepseek/deepseek-v4-pro");
+        // Nothing matches: the popup is closed and Enter sends as today
+        send(&mut app, "/model nope/nope");
+        assert!(
+            screen(&mut app, 80, 24)
+                .join("\n")
+                .contains("No model named")
+        );
+        // Shift+Enter still inserts a newline
+        typed(&mut app, "/con");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.input.command_line(), None);
+    }
+
+    #[test]
+    fn model_arguments_filter_by_substring() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/model SON");
+        let rows = popup_rows(&mut app);
+        assert_eq!(rows, ["│ › anthropic/claude-sonnet-5-5        │"]);
+        typed(&mut app, "x");
+        assert!(popup_rows(&mut app).is_empty());
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/model anth");
+        assert_eq!(popup_rows(&mut app).len(), 4);
+        // A second word: nothing more to offer
+        typed(&mut app, " more");
+        assert!(popup_rows(&mut app).is_empty());
+        // Commands without arguments don't list any
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/config ");
+        assert!(popup_rows(&mut app).is_empty());
+    }
+
+    #[test]
+    fn esc_closes_the_popup_and_keeps_the_text() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/m");
+        key(&mut app, KeyCode::Esc);
+        assert!(popup_rows(&mut app).is_empty());
+        assert_eq!(app.input.command_line(), Some("/m"));
+        // Typing reopens it
+        typed(&mut app, "o");
+        assert_eq!(popup_rows(&mut app).len(), 1);
+        // During a reply, the first Esc closes the popup, the second cancels as before
+        let _tx = start_turn(&mut app);
+        key(&mut app, KeyCode::Esc);
+        assert!(app.running.is_some());
+        key(&mut app, KeyCode::Esc);
+        assert!(app.running.is_none());
+    }
+
+    #[test]
+    fn no_popup_off_the_start_or_with_a_panel_up() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, " /m");
+        assert!(popup_rows(&mut app).is_empty());
+        let mut app = App::new().unwrap();
+        typed(&mut app, "see /m");
+        assert!(popup_rows(&mut app).is_empty());
+        // The cursor on a later line
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/m");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(popup_rows(&mut app).is_empty());
+        key(&mut app, KeyCode::Up);
+        assert_eq!(popup_rows(&mut app).len(), 1);
+
+        // With the picker open (/model typed, then the picker filled from the label)
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/");
+        app.open_picker();
+        let rows = screen(&mut app, 80, 24);
+        assert!(
+            !rows.iter().any(|row| row.contains("Tab complete")),
+            "{rows:#?}"
+        );
+        assert!(!app.command_popup.contains(Position::new(3, 15)));
+
+        // During approval: keys go to the panel and the popup isn't drawn
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/");
+        let tx = start_turn(&mut app);
+        let _answer = ask(&mut app, &tx, "bash");
+        let rows = screen(&mut app, 80, 24);
+        assert!(
+            !rows.iter().any(|row| row.contains("Tab complete")),
+            "{rows:#?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("Approval needed")));
+    }
+
+    #[test]
+    fn clicking_a_row_completes_or_runs_it() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/");
+        let rows = screen(&mut app, 80, 24);
+        let config = popup_row_of(&rows, "/config");
+        mouse(&mut app, MouseEventKind::Moved, 6, config);
+        assert_eq!(app.pointer, Pointer::Hand);
+        assert!(popup_rows(&mut app)[2].contains("› /config"));
+        // The border is the popup's too: an arrow, and it doesn't start a selection in the message area
+        mouse(&mut app, MouseEventKind::Moved, 6, config + 1);
+        assert_eq!(app.pointer, Pointer::Arrow);
+        // A complete command runs
+        click(&mut app, 6, config);
+        assert!(
+            screen(&mut app, 140, 50)
+                .join("\n")
+                .contains("Startup model")
+        );
+        assert!(popup_rows(&mut app).is_empty());
+        assert_ne!(app.pointer, Pointer::Hand);
+        // One that takes arguments completes, and its arguments show
+        typed(&mut app, "/");
+        let rows = screen(&mut app, 80, 24);
+        click(&mut app, 6, popup_row_of(&rows, "/model "));
+        assert_eq!(app.input.command_line(), Some("/model "));
+        let rows = screen(&mut app, 80, 24);
+        let haiku = popup_row_of(&rows, "claude-haiku-5-5");
+        click(&mut app, 10, haiku);
+        assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
     }
 }
