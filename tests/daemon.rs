@@ -629,7 +629,12 @@ fn a_thread_in_use_without_a_daemon_is_refused_and_the_other_way_round() {
     let sandbox = Sandbox::new(&[]);
     let gate = sandbox.path("go");
     sandbox.script(&[json!({"events": [{"wait_for_file": gate}, {"text": "Mine."}]})]);
-    let mut embedded = Daemon(sandbox.capy(&["-p", "hold it"]).spawn().unwrap());
+    let alone = |args: &[&str]| {
+        let mut command = sandbox.capy(args);
+        command.env("CAPY_NO_DAEMON", "1");
+        command
+    };
+    let mut embedded = Daemon(alone(&["-p", "hold it"]).spawn().unwrap());
     let id = sandbox.thread();
     let output = sandbox.print(&["--resume", &id, "hi"]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -637,13 +642,12 @@ fn a_thread_in_use_without_a_daemon_is_refused_and_the_other_way_round() {
     assert!(err.contains("in use by another capy process"), "{err}");
     fs::write(&gate, "").unwrap();
     assert_eq!(embedded.ended(), Some(0));
-    // Without CAPY_DAEMON there is no trace of a daemon, except the log of the one that was refused
+    // With CAPY_NO_DAEMON there is no trace of a daemon, except the log of the one that was refused
     assert!(sandbox.no_run_files(&id));
 
     let mut daemon = sandbox.daemon(&id, &[], &[]);
     daemon.ready();
-    let output = sandbox.capy(&["-p", "--resume", &id, "hi"]).output();
-    let output = output.unwrap();
+    let output = alone(&["-p", "--resume", &id, "hi"]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let err = stderr(&output);
     assert!(err.contains("in use by another capy process"), "{err}");
@@ -765,7 +769,7 @@ fn print_mode_says_the_same_with_and_without_a_daemon() {
         (result, id)
     };
     let (embedded, _) = result(sandbox.capy(&["-p"]));
-    // Nothing of a daemon without the variable
+    // It served its own socket, and left nothing of that
     assert!(!sandbox.home.join("logs").exists());
     let files = fs::read_dir(sandbox.home.join("run")).into_iter().flatten();
     for file in files {

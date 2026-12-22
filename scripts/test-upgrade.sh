@@ -18,3 +18,5 @@ next="$(cd "$next_dir/debug" && pwd)/capy"
 # `cargo test --test` doesn't build the examples
 cargo build --example fake_mcp_server
 CAPY_TEST_NEXT="$next" cargo test --test daemon upgrade:: -- --include-ignored "$@"
+# The same from the TUI's side
+CAPY_TEST_NEXT="$next" cargo test --test thin_client -- upgraded taking_over an_update "$@"
