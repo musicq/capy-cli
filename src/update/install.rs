@@ -83,16 +83,33 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Take `update.lock`: one updater at a time on this machine. Waits up to `wait` (polling, so it can be used
-/// from async code), `Ok(None)` if it is still held then
-pub async fn lock(home: &Path, wait: Duration) -> io::Result<Option<File>> {
+fn open_lock(home: &Path) -> io::Result<File> {
     create_private_dir(home)?;
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(home.join("update.lock"))?;
+        .open(home.join("update.lock"))
+}
+
+/// Take `update.lock` for a moment. None if somebody else keeps it for as long as `wait`. Not in async code
+pub fn try_lock_for(home: &Path, wait: Duration) -> Option<File> {
+    let file = open_lock(home).ok()?;
+    let deadline = Instant::now() + wait;
+    while file.try_lock().is_err() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Some(file)
+}
+
+/// Take `update.lock`: one updater at a time on this machine. Waits up to `wait` (polling, so it can be used
+/// from async code), `Ok(None)` if it is still held then
+pub async fn lock(home: &Path, wait: Duration) -> io::Result<Option<File>> {
+    let file = open_lock(home)?;
     let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {

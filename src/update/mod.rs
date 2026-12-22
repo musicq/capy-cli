@@ -366,8 +366,10 @@ pub struct State {
     pub highest_seen: Option<Version>,
     /// Versions rolled back from; a newer release clears them
     pub skip: Vec<Version>,
-    /// Versions whose daemon failed to start. Nothing fills this yet
+    /// Versions whose daemon failed to start twice (see [`start_failed`])
     pub bad: Vec<Version>,
+    /// Versions whose daemon failed to start once. The next time makes them bad, a start that works clears them
+    pub suspect: Vec<Version>,
     pub last_error: Option<String>,
 }
 
@@ -532,6 +534,67 @@ pub fn current(home: &Path) -> Option<(Version, PathBuf)> {
 pub fn is_avoided(home: &Path, version: &Version) -> bool {
     let state = State::load(home);
     state.skip.contains(version) || state.bad.contains(version)
+}
+
+/// The installed version (`<home>/versions/<v>/capy`) that this real path is
+pub fn version_at(home: &Path, exe: &Path) -> Option<Version> {
+    if InstallKind::detect(exe, home, false) != InstallKind::Managed {
+        return None;
+    }
+    let version = exe.parent()?.file_name()?.to_str()?;
+    Version::parse(version).ok()
+}
+
+/// A daemon of this version died while it started. The second time in a row the version is bad: nothing moves to it on
+/// its own any more, and capy offers the way back ([`way_back`])
+pub fn start_failed(home: &Path, version: &Version) {
+    change(home, |state| {
+        if state.bad.contains(version) {
+            return false;
+        }
+        if state.suspect.contains(version) {
+            state.suspect.retain(|v| v != version);
+            state.bad.push(version.clone());
+        } else {
+            state.suspect.push(version.clone());
+        }
+        true
+    });
+}
+
+/// A daemon of this version runs: whatever was wrong with it is over
+pub fn started(home: &Path, version: &Version) {
+    let known = |state: &State| state.suspect.contains(version) || state.bad.contains(version);
+    // Almost always nothing to do, so look first
+    if known(&State::load(home)) {
+        change(home, |state| {
+            let was = known(state);
+            state.suspect.retain(|v| v != version);
+            state.bad.retain(|v| v != version);
+            was
+        });
+    }
+}
+
+/// What to tell the user when new processes get a version that can't start daemons
+pub fn way_back(home: &Path) -> Option<String> {
+    let version = install::current_version(home)?;
+    State::load(home).bad.contains(&version).then(|| {
+        format!(
+            "The background process of capy {version} doesn't start. Go back to the version before it: capy update --rollback"
+        )
+    })
+}
+
+/// Edit update.json if nobody else is at it for long. Losing such a note is no harm: it comes up again
+fn change(home: &Path, edit: impl FnOnce(&mut State) -> bool) {
+    let Some(_lock) = install::try_lock_for(home, Duration::from_secs(1)) else {
+        return;
+    };
+    let mut state = State::load(home);
+    if edit(&mut state) {
+        let _ = state.save(home);
+    }
 }
 
 /// The version a restart would switch to: what `current` points at, when that is newer than the running one (or
@@ -820,6 +883,14 @@ fn status(ctx: &Context, out: &mut dyn io::Write) -> anyhow::Result<()> {
                 .map(Version::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
+        )?;
+    }
+    if !state.bad.is_empty() {
+        let bad: Vec<String> = state.bad.iter().map(Version::to_string).collect();
+        writeln!(
+            out,
+            "broken:    {} (the background process doesn't start)",
+            bad.join(", ")
         )?;
     }
     if let Some(error) = &state.last_error {
@@ -1213,6 +1284,31 @@ pub(crate) mod tests {
             InstallKind::detect(&real_home.join("versions/0.4.0/bin/capy"), h, false),
             InstallKind::Other
         );
+    }
+
+    #[test]
+    fn a_version_is_bad_after_two_failed_starts_in_a_row() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let [old, new] = ["0.4.0", "0.5.0"].map(|v| Version::parse(v).unwrap());
+        stage(h, "0.5.0");
+        assert_eq!(State::load(h).bad, []);
+        start_failed(h, &new);
+        assert_eq!(way_back(h), None);
+        started(h, &new);
+        start_failed(h, &new);
+        start_failed(h, &old);
+        assert!(!is_avoided(h, &new) && !is_avoided(h, &old));
+        start_failed(h, &new);
+        assert!(is_avoided(h, &new) && !is_avoided(h, &old));
+        assert!(way_back(h).unwrap().contains("capy update --rollback"));
+        assert_eq!(State::load(h).suspect, [old]);
+        let exe = h.join("versions/0.5.0/capy");
+        assert_eq!(version_at(h, &exe), Some(new));
+        assert_eq!(version_at(h, Path::new("/usr/bin/capy")), None);
+        // The updater is at work: the note is lost, and that's all
+        let _lock = install::try_lock_for(h, Duration::ZERO).unwrap();
+        assert!(install::try_lock_for(h, Duration::ZERO).is_none());
     }
 
     #[test]
