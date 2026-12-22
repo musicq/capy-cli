@@ -17,8 +17,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::session::{Command, CommandError, CommandResult, Envelope, Response, Snapshot};
 
-/// This capy's version, as it goes into handshakes and run files
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// This capy's version, everywhere it says one. `CAPY_VERSION_OVERRIDE` replaces it when capy is built (never when it
+/// runs): scripts/test-upgrade.sh builds a second binary that calls itself a newer version
+pub const VERSION: &str = match option_env!("CAPY_VERSION_OVERRIDE") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 /// The protocol versions this capy speaks. From version 2 on: `min = max - 1` (section 4.3)
 pub const PROTOCOL: Range = Range { min: 1, max: 1 };

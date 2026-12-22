@@ -34,7 +34,7 @@ pub enum Outcome {
 
 pub(crate) fn client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(concat!("capy/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("capy/{}", crate::proto::VERSION))
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .build()

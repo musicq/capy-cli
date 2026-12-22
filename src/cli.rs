@@ -16,7 +16,7 @@ use crate::llm::{Model, Registry};
 #[derive(Parser, Debug)]
 #[command(
     name = "capy",
-    version,
+    version = crate::proto::VERSION,
     about = "A coding agent in your terminal",
     after_help = "Without -p, capy opens the interactive TUI.",
     // `capy -p update` is a prompt, not the subcommand

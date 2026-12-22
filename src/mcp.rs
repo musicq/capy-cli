@@ -187,7 +187,7 @@ impl ClientHandler for Client {
     fn get_info(&self) -> ClientConfig {
         ClientConfig::new(
             ClientCapabilities::default(),
-            Implementation::new("capy", env!("CARGO_PKG_VERSION")),
+            Implementation::new("capy", crate::proto::VERSION),
         )
     }
 }

@@ -143,7 +143,7 @@ impl ThreadStarted {
         Self {
             format: FORMAT,
             id,
-            capy_version: env!("CARGO_PKG_VERSION").to_string(),
+            capy_version: crate::proto::VERSION.to_string(),
             workspace_root: prompt.workspace_root().to_path_buf(),
             project_dir: prompt.history_dir(),
             prompt: prompt.clone(),

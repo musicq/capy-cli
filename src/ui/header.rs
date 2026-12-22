@@ -706,7 +706,7 @@ fn scene(header: &Header, width: i32) -> Grid {
     let name = style(CAPY).add_modifier(Modifier::BOLD);
     grid.put(x, NAME_ROW, &typed("capy", f - 11), name);
     if f >= 16 {
-        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let version = format!("v{}", crate::proto::VERSION);
         grid.put(x + 6, NAME_ROW, &fit(&version, room - 6), dim);
         // The thread id after the version, only when it fits whole
         let after = 6 + version.chars().count() as i32 + 2;

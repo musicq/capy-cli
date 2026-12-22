@@ -343,7 +343,7 @@ impl Context {
 }
 
 pub fn running_version() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("the package version is semver")
+    Version::parse(crate::proto::VERSION).expect("capy's version is semver")
 }
 
 // ---------------------------------------------------------------------------------------------------------------
