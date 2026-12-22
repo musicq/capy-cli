@@ -343,8 +343,9 @@ persist = true    # false: new threads are not written to disk and can't be resu
 Capy installed with `install.sh` lives in `~/.capy/versions/<version>/capy`;
 `~/.capy/current` points at the version new processes start, and
 `~/.local/bin/capy` links to it. `capy update` installs the newest release
-next to the running one and moves `current`. Running capy processes keep
-their version until they restart.
+next to the running one and moves `current`. Open capy windows keep their
+version until they restart. A thread's background process switches to the
+version of its window by itself, once no reply is running.
 
 ```toml
 [update]
@@ -356,7 +357,8 @@ check_interval_hours = 6   # background checks, at most this often per machine
 - `capy update`: check now and install if there is a newer version.
 - `capy update --check`: only check.
 - `capy update --rollback`: go back to the version installed before. The one
-  you left is skipped until a newer release comes out.
+  you left is skipped until a newer release comes out. Background processes
+  that run it switch back too, each when its thread is idle.
 - `capy update --status`: installed versions, the last check and its error.
 
 The TUI checks in the background when it starts and whenever a check is due

@@ -141,6 +141,8 @@ how fast the machine is. These variables shorten the daemon's waiting times
 | `CAPY_DAEMON_FIRST_CLIENT_MS` | 30 seconds | the client that started it |
 | `CAPY_DAEMON_APPROVAL_MS` | 24 hours | someone to answer an approval |
 | `CAPY_DAEMON_WRITE_MS` | 5 seconds | a client to take a write |
+| `CAPY_DAEMON_PREFLIGHT_MS` | 3 seconds | another version's answer to `--preflight` |
+| `CAPY_DAEMON_RECHECK_MS` | 5 minutes | the next look at `current`, or another try of a version that failed |
 
 By hand, with a throwaway home:
 
@@ -152,3 +154,22 @@ cat $CAPY_HOME/run/*.json $CAPY_HOME/logs/daemon.log
 # End the daemons of this home, not of others
 sed -n 's/.*"pid":\([0-9]*\).*/\1/p' $CAPY_HOME/run/*.json | xargs kill
 ```
+
+### Daemon upgrades
+
+An idle daemon becomes the version of its newest client in the same process
+(`src/daemon/upgrade.rs`). The tests are in `tests/daemon/upgrade.rs`. With only
+one capy at hand, `cargo test` uses a shell script as the "next version": it
+claims to be 0.99.0 when asked and then runs the same binary. That covers the
+switch, but not what two versions do with each other. For that:
+
+```sh
+scripts/test-upgrade.sh
+```
+
+It builds a second capy with `CAPY_VERSION_OVERRIDE=0.99.0` in `target/next` (the
+variable is read by the compiler, not by capy) and runs all upgrade tests with
+that binary, including the ones `cargo test` ignores. Run it after changes to
+`src/daemon`, `src/session/handover.rs`, `src/proto.rs` or the updater. The
+repository has no CI workflow for tests yet; when there is one, it should run
+this script too.

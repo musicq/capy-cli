@@ -1538,6 +1538,71 @@ background process; phase 3 changes the restart target to `capy attach`:
   new image that cannot read the handover starts cold. Old client against new
   daemon and the reverse.
 
+**As built** (where the code differs from or adds to section 5):
+
+- **Which version** (5.4). The two sentences of the rule disagreed about
+  `current` while a client is attached. The code follows the bold one: with
+  clients attached only their versions count, so a daemon never gets ahead of
+  the client the user is looking at. `current` counts when nobody is attached
+  and a client has been there before. A client counts only while attached,
+  except one that was turned away for its protocol: it is remembered and told
+  `will_upgrade: true`.
+- **What is not followed:** versions in `skip` or `bad` of `update.json`, and
+  after a switch on request to an older version everything up to the version it
+  left (`floor` in the handover). Otherwise a window that still runs the
+  abandoned version would pull the daemon back up.
+- **Idle point.** Also not while a `capy -p` client is attached: its turn is
+  about to start or just over. A daemon with `--exit-when-done` never follows,
+  it leaves anyway. A conversation that is only in memory (`persist = false`, or
+  a journal that couldn't be written) is never given up: such a daemon stays on
+  its version until it ends.
+- **The preflight comes first, before anything is refused.** It can take
+  seconds, and until it has passed the daemon works as usual. Then one step of
+  the session does 1, 2 and 4 of 5.5: if no turn runs, sync, refuse from now on,
+  send `closing`. A message is taken before that step, and then the upgrade
+  waits for its turn, or it is refused or never read. `turn.send`,
+  `thread.set_model` and `daemon.shutdown` are refused with `upgrading`.
+- **A switch keeps clients away for about 0.1 s**, plus up to 2 s if an MCP
+  server doesn't stop when its input is closed. Connecting never fails
+  meanwhile. After it, clients with a screen that had been attached get the
+  `notice` "Background process updated to X" when they are back.
+- **Failure.** A failed preflight changes nothing. A failed `exec` costs the
+  clients one reconnect and restarts the MCP servers. Both are a `notice` and a
+  log line. A version that failed is tried again every 5 minutes, without
+  another notice. `exec` is `execv` from the `nix` crate, because
+  `Command::exec` resets `SIGPIPE` before it tries: after a failure, the next
+  client that hangs up would end the daemon.
+- **Handover file:** `format`, `thread`, `from_version`, `floor`, `clients`,
+  `linger_deadline_ms`, `model` (for a thread without a message, which is in no
+  journal), `efforts` and `last_approval`. No `mcp`: the servers are restarted
+  (owner decision 9), so a message sent before they are connected goes without
+  their tools, as after any start of a daemon. Only the three descriptors of the
+  command line are inherited; every other one is close-on-exec.
+- **The executable** must be a file owned by the user or root that not everyone
+  can write to (section 9 said the user only; a system-wide install belongs to
+  root).
+- **Protocol:** `daemon.upgrade`, the `upgrade.exec` capability, the error code
+  `upgrading`, the closing reason `upgrade` and `upgrade` in `daemon.status` (the
+  pending version). All are additive under 4.3, so the version stays 1. A session
+  without a daemon answers `daemon.upgrade` with `unknown_method`.
+- **Rollback** (7.7) asks each live daemon on the abandoned version and says how
+  many will switch and which can't be reached. A daemon can't go back to a capy
+  from before this phase, which has no `--preflight`: it stays on its version
+  until it ends.
+- **Garbage collection** keeps the version in a `run/<id>.json` only while that
+  thread's lock is held.
+- **What a client has to do** when `closing` has `reconnect: true`: connect to
+  the same socket again with `resume_after`. A request without a reply was not
+  carried out, unless its reply came after `closing`; a `turn.send` with a
+  `client_msg_id` can always be sent again.
+- **`CAPY_VERSION_OVERRIDE`** is read when capy is compiled, never when it runs.
+- **Settings for tests:** `CAPY_DAEMON_PREFLIGHT_MS`, `CAPY_DAEMON_RECHECK_MS`.
+- **Not done:** filling `bad` in `update.json` when a new version dies while
+  starting (5.6). Clients then find the lock free and start a daemon, as after
+  any crash. `[daemon] follow_updates` waits for the `[daemon]` table of
+  phase 3. There is no CI workflow for tests yet, so `scripts/test-upgrade.sh`
+  is run by hand.
+
 ### Phase 5b: MCP server adoption
 
 - Start with a spike using the MCP branch's `examples/fake_mcp_server.rs`:
