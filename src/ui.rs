@@ -434,6 +434,7 @@ impl App {
             SkillCatalog::discover(
                 prompt.workspace_root(),
                 prompt.git_root(),
+                crate::paths::Home::from_env().as_ref(),
                 home.as_deref(),
                 external,
             )
@@ -3222,6 +3223,7 @@ mod tests {
         let catalog = SkillCatalog::discover(
             prompt.workspace_root(),
             prompt.git_root(),
+            Some(&crate::paths::Home::new(home.path().join(".capy"))),
             Some(home.path()),
             true,
         );

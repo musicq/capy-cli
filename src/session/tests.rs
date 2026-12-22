@@ -682,6 +682,7 @@ fn a_skill_invocation_is_expanded_for_the_model_only() {
     let catalog = SkillCatalog::discover(
         prompt.workspace_root(),
         prompt.git_root(),
+        Some(&crate::paths::Home::new(home.path().join(".capy"))),
         Some(home.path()),
         true,
     );

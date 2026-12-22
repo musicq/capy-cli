@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use super::http::WebApi;
 use super::model::{self, Api, DEFAULT_MODEL, Model, Price};
+use crate::paths::Home;
 use toml_edit::DocumentMut;
 
 /// Own the entire table for the lifetime of the process. The UI and spawned tasks
@@ -19,9 +20,7 @@ pub static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     let path = if cfg!(test) {
         None
     } else {
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(".capy/config.toml"))
+        Home::from_env().map(|home| home.config_file())
     };
     let mut registry = Registry::load(path.as_deref());
     // Never in unit tests, which must not depend on the developer's environment
@@ -47,7 +46,7 @@ pub struct Registry {
     startup_effort: Option<&'static str>,
     /// Show where capy looked even when the user hasn't created the file yet.
     path: String,
-    /// The file itself, for save_choice. None when there's no HOME (and in tests): nothing is saved
+    /// The file itself, for save_choice. None without a capy home (and in tests): nothing is saved
     file: Option<PathBuf>,
     /// Distinguish a missing file from one we found but couldn't use.
     status: &'static str,
@@ -174,7 +173,7 @@ impl Registry {
             startup_effort: None,
             path: path.map_or_else(|| "~/.capy/config.toml".into(), |p| p.display().to_string()),
             file: path.map(Path::to_path_buf),
-            status: "no HOME, not loaded",
+            status: "no HOME or CAPY_HOME, not loaded",
             external_skills: true,
             threads: ThreadsConfig::default(),
         };
@@ -277,7 +276,7 @@ impl Registry {
 
     /// Remember a pick for the next start: set `model`, and `effort` when it differs from the model's default
     /// (otherwise remove it, so a later change to the default applies). The rest of the file, comments and
-    /// formatting included, stays as it is. Without a file path (no HOME, tests) nothing is written
+    /// formatting included, stays as it is. Without a file path (no capy home, tests) nothing is written
     pub fn save_choice(&self, model: &Model, effort: Option<&str>) -> Result<()> {
         // The test model only exists while its variable is set; don't make it the next start's model
         let Some(path) = self.file.as_ref().filter(|_| model.api != Api::Scripted) else {
@@ -861,6 +860,45 @@ mod tests {
         assert!(!dir.path().join(".capy/config.toml.tmp").exists());
     }
 
+    /// The same steps REGISTRY takes, with the two variables passed in
+    #[test]
+    fn capy_home_decides_where_the_config_is_loaded_from_and_saved_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, capy) = (dir.path().join("home"), dir.path().join("capy"));
+        fs::create_dir_all(home.join(".capy")).unwrap();
+        fs::create_dir_all(&capy).unwrap();
+        let in_home = "model = \"anthropic/claude-haiku-5-5\"\n";
+        let in_capy = "model = \"anthropic/claude-sonnet-5-5\"\n";
+        fs::write(home.join(".capy/config.toml"), in_home).unwrap();
+        fs::write(capy.join("config.toml"), in_capy).unwrap();
+        let load = |capy_home: Option<&Path>| {
+            let home = Home::resolve(capy_home.map(Into::into), Some(home.clone().into())).unwrap();
+            Registry::load(Some(&home.config_file()))
+        };
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+
+        // Set: only that directory's file is read and written
+        let registry = load(Some(&capy));
+        assert_eq!(registry.startup().name(), "anthropic/claude-sonnet-5-5");
+        let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+        registry.save_choice(opus, opus.effort).unwrap();
+        let saved = "model = \"anthropic/claude-opus-5-5\"\n";
+        assert_eq!(read(capy.join("config.toml")), saved);
+        assert_eq!(read(home.join(".capy/config.toml")), in_home);
+
+        // Unset or empty: $HOME/.capy, and the other file stays as it is
+        fs::write(capy.join("config.toml"), in_capy).unwrap();
+        for unset in [None, Some(Path::new(""))] {
+            fs::write(home.join(".capy/config.toml"), in_home).unwrap();
+            let registry = load(unset);
+            assert_eq!(registry.startup().name(), "anthropic/claude-haiku-5-5");
+            let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
+            registry.save_choice(opus, opus.effort).unwrap();
+            assert_eq!(read(home.join(".capy/config.toml")), saved);
+            assert_eq!(read(capy.join("config.toml")), in_capy);
+        }
+    }
+
     #[test]
     fn saving_into_a_file_of_tables_keeps_their_comments_apart() {
         let dir = tempfile::tempdir().unwrap();
@@ -910,7 +948,7 @@ mod tests {
             assert!(!error.contains("SECRET"), "{error}");
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
-        // No file path (no HOME, or tests): nothing to do
+        // No file path (no capy home, or tests): nothing to do
         assert!(Registry::load(None).save_choice(opus, None).is_ok());
     }
 

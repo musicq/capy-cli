@@ -489,6 +489,7 @@ fn drive(
     let skills = crate::skills::SkillCatalog::discover(
         session_prompt.workspace_root(),
         session_prompt.git_root(),
+        crate::paths::Home::from_env().as_ref(),
         home.as_deref(),
         external,
     );

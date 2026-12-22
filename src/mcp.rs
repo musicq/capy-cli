@@ -20,7 +20,7 @@ mod convert;
 mod names;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -99,9 +99,7 @@ pub fn start(runtime: &Handle) -> Started {
         let path = if cfg!(test) {
             None
         } else {
-            std::env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .map(|home| PathBuf::from(home).join(".capy/config.toml"))
+            crate::paths::Home::from_env().map(|home| home.config_file())
         };
         let mcp = Mcp::load(path.as_deref());
         warning = mcp.warning.clone();

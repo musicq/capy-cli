@@ -1,20 +1,24 @@
 //! Input history: what the user sent before, recalled with Up/Down in the input box, kept across sessions per project.
 //!
 //! One file for all projects, ~/.capy/history.jsonl, one JSON object per line: {"project", "text", "ts"}.
+//! `CAPY_HOME` replaces ~/.capy, as for every capy file (crate::paths).
 //! Before the rename from wren it was ~/.wren/history.jsonl; the first start of capy moves it over (migrate_from_wren).
 //! JSON Lines because appending is just writing one more line: no need to read, change and rewrite the whole file,
 //! and several capy sessions can append at the same time (each line goes out in a single write on a file opened in
 //! append mode, which the OS keeps from interleaving).
 //!
-//! History is a convenience: when the file can't be read or written (no HOME, permissions, a full disk),
+//! History is a convenience: when the file can't be read or written (no capy home, permissions, a full disk),
 //! it quietly works in memory for this session and never shows an error
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::paths::{CAPY_HOME_ENV, Home};
 
 /// How many of this project's entries are kept in memory (the most recent ones)
 const MAX_ENTRIES: usize = 500;
@@ -31,7 +35,7 @@ struct Entry {
 }
 
 pub struct History {
-    /// The file to append to. None = no HOME, history only lives in memory
+    /// The file to append to. None = no capy home, history only lives in memory
     path: Option<PathBuf>,
     /// Which project this session belongs to: the git top-level directory, or the working directory
     project: String,
@@ -40,11 +44,24 @@ pub struct History {
 }
 
 impl History {
-    /// ~/.capy/history.jsonl, after moving over an older ~/.wren/history.jsonl. None when HOME isn't set
+    /// ~/.capy/history.jsonl, after moving over an older ~/.wren/history.jsonl, or the one in `CAPY_HOME`.
+    /// None when neither CAPY_HOME nor HOME is set
     pub fn default_path() -> Option<PathBuf> {
-        let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty())?);
-        migrate_from_wren(&home);
-        Some(path_in(&home))
+        Self::path_from(std::env::var_os(CAPY_HOME_ENV), std::env::var_os("HOME"))
+    }
+
+    /// `default_path` with the two variables passed in, so tests never change the process environment.
+    /// Only the default home takes over wren's history: with CAPY_HOME elsewhere (tests, a second setup) moving it
+    /// would take the file away from the user's real home
+    fn path_from(capy_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+        let capy = Home::resolve(capy_home, home.clone())?;
+        let path = capy.history_file();
+        if Home::resolve(None, home.clone()) == Some(capy)
+            && let Some(home) = home
+        {
+            migrate_from_wren(Path::new(&home), &path);
+        }
+        Some(path)
     }
 
     /// Read the file once at startup: keep this project's last MAX_ENTRIES entries, trim the file if it grew too long.
@@ -100,17 +117,11 @@ impl History {
     }
 }
 
-/// Where the history file lives under a home directory
-fn path_in(home: &Path) -> PathBuf {
-    home.join(".capy").join("history.jsonl")
-}
-
 /// capy used to be called wren and kept its history in ~/.wren/history.jsonl. If capy has no history file yet but
 /// wren left one, move it over: rename, or copy when rename fails (another filesystem). Only that one file moves;
 /// whatever else is in ~/.wren stays. An existing ~/.capy/history.jsonl is never replaced, and errors are ignored:
-/// at worst the old history doesn't show up. The home is a parameter so tests can use a temp directory
-fn migrate_from_wren(home: &Path) {
-    let new = path_in(home);
+/// at worst the old history doesn't show up. The paths are parameters so tests can use a temp directory
+fn migrate_from_wren(home: &Path, new: &Path) {
     let old = home.join(".wren").join("history.jsonl");
     // symlink_metadata rather than exists(): a dangling symlink at the new path still counts as "there", so nothing is written through it
     if new.symlink_metadata().is_ok() || !old.is_file() {
@@ -121,8 +132,8 @@ fn migrate_from_wren(home: &Path) {
     {
         return;
     }
-    if fs::rename(&old, &new).is_err() {
-        let _ = copy_new(&old, &new);
+    if fs::rename(&old, new).is_err() {
+        let _ = copy_new(&old, new);
     }
 }
 
@@ -295,6 +306,11 @@ mod tests {
         );
     }
 
+    /// The history file of a home directory without CAPY_HOME
+    fn path_in(home: &Path) -> PathBuf {
+        home.join(".capy").join("history.jsonl")
+    }
+
     /// A fake home with an old ~/.wren history (plus another file that must stay put)
     fn wren_home(name: &str) -> PathBuf {
         let home = temp_file(name).parent().unwrap().to_path_buf();
@@ -307,7 +323,7 @@ mod tests {
     #[test]
     fn moves_wren_history_over() {
         let home = wren_home("migrate");
-        migrate_from_wren(&home);
+        migrate_from_wren(&home, &path_in(&home));
         let history = History::load(Some(path_in(&home)), Path::new("/p"));
         assert_eq!(history.entries(), ["old"]);
         assert!(!home.join(".wren").join("history.jsonl").exists());
@@ -317,7 +333,7 @@ mod tests {
             "keep"
         );
         // Running again (every later start) changes nothing
-        migrate_from_wren(&home);
+        migrate_from_wren(&home, &path_in(&home));
         assert_eq!(
             History::load(Some(path_in(&home)), Path::new("/p")).entries(),
             ["old"]
@@ -329,7 +345,7 @@ mod tests {
         let home = wren_home("migrate-existing");
         fs::create_dir_all(home.join(".capy")).unwrap();
         fs::write(path_in(&home), line("/p", "new")).unwrap();
-        migrate_from_wren(&home);
+        migrate_from_wren(&home, &path_in(&home));
         assert_eq!(
             History::load(Some(path_in(&home)), Path::new("/p")).entries(),
             ["new"]
@@ -340,7 +356,7 @@ mod tests {
         // No old history at all: nothing is created
         let empty = temp_file("migrate-none").parent().unwrap().to_path_buf();
         fs::create_dir_all(&empty).unwrap();
-        migrate_from_wren(&empty);
+        migrate_from_wren(&empty, &path_in(&empty));
         assert!(!empty.join(".capy").exists());
 
         // copy_new refuses to replace a file
@@ -352,8 +368,48 @@ mod tests {
     }
 
     #[test]
+    fn capy_home_decides_where_history_lives() {
+        let home = wren_home("capy-home");
+        let capy = home.join("elsewhere");
+        let old = home.join(".wren").join("history.jsonl");
+        let env = |path: &Path| Some(path.as_os_str().to_owned());
+
+        // Set: that directory, and wren's history in the real home is not moved into it
+        let path = History::path_from(env(&capy), env(&home)).unwrap();
+        assert_eq!(path, capy.join("history.jsonl"));
+        let mut history = History::load(Some(path.clone()), Path::new("/p"));
+        assert!(history.entries().is_empty());
+        history.record("in capy home");
+        assert_eq!(
+            History::load(Some(path), Path::new("/p")).entries(),
+            ["in capy home"]
+        );
+        assert!(old.exists());
+        assert!(!home.join(".capy").exists());
+        // It works without HOME too
+        assert_eq!(
+            History::path_from(env(&capy), None).unwrap(),
+            capy.join("history.jsonl")
+        );
+
+        // Empty counts as unset: $HOME/.capy, which takes over wren's history
+        let path = History::path_from(Some("".into()), env(&home)).unwrap();
+        assert_eq!(path, path_in(&home));
+        assert_eq!(
+            History::load(Some(path), Path::new("/p")).entries(),
+            ["old"]
+        );
+        assert!(!old.exists());
+        assert_eq!(
+            History::path_from(None, env(&home)).unwrap(),
+            path_in(&home)
+        );
+        assert!(History::path_from(None, None).is_none());
+    }
+
+    #[test]
     fn io_errors_leave_it_in_memory() {
-        // No file location at all (no HOME)
+        // No file location at all (no capy home)
         let mut history = History::load(None, Path::new("/p"));
         history.record("x");
         assert_eq!(history.entries(), ["x"]);

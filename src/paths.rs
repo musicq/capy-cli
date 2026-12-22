@@ -3,8 +3,8 @@
 //! `CAPY_HOME` replaces `~/.capy` as the root; tests point it at a temporary directory.
 //! Directories capy creates here are `0700` and files `0600`: the threads directory holds conversations in plain text.
 //!
-//! Older code still builds `~/.capy/config.toml`, `history.jsonl` and `skills/` from `HOME` itself and does not
-//! follow `CAPY_HOME` yet. The helpers for those files are here so that code can move over.
+//! Every file capy owns gets its path here, so one rule decides where they all live. Comments elsewhere that say
+//! `~/.capy` mean this root. Other tools' folders (`~/.agents`, `~/.claude`) and `~/.local/bin` stay under `HOME`.
 
 // The thread store is a library for the session to use; nothing outside the tests calls it yet
 #![allow(dead_code)]
