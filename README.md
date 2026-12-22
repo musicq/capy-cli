@@ -11,8 +11,8 @@ files, runs commands and reports back.
   key is set.
 - **MCP servers** and [Agent Skills](https://agentskills.io), including the
   skills you already have in `.claude/skills` and `.agents/skills`.
-- **Threads:** conversations are saved on disk, so you can quit and pick them
-  up later.
+- **Threads:** conversations are saved on disk and run in the background, so you
+  can quit, even in the middle of a reply, and pick them up later.
 - **Headless mode:** `capy -p` runs one task for scripts and other agents.
 
 ## Install
@@ -65,13 +65,17 @@ Capy keeps its files in `~/.capy`. Set `CAPY_HOME` to use another directory.
 capy                 # start a new thread in this directory
 capy -c              # continue this project's most recent thread
 capy -r              # choose a thread to resume; `capy -r ID` opens one directly
+capy attach ID       # open a thread from any directory, also while it is running
 capy threads         # list this project's threads; also `threads rm ID` and `threads prune`
+capy threads stop ID # end a running thread's background process
 capy -p "explain the failing test"        # run one task, print the answer and exit
 cat build.log | capy -p "why did this fail?"
+capy -p --detach "fix the failing test"   # the same in the background; prints the thread's id
 capy update          # install the newest release; also --check, --status and --rollback
 ```
 
-In the TUI, type `/` to see the commands and your skills. `capy -p` denies
+Quitting during a reply leaves the thread running; `capy -c` attaches to it
+again. In the TUI, type `/` to see the commands and your skills. `capy -p` denies
 anything that would ask for approval unless you pass `--allow-risky`.
 `capy --help` lists every flag.
 

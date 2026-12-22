@@ -1022,7 +1022,7 @@ check_interval_hours = 6
 
 [daemon]
 enabled = true             # false: always run embedded
-linger_minutes = 10
+linger_minutes = 10       # not there yet
 follow_updates = true      # false: daemons upgrade only when told (daemon.upgrade)
 
 [threads]
@@ -1405,6 +1405,71 @@ As built (phase 1c wired the 1b storage library into the session):
   terminal-level smoke test of the TUI against a scripted thread.
 - Ships: threads keep running when the terminal closes.
 
+**As built** (where the code differs from or adds to the text above):
+
+- **The client** (`src/client.rs`). One task per client, the link, owns the
+  connection and the requests without a reply. It gets a lost connection back
+  through the `Dial` trait (`daemon/spawn.rs`; tests have their own), and reports
+  everything in one ordered channel: `Event`, `Reconnecting`, `Restored`, `Down`.
+  Only `reconnect` in `closing` matters to it, not the reason.
+- **Reconnecting** (1.7, 4.5, 5.5). There is no fixed 2 second wait before the
+  lock is probed: each attempt tries the socket, then the lock, and starts a
+  daemon as soon as nobody holds the lock. Requests without a reply are sent
+  again, except `daemon.shutdown`; those refused with `upgrading` too. After
+  `closing` the client reads to the end of the old connection first, because a
+  reply may still come. A thread that has less than the client saw (its last
+  records never reached the disk) is replayed whole and shown anew.
+- **A client gives up** after three connections in a row that broke within 10
+  seconds, or when no daemon can be started. After an orderly end
+  (`threads stop`, the end of a `capy -p`, idle) it doesn't try at all. In both
+  cases the screen stays, and the next message connects again and starts a daemon
+  if there is none.
+- **What the user sees.** `reconnecting…` on the input box's border, after 0.3
+  seconds. A crash is one line, written once the thread is back:
+  `⚠ capy's background process for this thread stopped unexpectedly and was started again (see …)`,
+  followed by the journal's `⚠ interrupted: …` and
+  `Send a message (for example “continue”) to pick it up`.
+- **Messages without a connection.** One message, answer or cancel is held until
+  the connection is back; a second message stays in the input box. Quitting
+  before it was delivered says `Your last message was not sent.`
+- **No polling.** The TUI waits for the terminal (crossterm's `EventStream`, read
+  by a task), the client and the next animation at once, and draws session events
+  at most every 40 ms. An idle TUI takes no CPU time, except for a look at the
+  update watcher every 5 seconds.
+- **`capy threads stop ID`** cancels a running turn, so the hint shown on
+  quitting does what it says; it does not ask for `--force` first. `--force` is
+  for a process that doesn't answer: it is asked for 3 seconds, then gets
+  `SIGTERM`, then `SIGKILL`.
+- **Live state:** `idle`, `running` or `waiting for approval`, plus the version if
+  it is another one. A thread open in a TUI without a background process has no
+  run file and is `in use`. `--json` has `live`, `state`, `pid` and `version`.
+  `threads rm` of a thread whose daemon lingers says how to end it.
+- **`capy -p`** serves its socket through `daemon/host.rs`, unless the thread
+  isn't saved or daemons are off. With `--resume` or `-c` it joins the process
+  that has the thread. `--detach` needs daemons and a saved thread.
+- **Fallback** (1.8). Only when starting capy or changing threads, and it stays
+  for that TUI. A TUI that is already attached doesn't become the host.
+- **`CAPY_DAEMON=1`** only concerns `capy -p` now: it runs its task in a daemon
+  and waits for it. It is there for the tests. `CAPY_NO_DAEMON=1` wins.
+- **A thread that isn't saved** outlives its last client by 2 seconds, so that a
+  client whose connection broke finds it again.
+- **`/update`** is refused during a turn only if the turn would be lost: without a
+  daemon, or in a conversation that isn't saved. `exec` is `execv` (`src/exec.rs`),
+  as in the daemon, so a failed one leaves `SIGPIPE` alone.
+- **Too old a daemon** (4.3, rule 5): a client that starts says so on stderr and
+  tries again every 2 seconds. `/resume` in an open TUI shows the text and
+  doesn't wait.
+- **Versions that can't start** (5.6). Two things count as a failed start: a
+  daemon that dies without a message before its client is connected, and one that
+  dies after an `exec`, before it had a client or ran for 5 seconds. The second
+  leaves `switching` in `run/<id>.json`, which the thread's next owner finds. The
+  first failure puts the version in `suspect` of `update.json`, the second in
+  `bad`; a start that works removes it. When `current` is bad, the client says
+  `Go back to the version before it: capy update --rollback`. A start that fails
+  with a message (a damaged journal) says nothing about the version.
+- **`[daemon]`** has `enabled` and `follow_updates`. `linger_minutes` (7.6) is not
+  there yet.
+
 ### Phase 4: releases and client self-update
 
 - Repo: `dist-workspace.toml`, the generated release workflow, the manifest
@@ -1597,10 +1662,9 @@ background process; phase 3 changes the restart target to `capy attach`:
   `client_msg_id` can always be sent again.
 - **`CAPY_VERSION_OVERRIDE`** is read when capy is compiled, never when it runs.
 - **Settings for tests:** `CAPY_DAEMON_PREFLIGHT_MS`, `CAPY_DAEMON_RECHECK_MS`.
-- **Not done:** filling `bad` in `update.json` when a new version dies while
-  starting (5.6). Clients then find the lock free and start a daemon, as after
-  any crash. `[daemon] follow_updates` waits for the `[daemon]` table of
-  phase 3. CI (`.github/workflows/ci.yml`, added after this phase) runs
+- **Left for phase 3, and done there:** filling `bad` in `update.json` (5.6) and
+  `[daemon] follow_updates`.
+- **CI:** the workflow (`.github/workflows/ci.yml`, added after this phase) runs
   `scripts/test-upgrade.sh`.
 
 ### Phase 5b: MCP server adoption

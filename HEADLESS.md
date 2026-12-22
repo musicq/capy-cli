@@ -27,6 +27,7 @@ capy -p "summarise the last commit" --output-format json | jq -r .result
 | `--verbose` | In text mode, print progress on stderr: tool calls as one-liners, their result summaries, and text the model writes alongside tool calls. |
 | `-c`, `--continue` | Continue the newest thread of the project instead of starting a new one. If the project has none, the run starts a new thread and stderr says so. |
 | `-r`, `--resume <ID>` | Continue the thread with this id, or a unique prefix of it (as `capy threads` shows them). An unknown or ambiguous id, or no id at all, is a usage error. |
+| `--detach` | Run the task in a background process, print the thread's id and exit (see [Detached runs](#detached-runs)). |
 | `-V`, `--version`, `-h`, `--help` | |
 
 Every run is a thread, saved like a TUI conversation (see `[threads]` in
@@ -34,13 +35,53 @@ Every run is a thread, saved like a TUI conversation (see `[threads]` in
 run, or the last TUI session, in this project left off, and the TUI can
 `capy -c` into a headless run. A continued run keeps the thread's system
 prompt and skills, and its model and effort unless `-m` or `--effort` says
-otherwise. A thread that another capy has open is refused with exit code 1.
+otherwise. If the thread is open in a TUI or still has a background process, the
+run takes place there and the window shows it. While a reply is running, or if
+the other capy runs without background processes, the run is refused with exit
+code 1.
 
 The headless flags need `-p`. Without it, `capy --model x` is a usage error.
 
 When stdin is not a terminal and a prompt is given, Capy reads stdin to the
 end before starting. If the caller's stdin is a pipe that never closes, pass
 `< /dev/null`.
+
+## Watching a run
+
+A run is an ordinary live thread. `capy threads` lists it, and
+`capy attach ID` opens it in a TUI while it runs:
+
+```sh
+capy threads --json | jq -r '.[] | select(.state == "running") | .id'
+capy attach 0193c4a27f1e
+```
+
+The run stays in the `capy -p` process: Ctrl+C there stops it, and nothing is
+left behind when it ends. This needs background processes to be allowed and
+threads to be saved (`[daemon]` and `[threads]` in [CONFIG.md](CONFIG.md)).
+
+## Detached runs
+
+`--detach` starts the task in a background process, prints the full id of its
+thread and exits with 0 as soon as the task has been accepted:
+
+```sh
+id=$(capy -p --detach "fix the failing test")
+capy threads                  # running, or no state once it is done
+capy attach "$id"             # watch it, or read the result
+capy threads stop "$id"       # stop it
+capy -p --resume "$id" "summarise what you did"   # once it is done
+```
+
+With `--output-format json` or `stream-json` the output is one line:
+
+```json
+{"type":"detached","thread":"0193c4a2-7f1e-7b3c-9d2e-4f5a6b7c8d9e"}
+```
+
+The process ends with the task. Approvals are decided as in any other headless
+run. If background processes are turned off or threads aren't saved, `--detach`
+is a usage error.
 
 ## Approvals
 

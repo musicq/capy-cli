@@ -328,15 +328,49 @@ persist = true    # false: new threads are not written to disk and can't be resu
 - `capy threads` lists this project's threads, newest first; `--all` lists
   every project's, `--json` prints them as JSON. `capy threads rm ID`
   removes one, `capy threads prune` removes the old ones now.
-- A thread open in another capy is marked `live`, can't be opened a second
-  time (capy says which thread and why) and is never pruned or removed.
+- `capy threads` and `/resume` show what a live thread is doing: `running`,
+  `waiting for approval` or `idle`. Live threads are never pruned or removed.
 - Capy prunes old threads when the TUI starts. A failure there is a warning
   in the message area, never a startup error.
 - A resumed thread keeps the system prompt, skills, model and effort it was
   started with. If its model is no longer configured, capy says so and uses
-  the startup model. Quitting while a reply is running cancels the reply;
-  the thread shows it as cancelled when you come back.
-- With `persist = false`, threads already on disk can still be resumed.
+  the startup model.
+- With `persist = false`, threads already on disk can still be resumed. A thread
+  that isn't saved ends when you quit, also in the middle of a reply.
+
+## Background processes
+
+Each open thread runs in a background process of its own. The TUI only shows
+it, so quitting or closing the terminal during a reply leaves the thread
+running:
+
+```
+Thread 0193a5b2c4d1 is still running. Reattach: capy -c · Stop: capy threads stop 0193a5b2c4d1
+```
+
+- `capy attach ID` opens a thread from any directory. `capy -c` and `capy -r`
+  attach too. Several windows can show the same thread.
+- `capy threads stop ID` ends a thread's process and cancels a running reply. The
+  thread stays on disk. If the process doesn't answer, add `--force`.
+- An approval waits until you are back, up to 24 hours. Then it is denied.
+- An idle process without a window ends after 10 minutes. Until then it keeps
+  the config, environment and MCP servers it was started with. To apply a change
+  to this file to a thread, stop the thread's process and open it again.
+- If the process dies, capy starts another one and shows the thread again. A
+  reply that was being written is lost; send a message to pick it up.
+- The log is `~/.capy/logs/daemon.log`. It never holds messages, tool output or
+  keys.
+
+```toml
+[daemon]
+enabled = true          # false: threads run in the TUI itself
+follow_updates = true   # false: a background process keeps its version until it ends
+```
+
+With `enabled = false`, or `CAPY_NO_DAEMON=1` in the environment, there are no
+background processes: quitting cancels a running reply, and a thread can be
+open in one window only. Capy does the same, and says so, when it can't start a
+background process.
 
 ## Updates
 
@@ -374,8 +408,9 @@ local commands such as `/config` is not restored.
 
 - To keep a draft, click the label, or type `/update` on a line of its own
   above the draft.
-- `/update` is refused while a reply is running, because restarting would stop
-  the reply.
+- A running reply goes on in the background process and is there again after the
+  restart. Without a background process `/update` is refused until the reply is
+  finished.
 - With `[threads] persist = false`, `/update` starts a new thread: the
   conversation is not on disk, so it is lost. The draft is kept.
 - `/update` never downloads anything. If no update is ready, it says so.

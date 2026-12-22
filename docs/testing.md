@@ -119,11 +119,15 @@ requests have taken a step.
 
 ## The daemon
 
-With `CAPY_DAEMON=1` threads run in a background process (`capy daemon`, see
-`docs/design/daemon.md`). Its tests are in three places:
+Threads run in a background process (`capy daemon`, see `docs/design/daemon.md`).
+`capy -p` hosts its thread itself; with `CAPY_DAEMON=1` it uses a daemon too and
+waits for it there, which is how most tests start one. `CAPY_NO_DAEMON=1` turns
+daemons off. The tests are in these places:
 
 ```sh
 cargo test --test daemon         # real daemons and `capy -p` clients, on sockets
+cargo test --test thin_client    # the TUI in a pseudo-terminal, attach, stop, --detach
+cargo test --bin capy client::   # reconnecting: broken pipes and a daemon played by the test
 cargo test --bin capy daemon::   # protocol, handshake, files, lifetime policy
 cargo test --bin capy ui::daemon # several TUIs on one thread, in process
 ```
@@ -132,7 +136,14 @@ cargo test --bin capy ui::daemon # several TUIs on one thread, in process
 a socket path may have at most 103 bytes on macOS, and the usual temporary
 directory is too deep. Its `Sandbox` kills the daemons a test leaves. Hold a
 reply with `wait_for_file` rather than `pause_ms`, so a test doesn't depend on
-how fast the machine is. These variables shorten the daemon's waiting times
+how fast the machine is. `run/<id>.json` follows the thread's state with a short
+delay, so wait for a state there rather than checking it once.
+
+`tests/thin_client.rs` is the terminal for the TUI: it reads what capy draws into
+a grid of characters (`Screen`), types keys and waits for text to show up. A
+script that a test writes has to run in `dash` as well as in macOS's `sh`.
+
+These variables shorten the daemon's waiting times
 (milliseconds):
 
 | Variable | Default | Waits for |
@@ -147,11 +158,12 @@ how fast the machine is. These variables shorten the daemon's waiting times
 By hand, with a throwaway home:
 
 ```sh
-export CAPY_HOME=$(mktemp -d /tmp/capyXXXX) CAPY_TEST_LLM_SCRIPT=script.jsonl CAPY_DAEMON=1
+export CAPY_HOME=$(mktemp -d /tmp/capyXXXX) CAPY_TEST_LLM_SCRIPT=script.jsonl
 capy                             # say something, quit
 capy -c                          # the same daemon, still warm
 cat $CAPY_HOME/run/*.json $CAPY_HOME/logs/daemon.log
-# End the daemons of this home, not of others
+capy threads stop ID             # end one daemon
+# End all daemons of this home, not of others
 sed -n 's/.*"pid":\([0-9]*\).*/\1/p' $CAPY_HOME/run/*.json | xargs kill
 ```
 
