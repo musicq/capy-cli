@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "daemon/upgrade.rs"]
+mod upgrade;
+
 /// Far more than anything here takes, also on a busy machine
 const SOON: Duration = Duration::from_secs(60);
 
