@@ -280,7 +280,7 @@ pub enum ErrorCode {
     UnknownModel,
     BadEffort,
     /// The daemon is being replaced by another version right now. Nothing was done; it can be sent again after
-    /// reconnecting
+    /// reconnecting (client.rs does)
     Upgrading,
     /// The daemon is older than the client and doesn't have this method
     UnknownMethod,
@@ -775,6 +775,13 @@ impl Handle {
         self.status.clone()
     }
 
+    /// Wait until the session has ended or crashed
+    pub async fn ended(&self) {
+        let mut status = self.status();
+        // An error is the crash: the session let go of its status without ending in order
+        let _ = status.wait_for(|status| status.ended).await;
+    }
+
     /// The session has ended or crashed
     pub fn is_closed(&self) -> bool {
         self.inbox.is_closed()
@@ -828,6 +835,11 @@ pub struct Resume {
 impl Resume {
     pub fn id(&self) -> ThreadId {
         self.lock.id()
+    }
+
+    /// The thread's lock, for a host that needs the thread a little longer than the session
+    pub fn lock(&self) -> Arc<ThreadLock> {
+        self.lock.clone()
     }
 
     /// `provider/id` of the thread's model, from its last turn or model switch

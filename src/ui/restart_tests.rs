@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use serde_json::json;
 
+use super::super::daemon_tests::{Shared, shows, text, waits_for};
 use super::super::pointer::Pointer;
 use super::super::tests::*;
 use super::super::toast::Toast;
@@ -76,7 +77,7 @@ fn fake_exec(app: &mut App) -> Execed {
     seen.unwrap()
 }
 
-/// The new client: what `capy -r ID --restore-ui FILE` does with those arguments
+/// The new client: what `capy attach ID --restore-ui FILE` does with those arguments
 fn new_client(
     model: &'static crate::llm::Model,
     store: &ThreadStore,
@@ -167,7 +168,11 @@ fn a_click_on_the_label_restarts_and_the_new_client_looks_the_same() {
     assert_eq!(execed.mode, 0o600);
     assert_eq!(
         execed.args[..3],
-        ["-r".to_string(), id.to_string(), "--restore-ui".to_string()]
+        [
+            "attach".to_string(),
+            id.to_string(),
+            "--restore-ui".to_string()
+        ]
     );
     app.client.close_blocking();
     drop(app);
@@ -235,6 +240,49 @@ fn slash_update_keeps_the_draft_below_it() {
     assert!(app.messages.dump().is_empty());
     assert_eq!(app.thread, None);
     assert!(bottom_row(&mut app, 100).contains("scripted-"));
+}
+
+#[test]
+fn a_turn_in_a_background_process_goes_on_through_a_restart() {
+    let gates = tempfile::tempdir().unwrap();
+    let gate = gates.path().join("go");
+    let shared = Shared::new(&[waits_for(&gate)], true);
+    let mut app = shared.app();
+    send(&mut app, "tell me");
+    shows(&mut app, "Half of it");
+    let (id, _) = app.thread.unwrap();
+    with_staged(&mut app, shared.store());
+    assert_eq!(
+        app.toast.text(),
+        Some("capy 0.4.0 is ready. Click “↑ 0.4.0” or type /update.")
+    );
+    typed(&mut app, "/update");
+    key(&mut app, KeyCode::Enter);
+    let execed = fake_exec(&mut app);
+    assert_eq!(execed.args[..2], ["attach".to_string(), id.to_string()]);
+    drop(app);
+    let mut app = shared.app();
+    let file = shared.store().home().root().join("state.json");
+    fs::write(&file, &execed.state).unwrap();
+    app.restore_ui(read(&file).unwrap());
+    assert!(app.running.is_some() && text(&mut app).contains("Half of it"));
+    fs::write(&gate, "").unwrap();
+    finish_turn(&mut app);
+    assert!(text(&mut app).contains("Half of it and the rest."));
+}
+
+#[test]
+fn refused_while_an_unsaved_turn_runs_in_a_background_process() {
+    let gates = tempfile::tempdir().unwrap();
+    let shared = Shared::new(&[waits_for(&gates.path().join("never"))], false);
+    let mut app = shared.app();
+    send(&mut app, "tell me");
+    shows(&mut app, "Half of it");
+    with_staged(&mut app, shared.store());
+    typed(&mut app, "/update");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.toast.text(), Some(NOT_SAVED));
+    assert!(!app.exit);
 }
 
 #[test]

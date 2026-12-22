@@ -38,6 +38,7 @@ use tokio::time::Instant;
 
 use super::files::RunInfo;
 use super::{DaemonArgs, Times, spawn};
+use crate::client::Client;
 use crate::paths::Home;
 use crate::proto::{ClientInfo, Hello, PROTOCOL, Range, VERSION};
 use crate::session::{
@@ -344,6 +345,12 @@ async fn preflight(exe: PathBuf, limit: Duration) -> Result<Preflight, String> {
 pub struct Image {
     target: Target,
     version: Version,
+}
+
+impl Image {
+    pub fn version(&self) -> &Version {
+        &self.version
+    }
 }
 
 /// Whether the target may take over, now that it said what it is
@@ -863,9 +870,10 @@ async fn ask(home: &Home, id: ThreadId, exe: &Path) -> Result<(), String> {
     hello.replay = false;
     // Not a client to follow
     hello.client.exe = None;
-    let client = spawn::connect(home, id, &hello)
+    let connection = spawn::connect(home, id, &hello)
         .await?
         .ok_or("it just stopped")?;
+    let client = Client::new(connection, hello, None, None);
     let command = Command::DaemonUpgrade {
         exe: exe.to_string_lossy().into_owned(),
         allow_downgrade: true,

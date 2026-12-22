@@ -1,6 +1,7 @@
-//! `capy threads`: list this project's threads (or all of them), remove one, prune old ones.
+//! `capy threads`: list this project's threads (or all of them), stop or remove one, prune old ones.
 //!
-//! Listings read `meta.json` only and mark threads a live process holds; nothing here contacts another capy.
+//! Listings read `meta.json`, and `run/<id>.json` for what the threads that a live process holds are doing. Only `stop`
+//! contacts another capy (daemon/stop.rs).
 //! The functions take the store, directory and output so tests can run them on a temporary home.
 
 use std::io::Write;
@@ -12,7 +13,10 @@ use serde::Serialize;
 
 use super::{Error, ThreadStore, ThreadSummary, ago, now_ms};
 use crate::cli::{ThreadsAction, ThreadsArgs};
+use crate::daemon::RunInfo;
 use crate::paths::Home;
+use crate::proto::VERSION;
+use crate::session::State;
 
 /// Run `capy threads …` in the current directory with the real capy home
 pub fn run(args: &ThreadsArgs, keep_days: u32) -> ExitCode {
@@ -48,9 +52,24 @@ pub fn execute(
 ) -> Result<(), Error> {
     match &args.action {
         None => list(store, project, args.all, args.json, out),
+        Some(ThreadsAction::Stop { id, force }) => {
+            let id = store.resolve(id)?;
+            let done = crate::daemon::stop::stop(store, id, *force);
+            writeln!(out, "{}", done.map_err(std::io::Error::other)?)?;
+            Ok(())
+        }
         Some(ThreadsAction::Rm { id }) => {
             let id = store.resolve(id)?;
-            store.remove(id)?;
+            store.remove(id).map_err(|e| match e {
+                // It lingers for a while after the last client left
+                Error::Locked(_) if RunInfo::read(store.home(), id).is_some() => {
+                    let short = id.short();
+                    Error::Io(std::io::Error::other(format!(
+                        "thread {short} still has a running process. End it first: capy threads stop {short}"
+                    )))
+                }
+                e => e,
+            })?;
             writeln!(out, "Removed thread {}", id.short())?;
             Ok(())
         }
@@ -94,6 +113,48 @@ struct JsonRow<'a> {
     turns: u64,
     last_outcome: Option<super::TurnOutcome>,
     live: bool,
+    /// What the thread's process is doing: `idle`, `running` or `approval`. Null without one, or when the process
+    /// doesn't say (a TUI that hosts the thread itself)
+    state: Option<State>,
+    pid: Option<u32>,
+    /// The capy version of that process
+    version: Option<String>,
+}
+
+/// What a listing says about a thread that a process has open
+#[derive(Debug, Clone, PartialEq)]
+pub enum Live {
+    /// Hosted by a TUI without a background process: no other client can get in, and it doesn't say what it is doing
+    Closed,
+    Open(RunInfo),
+}
+
+impl Live {
+    pub fn of(store: &ThreadStore, row: &ThreadSummary) -> Option<Self> {
+        let info = || RunInfo::read(store.home(), row.meta.id);
+        row.live.then(|| info().map_or(Live::Closed, Live::Open))
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Live::Closed => "in use",
+            Live::Open(info) => match info.state {
+                State::Idle => "idle",
+                State::Running => "running",
+                State::Approval => "waiting for approval",
+            },
+        }
+    }
+
+    /// The same, and which version it is if that isn't this one: it switches when it is next idle
+    fn long_label(&self) -> String {
+        match self {
+            Live::Open(info) if info.version != VERSION => {
+                format!("{} (capy {})", self.label(), info.version)
+            }
+            _ => self.label().to_string(),
+        }
+    }
 }
 
 fn list(
@@ -111,7 +172,13 @@ fn list(
     if json {
         let rows: Vec<JsonRow> = rows
             .iter()
-            .map(|row| JsonRow {
+            .map(|row| {
+                (
+                    row,
+                    RunInfo::read(store.home(), row.meta.id).filter(|_| row.live),
+                )
+            })
+            .map(|(row, info)| JsonRow {
                 id: row.meta.id.to_string(),
                 short_id: row.meta.id.short(),
                 title: &row.meta.title,
@@ -124,6 +191,9 @@ fn list(
                 turns: row.meta.turns,
                 last_outcome: row.meta.last_outcome,
                 live: row.live,
+                state: info.as_ref().map(|info| info.state),
+                pid: info.as_ref().map(|info| info.pid),
+                version: info.map(|info| info.version),
             })
             .collect();
         let text = serde_json::to_string_pretty(&rows).map_err(std::io::Error::other)?;
@@ -136,7 +206,8 @@ fn list(
         return Ok(());
     }
     let now = now_ms();
-    for line in lines(&rows, all, now) {
+    let live: Vec<Option<Live>> = rows.iter().map(|row| Live::of(store, row)).collect();
+    for line in lines(&rows, &live, all, now) {
         writeln!(out, "{line}")?;
     }
     if !all {
@@ -148,9 +219,9 @@ fn list(
     Ok(())
 }
 
-/// The text listing, newest first: short id, when, title, model, and `live` for threads a process holds. With
-/// `all`, each row also says which project it belongs to
-pub fn lines(rows: &[ThreadSummary], all: bool, now: u64) -> Vec<String> {
+/// The text listing, newest first: short id, when, title, model, and for threads a process holds what it is doing.
+/// With `all`, each row also says which project it belongs to
+fn lines(rows: &[ThreadSummary], live: &[Option<Live>], all: bool, now: u64) -> Vec<String> {
     let when: Vec<String> = rows.iter().map(|r| ago(r.meta.updated_ms, now)).collect();
     let when_width = when.iter().map(|w| w.chars().count()).max().unwrap_or(0);
     let titles: Vec<String> = rows.iter().map(|r| title(&r.meta.title, 50)).collect();
@@ -175,8 +246,9 @@ pub fn lines(rows: &[ThreadSummary], all: bool, now: u64) -> Vec<String> {
                 line.push_str("  ");
                 line.push_str(&crate::ui::tilde(&row.meta.project_dir, home.as_deref()));
             }
-            if row.live {
-                line.push_str("  live");
+            if let Some(live) = &live[i] {
+                line.push_str("  ");
+                line.push_str(&live.long_label());
             }
             line.trim_end().to_string()
         })
@@ -255,6 +327,7 @@ mod tests {
         std::fs::create_dir_all(&here).unwrap();
         std::fs::create_dir_all(&there).unwrap();
         let here = here.canonicalize().unwrap();
+        let there = there.canonicalize().unwrap();
         let (mine, mine_lock) = thread(&store, &here, "fix the failing test");
         let (other, other_lock) = thread(&store, &there, "write docs");
         drop(other_lock);
@@ -268,8 +341,66 @@ mod tests {
             )),
             "{text}"
         );
-        // Held by a session: marked live
-        assert!(first.ends_with("  live"), "{text}");
+        // Held by a process that doesn't say more
+        assert!(first.ends_with("  in use"), "{text}");
+        // One that does
+        let info = |state, version: &str| RunInfo {
+            thread: mine,
+            pid: 7,
+            version: version.into(),
+            protocol: crate::proto::PROTOCOL,
+            socket: "/nowhere".into(),
+            state,
+            started_ms: 0,
+            switching: None,
+        };
+        let path = store.home().run_info_file(mine);
+        for (state, version, shown) in [
+            (State::Idle, VERSION, "  idle"),
+            (State::Running, VERSION, "  running"),
+            (State::Approval, VERSION, "  waiting for approval"),
+            (State::Running, "0.0.9", "  running (capy 0.0.9)"),
+        ] {
+            let bytes = serde_json::to_vec(&info(state, version)).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let text = run(&store, &here, &[], 90).unwrap();
+            assert!(text.lines().next().unwrap().ends_with(shown), "{text}");
+        }
+        let json = run(&store, &here, &["--json"], 90).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            (&json[0]["live"], &json[0]["state"]),
+            (&true.into(), &"running".into())
+        );
+        assert_eq!(
+            (&json[0]["pid"], &json[0]["version"]),
+            (&7.into(), &"0.0.9".into())
+        );
+        // Nobody has it: whatever a dead process left says nothing
+        std::fs::copy(&path, store.home().run_info_file(other)).unwrap();
+        let json = run(&store, &there, &["--json"], 90).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            (&json[0]["live"], &json[0]["state"]),
+            (&false.into(), &serde_json::Value::Null)
+        );
+        assert_eq!(
+            run(&store, &here, &["stop", &other.short()], 90).unwrap(),
+            format!("Thread {} isn't running\n", other.short())
+        );
+        let refused = run(&store, &here, &["rm", &mine.short()], 90).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .ends_with(&format!("End it first: capy threads stop {}", mine.short())),
+            "{refused}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let refused = run(&store, &here, &["stop", &mine.short(), "--force"], 90).unwrap_err();
+        assert!(
+            refused.to_string().contains("without a background process"),
+            "{refused}"
+        );
         assert!(!text.contains("write docs"));
         assert!(text.contains("capy -c"));
         let all = run(&store, &here, &["--all"], 90).unwrap();

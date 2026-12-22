@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::paths::{self, Home};
@@ -26,6 +27,10 @@ pub struct RunInfo {
     pub socket: PathBuf,
     pub state: State,
     pub started_ms: u64,
+    /// The version this process is about to become, until that one has shown that it runs. If it is still here when the
+    /// thread's next owner comes, that version died while it started
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switching: Option<Version>,
 }
 
 impl RunInfo {
@@ -57,13 +62,17 @@ pub fn with_run_file(home: &Home) -> Vec<ThreadId> {
 pub struct RunFiles {
     path: PathBuf,
     info: RunInfo,
+    /// See [`RunInfo::switching`]
+    died_switching: Option<Version>,
 }
 
 impl RunFiles {
     /// Clear what a dead daemon left and write the run file. The caller holds the thread's lock
     pub fn claim(home: &Home, id: ThreadId) -> io::Result<Self> {
+        let before = RunInfo::read(home, id);
         remove_stale(home, id);
         let files = Self {
+            died_switching: before.and_then(|info| info.switching),
             path: home.run_info_file(id),
             info: RunInfo {
                 thread: id,
@@ -73,6 +82,7 @@ impl RunFiles {
                 socket: home.socket_path(id)?,
                 state: State::Idle,
                 started_ms: now_ms(),
+                switching: None,
             },
         };
         write(&files.path, &files.info)?;
@@ -84,6 +94,7 @@ impl RunFiles {
     pub fn adopt(home: &Home, id: ThreadId) -> io::Result<Self> {
         let before = RunInfo::read(home, id);
         let files = Self {
+            died_switching: None,
             path: home.run_info_file(id),
             info: RunInfo {
                 thread: id,
@@ -95,7 +106,8 @@ impl RunFiles {
                     None => home.socket_path(id)?,
                 },
                 state: State::Idle,
-                started_ms: before.map_or_else(now_ms, |info| info.started_ms),
+                started_ms: before.as_ref().map_or_else(now_ms, |info| info.started_ms),
+                switching: before.and_then(|info| info.switching),
             },
         };
         write(&files.path, &files.info)?;
@@ -114,12 +126,32 @@ impl RunFiles {
         Ok(listener)
     }
 
+    /// The version the thread's last owner died of
+    pub fn died_switching(&self) -> Option<&Version> {
+        self.died_switching.as_ref()
+    }
+
+    pub fn is_switching(&self) -> bool {
+        self.info.switching.is_some()
+    }
+
+    /// Before this process becomes another version, and again when that is over
+    pub async fn set_switching(&mut self, version: Option<&Version>) {
+        if self.info.switching.as_ref() != version {
+            self.info.switching = version.cloned();
+            self.save().await;
+        }
+    }
+
     /// Record a new state. A failure only makes listings out of date
     pub async fn set_state(&mut self, state: State) {
-        if self.info.state == state {
-            return;
+        if self.info.state != state {
+            self.info.state = state;
+            self.save().await;
         }
-        self.info.state = state;
+    }
+
+    async fn save(&self) {
         let (path, info) = (self.path.clone(), self.info.clone());
         if let Ok(Err(e)) = tokio::task::spawn_blocking(move || write(&path, &info)).await {
             tracing::warn!("couldn't update the run file: {e}");

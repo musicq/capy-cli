@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::*;
-use crate::client::{Client, embedded};
+use crate::client::{Client, Update, embedded};
 use crate::llm::{self, scripted};
 use crate::proto::Hello;
 
@@ -36,11 +36,12 @@ impl Harness {
 
     /// The next event, failing the test if none comes
     fn next(&mut self) -> Event {
-        let events = &mut self.client.events;
+        let updates = &mut self.client.updates;
         self.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(20), events.recv())
+            tokio::time::timeout(Duration::from_secs(20), updates.recv())
                 .await
                 .expect("an event in time")
+                .and_then(Update::envelope)
                 .expect("the session is running")
                 .event
         })
@@ -945,11 +946,12 @@ fn reopen(model: &'static Model, store: &ThreadStore, id: ThreadId) -> Harness {
 
 impl Harness {
     fn next_envelope(&mut self) -> Envelope {
-        let events = &mut self.client.events;
+        let updates = &mut self.client.updates;
         self.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(20), events.recv())
+            tokio::time::timeout(Duration::from_secs(20), updates.recv())
                 .await
                 .expect("an event in time")
+                .and_then(Update::envelope)
                 .expect("the session is running")
         })
     }

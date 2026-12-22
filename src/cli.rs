@@ -69,6 +69,11 @@ pub struct Cli {
     #[arg(long, requires = "print")]
     pub verbose: bool,
 
+    /// With -p, run the task in the background: print the thread's id and exit once it has started. Follow it with
+    /// `capy attach ID`
+    #[arg(long, requires = "print")]
+    pub detach: bool,
+
     /// Continue the most recent thread of this project (a new one if it has none)
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub continue_thread: bool,
@@ -92,11 +97,22 @@ pub struct Cli {
 pub enum Command {
     /// Install the newest capy release, or check for one, or go back to the previous version
     Update(crate::update::UpdateArgs),
-    /// List this project's threads, newest first; remove or prune them
+    /// Open a thread by its id, from any directory, also while it is running
+    Attach(AttachArgs),
+    /// List this project's threads, newest first; stop, remove or prune them
     Threads(ThreadsArgs),
     /// Host one thread in the background (started by capy itself, see daemon/mod.rs)
     #[command(hide = true)]
     Daemon(crate::daemon::DaemonArgs),
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AttachArgs {
+    /// The thread's id or a unique prefix of it
+    pub id: String,
+    /// The state file of the capy that restarted into this one after `/update` (see ui/restart.rs)
+    #[arg(long, value_name = "FILE", hide = true)]
+    pub restore_ui: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
@@ -113,6 +129,14 @@ pub struct ThreadsArgs {
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ThreadsAction {
+    /// End the process a thread runs in. A reply in progress is cancelled; the thread stays and can be resumed
+    Stop {
+        /// The thread's id or a unique prefix of it
+        id: String,
+        /// Kill the process if it doesn't answer
+        #[arg(long)]
+        force: bool,
+    },
     /// Delete a thread (refused while a capy process has it open)
     Rm {
         /// The thread's id or a unique prefix of it
@@ -133,6 +157,8 @@ pub enum Launch {
     Resume(String),
     /// A new thread with the `/resume` picker open (`-r` alone)
     Pick,
+    /// This thread, in its own directory (`capy attach ID`)
+    Attach(String),
 }
 
 impl Cli {
@@ -291,6 +317,36 @@ mod tests {
         assert!(parse(&["-p", "x", "--restore-ui", "f"]).is_err());
         let help = <Cli as clap::CommandFactory>::command().render_long_help();
         assert!(!help.to_string().contains("restore-ui"));
+        // Since phase 3
+        let cli = parse(&[
+            "attach",
+            "0193a5b2-7c3d",
+            "--restore-ui",
+            "/h/run/ui-7.json",
+        ])
+        .unwrap();
+        let expected = AttachArgs {
+            id: "0193a5b2-7c3d".into(),
+            restore_ui: Some(PathBuf::from("/h/run/ui-7.json")),
+        };
+        assert_eq!(cli.command, Some(Command::Attach(expected)));
+    }
+
+    #[test]
+    fn attach_stop_and_detach() {
+        assert!(parse(&["attach"]).is_err());
+        let cli = parse(&["threads", "stop", "0193", "--force"]).unwrap();
+        let Some(Command::Threads(args)) = cli.command else {
+            panic!("not threads");
+        };
+        let stop = ThreadsAction::Stop {
+            id: "0193".into(),
+            force: true,
+        };
+        assert_eq!(args.action, Some(stop));
+        assert!(parse(&["-p", "x", "--detach"]).unwrap().detach);
+        // It means nothing to the TUI
+        assert!(parse(&["--detach"]).is_err());
     }
 
     #[test]
@@ -437,7 +493,7 @@ mod tests {
             parse(&["threads", "rm"]).unwrap_err().kind(),
             ErrorKind::MissingRequiredArgument
         );
-        assert!(parse(&["threads", "stop", "0193"]).is_err());
+        assert!(parse(&["threads", "stop"]).is_err());
         // After -p, `threads` is the prompt
         let cli = parse(&["-p", "threads"]).unwrap();
         assert!(cli.command.is_none());

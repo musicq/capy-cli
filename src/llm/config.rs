@@ -54,6 +54,8 @@ pub struct Registry {
     external_skills: bool,
     /// `[threads]`: how conversations are kept on disk
     threads: ThreadsConfig,
+    /// `[daemon]`: whether threads run in background processes
+    daemon: DaemonConfig,
 }
 
 /// Read the whole file before applying any settings so a bad entry can't leave a partial configuration.
@@ -79,6 +81,8 @@ struct Config {
     skills: SkillsConfig,
     /// Thread storage settings (`[threads]`).
     threads: ThreadsConfig,
+    /// Background process settings (`[daemon]`).
+    daemon: DaemonConfig,
 }
 
 /// Skill discovery settings under `[skills]`.
@@ -104,6 +108,26 @@ impl Default for ThreadsConfig {
         Self {
             keep_days: crate::thread::store::DEFAULT_KEEP_DAYS,
             persist: true,
+        }
+    }
+}
+
+/// Background process settings under `[daemon]`.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// Run each thread in a background process, so it goes on when the TUI quits. False: in the TUI itself. Default: true.
+    pub enabled: bool,
+    /// An idle background process becomes the capy version of its newest client. False: only when told to
+    /// (`capy update --rollback`). Default: true.
+    pub follow_updates: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            follow_updates: true,
         }
     }
 }
@@ -158,6 +182,7 @@ struct BuiltConfig {
     effort: Option<String>,
     external_skills: bool,
     threads: ThreadsConfig,
+    daemon: DaemonConfig,
 }
 
 impl Registry {
@@ -176,6 +201,7 @@ impl Registry {
             status: "no HOME or CAPY_HOME, not loaded",
             external_skills: true,
             threads: ThreadsConfig::default(),
+            daemon: DaemonConfig::default(),
         };
         let Some(path) = path else { return registry };
         let text = match fs::read_to_string(path) {
@@ -203,11 +229,13 @@ impl Registry {
                 effort,
                 external_skills,
                 threads,
+                daemon,
             }) => {
                 registry.models = models;
                 registry.web = web;
                 registry.external_skills = external_skills;
                 registry.threads = threads;
+                registry.daemon = daemon;
                 registry.status = "exists, loaded";
                 if let Some(name) = startup {
                     if registry.find(&name).is_some() {
@@ -274,6 +302,11 @@ impl Registry {
         self.threads
     }
 
+    /// `[daemon] enabled`
+    pub fn daemon(&self) -> DaemonConfig {
+        self.daemon
+    }
+
     /// Remember a pick for the next start: set `model`, and `effort` when it differs from the model's default
     /// (otherwise remove it, so a later change to the default applies). The rest of the file, comments and
     /// formatting included, stays as it is. Without a file path (no capy home, tests) nothing is written
@@ -315,6 +348,9 @@ impl Registry {
             text.push_str("\nThreads kept forever (`keep_days = 0`)\n");
         } else {
             text.push_str(&format!("\nThreads kept {} days\n", threads.keep_days));
+        }
+        if !self.daemon.enabled {
+            text.push_str("\nBackground processes off (`[daemon] enabled = false`)\n");
         }
         // A provider may have different endpoints or key sources on individual models.
         let mut groups = BTreeMap::new();
@@ -522,6 +558,7 @@ impl Config {
             effort: self.effort,
             external_skills: self.skills.external,
             threads: self.threads,
+            daemon: self.daemon,
         })
     }
 }
@@ -1037,6 +1074,28 @@ mod tests {
             assert!(registry.describe().contains("exists, not loaded"));
             assert!(registry.warning.is_some());
         }
+    }
+
+    #[test]
+    fn background_processes_are_on_unless_the_file_says_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(Registry::load(None).daemon().enabled);
+        for (text, enabled) in [
+            ("", true),
+            ("[daemon]\n", true),
+            ("[daemon]\nenabled = false\n", false),
+        ] {
+            fs::write(&path, text).unwrap();
+            let registry = Registry::load(Some(&path));
+            assert!(registry.warning.is_none(), "{:?}", registry.warning);
+            assert_eq!(registry.daemon().enabled, enabled, "{text}");
+            let described = registry.describe().contains("Background processes off");
+            assert_eq!(described, !enabled);
+        }
+        fs::write(&path, "[daemon]\nenabled = 'no'\n").unwrap();
+        let registry = Registry::load(Some(&path));
+        assert!(registry.daemon().enabled && registry.warning.is_some());
     }
 
     #[test]

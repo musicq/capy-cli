@@ -1,0 +1,80 @@
+//! What the TUI's loop waits for: the terminal's events, news from the session, or time.
+//!
+//! crossterm's reading calls block their thread, and nothing else could wake it. So a task of its own reads the
+//! terminal through crossterm's EventStream, and the loop waits for that task and for the client at once.
+
+use std::future::poll_fn;
+use std::io;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use futures_core::Stream;
+use ratatui::crossterm::event::{Event, EventStream};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::client::Client;
+
+/// Why the loop woke up
+pub enum Next {
+    Terminal(io::Result<Event>),
+    /// The client has something new
+    Session,
+    Timeout,
+    /// The terminal is gone
+    Closed,
+}
+
+/// The terminal's events. Only one at a time: they all read the same terminal
+pub struct TerminalEvents {
+    events: mpsc::UnboundedReceiver<io::Result<Event>>,
+    reader: JoinHandle<()>,
+}
+
+impl TerminalEvents {
+    pub fn start(runtime: &tokio::runtime::Handle) -> Self {
+        let (sender, events) = mpsc::unbounded_channel();
+        let mut stream = EventStream::new();
+        let reader = runtime.spawn(async move {
+            while let Some(event) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { events, reader }
+    }
+
+    /// Wait for whatever comes first. News from the session only counts from `session_from` on; `timeout` None waits
+    /// without end
+    pub async fn next(
+        &mut self,
+        client: &Client,
+        session_from: Instant,
+        timeout: Option<Duration>,
+    ) -> Next {
+        let session = async {
+            tokio::time::sleep_until(session_from.into()).await;
+            client.changed().await;
+        };
+        let time = async {
+            match timeout {
+                Some(timeout) => tokio::time::sleep(timeout).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            // The user first
+            biased;
+            event = self.events.recv() => event.map_or(Next::Closed, Next::Terminal),
+            () = session => Next::Session,
+            () = time => Next::Timeout,
+        }
+    }
+
+    /// Stop reading the terminal. When this returns nothing here takes its input any more
+    pub fn stop(self, runtime: &tokio::runtime::Runtime) {
+        self.reader.abort();
+        let _ = runtime.block_on(self.reader);
+    }
+}

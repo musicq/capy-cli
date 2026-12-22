@@ -11,6 +11,7 @@ mod model_label;
 mod model_picker;
 mod pointer;
 mod restart;
+mod terminal;
 mod theme;
 mod thread_picker;
 mod toast;
@@ -25,8 +26,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEvent,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEvent,
     MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
@@ -40,16 +41,18 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::attachment::{self, Attachment};
 use crate::cli::Launch;
-use crate::client::{self, Client};
-use crate::daemon::{self, spawn};
+use crate::client::{self, Client, Down, Reply, Restored, Update};
+use crate::daemon;
+use crate::daemon::spawn::{self, OpenError, Outdated};
 use crate::llm::{self, Price, Usage};
 use crate::prompt::SessionPrompt;
 use crate::proto::Hello;
 use crate::session::{
-    self, ApprovalInfo, ClosingReason, Command, Envelope, ErrorCode, ImageIn, Level, ModelInfo,
-    Outcome, Response, Show, SkillInfo, State, Topic, TurnSend,
+    self, ApprovalInfo, Command, CommandError, CommandResult, Envelope, ErrorCode, ImageIn, Level,
+    ModelInfo, Outcome, Response, Show, SkillInfo, Snapshot, State, Topic, TurnSend,
 };
 use crate::skills::{self, SkillCatalog};
+use crate::thread::command::Live;
 use crate::thread::{ThreadId, ThreadStore};
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
@@ -63,12 +66,23 @@ use messages::{MessageList, MouseResult, Role};
 use model_label::{ModelLabel, ModelName};
 use model_picker::{KeyStatus, ModelPicker, PickerAction, PickerRow};
 use pointer::Pointer;
+use terminal::{Next, TerminalEvents};
 use theme::{ACCENT, MUTED};
 use thread_picker::{ThreadAction, ThreadPicker, ThreadRow};
 use toast::{Toast, ToastKind};
 use turn::TurnView;
 use update::Updates;
 use usage_meter::{ModelUsage, UsageMeter};
+
+/// How long a request may keep the screen waiting while the connection stands
+const ANSWER: Duration = Duration::from_secs(5);
+/// Events of the session are drawn at most this often: a reply streams in many small pieces, and drawing too often makes
+/// the cursor flicker
+const FRAME: Duration = Duration::from_millis(40);
+/// A connection that is back sooner than this was not worth a word
+const RECONNECT_QUIET: Duration = Duration::from_millis(300);
+/// What a request gets that can't wait for the connection to come back
+const RECONNECTING: &str = "Reconnecting to this thread. Try again in a moment";
 
 /// Whether a slash name ("/model") is one of the TUI's own commands. They win over a skill of the same name,
 /// so the session leaves such a message unexpanded
@@ -82,7 +96,8 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
     let registry = &*llm::REGISTRY;
     let settings = registry.threads();
     let store = ThreadStore::from_env(settings.persist);
-    let in_daemon = daemon::enabled();
+    // Without a capy home there is no place for sockets either
+    let in_daemon = daemon::wanted(registry) && store.is_some();
     let cwd = std::env::current_dir()?;
     let mut notes = Vec::new();
     // Retention: old threads go at startup. Live ones are skipped; a problem never stops capy from starting
@@ -100,6 +115,9 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
             })
             .ok()
     });
+    // Don't drop the user into the shell after an update: go on with their draft in a new thread
+    let anew =
+        |e: &str| format!("⚠ Couldn't reopen the thread: {e}. This is a new one; try /resume");
     // Open the thread before the terminal is taken over, so a refusal is an ordinary error message
     let mut pick = false;
     let chosen = match launch {
@@ -108,43 +126,61 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
             pick = true;
             None
         }
-        Launch::Continue | Launch::Resume(_) => {
+        Launch::Continue | Launch::Resume(_) | Launch::Attach(_) => {
             let Some(store) = &store else {
                 return Err(io::Error::other(
                     "no capy home to keep threads in (set HOME or CAPY_HOME)",
                 ));
             };
             let wanted = match &launch {
-                Launch::Resume(id) => Some(id.as_str()),
+                Launch::Resume(id) | Launch::Attach(id) => Some(id.as_str()),
                 _ => None,
             };
             let project = crate::prompt::project_dir(&cwd);
-            let found = crate::thread::pick(store, &project, wanted)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            if found.is_none() {
-                notes.push("No earlier thread in this project; this is a new one".to_string());
+            match crate::thread::pick(store, &project, wanted) {
+                Ok(Some(id)) => {
+                    // From any directory: what the TUI does here itself (`/new`, history) belongs to the thread's
+                    if matches!(launch, Launch::Attach(_))
+                        && let Some(meta) = store.meta(id)
+                    {
+                        // A missing one is reported when the thread is opened
+                        let _ = std::env::set_current_dir(&meta.workspace_root);
+                    }
+                    Some(id)
+                }
+                Ok(None) => {
+                    notes.push("No earlier thread in this project; this is a new one".to_string());
+                    None
+                }
+                Err(e) if restored.is_some() => {
+                    notes.push(anew(&e.to_string()));
+                    None
+                }
+                Err(e) => return Err(io::Error::other(e.to_string())),
             }
-            found
         }
     };
-    // Don't drop the user into the shell after an update: go on with their draft in a new thread
-    let anew =
-        |e: &str| format!("⚠ Couldn't reopen the thread: {e}. This is a new one; try /resume");
-    let mut app = if in_daemon {
-        let Some(store) = store else {
-            return Err(io::Error::other(
-                "no capy home for the background process (set HOME or CAPY_HOME)",
-            ));
-        };
-        match App::start_in_daemon(store.clone(), chosen, home_dir(), notes.clone()) {
-            Err(e) if chosen.is_some() && restored.is_some() => {
-                notes.push(anew(&e.to_string()));
-                App::start_in_daemon(store, None, home_dir(), notes)?
+    let mut thread = chosen;
+    // Why there is no background process, although there should be one
+    let mut without = None;
+    let mut app = loop {
+        if let Some(store) = store
+            .as_ref()
+            .filter(|_| in_daemon && without.is_none())
+            .cloned()
+        {
+            match App::start_in_daemon(store, thread, home_dir(), notes.clone()) {
+                Ok(app) => break app,
+                Err(OpenError::NoDaemon(problem)) => without = Some(problem),
+                Err(OpenError::Refused(problem)) if thread.is_some() && restored.is_some() => {
+                    notes.push(anew(&problem));
+                    thread = None;
+                }
+                Err(OpenError::Refused(problem)) => return Err(io::Error::other(problem)),
             }
-            started => started?,
+            continue;
         }
-    } else {
-        let resume = match (chosen, &store) {
+        let resume = match (thread, &store) {
             (Some(id), Some(store)) => match session::open(store, id) {
                 Ok(resume) => Some(resume),
                 Err(e) if restored.is_some() => {
@@ -155,19 +191,19 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
             },
             _ => None,
         };
-        App::start(Start {
+        break App::start(Start {
             registry,
             prompt: SessionPrompt::capture()?,
             skills: None,
             home: home_dir(),
-            store,
+            store: store.clone(),
             resume,
             notes,
             #[cfg(test)]
             model: None,
             #[cfg(test)]
             manual: true,
-        })?
+        })?;
     };
     if pick {
         app.open_thread_picker();
@@ -177,6 +213,14 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
     }
     if let Some(file) = &restore {
         restart::discard(file);
+    }
+    if let Some(problem) = without {
+        app.toast.show(
+            ToastKind::Error,
+            format!(
+                "Running without a background process ({problem}). This thread stops when you quit."
+            ),
+        );
     }
     let result = loop {
         let result = in_terminal(&mut app);
@@ -188,7 +232,7 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
     };
     let goodbye = app.leave();
     // After the terminal is restored: stopping MCP servers can take a moment. A daemon stops its own
-    if !in_daemon {
+    if matches!(app.host, Host::Embedded(_)) {
         app.runtime.block_on(crate::mcp::shutdown());
     }
     if let Some(goodbye) = goodbye {
@@ -260,7 +304,7 @@ struct Start {
 enum Host {
     /// In this process
     Embedded(Box<Base>),
-    /// Each in its daemon (CAPY_DAEMON=1). The daemon has its own registry, prompt, skills and MCP servers
+    /// Each in its daemon. The daemon has its own registry, prompt, skills and MCP servers
     Daemon(ThreadStore),
 }
 
@@ -293,7 +337,8 @@ impl Host {
                 client::embedded(config, Hello::tui(), runtime.handle()).map_err(|e| e.to_string())
             }
             Host::Daemon(store) => {
-                let mut client = connect_daemon(store, id, runtime)?;
+                let mut client = connect_daemon(store, id, runtime, Outdated::Refuse)
+                    .map_err(|e| e.to_string())?;
                 if id.is_none() {
                     // Startup warnings were shown when the TUI started
                     client.snapshot.warnings.clear();
@@ -318,13 +363,14 @@ fn connect_daemon(
     store: &ThreadStore,
     id: Option<ThreadId>,
     runtime: &tokio::runtime::Runtime,
-) -> Result<Client, String> {
+    outdated: Outdated,
+) -> Result<Client, OpenError> {
     let target = match id {
-        Some(id) => spawn::Target::existing(store, id)?,
-        None => spawn::Target::new_thread()
-            .map_err(|e| format!("can't read the working directory: {e}"))?,
+        Some(id) => spawn::Target::existing(store, id),
+        None => spawn::Target::new_thread(),
     };
-    runtime.block_on(spawn::open(store, &target, &Hello::tui()))
+    let target = target.map_err(OpenError::Refused)?;
+    runtime.block_on(spawn::open(store, &target, &Hello::tui(), outdated))
 }
 
 /// What every embedded session the App starts shares: a new thread's prompt and skills, where threads are kept, MCP
@@ -398,10 +444,10 @@ struct App {
     client: Client,
     /// Where `/new` and `/resume` open their threads
     host: Host,
-    /// The connection to the session is gone, and the message area says so
-    lost: bool,
-    /// The daemon's last word before it closed the connection
-    closing: Option<ClosingReason>,
+    /// The state of the connection to the session
+    link: LinkState,
+    /// Requests that were made without a connection, or that the connection broke under
+    waiting: Vec<(Sent, Reply)>,
     /// The thread shown, once it exists, and whether it is saved (only then is its id shown)
     thread: Option<(ThreadId, bool)>,
     /// Events up to this seq are a resumed thread's replay: the snapshot already counted their usage and model
@@ -435,14 +481,12 @@ struct App {
     running: Option<RunningTurn>,
     /// How the running turn is shown
     turn: TurnView,
-    /// The thinking seconds drawn last time; only redraw when it changes
-    drawn_thinking: Option<u64>,
+    /// The status on the input box's border as drawn last time; only redraw when it changes
+    drawn_status: Option<Status>,
     /// The startup animation that draws the header at the top of the message area
     splash: Splash,
     /// The working directory as the header shows it (home as ~). Fixed for the session
     header_dir: String,
-    /// Keep waking to show MCP notices until then (see next_wakeup)
-    mcp_awake_until: Instant,
     /// The update watcher and the label `↑ 0.4.0`. Client side: it is about this executable, not the session
     updates: Updates,
     /// The line about an update capy can't install itself, until it can go into the message area
@@ -452,6 +496,42 @@ struct App {
     /// Agent runs the session hands to tests instead of running the agent; kept so they stay open
     #[cfg(test)]
     _manual_runs: std::sync::mpsc::Receiver<session::ManualRun>,
+}
+
+/// The connection to the session, as the client last reported it
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LinkState {
+    Up,
+    /// It broke, and the client is getting it back
+    Reconnecting {
+        since: Instant,
+        /// The thread's process had been stopped, and a request asked for a new one
+        wanted: bool,
+    },
+    /// The client isn't trying. The message area says why
+    Down,
+}
+
+/// A request that has to reach the session, however long the connection is away
+enum Sent {
+    /// What to put back into the input box if it is refused
+    Message(Submission),
+    Cancel,
+    Answer {
+        approval_id: u64,
+        call_id: String,
+        allowed: bool,
+    },
+    /// The model of a thread that has no message yet, for its new process
+    Model,
+}
+
+/// What the left of the input box's top border says
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Status {
+    Reconnecting,
+    /// For so many seconds
+    Thinking(u64),
 }
 
 /// A turn the session is running
@@ -629,9 +709,10 @@ impl App {
         id: Option<ThreadId>,
         home: Option<PathBuf>,
         notes: Vec<String>,
-    ) -> io::Result<Self> {
-        let runtime = tokio::runtime::Runtime::new()?;
-        let mut client = connect_daemon(&store, id, &runtime).map_err(io::Error::other)?;
+    ) -> Result<Self, OpenError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|e| OpenError::Refused(format!("couldn't start the async runtime: {e}")))?;
+        let mut client = connect_daemon(&store, id, &runtime, Outdated::Announce)?;
         client.snapshot.warnings.extend(notes);
         Ok(Self::with_client(
             client,
@@ -680,8 +761,8 @@ impl App {
             exit: false,
             client,
             host,
-            lost: false,
-            closing: None,
+            link: LinkState::Up,
+            waiting: Vec::new(),
             thread: None,
             replayed_until: None,
             skills: Vec::new(),
@@ -698,10 +779,9 @@ impl App {
             runtime,
             running: None,
             turn: TurnView::default(),
-            drawn_thinking: None,
+            drawn_status: None,
             splash,
             header_dir,
-            mcp_awake_until: Instant::now(),
             updates,
             update_hint: None,
             restart: None,
@@ -715,13 +795,19 @@ impl App {
     /// Take over the state of the session `client` now talks to: its snapshot, then its replayed events, fed
     /// through the same code live events go through
     fn adopt(&mut self) {
-        let snapshot = self.client.snapshot.clone();
+        self.link = LinkState::Up;
+        self.waiting.clear();
+        self.show(self.client.snapshot.clone());
+        self.receive_events();
+        self.update_header();
+    }
+
+    /// Start the screen over from a snapshot. The thread's events follow
+    fn show(&mut self, snapshot: Snapshot) {
         self.messages = MessageList::default();
         self.turn = TurnView::default();
         self.picker = None;
         self.thread_picker = None;
-        self.lost = false;
-        self.closing = None;
         self.thread = snapshot.thread_id.map(|id| (id, true));
         self.replayed_until = snapshot.last_seq;
         self.skills = snapshot.skills;
@@ -743,8 +829,6 @@ impl App {
         for warning in snapshot.warnings {
             self.messages.push_local(Role::Assistant, warning);
         }
-        self.receive_events();
-        self.update_header();
     }
 
     /// The TUI is about to exit: let go of the thread. An embedded turn is cancelled (recorded as cancelled), the
@@ -755,15 +839,22 @@ impl App {
             .thread
             .filter(|(_, saved)| *saved)
             .map(|(id, _)| id.short());
-        if self.client.is_remote() && self.running.is_some() && !self.lost {
+        if self.client.is_remote() && self.running.is_some() && self.link == LinkState::Up {
             if let Some(id) = saved {
-                return Some(format!("Thread {id} is still running. Reattach: capy -c"));
+                return Some(format!(
+                    "Thread {id} is still running. Reattach: capy -c · Stop: capy threads stop {id}"
+                ));
             }
             // Nothing on disk names this thread, so nobody could come back to it
-            let _ = self.client.blocking(Command::TurnCancel);
+            let _ = self.request(Command::TurnCancel);
         }
         self.client.close_blocking();
-        saved.map(|id| format!("Thread {id} saved. Continue: capy -c"))
+        let unsent = self
+            .sending()
+            .then(|| "Your last message was not sent.".to_string());
+        let saved = saved.map(|id| format!("Thread {id} saved. Continue: capy -c"));
+        let lines: Vec<String> = unsent.into_iter().chain(saved).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Show another session: the current one is closed (its thread flushed and released) and the new one adopted
@@ -820,8 +911,10 @@ impl App {
                 short: row.meta.id.short(),
                 when: crate::thread::ago(row.meta.updated_ms, now),
                 title: crate::thread::command::title(&row.meta.title, 80),
-                model: row.meta.model.unwrap_or_default(),
-                live: row.live && Some(row.meta.id) != current,
+                model: row.meta.model.clone().unwrap_or_default(),
+                live: Live::of(store, &row)
+                    .filter(|_| Some(row.meta.id) != current)
+                    .map(|live| live.label()),
                 current: Some(row.meta.id) == current,
             })
             .collect();
@@ -875,18 +968,31 @@ impl App {
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
-        // Whether to redraw this round. While waiting for a reply we wake every 50ms; if nothing arrived, don't draw:
-        // every draw makes ratatui show and move the cursor again, and drawing too often makes the cursor flicker
+        let mut events = TerminalEvents::start(self.runtime.handle());
+        let result = self.run_loop(terminal, &mut events);
+        // Before the terminal is given back: the reader must not take what is typed after this
+        events.stop(&self.runtime);
+        result
+    }
+
+    /// Draw, wait for something to happen, take it in, until the user leaves. Nothing here wakes up on a schedule: the
+    /// client says when the session sent something, and what is timed (an animation, the seconds counter) says when it
+    /// is due
+    fn run_loop(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        events: &mut TerminalEvents,
+    ) -> io::Result<()> {
+        // Whether to redraw this round. Every draw makes ratatui show and move the cursor again, so don't draw when
+        // nothing changed
         let mut redraw = true;
+        let mut drawn = Instant::now();
         // The splash's clock starts now, right before the first draw
         self.splash.start();
         while !self.exit {
             // Auto-scroll while drag-selecting at the edge runs on time: check every round whether it's due.
-            // It's here rather than only on "event wait timed out", because with the mouse moving events keep coming and the timeout never happens
+            // It's here rather than only when a timeout passed, because with the mouse moving events keep coming and the timeout never happens
             self.messages.on_tick();
-            if crate::mcp::connecting() {
-                self.mcp_awake_until = Instant::now() + Duration::from_secs(1);
-            }
             if self.receive_events() {
                 redraw = true;
             }
@@ -900,56 +1006,63 @@ impl App {
             }
             if redraw {
                 draw(terminal, |frame| self.render(frame))?;
+                drawn = Instant::now();
             }
 
-            // If something is timed (a notification due to disappear, auto-scroll), wait at most until then:
-            // with no event by then, go back to the top of the loop. Otherwise wait for the next event
-            if let Some(timeout) = self.next_wakeup()
-                && !event::poll(timeout)?
-            {
-                // Woke on a timeout: redraw if a notification is animating, auto-scroll is running or the thinking seconds changed;
-                // if we only woke to check on the agent, don't draw yet
-                redraw = self.toast.next_frame().is_some()
-                    || self.messages.next_tick().is_some()
-                    || self.turn.thinking_seconds() != self.drawn_thinking;
-                continue;
-            }
-            redraw = true;
-
-            // There are keyboard and mouse events now, handled separately with match
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
-                Event::Mouse(mouse) => self.on_mouse(mouse)?,
-                Event::Paste(text) => self.on_paste(text),
-                _ => {}
-            }
+            let next =
+                self.runtime
+                    .block_on(events.next(&self.client, drawn + FRAME, self.next_wakeup()));
+            redraw = match next {
+                Next::Terminal(event) => {
+                    match event? {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
+                        Event::Mouse(mouse) => self.on_mouse(mouse)?,
+                        Event::Paste(text) => self.on_paste(text),
+                        _ => {}
+                    }
+                    true
+                }
+                // The next round takes it in, and draws if there is anything to see
+                Next::Session => false,
+                // Redraw if a notification is animating, auto-scroll is running or the status changed
+                Next::Timeout => {
+                    self.toast.next_frame().is_some()
+                        || self.messages.next_tick().is_some()
+                        || self.status() != self.drawn_status
+                }
+                Next::Closed => return Ok(()),
+            };
         }
         Ok(())
     }
 
     /// The longest wait before waking up to redraw. None = nothing timed, wait for events
     fn next_wakeup(&self) -> Option<Duration> {
-        // While a turn runs, wake every 50ms to check for the session's events.
-        // That's the simplest approach; switching to tokio's select! later would wake us as soon as a reply arrives
-        let waiting = self.running.is_some().then_some(Duration::from_millis(50));
-        // A daemon's thread can change while this client is idle: another client may send a message
-        let shared = (self.client.is_remote() && !self.lost).then_some(Duration::from_millis(100));
-        // Same while MCP servers are still connecting, to show how it went. The session passes their notices on, so
-        // the last one can arrive a moment after the last server is done: keep waking a little longer
-        let connecting = (crate::mcp::connecting() || Instant::now() < self.mcp_awake_until)
-            .then_some(Duration::from_millis(200));
+        let reconnecting = match self.link {
+            LinkState::Reconnecting { since, .. } => RECONNECT_QUIET.checked_sub(since.elapsed()),
+            LinkState::Up | LinkState::Down => None,
+        };
         [
             self.toast.next_frame(),
             self.messages.next_tick(),
-            waiting,
-            shared,
-            connecting,
+            self.turn.next_second(),
+            reconnecting,
             self.updates.next_wakeup(),
             self.splash.next_frame(),
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// What the input box's border says now
+    fn status(&self) -> Option<Status> {
+        match self.link {
+            LinkState::Reconnecting { since, .. } if since.elapsed() >= RECONNECT_QUIET => {
+                Some(Status::Reconnecting)
+            }
+            _ => self.turn.thinking_seconds().map(Status::Thinking),
+        }
     }
 
     /// Bring the header up to date: the splash frame due now, the current model. Returns whether it changed
@@ -1277,20 +1390,96 @@ impl App {
     }
 
     /// Send a command to the session and wait for its reply, then take in the events it sent meanwhile, so the
-    /// screen and the App's state are up to date when this returns
-    fn request(&mut self, command: Command) -> session::CommandResult {
-        let result = self.client.blocking(command);
+    /// screen and the App's state are up to date when this returns. Without a connection it fails at once
+    fn request(&mut self, command: Command) -> CommandResult {
+        self.try_request(&command)
+            .unwrap_or_else(|_| Err(CommandError::new(ErrorCode::Closed, RECONNECTING)))
+    }
+
+    /// The same, but without a connection this gives back the reply to wait for: the client sends the command when it
+    /// has one again. Dropping the reply calls it off
+    fn try_request(&mut self, command: &Command) -> Result<CommandResult, Reply> {
+        let mut reply = match self.client.start(command) {
+            Ok(reply) => reply,
+            Err(e) => return Ok(Err(e)),
+        };
+        let result = self.runtime.block_on(self.client.wait(&mut reply, ANSWER));
         self.receive_events();
-        result
+        result.ok_or(reply)
+    }
+
+    /// Send a command that has to arrive, now or when the connection is back
+    fn deliver(&mut self, command: &Command, sent: Sent) {
+        match self.try_request(command) {
+            Ok(result) => self.settle(sent, result),
+            Err(reply) => self.waiting.push((sent, reply)),
+        }
+    }
+
+    /// The replies that came late. True if there was one
+    fn take_replies(&mut self) -> bool {
+        let mut done = Vec::new();
+        self.waiting = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .filter_map(|(sent, mut reply)| match reply.try_take() {
+                None => Some((sent, reply)),
+                Some(result) => {
+                    done.push((sent, result));
+                    None
+                }
+            })
+            .collect();
+        let any = !done.is_empty();
+        for (sent, result) in done {
+            self.settle(sent, result);
+        }
+        any
+    }
+
+    fn settle(&mut self, sent: Sent, result: CommandResult) {
+        match (sent, result) {
+            (Sent::Message(submission), Err(e)) => {
+                self.input.restore(submission);
+                self.toast.show(ToastKind::Error, e.message);
+            }
+            // Already resolved or the turn is over: close the panel anyway
+            (
+                Sent::Answer {
+                    approval_id,
+                    call_id,
+                    allowed,
+                },
+                Err(_),
+            ) => {
+                if let Some(running) = &mut self.running
+                    && running.approval.take_if(|a| a.id == approval_id).is_some()
+                {
+                    self.turn.answered(&mut self.messages, &call_id, allowed);
+                }
+            }
+            // The effects came as events
+            _ => {}
+        }
+    }
+
+    /// A message is on its way to a session that hasn't taken it yet
+    fn sending(&self) -> bool {
+        self.waiting
+            .iter()
+            .any(|(sent, _)| matches!(sent, Sent::Message(_)))
     }
 
     /// Send a user message: the session checks it, records it and starts the agent
     fn send(&mut self, submission: Submission) {
         // The previous reply isn't back yet, so don't send: put the text and images back in the input box so nothing is lost
-        if self.running.is_some() {
+        if self.running.is_some() || self.sending() {
             self.input.restore(submission);
-            self.toast
-                .show(ToastKind::Error, "Wait until this reply finishes");
+            let why = if self.sending() {
+                "Your last message is still waiting for the connection"
+            } else {
+                "Wait until this reply finishes"
+            };
+            self.toast.show(ToastKind::Error, why);
             return;
         }
         let Submission { text, images } = submission;
@@ -1306,6 +1495,8 @@ impl App {
         // The session refuses images a text-only model can't see, and expands a /skill invocation. It echoes the
         // message as the screen shows it (images as labels) in its user_message event
         let send = TurnSend {
+            // If the connection breaks now, the client sends it again, and the session knows it by this
+            client_msg_id: Some(uuid::Uuid::now_v7().to_string()),
             text: text.clone(),
             images: images
                 .iter()
@@ -1318,10 +1509,8 @@ impl App {
                 .collect(),
             ..TurnSend::text("")
         };
-        if let Err(e) = self.request(Command::TurnSend(send)) {
-            self.input.restore(Submission { text, images });
-            self.toast.show(ToastKind::Error, e.message);
-        }
+        let submission = Submission { text, images };
+        self.deliver(&Command::TurnSend(send), Sent::Message(submission));
     }
 
     /// Levels offered by the /effort picker, in cycling order.
@@ -1462,39 +1651,92 @@ impl App {
         }
     }
 
-    /// Take in what the session has sent. try_recv doesn't block: it returns right away if there's nothing.
-    /// Returns true if anything arrived
+    /// Take in what the client has for us: the session's events, changes of the connection, late replies. Doesn't
+    /// block. Returns true if anything arrived
     fn receive_events(&mut self) -> bool {
-        use tokio::sync::mpsc::error::TryRecvError;
         let mut received = false;
-        loop {
-            match self.client.events.try_recv() {
-                Ok(envelope) => {
-                    received = true;
-                    self.on_event(envelope);
+        while let Ok(update) = self.client.updates.try_recv() {
+            received = true;
+            match update {
+                Update::Event(envelope) => self.on_event(envelope),
+                Update::Reconnecting => {
+                    self.link = LinkState::Reconnecting {
+                        since: Instant::now(),
+                        wanted: self.link == LinkState::Down,
+                    }
                 }
-                Err(TryRecvError::Empty) => return received,
-                Err(TryRecvError::Disconnected) if self.lost => return received,
-                Err(TryRecvError::Disconnected) => {
-                    self.on_lost();
-                    return true;
-                }
+                Update::Restored(restored) => self.on_restored(*restored),
+                Update::Down(down) => self.on_down(down),
             }
+        }
+        self.take_replies() || received
+    }
+
+    /// The connection is back. The screen stays; the events it missed come next
+    fn on_restored(&mut self, restored: Restored) {
+        let Restored {
+            snapshot,
+            respawned,
+            reset,
+            ..
+        } = restored;
+        let wanted = matches!(self.link, LinkState::Reconnecting { wanted: true, .. });
+        self.link = LinkState::Up;
+        if reset {
+            self.show(snapshot);
+        } else if self.thread.is_some() || !respawned {
+            self.model = CurrentModel::new(&snapshot.model);
+        } else if !self.model.is(&snapshot.model)
+            || self.model.effort != snapshot.model.effort.as_deref()
+        {
+            // Nothing was said yet, so the new process doesn't know what was chosen here
+            let command = Command::SetModel {
+                model: self.model.name(),
+                effort: self.model.effort.map(str::to_string),
+                save: false,
+            };
+            if let Ok(reply) = self.client.start(&command) {
+                self.waiting.push((Sent::Model, reply));
+            }
+        }
+        if respawned && !wanted && self.thread.is_some() {
+            let home = crate::paths::Home::from_env();
+            let log = home
+                .as_ref()
+                .map(|home| tilde(&home.daemon_log(), home_dir().as_deref()))
+                .unwrap_or_default();
+            let mut text = format!(
+                "⚠ capy's background process for this thread stopped unexpectedly and was started again (see {log})"
+            );
+            if let Some(way_back) = home.and_then(|home| crate::update::way_back(home.root())) {
+                text += &format!("\n{way_back}");
+            }
+            self.messages.push_local(Role::Assistant, text);
         }
     }
 
-    /// The connection ended without this client leaving. Coming back on its own is phase 3
-    fn on_lost(&mut self) {
-        self.lost = true;
-        let what = match self.closing {
-            Some(ClosingReason::Lagged) => "This window fell too far behind and was disconnected",
-            Some(_) => "The process running this thread was stopped",
-            None => "The process running this thread stopped unexpectedly",
-        };
+    /// There is no connection, and the client isn't trying to get one
+    fn on_down(&mut self, down: Down) {
+        let retried = matches!(self.link, LinkState::Reconnecting { wanted: true, .. });
+        self.link = LinkState::Down;
         if self.running.take().is_some() {
             self.turn.done(&mut self.messages);
         }
+        let what = match &down {
+            Down::Stopped(_) => "The process running this thread has ended",
+            Down::Failed(problem) if retried => {
+                // The first time left a line in the message area
+                return self.toast.show(ToastKind::Error, problem.clone());
+            }
+            Down::Failed(problem) => problem,
+            Down::Gone => {
+                "The process running this thread is gone, and the conversation was not saved"
+            }
+        };
         let next = match self.thread {
+            _ if down != Down::Gone && self.client.is_remote() => {
+                "Send a message to start it again".to_string()
+            }
             Some((id, true)) => format!("To go on: /new, or quit and run capy -r {}", id.short()),
             _ => "Type /new to start over".to_string(),
         };
@@ -1566,11 +1808,12 @@ impl App {
                 match outcome {
                     Outcome::Cancelled => self.turn.cancel(messages),
                     Outcome::Interrupted => {
-                        messages.push(
-                            Role::Assistant,
-                            "⚠ interrupted: capy stopped before this turn finished".to_string(),
-                        );
-                        self.turn.done(messages);
+                        self.turn.interrupted(messages);
+                        // Just now, not somewhere in the history. Not part of the thread
+                        if !replayed {
+                            let next = "Send a message (for example “continue”) to pick it up";
+                            messages.push_local(Role::Assistant, next.to_string());
+                        }
                     }
                     _ => {
                         if let Some(error) = error {
@@ -1582,14 +1825,25 @@ impl App {
                 self.running = None;
             }
             Event::ModelChanged { model } => self.model = CurrentModel::new(&model),
-            Event::Synced { turn: None } => {}
-            Event::Synced { turn: Some(turn) } => {
-                self.turn.catch_up(messages, &turn);
-                if let Some(approval) = turn.pending_approval {
-                    self.ask(approval);
+            Event::Synced { turn: None } => {
+                if self.running.take().is_some() {
+                    self.turn.done(messages);
                 }
             }
-            Event::Closing { reason, .. } => self.closing = Some(reason),
+            Event::Synced { turn: Some(turn) } => {
+                let running = self.running.get_or_insert_default();
+                self.turn.catch_up(messages, &turn);
+                // After a reconnect the panel may still be up, with the user's choice in it
+                let asked = running.approval.as_ref().map(|a| a.id);
+                if asked != turn.pending_approval.as_ref().map(|a| a.approval_id) {
+                    running.approval = None;
+                    if let Some(approval) = turn.pending_approval {
+                        self.ask(approval);
+                    }
+                }
+            }
+            // The client turns it into a change of the connection
+            Event::Closing { .. } => {}
             Event::Notice { level, show, text } => match show {
                 Show::Toast => {
                     let kind = match level {
@@ -1640,27 +1894,32 @@ impl App {
         let Some(approval) = self.approval_mut() else {
             return;
         };
-        let (id, call_id) = (approval.id, approval.call_id.clone());
+        let (approval_id, call_id) = (approval.id, approval.call_id.clone());
+        // Given already, and still on its way
+        let given = |(sent, _): &(Sent, Reply)| matches!(sent, Sent::Answer { .. });
+        if self.waiting.iter().any(given) {
+            return;
+        }
         let command = Command::ApprovalAnswer {
-            approval_id: id,
+            approval_id,
             allow: allowed,
         };
-        // Already resolved or the turn is over: close the panel anyway
-        if self.request(command).is_err()
-            && let Some(running) = &mut self.running
-            && running.approval.take_if(|a| a.id == id).is_some()
-        {
-            self.turn.answered(&mut self.messages, &call_id, allowed);
-        }
+        let sent = Sent::Answer {
+            approval_id,
+            call_id,
+            allowed,
+        };
+        self.deliver(&command, sent);
     }
 
     /// Cancel the running turn. The session stops the agent, counts any usage already reported and gives
     /// unfinished calls their "cancelled" results; its turn_ended marks them on screen
     fn cancel(&mut self) {
-        if self.running.is_none() {
+        let given = |(sent, _): &(Sent, Reply)| matches!(sent, Sent::Cancel);
+        if self.running.is_none() || self.waiting.iter().any(given) {
             return;
         }
-        let _ = self.request(Command::TurnCancel);
+        self.deliver(&Command::TurnCancel, Sent::Cancel);
     }
 
     // &mut self: the message area fixes its own scroll position while drawing
@@ -1738,9 +1997,9 @@ impl App {
                 bottom_area.width.saturating_sub(4),
                 1,
             );
-            self.drawn_thinking = self.turn.thinking_seconds();
-            let meter_border = if let Some(seconds) = self.drawn_thinking {
-                let title = request_title(seconds, self.model.effort);
+            self.drawn_status = self.status();
+            let meter_border = if let Some(status) = self.drawn_status {
+                let title = status_title(status, self.model.effort);
                 let used = (title.width() as u16).saturating_add(1);
                 frame.render_widget(title, top_border);
                 Rect::new(
@@ -1840,19 +2099,22 @@ fn intern_levels(levels: &[String]) -> &'static [&'static str] {
 const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
 
 /// Show the elapsed time until the first text or tool call, even with thinking disabled.
-fn request_title(seconds: u64, effort: Option<&str>) -> Line<'static> {
-    let status = if effort == Some("none") {
-        "waiting"
-    } else {
-        "thinking"
+fn status_title(status: Status, effort: Option<&str>) -> Line<'static> {
+    let (word, rest) = match status {
+        Status::Reconnecting => ("reconnecting…", " ".to_string()),
+        Status::Thinking(seconds) => {
+            let word = if effort == Some("none") {
+                "waiting"
+            } else {
+                "thinking"
+            };
+            (word, format!(" {seconds}s · esc to cancel "))
+        }
     };
     Line::from(vec![
         Span::styled(" ✻ ", Style::new().fg(ACCENT)),
-        Span::styled(status, Style::new().fg(ACCENT).italic()),
-        Span::styled(
-            format!(" {seconds}s · esc to cancel "),
-            Style::new().fg(MUTED),
-        ),
+        Span::styled(word, Style::new().fg(ACCENT).italic()),
+        Span::styled(rest, Style::new().fg(MUTED)),
     ])
 }
 
@@ -2305,13 +2567,13 @@ mod tests {
     pub(super) fn click(app: &mut App, column: u16, row: u16) {
         mouse(
             app,
-            MouseEventKind::Down(event::MouseButton::Left),
+            MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
             column,
             row,
         );
         mouse(
             app,
-            MouseEventKind::Up(event::MouseButton::Left),
+            MouseEventKind::Up(ratatui::crossterm::event::MouseButton::Left),
             column,
             row,
         );
@@ -3728,7 +3990,7 @@ mod tests {
 
         let mut other = threaded_app(model, &store, None);
         send(&mut other, "/resume");
-        assert!(screen(&mut other, 100, 30).join("\n").contains("live"));
+        assert!(screen(&mut other, 100, 30).join("\n").contains("in use"));
         key(&mut other, KeyCode::Enter);
         assert_eq!(
             other.toast.text().map(str::to_string),

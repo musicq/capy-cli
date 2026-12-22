@@ -11,12 +11,14 @@
 //! A daemon doesn't stay on the version it was started with: when its thread is idle it becomes the version its client
 //! has, in the same process (upgrade.rs).
 //!
-//! Opt-in for now: only used with `CAPY_DAEMON=1` ([`enabled`]). Unix only, like the socket.
+//! The TUI uses one unless it is told not to ([`wanted`]) or can't start one. Unix only, like the socket.
 
 pub mod conn;
 mod files;
+pub mod host;
 mod log;
 pub mod spawn;
+pub mod stop;
 pub mod upgrade;
 
 use std::io::Write;
@@ -36,18 +38,33 @@ use crate::prompt::SessionPrompt;
 use crate::session::{self, End, Handle, Session, State, Status};
 use crate::skills::SkillCatalog;
 use crate::thread::{self, ThreadId, ThreadLock, ThreadStore};
+use crate::update;
 use files::RunFiles;
-pub use files::with_run_file;
+pub use files::{RunInfo, with_run_file};
 use upgrade::{Inherited, Resumed, Stayed, Upgrader};
 
 /// Exit code of a daemon that found its thread taken: the other owner serves the clients (EX_TEMPFAIL)
 const EXIT_TAKEN: u8 = 75;
 /// How long connections get to pass on their last events when the daemon exits
 const FLUSH: Duration = Duration::from_secs(1);
+/// How long a thread that isn't saved outlives its last client: one whose connection broke comes back at once
+const RETURN: Duration = Duration::from_secs(2);
 
-/// `CAPY_DAEMON=1`: the TUI and `capy -p` use a background daemon
-pub fn enabled() -> bool {
-    std::env::var_os("CAPY_DAEMON").is_some_and(|value| !value.is_empty() && value != "0")
+/// A version that took over and got this far without a client counts as one that starts
+const SETTLED_AFTER: Duration = Duration::from_secs(5);
+
+/// Whether threads run in background processes: `[daemon] enabled` in the config, unless `CAPY_NO_DAEMON=1`
+pub fn wanted(registry: &crate::llm::Registry) -> bool {
+    !is_set("CAPY_NO_DAEMON") && registry.daemon().enabled
+}
+
+/// `CAPY_DAEMON=1`: `capy -p` too runs its task in a background process and waits for it there. For tests
+pub fn wanted_for_print() -> bool {
+    is_set("CAPY_DAEMON")
+}
+
+fn is_set(variable: &str) -> bool {
+    std::env::var_os(variable).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// What the spawner passes. The working directory and environment are the thread's
@@ -198,6 +215,11 @@ fn prepare(args: &DaemonArgs) -> Result<Option<Ready>, String> {
         RunFiles::claim(&home, id)
     };
     let files = files.map_err(|e| e.to_string())?;
+    // This daemon is here because the one before died in the middle of becoming another version
+    if let Some(version) = files.died_switching() {
+        tracing::error!("capy {version} died while it took over this thread");
+        update::start_failed(home.root(), version);
+    }
     files::sweep(&home, &store);
 
     let mut warnings: Vec<String> = registry.warning.clone().into_iter().collect();
@@ -249,7 +271,7 @@ fn prepare(args: &DaemonArgs) -> Result<Option<Ready>, String> {
         files,
         times: Times::from_env(args.exit_when_done),
         // One started for a single `capy -p` is gone before it matters
-        follow: !args.exit_when_done,
+        follow: !args.exit_when_done && registry.daemon().follow_updates,
         resumed,
     }))
 }
@@ -343,6 +365,8 @@ async fn supervise(
             return Err(format!("couldn't start serving: {e}"));
         }
     };
+    // From here on this version counts as started
+    let mut settled = files.is_switching().then(|| Instant::now() + SETTLED_AFTER);
     let mut changes = session.status();
     // After a switch the clients come back. Without a saved thread it's as if none had come yet: wait for them
     let mut seen_client = resumed.adopted && changes.borrow().saved;
@@ -358,6 +382,10 @@ async fn supervise(
         }
         seen_client |= status.clients > 0;
         files.set_state(status.state).await;
+        if settled.is_some_and(|at| status.clients > 0 || Instant::now() >= at) {
+            settled = None;
+            files.set_switching(None).await;
+        }
         let next = due(&status, seen_client);
         if next != pending.map(|(due, activity, _)| (due, activity)) {
             pending = next.map(|(due, activity)| (due, activity, Instant::now()));
@@ -392,11 +420,19 @@ async fn supervise(
                 session.close(End::Interrupted).await;
                 return Ok("SIGTERM");
             }
+            // The loop does the rest
+            () = async {
+                match settled {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
             image = upgrader.due(&status, seen_client, session) => {
                 let linger_until = match pending {
                     Some((due @ Due::Leave(Leave::Lingered), _, since)) => Some(since + due.wait(&times)),
                     _ => None,
                 };
+                files.set_switching(Some(image.version())).await;
                 let stayed = tokio::select! {
                     biased;
                     // Not lost in the switch: the next version wouldn't know of it
@@ -406,6 +442,7 @@ async fn supervise(
                     }
                     stayed = upgrader.switch(&image, &listener, session, connections, linger_until) => stayed,
                 };
+                files.set_switching(None).await;
                 if stayed == Stayed::Disconnected {
                     seen_client = status.saved;
                 }
@@ -454,7 +491,7 @@ impl Due {
     fn wait(self, times: &Times) -> Duration {
         match self {
             Due::Leave(Leave::NoClientCame) => times.first_client,
-            Due::Leave(Leave::NothingToKeep) => Duration::ZERO,
+            Due::Leave(Leave::NothingToKeep) => times.linger.min(RETURN),
             Due::Leave(Leave::Lingered) => times.linger,
             Due::ExpireApproval(_) => times.approval,
         }

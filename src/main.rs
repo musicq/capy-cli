@@ -18,6 +18,7 @@ mod ui;
 mod update;
 
 use std::io::{self, IsTerminal};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -41,15 +42,19 @@ fn main() -> ExitCode {
             return thread::command::run(args, llm::REGISTRY.threads().keep_days);
         }
         Some(cli::Command::Daemon(args)) => return daemon::run(args),
+        Some(cli::Command::Attach(args)) => {
+            return tui(Launch::Attach(args.id.clone()), args.restore_ui.clone());
+        }
         None => {}
     }
     if cli.print {
-        if daemon::enabled() {
-            return print_in_daemon(&cli).into();
-        }
-        return print(cli).into();
+        return print(&cli).into();
     }
-    match ui::run(cli.launch(), cli.restore_ui) {
+    tui(cli.launch(), cli.restore_ui)
+}
+
+fn tui(launch: Launch, restore: Option<PathBuf>) -> ExitCode {
+    match ui::run(launch, restore) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("capy: {e}");
@@ -58,88 +63,34 @@ fn main() -> ExitCode {
     }
 }
 
-/// `capy -p`: check everything that can be checked up front (exit 2), then run headless
-fn print(cli: Cli) -> Exit {
+/// `capy -p`: check everything that can be checked up front (exit 2), then run headless. The run is hosted by
+///
+/// - the process that already has the thread, if there is one that lets others in,
+/// - a new background process, with `--detach`,
+/// - this process otherwise. It serves the thread's socket meanwhile, so that a TUI can watch
+fn print(cli: &Cli) -> Exit {
     let usage = |e: String| {
         eprintln!("capy: {e}");
         Exit::Usage
     };
     let registry = &*llm::REGISTRY;
-    let thread = match headless_thread(registry, &cli) {
-        Ok(thread) => thread,
-        Err(exit) => return exit,
-    };
-    // A continued thread keeps its model and effort unless -m or --effort say otherwise
-    let mut default = (registry.startup(), registry.startup_effort());
-    if let Some(resume) = &thread.resume
-        && let Some(name) = resume.model()
-    {
-        match registry.find(name) {
-            Some(model) => {
-                let effort = resume
-                    .effort()
-                    .and_then(|effort| model.efforts.iter().copied().find(|&l| l == effort));
-                default = (model, effort);
-            }
-            None => eprintln!(
-                "capy: warning: thread {} used `{name}`, which is not configured any more; using `{}`",
-                resume.id().short(),
-                default.0.name()
-            ),
+    let daemons = daemon::wanted(registry);
+    let store = thread::ThreadStore::from_env(registry.threads().persist);
+    if cli.detach {
+        if !daemons {
+            return usage(
+                "--detach needs a background process, and those are off (CAPY_NO_DAEMON or `[daemon] enabled = false`)".into(),
+            );
+        }
+        if !registry.threads().persist {
+            return usage(
+                "--detach needs a saved thread, or nobody could see the result (`[threads] persist = false`)".into(),
+            );
         }
     }
-    let (model, effort) = match cli::choose_model_from(
-        registry,
-        default,
-        cli.model.as_deref(),
-        cli.effort.as_deref(),
-    ) {
-        Ok(choice) => choice,
-        Err(e) => return usage(e),
-    };
-    let stdin = io::stdin();
-    let prompt = match cli::read_prompt(
-        cli.prompt.as_deref(),
-        stdin.is_terminal(),
-        &mut stdin.lock(),
-    ) {
-        Ok(prompt) => prompt,
-        Err(e) => return usage(e),
-    };
-    let options = headless_options(&cli, model, effort);
-    headless::run(options, thread, prompt, registry.warning.as_deref())
-}
-
-fn headless_options(
-    cli: &Cli,
-    model: &'static llm::Model,
-    effort: Option<&'static str>,
-) -> headless::Options {
-    headless::Options {
-        model,
-        effort,
-        format: cli.output_format,
-        allow_risky: cli.allow_risky,
-        max_turns: cli.max_turns,
-        verbose: cli.verbose,
-    }
-}
-
-/// `capy -p` with CAPY_DAEMON=1: the thread runs in its daemon, one that is there already or a new one that exits
-/// after the run. A continued thread is not opened here: its daemon owns it
-fn print_in_daemon(cli: &Cli) -> Exit {
-    let usage = |e: String| {
-        eprintln!("capy: {e}");
-        Exit::Usage
-    };
-    let registry = &*llm::REGISTRY;
-    let store = thread::ThreadStore::from_env(registry.threads().persist);
     let id = match headless_id(store.as_ref(), cli) {
         Ok(id) => id,
         Err(exit) => return exit,
-    };
-    let Some(store) = store else {
-        return usage("no capy home for the background process (set HOME or CAPY_HOME)".into());
     };
     let choose = |default| {
         cli::choose_model_from(
@@ -165,34 +116,91 @@ fn print_in_daemon(cli: &Cli) -> Exit {
         Ok(prompt) => prompt,
         Err(e) => return usage(e),
     };
-    headless::run_in_daemon(&store, id, prompt, |current| {
-        // The thread's own model and effort, unless -m or --effort say otherwise
-        let default = registry
-            .find(&format!("{}/{}", current.provider, current.id))
-            .map_or(startup, |model| {
-                let effort = current.effort.as_deref();
-                let effort =
-                    effort.and_then(|effort| model.efforts.iter().copied().find(|&l| l == effort));
-                (model, effort)
-            });
-        choose(default).map(|(model, effort)| headless_options(cli, model, effort))
-    })
-}
 
-/// The thread a headless run writes to: a new one, the project's latest (`-c`) or a named one (`--resume ID`)
-fn headless_thread(registry: &llm::Registry, cli: &Cli) -> Result<headless::Thread, Exit> {
-    let store = thread::ThreadStore::from_env(registry.threads().persist);
-    let resume = match (headless_id(store.as_ref(), cli)?, &store) {
-        (Some(id), Some(store)) => match session::open(store, id) {
-            Ok(resume) => Some(resume),
+    let start = cli.detach || (daemons && daemon::wanted_for_print());
+    if start && store.is_none() {
+        return usage("no capy home for the background process (set HOME or CAPY_HOME)".into());
+    }
+    let elsewhere = headless::Remote {
+        start,
+        detach: cli.detach,
+    };
+    let resume = loop {
+        if let Some(store) = store
+            .as_ref()
+            .filter(|_| start || (daemons && id.is_some()))
+        {
+            // The thread's own model and effort, unless -m or --effort say otherwise
+            let done = headless::run_remote(store, id, &prompt, elsewhere, |current| {
+                let name = format!("{}/{}", current.provider, current.id);
+                let default = registry.find(&name).map_or(startup, |model| {
+                    (model, offered(model, current.effort.as_deref()))
+                });
+                choose(default).map(|(model, effort)| headless_options(cli, model, effort))
+            });
+            if let Some(exit) = done {
+                return exit;
+            }
+        }
+        let (Some(id), Some(store)) = (id, &store) else {
+            break None;
+        };
+        match session::open(store, id) {
+            Ok(resume) => break Some(resume),
+            // Another capy took the thread just now: join that one. If it doesn't let anyone in, that is an error above
+            Err(thread::Error::Locked(_)) if daemons => {}
             Err(e) => {
                 eprintln!("capy: {e}");
-                return Err(Exit::Failed);
+                return Exit::Failed;
             }
-        },
-        _ => None,
+        }
     };
-    Ok(headless::Thread { store, resume })
+    // A continued thread keeps its model and effort unless -m or --effort say otherwise
+    let mut default = startup;
+    if let Some(resume) = &resume
+        && let Some(name) = resume.model()
+    {
+        match registry.find(name) {
+            Some(model) => default = (model, offered(model, resume.effort())),
+            None => eprintln!(
+                "capy: warning: thread {} used `{name}`, which is not configured any more; using `{}`",
+                resume.id().short(),
+                default.0.name()
+            ),
+        }
+    }
+    let (model, effort) = match choose(default) {
+        Ok(choice) => choice,
+        Err(e) => return usage(e),
+    };
+    let options = headless_options(cli, model, effort);
+    let thread = headless::Thread {
+        store,
+        resume,
+        // Nobody could find an unsaved one
+        serve: daemons && registry.threads().persist,
+    };
+    headless::run(options, thread, prompt, registry.warning.as_deref())
+}
+
+/// The model's own copy of an effort level, if it has that level
+fn offered(model: &llm::Model, effort: Option<&str>) -> Option<&'static str> {
+    effort.and_then(|effort| model.efforts.iter().copied().find(|&level| level == effort))
+}
+
+fn headless_options(
+    cli: &Cli,
+    model: &'static llm::Model,
+    effort: Option<&'static str>,
+) -> headless::Options {
+    headless::Options {
+        model,
+        effort,
+        format: cli.output_format,
+        allow_risky: cli.allow_risky,
+        max_turns: cli.max_turns,
+        verbose: cli.verbose,
+    }
 }
 
 /// Which thread `-c` or `--resume ID` names. None: a new one
@@ -208,7 +216,7 @@ fn headless_id(
         Launch::New => return Ok(None),
         Launch::Pick => return Err(usage("--resume needs a thread id with -p".into())),
         Launch::Continue => None,
-        Launch::Resume(id) => Some(id),
+        Launch::Resume(id) | Launch::Attach(id) => Some(id),
     };
     let Some(store) = store else {
         return Err(usage(

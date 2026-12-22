@@ -33,25 +33,38 @@ impl TurnView {
         self.started_tools.clear();
     }
 
-    /// This client attached in the middle of a turn: show the request being streamed as far as it is
+    /// This client attached in the middle of a turn: show the request being streamed as far as it is. After a
+    /// reconnect a part of it is on screen already and only grows. It can't be of an earlier request: that one's
+    /// reply was replayed and closed it
     pub fn catch_up(&mut self, messages: &mut MessageList, progress: &InProgress) {
         if progress.request.is_none() {
             return;
         }
-        self.request_start();
         self.thinking_since =
             Instant::now().checked_sub(Duration::from_millis(progress.elapsed_ms));
         if !progress.partial_text.is_empty() {
+            if let Some((_, shown)) = &mut self.text {
+                shown.clear();
+            }
             self.text_delta(messages, progress.partial_text.clone());
         }
-        for name in &progress.started_tools {
+        for name in progress.started_tools.iter().skip(self.started_tools.len()) {
             self.tool_call_start(messages, name.clone());
+        }
+        if self.text.is_some() || !self.started_tools.is_empty() {
+            self.thinking_since = None;
         }
     }
 
     /// Elapsed seconds before the first visible output. None hides the status.
     pub fn thinking_seconds(&self) -> Option<u64> {
         Some(self.thinking_since?.elapsed().as_secs())
+    }
+
+    /// How long until thinking_seconds changes
+    pub fn next_second(&self) -> Option<Duration> {
+        let elapsed = self.thinking_since?.elapsed();
+        Some(Duration::from_secs(elapsed.as_secs() + 1) - elapsed)
     }
 
     /// A piece of reply text. The thinking isn't shown (it's too long, and the session doesn't send it); the
@@ -138,19 +151,33 @@ impl TurnView {
     /// The turn was cancelled (Esc). The session gives the calls without a result their "cancelled" results;
     /// here they're only marked
     pub fn cancel(&mut self, messages: &mut MessageList) {
-        self.thinking_since = None;
+        self.stop(messages, "cancelled");
+        messages.push(Role::Assistant, "⚠ cancelled".to_string());
+        self.done(messages);
+    }
+
+    /// The process that ran the turn stopped. Calls that were running have a result that says so; those still being
+    /// written are only known here
+    pub fn interrupted(&mut self, messages: &mut MessageList) {
+        self.stop(messages, "interrupted");
+        messages.push(
+            Role::Assistant,
+            "⚠ interrupted: capy stopped before this turn finished".to_string(),
+        );
+        self.done(messages);
+    }
+
+    /// Mark the tool calls that won't get a result any more
+    fn stop(&mut self, messages: &mut MessageList, how: &str) {
         for (_, (index, title)) in self.running_tools.drain() {
-            messages.set_text(index, format!("{title}\n✗ cancelled"));
+            messages.set_text(index, format!("{title}\n✗ {how}"));
             messages.finish(index);
         }
         // Tool calls still being written (arguments not complete) get marked too
         for (index, name) in &self.started_tools {
-            messages.set_text(*index, format!("{name}\n✗ cancelled"));
+            messages.set_text(*index, format!("{name}\n✗ {how}"));
             messages.finish(*index);
         }
-        messages.push(Role::Assistant, "⚠ cancelled".to_string());
-        messages.fold_tool_runs();
-        *self = TurnView::default();
     }
 
     /// A tool result came back; fill it in under its call. The session summarised it (tools::summarize, detail)

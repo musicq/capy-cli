@@ -1,15 +1,17 @@
 //! `/update`: restart the TUI into the staged version, in place (design section 6.2, steps 3 and 4).
 //!
 //! The old client writes what only it knows (the draft in the input box, the scroll position, which rows are open…)
-//! to `run/ui-<pid>.json`, restores the terminal and `exec`s `<capy home>/current/capy -r <thread> --restore-ui
-//! <file>`: same pid, same terminal. The new client opens the thread as `capy -r` does, puts the state back and
+//! to `run/ui-<pid>.json`, restores the terminal and `exec`s `<capy home>/current/capy attach <thread> --restore-ui
+//! <file>`: same pid, same terminal. The new client opens the thread as `capy attach` does, puts the state back and
 //! deletes the file.
 //!
-//! There is no background process yet, so restarting would stop a running turn: `/update` refuses until it is over.
-//! Between turns the journal is complete on disk, and `exec` itself releases the thread's lock (it is closed on
-//! exec), so the session isn't closed first. That way a failed `exec` comes back to a TUI that lost nothing.
+//! A thread in a background process doesn't notice, also in the middle of a turn. One that this process hosts would lose
+//! its running turn, so then `/update` refuses until it is over. Between turns the journal is complete on disk, and
+//! `exec` itself releases the thread's lock (it is closed on exec), so the session isn't closed first. That way a failed
+//! `exec` comes back to a TUI that lost nothing.
 //!
-//! The command line and the file are an interface between versions: any older capy may restart into this one
+//! The command line and the file are an interface between versions: any older capy may restart into this one. (Before
+//! phase 3 it was `-r <thread> --restore-ui <file>`, which still works)
 
 use std::ffi::OsString;
 use std::io;
@@ -35,9 +37,12 @@ use crate::update::{self, Notice};
 /// fields don't need it
 const FORMAT: u32 = 1;
 
-/// `/update` during a turn
+/// `/update` during a turn that would stop with this process
 pub const TURN_RUNNING: &str =
     "Update after this turn finishes: without a background process, restarting would stop it.";
+/// `/update` during a turn of a thread that only its process knows: nobody could find it again
+pub const NOT_SAVED: &str =
+    "Update after this turn finishes: this conversation is not saved, so restarting would lose it.";
 
 /// What the old client hands to the new one
 #[derive(Debug, Serialize, Deserialize)]
@@ -121,12 +126,22 @@ impl App {
             return false;
         }
         // Refused during a turn: the line stays, to press Enter again afterwards
-        if self.running.is_none() || self.updates.staged().is_none() {
+        if self.cannot_restart().is_none() || self.updates.staged().is_none() {
             self.input.remove_first_line();
             self.inputs.record(commands::UPDATE);
         }
         self.update_and_restart();
         true
+    }
+
+    /// Why this client can't restart now
+    fn cannot_restart(&self) -> Option<&'static str> {
+        self.running.as_ref()?;
+        match (&self.host, self.thread) {
+            (Host::Embedded(_), _) => Some(TURN_RUNNING),
+            (Host::Daemon(_), Some((_, true))) => None,
+            (Host::Daemon(_), _) => Some(NOT_SAVED),
+        }
     }
 
     /// `/update`, or a click on the update label: leave the TUI to restart into the staged version
@@ -135,8 +150,8 @@ impl App {
             let text = self.updates.nothing_staged();
             return self.toast.show(ToastKind::Error, text);
         };
-        if self.running.is_some() {
-            return self.toast.show(ToastKind::Error, TURN_RUNNING);
+        if let Some(why) = self.cannot_restart() {
+            return self.toast.show(ToastKind::Error, why);
         }
         match self.prepare_restart(&version) {
             Ok(restart) => {
@@ -162,7 +177,7 @@ impl App {
             .context("the state of the input box couldn't be saved")?;
         let mut args: Vec<OsString> = Vec::new();
         if let Some(id) = state.thread {
-            args.extend(["-r".into(), id.to_string().into()]);
+            args.extend(["attach".into(), id.to_string().into()]);
         }
         args.extend(["--restore-ui".into(), file.clone().into()]);
         Ok(Restart {
@@ -278,7 +293,7 @@ impl App {
         match tell {
             Some(Notice::Staged(version)) => {
                 let how = format!("“↑ {version}” or type /update");
-                let text = if self.running.is_some() {
+                let text = if self.cannot_restart().is_some() {
                     format!("capy {version} is ready. After this turn, click {how}.")
                 } else {
                     format!("capy {version} is ready. Click {how}.")

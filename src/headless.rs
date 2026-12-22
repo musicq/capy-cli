@@ -16,25 +16,30 @@
 //! one (the host opens it and passes it in [`Thread`]); its earlier events are not printed again. The result
 //! object names the thread (`thread_id`) when it is saved.
 //!
-//! The session runs in this process ([`run`]), or with CAPY_DAEMON=1 in the thread's daemon ([`run_in_daemon`]). Then
-//! the model is set and the policies sent with the message, because the daemon may be one a TUI started.
+//! The session runs in this process ([`run`]), which serves the thread's socket meanwhile (daemon/host.rs), or in the
+//! process that already has the thread, or with `--detach` in a new background process ([`run_remote`]). In those two
+//! cases the model is set and the policies sent with the message, because that process may be one a TUI started.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::OutputFormat;
-use crate::client::{self, Client};
-use crate::daemon::spawn;
+use crate::client::{self, Client, Down, Update};
+use crate::daemon::host;
+use crate::daemon::spawn::{self, Outdated};
 use crate::llm::{Model, Usage};
 use crate::prompt::SessionPrompt;
 use crate::proto::Hello;
-use crate::session::{self, ApprovalPolicy, Command, ModelInfo, Response, Resume, TurnSend};
+use crate::session::{
+    self, ApprovalPolicy, Command, ModelInfo, Outcome, Response, Resume, TurnSend,
+};
 use crate::thread::{ThreadId, ThreadStore};
 use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, model_cost};
 
@@ -71,6 +76,17 @@ impl From<Exit> for ExitCode {
 pub struct Thread {
     pub store: Option<ThreadStore>,
     pub resume: Option<Resume>,
+    /// Let other clients attach while it runs
+    pub serve: bool,
+}
+
+/// How a run uses another process
+#[derive(Debug, Clone, Copy)]
+pub struct Remote {
+    /// Start a background process if nobody has the thread
+    pub start: bool,
+    /// Leave once the task has started
+    pub detach: bool,
 }
 
 /// Everything about a run that's decided before it starts
@@ -261,10 +277,15 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
                     let _ = writeln!(self.err, "  {summary}");
                 }
             }
-            session::Event::TurnEnded { error, .. } => {
-                if let Some(error) = error {
-                    self.error = Some(error.clone());
-                }
+            session::Event::TurnEnded { error, outcome, .. } => {
+                self.error = error.clone().or(match outcome {
+                    // Ctrl+C here is handled in follow: this was someone else
+                    Outcome::Cancelled => Some("the run was cancelled by another client".into()),
+                    Outcome::Interrupted => {
+                        Some("interrupted: the process running this thread stopped".into())
+                    }
+                    Outcome::Completed | Outcome::Failed => None,
+                });
                 return true;
             }
             // Text deltas and tool-call starts are for live display; the complete reply follows
@@ -479,39 +500,50 @@ fn warn(warning: &str) {
     eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
 }
 
-/// Run one task in the thread's daemon: thread `id`, or a new one. `choose` picks the options once the thread's
-/// current model is known; its error is a usage error
-pub fn run_in_daemon(
+/// Run one task in another process: the one that has thread `id`, or a new background process. `choose` picks the
+/// options once the thread's current model is known; its error is a usage error. None: nobody has the thread, and
+/// `remote` doesn't say to start a process for it
+pub fn run_remote(
     store: &ThreadStore,
     id: Option<ThreadId>,
-    prompt: String,
+    prompt: &str,
+    remote: Remote,
     choose: impl FnOnce(&ModelInfo) -> Result<Options, String>,
-) -> Exit {
+) -> Option<Exit> {
+    let failed = |e: String| {
+        eprintln!("capy: {e}");
+        Some(Exit::Failed)
+    };
+    if !remote.start && !id.is_some_and(|id| store.is_live(id)) {
+        return None;
+    }
     let target = match id {
         Some(id) => spawn::Target::existing(store, id),
-        None => spawn::Target::new_thread()
-            .map_err(|e| format!("can't read the working directory: {e}")),
+        None => spawn::Target::new_thread(),
     };
     let target = match target {
-        Ok(target) => spawn::Target {
-            exit_when_done: true,
-            ..target
-        },
-        Err(e) => {
-            eprintln!("capy: {e}");
-            return Exit::Failed;
+        Ok(mut target) => {
+            target.exit_when_done = true;
+            target
         }
+        Err(e) => return failed(e),
     };
     let Some(runtime) = start_runtime() else {
-        return Exit::Failed;
+        return Some(Exit::Failed);
     };
     runtime.block_on(async {
-        let mut client = match spawn::open(store, &target, &Hello::print()).await {
-            Ok(client) => client,
-            Err(e) => {
-                eprintln!("capy: {e}");
-                return Exit::Failed;
-            }
+        let hello = Hello::print();
+        let opened = if remote.start {
+            let opened = spawn::open(store, &target, &hello, Outdated::Announce).await;
+            opened.map(Some).map_err(|e| e.to_string())
+        } else {
+            spawn::join(store, &target, &hello, Outdated::Announce).await
+        };
+        let mut client = match opened {
+            Ok(Some(client)) => client,
+            // It ended just now
+            Ok(None) => return None,
+            Err(e) => return failed(e),
         };
         for warning in &client.snapshot.warnings {
             warn(warning);
@@ -520,17 +552,52 @@ pub fn run_in_daemon(
             Ok(options) => options,
             Err(e) => {
                 eprintln!("capy: {e}");
-                return Exit::Usage;
+                return Some(Exit::Usage);
             }
         };
+        if remote.detach {
+            return Some(detach(&client, &options, target.id, prompt).await);
+        }
         let mut run = Run::new(&options, io::stdout(), io::stderr());
         run.thread = client.snapshot.thread_id;
         run.start(&client.snapshot.workspace_root);
         if let Err(e) = get_ready(&client, &options).await {
-            return run.failed(e.message);
+            return Some(run.failed(e.message));
         }
-        follow(&mut client, run, prompt).await
+        Some(follow(&mut client, run, prompt).await)
     })
+}
+
+/// `--detach`: send the task, name the thread, and leave it to its process
+async fn detach(client: &Client, options: &Options, id: ThreadId, prompt: &str) -> Exit {
+    let started = async {
+        get_ready(client, options).await?;
+        client
+            .request(Command::TurnSend(task(options, prompt)))
+            .await
+    };
+    if let Err(e) = started.await {
+        eprintln!("capy: {}", e.message);
+        return Exit::Failed;
+    }
+    match options.format {
+        OutputFormat::Text => println!("{id}"),
+        OutputFormat::Json | OutputFormat::StreamJson => {
+            println!("{}", serde_json::json!({"type": "detached", "thread": id}));
+        }
+    }
+    Exit::Success
+}
+
+/// The prompt as a message. It goes to the model as typed: -p doesn't expand /skill invocations
+fn task(options: &Options, prompt: &str) -> TurnSend {
+    TurnSend {
+        client_msg_id: Some(uuid::Uuid::now_v7().to_string()),
+        expand_skills: false,
+        approval: Some(options.approval()),
+        max_requests: options.max_turns,
+        ..TurnSend::text(prompt)
+    }
 }
 
 /// Before the first request: the daemon's MCP servers have connected or failed, and the thread is on this run's model
@@ -596,6 +663,17 @@ fn drive(
         eprintln!("capy: warning: {warning}");
     }
     let mut config = options.config(session_prompt, skills);
+    // Held here too, so that the thread is still this process's while its socket is removed
+    let lock = match (&thread.resume, &thread.store) {
+        (Some(resume), _) => Some(resume.lock()),
+        // If it can't be locked it can't be saved either: the session says so and goes on
+        (None, Some(store)) if thread.serve => store.lock(ThreadId::new()).ok().map(Arc::new),
+        _ => None,
+    };
+    if thread.resume.is_none() {
+        config.lock = lock.clone();
+    }
+    let home = thread.store.as_ref().map(|store| store.home().clone());
     config.store = thread.store;
     config.resume = thread.resume;
     // Only this run's events are printed: the hello of a print client asks for no replay
@@ -613,9 +691,19 @@ fn drive(
     run.thread = client.snapshot.thread_id;
     run.start(&client.snapshot.workspace_root);
     runtime.block_on(async move {
-        let exit = follow(&mut client, run, prompt).await;
+        // Without a socket (a sandbox that has none, say) the run is as good, only nobody can watch it
+        let hosted = match (home, lock, client.session()) {
+            (Some(home), Some(lock), Some(session)) if thread.serve => {
+                host::host(&home, lock, session.clone()).ok()
+            }
+            _ => None,
+        };
+        let exit = follow(&mut client, run, &prompt).await;
         // Flush the journal and release the thread
         client.close().await;
+        if let Some(hosted) = hosted {
+            hosted.finish().await;
+        }
         exit
     })
 }
@@ -624,7 +712,7 @@ fn drive(
 async fn follow<O: Write, E: Write>(
     client: &mut Client,
     mut run: Run<'_, O, E>,
-    prompt: String,
+    prompt: &str,
 ) -> Exit {
     // Listen for Ctrl+C before the turn starts. If it can't be watched, the run just can't be interrupted
     let (pressed, ctrl_c) = tokio::sync::oneshot::channel();
@@ -639,13 +727,7 @@ async fn follow<O: Write, E: Write>(
         }
     };
     tokio::pin!(interrupt);
-    // The prompt goes to the model as typed: -p doesn't expand /skill invocations
-    let send = TurnSend {
-        expand_skills: false,
-        approval: Some(run.options.approval()),
-        max_requests: run.options.max_turns,
-        ..TurnSend::text(prompt)
-    };
+    let send = task(run.options, prompt);
     let own = match client.request(Command::TurnSend(send)).await {
         Ok(Response::Turn { turn }) => turn,
         Ok(_) => return run.failed("the session didn't start a turn".into()),
@@ -655,8 +737,8 @@ async fn follow<O: Write, E: Write>(
     let mut started = false;
     loop {
         tokio::select! {
-            event = client.events.recv() => match event {
-                Some(envelope) => {
+            update = client.updates.recv() => match update {
+                Some(Update::Event(envelope)) => {
                     started |= matches!(envelope.event,
                         session::Event::TurnStarted { turn, .. } if turn == own);
                     let wanted = started
@@ -665,7 +747,12 @@ async fn follow<O: Write, E: Write>(
                         return run.finish();
                     }
                 },
-                None => return run.failed("the session stopped".into()),
+                // What was missed follows as events
+                Some(Update::Reconnecting | Update::Restored(_)) => {}
+                Some(Update::Down(Down::Failed(problem))) => return run.failed(problem),
+                Some(Update::Down(Down::Stopped(_) | Down::Gone)) | None => {
+                    return run.failed("the process running this thread was stopped".into());
+                }
             },
             () = &mut interrupt => {
                 // Like Esc in the TUI. The session stops the agent and waits until it has dropped what it held,
@@ -810,7 +897,7 @@ mod tests {
 
         /// Hand the Run what the session has emitted. Returns true once the turn is over
         fn forward(&mut self) -> bool {
-            while let Ok(envelope) = self.client.events.try_recv() {
+            for envelope in self.client.drain_envelopes() {
                 self.finished |= self.run.on_event(&envelope.event);
             }
             self.finished

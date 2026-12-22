@@ -34,8 +34,8 @@ pub struct ThreadRow {
     pub title: String,
     /// provider/id of the thread's model
     pub model: String,
-    /// Another process has it: opening it is refused, unless that is its daemon and this TUI uses daemons
-    pub live: bool,
+    /// Another process has it: what it is doing ("running", …)
+    pub live: Option<&'static str>,
     /// The thread this TUI shows now
     pub current: bool,
 }
@@ -252,9 +252,9 @@ impl ThreadPicker {
         ));
         spans.push(Span::raw(GAP));
         spans.push(Span::styled(row.model.clone(), quiet));
-        if row.live {
+        if let Some(live) = row.live {
             spans.push(Span::raw(GAP));
-            spans.push(Span::styled("live", Style::new().fg(PICKER)));
+            spans.push(Span::styled(live, Style::new().fg(PICKER)));
         }
         Line::from(spans)
     }
@@ -351,7 +351,7 @@ mod tests {
             when: "2h ago".into(),
             title: title.into(),
             model: model.into(),
-            live: false,
+            live: None,
             current: false,
         }
     }
@@ -389,7 +389,7 @@ mod tests {
     fn rows_show_id_time_title_model_and_marks() {
         let mut rows = rows();
         rows[0].current = true;
-        rows[2].live = true;
+        rows[2].live = Some("running");
         let mut p = ThreadPicker::new(rows);
         let screen = draw(&mut p);
         assert!(screen[0].contains("Resume a thread"), "{screen:?}");
@@ -398,7 +398,7 @@ mod tests {
             "{screen:?}"
         );
         assert!(screen[1].contains("anthropic/claude-opus-5-5"));
-        assert!(screen[3].contains("write the changelog") && screen[3].contains("live"));
+        assert!(screen[3].contains("write the changelog") && screen[3].contains("running"));
         assert!(screen[4].contains("Enter open · Esc cancel"));
     }
 
