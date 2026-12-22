@@ -34,7 +34,7 @@ pub struct ThreadRow {
     pub title: String,
     /// provider/id of the thread's model
     pub model: String,
-    /// Another capy process has it open: opening it will be refused
+    /// Another process has it: opening it is refused, unless that is its daemon and this TUI uses daemons
     pub live: bool,
     /// The thread this TUI shows now
     pub current: bool,

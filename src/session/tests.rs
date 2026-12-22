@@ -6,7 +6,9 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::*;
+use crate::client::{Client, embedded};
 use crate::llm::{self, scripted};
+use crate::proto::Hello;
 
 /// A session on its own runtime, and helpers to wait for what it emits
 struct Harness {
@@ -17,7 +19,7 @@ struct Harness {
 impl Harness {
     fn new(config: Config) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let client = Session::spawn(config, runtime.handle());
+        let client = embedded(config, Hello::tui(), runtime.handle()).unwrap();
         Self { runtime, client }
     }
 
@@ -283,7 +285,7 @@ fn cancel_gives_unfinished_calls_a_result() {
     ]));
     h.send("clean up").unwrap();
     let events = h.until(|event| matches!(event, Event::ApprovalRequested { .. }));
-    let Some(Event::ApprovalRequested { approval_id, .. }) = events.last() else {
+    let Some(Event::ApprovalRequested(ApprovalInfo { approval_id, .. })) = events.last() else {
         unreachable!()
     };
     let approval_id = *approval_id;
@@ -323,13 +325,13 @@ fn a_denied_call_ends_the_turn_and_an_allowed_one_runs() {
 
     h.send("clean up").unwrap();
     let events = h.until(|event| matches!(event, Event::ApprovalRequested { .. }));
-    let Some(Event::ApprovalRequested {
+    let Some(Event::ApprovalRequested(ApprovalInfo {
         approval_id,
         call_id,
         title,
         reason,
         ..
-    }) = events.last().cloned()
+    })) = events.last().cloned()
     else {
         unreachable!()
     };
@@ -374,7 +376,7 @@ fn a_denied_call_ends_the_turn_and_an_allowed_one_runs() {
 
     h.send("go ahead").unwrap();
     let events = h.until(|event| matches!(event, Event::ApprovalRequested { .. }));
-    let Some(Event::ApprovalRequested { approval_id, .. }) = events.last() else {
+    let Some(Event::ApprovalRequested(ApprovalInfo { approval_id, .. })) = events.last() else {
         unreachable!()
     };
     h.client

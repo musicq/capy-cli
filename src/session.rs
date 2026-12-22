@@ -2,9 +2,14 @@
 //!
 //! A [`Session`] owns what the TUI used to own for the conversation: the history sent to the model, the frozen
 //! prompt snapshot and skill catalog, the model and per-model efforts, usage totals, the running turn and a
-//! pending approval. Front ends talk to it only through a [`Client`]: they send [`Command`]s and read [`Event`]s.
-//! Both are serde types shaped like the daemon protocol (docs/design/daemon.md, section 4.4), so a later phase can
-//! put them on a socket unchanged. Here they travel over in-process tokio channels.
+//! pending approval. Front ends talk to it only through a [`crate::client::Client`]: they send [`Command`]s and read
+//! [`Event`]s, both serde types of the daemon protocol (docs/design/daemon.md, section 4.4). A connection task
+//! (daemon/conn.rs) sits between the two and holds a [`Handle`], whether the client is in this process or on a socket.
+//!
+//! Any number of clients attach to one session ([`Handle::attach`]). Each gets the snapshot, the durable events it
+//! hasn't seen, the turn in progress and then live events from its own queue, all taken at one moment, so nothing is
+//! missed or doubled. The session never waits for a client: one whose bounded queue is full is dropped, and resumes
+//! later from the last seq it saw.
 //!
 //! The session runs as a tokio task. A turn is one or more runs of the agent loop (agent::run_turn): the agent
 //! reports what happens through AgentEvents, and the session folds them into the history and turns them into
@@ -22,10 +27,12 @@
 //! prompt and skills, the history, model, effort and usage, and its records projected again for the client.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::agent::{self, AgentEvent};
@@ -52,7 +59,7 @@ pub const MAX_DENIALS: u32 = 8;
 // Requests
 
 /// What a client asks the session to do. Serialized as `{"method": "turn.send", "params": {…}}`; the request id of
-/// the wire format belongs to the transport, which pairs each command with its reply
+/// the wire format belongs to the transport (proto.rs), which pairs each command with its reply
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Command {
@@ -70,7 +77,9 @@ pub enum Command {
     #[serde(rename = "thread.set_model")]
     SetModel {
         model: String,
+        #[serde(default)]
         effort: Option<String>,
+        #[serde(default)]
         save: bool,
     },
     /// The rows of the model picker
@@ -79,13 +88,62 @@ pub enum Command {
     /// Markdown for `/config`, `/skills`, `/mcp`: the session's view is the one in effect
     #[serde(rename = "info.get")]
     InfoGet { topic: Topic },
+    /// Version, pid, state, attached clients, MCP servers
+    #[serde(rename = "daemon.status")]
+    DaemonStatus,
+    /// End the process that hosts the thread. Error `busy` while a turn runs, unless `force`: then the turn is
+    /// cancelled first
+    #[serde(rename = "daemon.shutdown")]
+    DaemonShutdown {
+        #[serde(default)]
+        force: bool,
+    },
     #[serde(rename = "ping")]
     Ping,
 }
 
+/// Every method of [`Command`]: anything else is answered with `unknown_method`
+pub const METHODS: &[&str] = &[
+    "turn.send",
+    "turn.cancel",
+    "approval.answer",
+    "thread.set_model",
+    "models.list",
+    "info.get",
+    "daemon.status",
+    "daemon.shutdown",
+    "ping",
+];
+
+impl Command {
+    /// A command from its wire form. A method this capy doesn't know and params that don't fit are errors for the
+    /// client, not for the connection
+    pub fn parse(method: &str, params: serde_json::Value) -> Result<Self, CommandError> {
+        if !METHODS.contains(&method) {
+            return Err(CommandError::new(
+                ErrorCode::UnknownMethod,
+                format!(
+                    "this capy ({}) has no method `{method}`",
+                    crate::proto::VERSION
+                ),
+            ));
+        }
+        let params = match params {
+            serde_json::Value::Null => serde_json::json!({}),
+            params => params,
+        };
+        let parse = |value| serde_json::from_value::<Self>(value);
+        parse(serde_json::json!({"method": method, "params": params}))
+            // Methods without params are unit variants, which refuse even an empty object
+            .or_else(|e| parse(serde_json::json!({"method": method})).map_err(|_| e))
+            .map_err(|e| CommandError::new(ErrorCode::InvalidParams, format!("{method}: {e}")))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnSend {
-    /// Lets a client re-send after a reconnect without sending twice (used from phase 2 on)
+    /// Lets a client re-send after a reconnect without sending twice: a message with an id the thread already has
+    /// is answered with that message's turn
     #[serde(default)]
     pub client_msg_id: Option<String>,
     pub text: String,
@@ -94,6 +152,13 @@ pub struct TurnSend {
     /// Expand a `/skill args` message into the skill's instructions. `capy -p` sends its prompt as is
     #[serde(default = "yes")]
     pub expand_skills: bool,
+    /// How this turn's approvals are decided, when not by the session's own policy: `capy -p` can't answer any,
+    /// also on a thread whose daemon a TUI started
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalPolicy>,
+    /// This turn's limit on model requests (`capy -p --max-turns`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -107,6 +172,8 @@ impl TurnSend {
             text: text.into(),
             images: Vec::new(),
             expand_skills: true,
+            approval: None,
+            max_requests: None,
         }
     }
 }
@@ -132,11 +199,40 @@ pub enum Topic {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
-    Turn { turn: u64 },
+    Turn {
+        turn: u64,
+    },
     ModelSet(ModelSet),
-    Models { models: Vec<ModelRow> },
-    Info { markdown: String },
+    Models {
+        models: Vec<ModelRow>,
+    },
+    Info {
+        markdown: String,
+    },
+    Status(HostStatus),
+    /// Last: it matches any object
     Empty {},
+}
+
+/// The reply to `daemon.status`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostStatus {
+    pub version: String,
+    pub pid: u32,
+    pub uptime_ms: u64,
+    pub state: State,
+    /// Attached clients, the asking one included
+    pub clients: usize,
+    pub mcp: Vec<McpServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    /// `disabled`, `connecting`, `connected` or `failed`
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The reply to `thread.set_model`
@@ -165,12 +261,20 @@ pub enum ErrorCode {
     Stale,
     UnknownModel,
     BadEffort,
-    /// The session is gone (only in process: the transport reports it)
+    /// The daemon is older than the client and doesn't have this method
+    UnknownMethod,
+    InvalidParams,
+    /// The request is over the protocol's line limit
+    TooLarge,
+    /// The session or the connection to it is gone
     Closed,
+    /// A code from a newer capy; its message still reads
+    #[serde(other)]
+    Other,
 }
 
 impl CommandError {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -188,7 +292,7 @@ pub type CommandResult = Result<Response, CommandError>;
 // Events
 
 /// What the session tells its clients. Serialized as `{"event": "text_delta", "data": {…}}`.
-/// Durable events (see [`Event::is_durable`]) are the ones a journal will record and replay
+/// Durable events (see [`Event::is_durable`]) are the ones the journal records and an attaching client gets replayed
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum Event {
@@ -227,13 +331,7 @@ pub enum Event {
         stop: String,
         tool_calls: Vec<CallInfo>,
     },
-    ApprovalRequested {
-        approval_id: u64,
-        call_id: String,
-        title: String,
-        reason: String,
-        preview: String,
-    },
+    ApprovalRequested(ApprovalInfo),
     ApprovalResolved {
         approval_id: u64,
         call_id: String,
@@ -269,14 +367,58 @@ pub enum Event {
         show: Show,
         text: String,
     },
+    /// The replay after attaching is over; live events follow. `turn` is the turn in progress, if there is one
+    Synced {
+        turn: Option<InProgress>,
+    },
+    /// The last event before the daemon closes the connection. With `reconnect` the client should come back
+    Closing {
+        reason: ClosingReason,
+        reconnect: bool,
+    },
+}
+
+/// The part of a running turn that no durable event has yet
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InProgress {
+    pub turn: u64,
+    /// The model request being streamed; None between requests (a tool runs, or an approval is pending)
+    pub request: Option<u32>,
+    /// How long ago that request started
+    pub elapsed_ms: u64,
+    /// Its reply text so far
+    pub partial_text: String,
+    /// The names of the tool calls it has started
+    pub started_tools: Vec<String>,
+    pub pending_approval: Option<ApprovalInfo>,
+}
+
+/// A pending approval: the data of its `approval_requested`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalInfo {
+    pub approval_id: u64,
+    pub call_id: String,
+    pub title: String,
+    pub reason: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosingReason {
+    /// Nobody was attached for the linger time
+    Idle,
+    /// SIGTERM or `daemon.shutdown`
+    Shutdown,
+    /// This client read too slowly
+    Lagged,
+    /// A reason from a newer capy (`upgrade`)
+    #[serde(other)]
+    Other,
 }
 
 impl Event {
-    /// Whether a journal records this event (section 3.2); the others are live-only
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "phase 2 sends seq only on these")
-    )]
+    /// Whether the journal records this event (section 3.2); the others are live-only
     pub fn is_durable(&self) -> bool {
         matches!(
             self,
@@ -375,6 +517,11 @@ pub enum KeyStatus {
     Missing,
 }
 
+/// Paths go to clients as text for display and grouping. One that isn't UTF-8 must not fail the whole snapshot
+fn lossy_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
 /// What a client needs to draw the thread before any event: the `thread` object of the handshake (section 4.5)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -383,8 +530,10 @@ pub struct Snapshot {
     /// The seq of the last record the snapshot includes: replayed events up to it are already counted in `usage`,
     /// `web_requests` and `model` (only their display is still to do)
     pub last_seq: Option<u64>,
+    #[serde(serialize_with = "lossy_path")]
     pub workspace_root: PathBuf,
     /// Git top level or the workspace root: groups input history and, later, threads
+    #[serde(serialize_with = "lossy_path")]
     pub project_dir: PathBuf,
     pub state: State,
     pub model: ModelInfo,
@@ -453,7 +602,7 @@ pub fn parse_stop(name: &str) -> StopReason {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The in-process transport
+// The handle: how the host and the connection tasks reach the session
 
 /// What goes into the session's inbox
 enum Inbox {
@@ -461,57 +610,149 @@ enum Inbox {
         command: Command,
         reply: oneshot::Sender<CommandResult>,
     },
+    Attach {
+        attach: Attach,
+        reply: oneshot::Sender<Attached>,
+    },
+    /// A client is gone (its connection ended)
+    Detach(u64),
     /// MCP servers connecting in the background (process-wide, started by the host)
     Mcp(crate::mcp::Notice),
+    /// Nobody who could answer was attached for the whole wait: deny this approval, if that is still so
+    ExpireApproval { id: u64, waited: Duration },
+    /// End the session if it is still idle with no client attached; says whether it did
+    CloseIfUnattended(oneshot::Sender<bool>),
     /// End the session: stop a running turn, flush the journal, release the thread's lock, then reply
-    Close(oneshot::Sender<()>),
+    Close {
+        end: End,
+        reply: oneshot::Sender<()>,
+    },
     #[cfg(test)]
     Test(TestOp),
 }
 
-/// The client end of a session: send commands, read events. Dropping it ends the session (and its turn)
-pub struct Client {
-    inbox: mpsc::UnboundedSender<Inbox>,
-    /// Events in the order the session emitted them. try_recv suits a draw loop; recv suits async code
-    pub events: mpsc::UnboundedReceiver<Envelope>,
-    /// The thread as it was when the client connected
-    pub snapshot: Snapshot,
+/// Why a session is told to end, which is how a running turn is recorded
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The user quit: a running turn is cancelled
+    Cancelled,
+    /// The host has to stop (SIGTERM): a running turn is interrupted, as after a crash
+    Interrupted,
 }
 
-impl Client {
-    /// Send a command and wait for its reply. Events the session emitted while handling it are already queued
-    /// in `events` when this returns
+/// How a client attaches
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attach {
+    /// Replay only durable events after this seq (a client that reconnects); None: all of them
+    pub resume_after: Option<u64>,
+    /// False: no replay at all
+    pub replay: bool,
+    /// The client can answer approvals
+    pub approvals: bool,
+    /// How many events may wait for this client before it is dropped
+    pub queue: usize,
+}
+
+/// What an attached client gets, all from one moment: the snapshot, the events up to it, the turn in progress, and a
+/// queue that starts with the next event. Dropping it detaches the client.
+///
+/// The queue ending without a `closing` event means the client was dropped for being too slow
+pub struct Attached {
+    pub snapshot: Snapshot,
+    pub replay: Vec<Arc<Envelope>>,
+    pub synced: Event,
+    pub events: mpsc::Receiver<Arc<Envelope>>,
+    id: u64,
+    inbox: mpsc::UnboundedSender<Inbox>,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let _ = self.inbox.send(Inbox::Detach(self.id));
+    }
+}
+
+/// What the host watches to decide how long to stay
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub state: State,
+    /// Attached clients, and how many of them can answer approvals
+    pub clients: usize,
+    pub approvers: usize,
+    /// The pending approval's id
+    pub approval: Option<u64>,
+    /// The thread is on disk, so it can be resumed after this process ends
+    pub saved: bool,
+    /// Counts attaches, detaches and finished turns, so two of them in a row are seen even when nothing else differs
+    pub activity: u64,
+    /// The session ended in order. Its channel closing without this is a crash
+    pub ended: bool,
+}
+
+/// The host's end of a session. The session ends when every handle is gone
+#[derive(Clone)]
+pub struct Handle {
+    inbox: mpsc::UnboundedSender<Inbox>,
+    status: watch::Receiver<Status>,
+}
+
+impl Handle {
+    /// Send a command and wait for its reply. Events the session emitted while handling it are already in every
+    /// client's queue when this returns
     pub async fn request(&self, command: Command) -> CommandResult {
         let (reply, answer) = oneshot::channel();
         self.send(Inbox::Request { command, reply })?;
         answer.await.unwrap_or_else(|_| Err(closed()))
     }
 
-    /// The same, for synchronous code outside the runtime (the TUI's loop). Panics inside an async context
-    pub fn blocking(&self, command: Command) -> CommandResult {
+    /// Attach a client. None when the session has ended
+    pub async fn attach(&self, attach: Attach) -> Option<Attached> {
         let (reply, answer) = oneshot::channel();
-        self.send(Inbox::Request { command, reply })?;
-        answer.blocking_recv().unwrap_or_else(|_| Err(closed()))
+        self.send(Inbox::Attach { attach, reply }).ok()?;
+        answer.await.ok()
     }
 
-    fn send(&self, message: Inbox) -> Result<(), CommandError> {
-        self.inbox.send(message).map_err(|_| closed())
-    }
-
-    /// End the session and wait until its thread is flushed and unlocked (a running turn is cancelled first)
-    pub async fn close(&self) {
+    /// End the session and wait until its thread is flushed
+    pub async fn close(&self, end: End) {
         let (reply, done) = oneshot::channel();
-        if self.send(Inbox::Close(reply)).is_ok() {
+        if self.send(Inbox::Close { end, reply }).is_ok() {
             let _ = done.await;
         }
     }
 
     /// The same, for the TUI's loop
-    pub fn close_blocking(&self) {
+    pub fn close_blocking(&self, end: End) {
         let (reply, done) = oneshot::channel();
-        if self.send(Inbox::Close(reply)).is_ok() {
+        if self.send(Inbox::Close { end, reply }).is_ok() {
             let _ = done.blocking_recv();
         }
+    }
+
+    /// End the session unless a client came or a turn runs. True when it ended (now or before)
+    pub async fn close_if_unattended(&self) -> bool {
+        let (reply, answer) = oneshot::channel();
+        if self.send(Inbox::CloseIfUnattended(reply)).is_err() {
+            return true;
+        }
+        answer.await.unwrap_or(true)
+    }
+
+    pub fn expire_approval(&self, id: u64, waited: Duration) {
+        let _ = self.send(Inbox::ExpireApproval { id, waited });
+    }
+
+    /// The session's status, and a way to wait for changes
+    pub fn status(&self) -> watch::Receiver<Status> {
+        self.status.clone()
+    }
+
+    /// The session has ended or crashed
+    pub fn is_closed(&self) -> bool {
+        self.inbox.is_closed()
+    }
+
+    fn send(&self, message: Inbox) -> Result<(), CommandError> {
+        self.inbox.send(message).map_err(|_| closed())
     }
 }
 
@@ -551,7 +792,7 @@ impl Notices {
 
 /// A thread opened by its owner: locked, repaired, and read. Hand it to [`Config::resume`]
 pub struct Resume {
-    lock: ThreadLock,
+    lock: Arc<ThreadLock>,
     opened: Opened,
 }
 
@@ -568,17 +809,26 @@ impl Resume {
     pub fn effort(&self) -> Option<&str> {
         self.opened.totals.effort.as_deref()
     }
+
+    /// The thread's frozen prompt snapshot
+    pub fn prompt(&self) -> &SessionPrompt {
+        &self.opened.started.prompt
+    }
 }
 
 /// Open a thread to resume it: take its lock (refused with [`thread::Error::Locked`] while another process holds
 /// it), repair it (design 3.5) and read it
 pub fn open(store: &ThreadStore, id: ThreadId) -> Result<Resume, thread::Error> {
-    let lock = store.lock(id)?;
+    open_locked(store, Arc::new(store.lock(id)?))
+}
+
+/// The same for a caller that already holds the thread's lock (the daemon)
+pub fn open_locked(store: &ThreadStore, lock: Arc<ThreadLock>) -> Result<Resume, thread::Error> {
     let opened = store.open(&lock)?;
     Ok(Resume { lock, opened })
 }
 
-fn closed() -> CommandError {
+pub fn closed() -> CommandError {
     CommandError::new(ErrorCode::Closed, "the session has stopped")
 }
 
@@ -598,10 +848,11 @@ pub struct Config {
     pub notices: Option<Notices>,
     /// Where a new thread is written. None: nowhere (records still get their seq)
     pub store: Option<ThreadStore>,
+    /// A new thread takes its id from this lock and is written under it: the daemon locks its thread before the
+    /// session exists. None: the session makes an id, and locks it at the first message
+    pub lock: Option<Arc<ThreadLock>>,
     /// Continue this thread instead of starting a new one
     pub resume: Option<Resume>,
-    /// Emit a resumed thread's events before anything else, so the client draws it (the TUI). `capy -p` doesn't
-    pub replay: bool,
     /// On resume, the thread's model and effort win over `model` and `effort` (the TUI). `capy -p` picks its own
     pub thread_model: bool,
     /// Hand each agent run to a test instead of running the agent loop
@@ -622,8 +873,8 @@ impl Config {
             warnings: Vec::new(),
             notices: None,
             store: None,
+            lock: None,
             resume: None,
-            replay: true,
             thread_model: true,
             #[cfg(test)]
             manual: None,
@@ -657,7 +908,23 @@ pub struct Session {
     turns: u64,
     next_approval: u64,
     running: Option<Running>,
-    events: mpsc::UnboundedSender<Envelope>,
+    /// The attached clients
+    subscribers: Vec<Subscriber>,
+    next_subscriber: u64,
+    /// Every durable event so far, projected from its journal record: what an attaching client is replayed.
+    /// Kept here rather than read back from the file, so it also works for a thread that isn't saved
+    log: Vec<Arc<Envelope>>,
+    /// The turn each client_msg_id started
+    sent: HashMap<String, u64>,
+    /// Startup warnings, part of every snapshot
+    warnings: Vec<String>,
+    /// A clone for each Attached, to detach with. Weak: the session ends when the last handle is gone
+    inbox: mpsc::WeakUnboundedSender<Inbox>,
+    status: watch::Sender<Status>,
+    activity: u64,
+    /// `daemon.shutdown` was accepted: end once it is answered
+    shutdown: bool,
+    started: Instant,
     thread: ThreadState,
     projector: Projector,
     #[cfg(test)]
@@ -668,10 +935,25 @@ pub struct Session {
 struct ThreadState {
     id: ThreadId,
     store: Option<ThreadStore>,
-    /// Held from the first record (or the open) until the session ends
-    lock: Option<ThreadLock>,
+    /// Held from the first record (or the start, when the host locked it) until the session ends
+    lock: Option<Arc<ThreadLock>>,
     /// None until the first user message. A detached one (nothing written) when the thread isn't persisted
     journal: Option<Journal>,
+}
+
+/// An attached client
+struct Subscriber {
+    id: u64,
+    approvals: bool,
+    events: mpsc::Sender<Arc<Envelope>>,
+}
+
+/// The model request being streamed, for clients that attach in the middle of it
+struct Request {
+    number: u32,
+    started: Instant,
+    text: String,
+    tools: Vec<String>,
 }
 
 /// The turn in progress
@@ -680,8 +962,12 @@ struct Running {
     /// The model serving this turn, so usage is attributed to it even if the model changes later
     model: &'static Model,
     effort: Option<&'static str>,
+    policy: ApprovalPolicy,
+    max_requests: Option<u32>,
     /// Model requests made in this turn, over all its agent runs
     requests: u32,
+    /// The request whose reply isn't complete yet
+    request: Option<Request>,
     /// The current agent run's events. A new channel per run: when a run is stopped its receiver is dropped,
     /// so whatever the stopped task still sends goes nowhere
     events: mpsc::UnboundedReceiver<AgentEvent>,
@@ -691,8 +977,8 @@ struct Running {
     error: Option<String>,
     /// Calls without a result yet, in reply order: they get one if the turn is cancelled
     unfinished: Vec<String>,
-    /// Calls the policy denied, with the reason they needed approval
-    denied: HashMap<String, &'static str>,
+    /// Calls capy itself denied, with what the model is told instead of "The user denied this action"
+    denied: HashMap<String, String>,
     /// The policy denied a call in the current agent run
     denied_this_run: bool,
     /// A call was denied (by the user or the policy) in the current agent run: the agent skips the rest of its
@@ -703,17 +989,23 @@ struct Running {
 }
 
 struct PendingApproval {
-    id: u64,
-    call_id: String,
-    reason: &'static str,
+    info: ApprovalInfo,
     reply: oneshot::Sender<bool>,
 }
 
 impl Session {
-    /// Start the session on `runtime` and return its client
-    pub fn spawn(config: Config, runtime: &tokio::runtime::Handle) -> Client {
-        let (events, events_rx) = mpsc::unbounded_channel();
+    /// Start the session on `runtime`. It has no clients yet
+    pub fn spawn(config: Config, runtime: &tokio::runtime::Handle) -> Handle {
         let (inbox, inbox_rx) = mpsc::unbounded_channel();
+        let (status, status_rx) = watch::channel(Status {
+            state: State::Idle,
+            clients: 0,
+            approvers: 0,
+            approval: None,
+            saved: false,
+            activity: 0,
+            ended: false,
+        });
         let Config {
             registry,
             mut prompt,
@@ -725,8 +1017,8 @@ impl Session {
             mut warnings,
             notices,
             store,
+            lock,
             resume,
-            replay,
             thread_model,
             #[cfg(test)]
             manual,
@@ -752,11 +1044,20 @@ impl Session {
                     turns: 0,
                     next_approval: 0,
                     running: None,
-                    events,
+                    subscribers: Vec::new(),
+                    next_subscriber: 0,
+                    log: Vec::new(),
+                    sent: HashMap::new(),
+                    warnings: Vec::new(),
+                    inbox: inbox.downgrade(),
+                    status,
+                    activity: 0,
+                    shutdown: false,
+                    started: Instant::now(),
                     thread: ThreadState {
-                        id: ThreadId::new(),
+                        id: lock.as_ref().map_or_else(ThreadId::new, |lock| lock.id()),
                         store,
-                        lock: None,
+                        lock,
                         journal: None,
                     },
                     projector,
@@ -797,7 +1098,16 @@ impl Session {
                     turns: totals.next_turn.saturating_sub(1),
                     next_approval: 0,
                     running: None,
-                    events,
+                    subscribers: Vec::new(),
+                    next_subscriber: 0,
+                    log: Vec::new(),
+                    sent: HashMap::new(),
+                    warnings: Vec::new(),
+                    inbox: inbox.downgrade(),
+                    status,
+                    activity: 0,
+                    shutdown: false,
+                    started: Instant::now(),
                     thread: ThreadState {
                         id: lock.id(),
                         store,
@@ -833,14 +1143,17 @@ impl Session {
                     {
                         session.next_approval = session.next_approval.max(id);
                     }
+                    if let RecordBody::UserMessage(message) = &record.body
+                        && let Some(id) = &message.client_msg_id
+                    {
+                        session.sent.insert(id.clone(), message.turn);
+                    }
                     if let Some(event) = session.projector.project(record) {
                         session.fold(&event);
-                        if replay {
-                            let _ = session.events.send(Envelope {
-                                seq: Some(record.seq),
-                                event,
-                            });
-                        }
+                        session.log.push(Arc::new(Envelope {
+                            seq: Some(record.seq),
+                            event,
+                        }));
                     }
                 }
                 session
@@ -849,15 +1162,15 @@ impl Session {
         if host_effort && let Some(level) = effort {
             session.set_effort(level);
         }
-        let snapshot = session.snapshot(warnings);
+        session.warnings = warnings;
         if let Some(notices) = notices {
             notices.attach(&inbox);
         }
+        session.publish();
         runtime.spawn(session.run(inbox_rx));
-        Client {
+        Handle {
             inbox,
-            events: events_rx,
-            snapshot,
+            status: status_rx,
         }
     }
 
@@ -882,7 +1195,7 @@ impl Session {
         None
     }
 
-    fn snapshot(&self, warnings: Vec<String>) -> Snapshot {
+    fn snapshot(&self) -> Snapshot {
         let journal = self.thread.journal.as_ref();
         Snapshot {
             thread_id: journal.map(|_| self.thread.id),
@@ -902,8 +1215,83 @@ impl Session {
                     description: skill.description.clone(),
                 })
                 .collect(),
-            warnings,
+            warnings: self.warnings.clone(),
         }
+    }
+
+    /// Take a client in. The session handles one message at a time, so the snapshot, the replay, the turn in
+    /// progress and the start of the queue all belong to the same moment
+    fn attach(&mut self, attach: Attach) -> Option<Attached> {
+        let inbox = self.inbox.upgrade()?;
+        let (events, queue) = mpsc::channel(attach.queue);
+        self.next_subscriber += 1;
+        let id = self.next_subscriber;
+        let replay = self
+            .log
+            .iter()
+            .filter(|_| attach.replay)
+            .filter(|envelope| envelope.seq > attach.resume_after)
+            .cloned()
+            .collect();
+        let attached = Attached {
+            snapshot: self.snapshot(),
+            replay,
+            synced: Event::Synced {
+                turn: self.in_progress(),
+            },
+            events: queue,
+            id,
+            inbox,
+        };
+        self.subscribers.push(Subscriber {
+            id,
+            approvals: attach.approvals,
+            events,
+        });
+        self.activity += 1;
+        Some(attached)
+    }
+
+    /// What a client attaching now can't learn from the durable events
+    fn in_progress(&self) -> Option<InProgress> {
+        let running = self.running.as_ref()?;
+        let request = running.request.as_ref();
+        Some(InProgress {
+            turn: running.turn,
+            request: request.map(|request| request.number),
+            elapsed_ms: request.map_or(0, |r| r.started.elapsed().as_millis() as u64),
+            partial_text: request.map(|r| r.text.clone()).unwrap_or_default(),
+            started_tools: request.map(|r| r.tools.clone()).unwrap_or_default(),
+            pending_approval: running.approval.as_ref().map(|a| a.info.clone()),
+        })
+    }
+
+    fn approvers(&self) -> usize {
+        self.subscribers.iter().filter(|s| s.approvals).count()
+    }
+
+    /// Tell the host what changed, if anything did
+    fn publish(&self) {
+        let status = Status {
+            state: self.state(),
+            clients: self.subscribers.len(),
+            approvers: self.approvers(),
+            approval: self
+                .running
+                .as_ref()
+                .and_then(|running| running.approval.as_ref())
+                .map(|approval| approval.info.approval_id),
+            saved: self.projector.saved,
+            activity: self.activity,
+            ended: false,
+        };
+        self.status.send_if_modified(|current| {
+            let changed = *current != status;
+            if changed {
+                *current = status;
+            }
+            changed
+        });
     }
 
     fn state(&self) -> State {
@@ -928,35 +1316,79 @@ impl Session {
             };
             match next {
                 Next::Agent(event) => self.on_agent(event).await,
+                // Every handle is gone: nobody will see the rest of the turn
                 Next::Inbox(None) => break,
-                Next::Inbox(Some(Inbox::Close(reply))) => {
-                    self.drain_agent().await;
-                    self.close().await;
-                    let _ = reply.send(());
-                    return;
-                }
                 Next::Inbox(Some(message)) => {
                     // Whatever the agent sent before this message arrived happened before it: fold it in first,
                     // so a cancel still counts the usage already reported and a reply sees the latest state
                     self.drain_agent().await;
-                    self.on_inbox(message).await;
+                    match message {
+                        Inbox::Close { end, reply } => {
+                            self.close(end, ClosingReason::Shutdown).await;
+                            let _ = reply.send(());
+                            return;
+                        }
+                        Inbox::CloseIfUnattended(reply) => {
+                            let unattended = self.subscribers.is_empty() && self.running.is_none();
+                            if unattended {
+                                self.close(End::Cancelled, ClosingReason::Idle).await;
+                            }
+                            let _ = reply.send(unattended);
+                            if unattended {
+                                return;
+                            }
+                        }
+                        message => self.on_inbox(message).await,
+                    }
+                    if self.shutdown {
+                        break;
+                    }
                 }
             }
+            self.publish();
         }
-        // Every client is gone: nobody will see the rest of the turn
-        self.close().await;
+        self.close(End::Cancelled, ClosingReason::Shutdown).await;
     }
 
-    /// The end of the session: a running turn is cancelled (and recorded so), the journal flushed and the lock
-    /// released when the session is dropped right after
-    async fn close(&mut self) {
-        self.stop(Outcome::Cancelled, None, "Cancelled by the user")
-            .await;
-        if let Some(journal) = &mut self.thread.journal {
-            let _ = journal.sync();
+    /// The end of the session: a running turn is stopped (and recorded so), the journal flushed, the clients told,
+    /// and the lock released (unless the host holds it too)
+    async fn close(&mut self, end: End, reason: ClosingReason) {
+        match end {
+            End::Cancelled => self.cancel_turn().await,
+            End::Interrupted => {
+                self.stop(
+                    Outcome::Interrupted,
+                    None,
+                    thread::journal::INTERRUPTED_TEXT,
+                    Synthetic::Interrupted,
+                )
+                .await
+            }
         }
+        if let Some(journal) = &mut self.thread.journal
+            && let Err(e) = journal.sync()
+        {
+            tracing::error!("couldn't sync the journal: {e}");
+        }
+        self.emit(Event::Closing {
+            reason,
+            reconnect: false,
+        });
+        self.subscribers.clear();
         self.thread.journal = None;
         self.thread.lock = None;
+        self.publish();
+        self.status.send_modify(|status| status.ended = true);
+    }
+
+    async fn cancel_turn(&mut self) {
+        self.stop(
+            Outcome::Cancelled,
+            None,
+            "Cancelled by the user",
+            Synthetic::Cancelled,
+        )
+        .await;
     }
 
     async fn drain_agent(&mut self) {
@@ -979,11 +1411,20 @@ impl Session {
                 // The client may have given up waiting; nothing to do then
                 let _ = reply.send(result);
             }
-            Inbox::Mcp(notice) => self.emit(mcp_notice(notice)),
-            // Handled by the loop
-            Inbox::Close(reply) => {
-                let _ = reply.send(());
+            Inbox::Attach { attach, reply } => {
+                if let Some(attached) = self.attach(attach) {
+                    // If the connection is already gone, dropping this detaches it again
+                    let _ = reply.send(attached);
+                }
             }
+            Inbox::Detach(id) => {
+                self.subscribers.retain(|subscriber| subscriber.id != id);
+                self.activity += 1;
+            }
+            Inbox::Mcp(notice) => self.emit(mcp_notice(notice)),
+            Inbox::ExpireApproval { id, waited } => self.expire_approval(id, waited),
+            // Handled by the loop
+            Inbox::Close { .. } | Inbox::CloseIfUnattended(_) => {}
             #[cfg(test)]
             Inbox::Test(op) => self.on_test(op),
         }
@@ -993,8 +1434,7 @@ impl Session {
         match command {
             Command::TurnSend(send) => self.send(send),
             Command::TurnCancel => {
-                self.stop(Outcome::Cancelled, None, "Cancelled by the user")
-                    .await;
+                self.cancel_turn().await;
                 Ok(Response::Empty {})
             }
             Command::ApprovalAnswer { approval_id, allow } => self.answer(approval_id, allow),
@@ -1021,12 +1461,32 @@ impl Session {
                     Topic::Mcp => crate::mcp::status(),
                 },
             }),
+            Command::DaemonStatus => Ok(Response::Status(HostStatus {
+                version: crate::proto::VERSION.to_string(),
+                pid: std::process::id(),
+                uptime_ms: self.started.elapsed().as_millis() as u64,
+                state: self.state(),
+                clients: self.subscribers.len(),
+                mcp: crate::mcp::servers(),
+            })),
+            Command::DaemonShutdown { force } => {
+                if self.running.is_some() && !force {
+                    return Err(CommandError::busy());
+                }
+                self.cancel_turn().await;
+                self.shutdown = true;
+                Ok(Response::Empty {})
+            }
             Command::Ping => Ok(Response::Empty {}),
         }
     }
 
     /// turn.send: check, expand, record the user message and start the agent
     fn send(&mut self, send: TurnSend) -> CommandResult {
+        // Sent again after a reconnect: the first one arrived
+        if let Some(&turn) = send.client_msg_id.as_ref().and_then(|id| self.sent.get(id)) {
+            return Ok(Response::Turn { turn });
+        }
         if self.running.is_some() {
             return Err(CommandError::busy());
         }
@@ -1035,6 +1495,8 @@ impl Session {
             text,
             images,
             expand_skills,
+            approval,
+            max_requests,
         } = send;
         // A switch can also leave images in the conversation sent on the next turn
         if !self.model.vision && (!images.is_empty() || self.history.iter().any(has_image)) {
@@ -1076,7 +1538,13 @@ impl Session {
         }
         // The thread comes into being with its first message
         self.ensure_thread();
-        let turn = self.begin_turn();
+        let turn = self.begin_turn(
+            approval.unwrap_or(self.approval),
+            max_requests.or(self.max_requests),
+        );
+        if let Some(id) = &client_msg_id {
+            self.sent.insert(id.clone(), turn);
+        }
         let shown = shown_text(&text, &images);
         self.durable(
             |journal| journal.user_message(turn, client_msg_id.clone(), &shown, &content),
@@ -1105,9 +1573,12 @@ impl Session {
         let mut problem = None;
         let journal = match self.thread.store.as_ref().filter(|store| store.persists()) {
             Some(store) => {
-                let created = store
-                    .lock(id)
-                    .and_then(|lock| Ok((store.create(&lock, started.clone())?, lock)));
+                let lock = match &self.thread.lock {
+                    Some(lock) => Ok(lock.clone()),
+                    None => store.lock(id).map(Arc::new),
+                };
+                let created =
+                    lock.and_then(|lock| Ok((store.create(&lock, started.clone())?, lock)));
                 match created {
                     Ok((journal, lock)) => {
                         self.thread.lock = Some(lock);
@@ -1224,7 +1695,7 @@ impl Session {
     }
 
     /// Open a turn on the current model and announce it
-    fn begin_turn(&mut self) -> u64 {
+    fn begin_turn(&mut self, policy: ApprovalPolicy, max_requests: Option<u32>) -> u64 {
         self.turns += 1;
         let turn = self.turns;
         let effort = self.effort_for(self.model);
@@ -1234,7 +1705,10 @@ impl Session {
             turn,
             model: self.model,
             effort,
+            policy,
+            max_requests,
             requests: 0,
+            request: None,
             events,
             handle: None,
             error: None,
@@ -1304,7 +1778,7 @@ impl Session {
         };
         match event {
             AgentEvent::RequestStart => {
-                if let Some(max) = self.max_requests
+                if let Some(max) = running.max_requests
                     && running.requests >= max
                 {
                     let error = format!("stopped: reached --max-turns {max}");
@@ -1312,18 +1786,31 @@ impl Session {
                         Outcome::Failed,
                         Some(error),
                         "Not run: the turn was stopped",
+                        Synthetic::Cancelled,
                     )
                     .await;
                     return;
                 }
                 running.requests += 1;
                 let request = running.requests;
+                running.request = Some(Request {
+                    number: request,
+                    started: Instant::now(),
+                    text: String::new(),
+                    tools: Vec::new(),
+                });
                 self.emit(Event::RequestStarted { turn, request });
             }
             AgentEvent::Stream(StreamEvent::TextDelta(text)) => {
+                if let Some(request) = &mut running.request {
+                    request.text.push_str(&text);
+                }
                 self.emit(Event::TextDelta { text })
             }
             AgentEvent::Stream(StreamEvent::ToolCallStart { name }) => {
+                if let Some(request) = &mut running.request {
+                    request.tools.push(name.clone());
+                }
                 self.emit(Event::ToolCallStarted { name })
             }
             AgentEvent::Stream(StreamEvent::Usage(usage)) => {
@@ -1333,6 +1820,7 @@ impl Session {
             // Thinking isn't sent: clients show a timer. Done never reaches here: the agent sends Reply
             AgentEvent::Stream(StreamEvent::ThinkingDelta(_) | StreamEvent::Done(_)) => {}
             AgentEvent::Reply(reply) => {
+                running.request = None;
                 for call in reply.tool_calls() {
                     running.unfinished.push(call.id.clone());
                 }
@@ -1360,8 +1848,8 @@ impl Session {
                 self.add_usage(model, Usage::default(), 1);
             }
             AgentEvent::ToolResult(mut result) => {
-                if let Some(reason) = running.denied.get(&result.call_id) {
-                    result.content = denial_message(reason);
+                if let Some(message) = running.denied.get(&result.call_id) {
+                    result.content = message.clone();
                 }
                 running.unfinished.retain(|id| *id != result.call_id);
                 let synthetic = match &running.refused {
@@ -1372,7 +1860,10 @@ impl Session {
                 self.tool_result(turn, &result, synthetic);
                 self.history.push(Message::ToolResult(result));
             }
-            AgentEvent::Error(error) => running.error = Some(error),
+            AgentEvent::Error(error) => {
+                running.request = None;
+                running.error = Some(error);
+            }
             AgentEvent::Done => self.run_done(),
         }
     }
@@ -1428,29 +1919,27 @@ impl Session {
     fn approve(&mut self, call: ToolCall, reason: &'static str, reply: oneshot::Sender<bool>) {
         self.next_approval += 1;
         let approval_id = self.next_approval;
-        self.emit(Event::ApprovalRequested {
+        let info = ApprovalInfo {
             approval_id,
             call_id: call.id.clone(),
             title: tools::describe(&call),
             reason: reason.to_string(),
             preview: tools::preview(&call),
-        });
+        };
+        self.emit(Event::ApprovalRequested(info.clone()));
         let Some(running) = &mut self.running else {
             return;
         };
-        let allowed = match self.approval {
+        let allowed = match running.policy {
             ApprovalPolicy::Ask => {
-                running.approval = Some(PendingApproval {
-                    id: approval_id,
-                    call_id: call.id,
-                    reason,
-                    reply,
-                });
+                running.approval = Some(PendingApproval { info, reply });
                 return;
             }
             ApprovalPolicy::Allow => true,
             ApprovalPolicy::DenyContinue => {
-                running.denied.insert(call.id.clone(), reason);
+                running
+                    .denied
+                    .insert(call.id.clone(), denial_message(reason));
                 running.denied_this_run = true;
                 running.refused = Some(call.id.clone());
                 running.denials += 1;
@@ -1470,38 +1959,76 @@ impl Session {
         });
     }
 
-    /// approval.answer from a client
+    /// approval.answer from a client. The first answer wins; a later one gets `stale`
     fn answer(&mut self, approval_id: u64, allow: bool) -> CommandResult {
-        let pending = self
+        if self.resolve(approval_id, allow, ApprovalBy::Client) {
+            return Ok(Response::Empty {});
+        }
+        Err(CommandError::new(
+            ErrorCode::Stale,
+            "this approval was already answered",
+        ))
+    }
+
+    /// Nobody was there to answer for `waited`: deny it, which ends the turn
+    fn expire_approval(&mut self, approval_id: u64, waited: Duration) {
+        // Someone who can answer is back
+        if self.approvers() > 0 {
+            return;
+        }
+        let call_id = self
             .running
-            .as_mut()
-            .and_then(|running| running.approval.take_if(|a| a.id == approval_id));
-        let (Some(pending), Some(running)) = (pending, self.running.as_mut()) else {
-            return Err(CommandError::new(
-                ErrorCode::Stale,
-                "this approval was already answered",
-            ));
+            .as_ref()
+            .and_then(|running| running.approval.as_ref())
+            .map(|approval| approval.info.call_id.clone());
+        let Some(call_id) = call_id else {
+            return;
+        };
+        if self.resolve(approval_id, false, ApprovalBy::Policy)
+            && let Some(running) = &mut self.running
+        {
+            tracing::warn!("denied an approval that nobody answered");
+            running.denied.insert(call_id, expired_message(waited));
+        }
+    }
+
+    /// Answer the pending approval if it is this one. False when it was answered already or the turn is over
+    fn resolve(&mut self, approval_id: u64, allow: bool, by: ApprovalBy) -> bool {
+        let Some(running) = &mut self.running else {
+            return false;
+        };
+        let pending = running
+            .approval
+            .take_if(|approval| approval.info.approval_id == approval_id);
+        let Some(PendingApproval { info, reply }) = pending else {
+            return false;
         };
         if !allow {
-            running.refused = Some(pending.call_id.clone());
+            running.refused = Some(info.call_id.clone());
         }
         let turn = running.turn;
         // If the agent is already gone (it ended with an error), sending fails; ignore it
-        let _ = pending.reply.send(allow);
+        let _ = reply.send(allow);
         self.record(RecordBody::Approval {
             turn,
             approval_id: Some(approval_id),
-            call_id: pending.call_id,
-            reason: Some(pending.reason.to_string()),
+            call_id: info.call_id,
+            reason: Some(info.reason),
             allowed: allow,
-            by: ApprovalBy::Client,
+            by,
         });
-        Ok(Response::Empty {})
+        true
     }
 
     /// Stop the running turn early: abort the agent, give unfinished calls a result so the next request is
     /// valid, and end the turn. A no-op when idle
-    async fn stop(&mut self, outcome: Outcome, error: Option<String>, unfinished: &str) {
+    async fn stop(
+        &mut self,
+        outcome: Outcome,
+        error: Option<String>,
+        unfinished: &str,
+        synthetic: Synthetic,
+    ) {
         let Some(running) = &mut self.running else {
             return;
         };
@@ -1523,8 +2050,9 @@ impl Session {
                 is_error: true,
                 images: Vec::new(),
             };
-            // Journalled so a resumed history is valid, but no event: clients mark these calls at turn_ended
-            self.tool_result(turn, &result, Some(Synthetic::Cancelled));
+            // Journalled so a resumed history is valid. Cancelled ones get no event: clients mark these calls at
+            // turn_ended
+            self.tool_result(turn, &result, Some(synthetic));
             self.history.push(Message::ToolResult(result));
         }
         self.end(outcome, error);
@@ -1534,6 +2062,12 @@ impl Session {
         let Some(running) = self.running.take() else {
             return;
         };
+        self.activity += 1;
+        tracing::info!(
+            "turn {} ended: {outcome:?} after {} requests",
+            running.turn,
+            running.requests
+        );
         self.record(RecordBody::TurnEnded {
             turn: running.turn,
             outcome: match outcome {
@@ -1638,13 +2172,28 @@ impl Session {
     }
 
     /// A live-only event: no seq
-    fn emit(&self, event: Event) {
+    fn emit(&mut self, event: Event) {
         self.emit_seq(None, event);
     }
 
-    fn emit_seq(&self, seq: Option<u64>, event: Event) {
-        // The client may be gone; the session keeps going until its inbox closes
-        let _ = self.events.send(Envelope { seq, event });
+    /// Queue an event for every client, and keep a durable one for those that attach later. A client whose queue is
+    /// full is dropped: it gets what is queued, then its connection closes, and it can resume from there
+    fn emit_seq(&mut self, seq: Option<u64>, event: Event) {
+        debug_assert!(seq.is_none() || event.is_durable());
+        let envelope = Arc::new(Envelope { seq, event });
+        if seq.is_some() {
+            self.log.push(envelope.clone());
+        }
+        self.subscribers.retain(
+            |subscriber| match subscriber.events.try_send(envelope.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!("client {} fell behind; dropping it", subscriber.id);
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            },
+        );
     }
 }
 
@@ -1714,6 +2263,15 @@ fn denial_message(reason: &str) -> String {
     )
 }
 
+/// What the model is told when an approval waited too long with nobody attached
+fn expired_message(waited: Duration) -> String {
+    let hours = waited.as_secs() / 3600;
+    format!(
+        "Denied: this action needs approval and nobody was there to give it for {hours} hours. \
+         It was not run. The user can ask for it again."
+    )
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Test hooks: look inside, or drive a turn by hand
 
@@ -1734,7 +2292,7 @@ impl Session {
     fn on_test(&mut self, op: TestOp) {
         match op {
             TestOp::StartTurn(reply) => {
-                self.begin_turn();
+                self.begin_turn(self.approval, self.max_requests);
                 let (tx, events) = mpsc::unbounded_channel();
                 if let Some(running) = &mut self.running {
                     running.events = events;
@@ -1759,59 +2317,16 @@ impl Session {
 }
 
 #[cfg(test)]
-impl Client {
-    fn test_op<T>(&self, op: impl FnOnce(oneshot::Sender<T>) -> TestOp) -> T {
+impl Handle {
+    /// Run a test operation in the session and wait for its answer
+    pub fn test_op<T>(&self, op: impl FnOnce(oneshot::Sender<T>) -> TestOp) -> T {
         let (reply, answer) = oneshot::channel();
-        self.send(Inbox::Test(op(reply))).unwrap();
+        self.test_send(op(reply));
         answer.blocking_recv().unwrap()
     }
 
-    /// Wait until the session has handled everything sent to it so far, agent events included
-    pub fn sync(&self) {
-        self.blocking(Command::Ping).unwrap();
-    }
-
-    pub fn start_test_turn(&self) -> mpsc::UnboundedSender<AgentEvent> {
-        self.test_op(TestOp::StartTurn)
-    }
-
-    pub fn push_history(&self, message: Message) {
-        self.send(Inbox::Test(TestOp::PushHistory(message)))
-            .unwrap();
-        self.sync();
-    }
-
-    pub fn history(&self) -> Vec<Message> {
-        self.test_op(TestOp::History)
-    }
-
-    pub fn system_prompt(&self) -> String {
-        self.test_op(TestOp::System)
-    }
-
-    pub fn usage(&self) -> (Vec<UsageRow>, u64) {
-        self.test_op(TestOp::Usage)
-    }
-
-    pub fn state(&self) -> State {
-        self.test_op(TestOp::State)
-    }
-
-    /// Every event queued so far
-    pub fn drain(&mut self) -> Vec<Event> {
-        self.drain_envelopes()
-            .into_iter()
-            .map(|envelope| envelope.event)
-            .collect()
-    }
-
-    /// The same with their seq
-    pub fn drain_envelopes(&mut self) -> Vec<Envelope> {
-        let mut events = Vec::new();
-        while let Ok(envelope) = self.events.try_recv() {
-            events.push(envelope);
-        }
-        events
+    pub fn test_send(&self, op: TestOp) {
+        self.send(Inbox::Test(op)).unwrap();
     }
 }
 

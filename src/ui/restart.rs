@@ -19,12 +19,12 @@ use anyhow::Context as _;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use super::App;
 use super::commands;
 use super::input::Draft;
 use super::messages::{Role, View};
 use super::toast::ToastKind;
 use super::usage_meter::UsageView;
+use super::{App, Host};
 use crate::attachment::Attachment;
 use crate::paths::{self, Home};
 use crate::session::{Command, ImageIn};
@@ -249,11 +249,16 @@ impl App {
         let Some(restart) = self.restart.take() else {
             return;
         };
-        // They are this process's children, and the new version starts its own
-        self.runtime.block_on(crate::mcp::shutdown());
+        // They are this process's children, and the new version starts its own. A daemon keeps its servers
+        let own_servers = matches!(self.host, Host::Embedded(_));
+        if own_servers {
+            self.runtime.block_on(crate::mcp::shutdown());
+        }
         let error = exec(&restart.exe, &restart.args);
         let _ = std::fs::remove_file(&restart.file);
-        crate::mcp::restart(self.runtime.handle());
+        if own_servers {
+            crate::mcp::restart(self.runtime.handle());
+        }
         self.exit = false;
         self.splash.skip();
         self.toast.show(

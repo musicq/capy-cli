@@ -40,11 +40,14 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::attachment::{self, Attachment};
 use crate::cli::Launch;
+use crate::client::{self, Client};
+use crate::daemon::{self, spawn};
 use crate::llm::{self, Price, Usage};
 use crate::prompt::SessionPrompt;
+use crate::proto::Hello;
 use crate::session::{
-    self, Client, Command, Envelope, ErrorCode, ImageIn, Level, ModelInfo, Outcome, Response,
-    Session, Show, SkillInfo, State, Topic, TurnSend,
+    self, ApprovalInfo, ClosingReason, Command, Envelope, ErrorCode, ImageIn, Level, ModelInfo,
+    Outcome, Response, Show, SkillInfo, State, Topic, TurnSend,
 };
 use crate::skills::{self, SkillCatalog};
 use crate::thread::{ThreadId, ThreadStore};
@@ -79,7 +82,8 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
     let registry = &*llm::REGISTRY;
     let settings = registry.threads();
     let store = ThreadStore::from_env(settings.persist);
-    let prompt = SessionPrompt::capture()?;
+    let in_daemon = daemon::enabled();
+    let cwd = std::env::current_dir()?;
     let mut notes = Vec::new();
     // Retention: old threads go at startup. Live ones are skipped; a problem never stops capy from starting
     if let Some(store) = &store
@@ -98,7 +102,7 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
     });
     // Open the thread before the terminal is taken over, so a refusal is an ordinary error message
     let mut pick = false;
-    let resume = match launch {
+    let chosen = match launch {
         Launch::New => None,
         Launch::Pick => {
             pick = true;
@@ -114,40 +118,57 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
                 Launch::Resume(id) => Some(id.as_str()),
                 _ => None,
             };
-            let found = crate::thread::pick(store, &prompt.history_dir(), wanted)
+            let project = crate::prompt::project_dir(&cwd);
+            let found = crate::thread::pick(store, &project, wanted)
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            match found {
-                Some(id) => match session::open(store, id) {
-                    Ok(resume) => Some(resume),
-                    // Don't drop the user into the shell after an update: go on with their draft in a new thread
-                    Err(e) if restored.is_some() => {
-                        notes.push(format!(
-                            "⚠ Couldn't reopen the thread: {e}. This is a new one; try /resume"
-                        ));
-                        None
-                    }
-                    Err(e) => return Err(io::Error::other(e.to_string())),
-                },
-                None => {
-                    notes.push("No earlier thread in this project; this is a new one".to_string());
-                    None
-                }
+            if found.is_none() {
+                notes.push("No earlier thread in this project; this is a new one".to_string());
             }
+            found
         }
     };
-    let mut app = App::start(Start {
-        registry,
-        prompt,
-        skills: None,
-        home: home_dir(),
-        store,
-        resume,
-        notes,
-        #[cfg(test)]
-        model: None,
-        #[cfg(test)]
-        manual: true,
-    })?;
+    // Don't drop the user into the shell after an update: go on with their draft in a new thread
+    let anew =
+        |e: &str| format!("⚠ Couldn't reopen the thread: {e}. This is a new one; try /resume");
+    let mut app = if in_daemon {
+        let Some(store) = store else {
+            return Err(io::Error::other(
+                "no capy home for the background process (set HOME or CAPY_HOME)",
+            ));
+        };
+        match App::start_in_daemon(store.clone(), chosen, home_dir(), notes.clone()) {
+            Err(e) if chosen.is_some() && restored.is_some() => {
+                notes.push(anew(&e.to_string()));
+                App::start_in_daemon(store, None, home_dir(), notes)?
+            }
+            started => started?,
+        }
+    } else {
+        let resume = match (chosen, &store) {
+            (Some(id), Some(store)) => match session::open(store, id) {
+                Ok(resume) => Some(resume),
+                Err(e) if restored.is_some() => {
+                    notes.push(anew(&e.to_string()));
+                    None
+                }
+                Err(e) => return Err(io::Error::other(e.to_string())),
+            },
+            _ => None,
+        };
+        App::start(Start {
+            registry,
+            prompt: SessionPrompt::capture()?,
+            skills: None,
+            home: home_dir(),
+            store,
+            resume,
+            notes,
+            #[cfg(test)]
+            model: None,
+            #[cfg(test)]
+            manual: true,
+        })?
+    };
     if pick {
         app.open_thread_picker();
     }
@@ -165,12 +186,13 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
         // Comes back only if the new version couldn't be started: carry on with this one
         app.restart(restart::exec);
     };
-    // Cancel a running turn (recorded as cancelled), flush the journal and release the thread
-    app.client.close_blocking();
-    // After the terminal is restored: stopping MCP servers can take a moment
-    app.runtime.block_on(crate::mcp::shutdown());
-    if let Some((id, true)) = app.thread {
-        println!("Thread {} saved. Continue: capy -c", id.short());
+    let goodbye = app.leave();
+    // After the terminal is restored: stopping MCP servers can take a moment. A daemon stops its own
+    if !in_daemon {
+        app.runtime.block_on(crate::mcp::shutdown());
+    }
+    if let Some(goodbye) = goodbye {
+        println!("{goodbye}");
     }
     result
 }
@@ -234,7 +256,79 @@ struct Start {
     manual: bool,
 }
 
-/// What every session the App starts shares: a new thread's prompt and skills, where threads are kept, MCP notices
+/// Where the App's threads run
+enum Host {
+    /// In this process
+    Embedded(Box<Base>),
+    /// Each in its daemon (CAPY_DAEMON=1). The daemon has its own registry, prompt, skills and MCP servers
+    Daemon(ThreadStore),
+}
+
+impl Host {
+    /// Where threads are kept
+    fn store(&self) -> Option<&ThreadStore> {
+        match self {
+            Host::Embedded(base) => base.store.as_ref(),
+            Host::Daemon(store) => Some(store),
+        }
+    }
+
+    /// Open a thread, or a new one, and connect to it. `current` is the model in use: a new thread keeps it, and an
+    /// embedded one whose model is gone falls back to it. The error is for the user
+    fn open(
+        &self,
+        id: Option<ThreadId>,
+        current: &CurrentModel,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Result<Client, String> {
+        match self {
+            Host::Embedded(base) => {
+                let resume = match (id, &base.store) {
+                    (Some(id), Some(store)) => {
+                        Some(session::open(store, id).map_err(|e| e.to_string())?)
+                    }
+                    _ => None,
+                };
+                let config = base.config(resume, Some(current), Vec::new());
+                client::embedded(config, Hello::tui(), runtime.handle()).map_err(|e| e.to_string())
+            }
+            Host::Daemon(store) => {
+                let mut client = connect_daemon(store, id, runtime)?;
+                if id.is_none() {
+                    // Startup warnings were shown when the TUI started
+                    client.snapshot.warnings.clear();
+                    let model = &client.snapshot.model;
+                    if !current.is(model) || current.effort != model.effort.as_deref() {
+                        // The model may be one only the old thread knew; then the default is fine
+                        let _ = client.blocking(Command::SetModel {
+                            model: current.name(),
+                            effort: current.effort.map(str::to_string),
+                            save: false,
+                        });
+                    }
+                }
+                Ok(client)
+            }
+        }
+    }
+}
+
+/// Connect to the daemon of a thread, or of a new one, starting it if needed
+fn connect_daemon(
+    store: &ThreadStore,
+    id: Option<ThreadId>,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<Client, String> {
+    let target = match id {
+        Some(id) => spawn::Target::existing(store, id)?,
+        None => spawn::Target::new_thread()
+            .map_err(|e| format!("can't read the working directory: {e}"))?,
+    };
+    runtime.block_on(spawn::open(store, &target, &Hello::tui()))
+}
+
+/// What every embedded session the App starts shares: a new thread's prompt and skills, where threads are kept, MCP
+/// notices
 struct Base {
     registry: &'static llm::Registry,
     prompt: SessionPrompt,
@@ -302,8 +396,12 @@ struct App {
     /// The session owns the conversation: the history sent to the model, the prompt snapshot, the skills, the
     /// model and its efforts, usage, the agent. The App only sends it commands and draws its events
     client: Client,
-    /// What `/new` and `/resume` start their sessions with
-    base: Base,
+    /// Where `/new` and `/resume` open their threads
+    host: Host,
+    /// The connection to the session is gone, and the message area says so
+    lost: bool,
+    /// The daemon's last word before it closed the connection
+    closing: Option<ClosingReason>,
     /// The thread shown, once it exists, and whether it is saved (only then is its id shown)
     thread: Option<(ThreadId, bool)>,
     /// Events up to this seq are a resumed thread's replay: the snapshot already counted their usage and model
@@ -512,7 +610,47 @@ impl App {
             #[cfg(test)]
             manual,
         };
-        let client = Session::spawn(base.config(resume, None, warnings), runtime.handle());
+        let config = base.config(resume, None, warnings);
+        let client =
+            client::embedded(config, Hello::tui(), runtime.handle()).map_err(io::Error::other)?;
+        Ok(Self::with_client(
+            client,
+            Host::Embedded(Box::new(base)),
+            runtime,
+            home,
+            #[cfg(test)]
+            manual_runs,
+        ))
+    }
+
+    /// Show thread `id`, or a new one, from its daemon. `notes` go to the message area
+    fn start_in_daemon(
+        store: ThreadStore,
+        id: Option<ThreadId>,
+        home: Option<PathBuf>,
+        notes: Vec<String>,
+    ) -> io::Result<Self> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let mut client = connect_daemon(&store, id, &runtime).map_err(io::Error::other)?;
+        client.snapshot.warnings.extend(notes);
+        Ok(Self::with_client(
+            client,
+            Host::Daemon(store),
+            runtime,
+            home,
+            #[cfg(test)]
+            std::sync::mpsc::channel().1,
+        ))
+    }
+
+    /// An App drawing the thread `client` is connected to
+    fn with_client(
+        client: Client,
+        host: Host,
+        runtime: tokio::runtime::Runtime,
+        home: Option<PathBuf>,
+        #[cfg(test)] manual_runs: std::sync::mpsc::Receiver<session::ManualRun>,
+    ) -> Self {
         let snapshot = &client.snapshot;
 
         // Tests build whole Apps; they must never read or write the real ~/.capy
@@ -541,7 +679,9 @@ impl App {
             toast: Toast::default(),
             exit: false,
             client,
-            base,
+            host,
+            lost: false,
+            closing: None,
             thread: None,
             replayed_until: None,
             skills: Vec::new(),
@@ -569,7 +709,7 @@ impl App {
             _manual_runs: manual_runs,
         };
         app.adopt();
-        Ok(app)
+        app
     }
 
     /// Take over the state of the session `client` now talks to: its snapshot, then its replayed events, fed
@@ -580,6 +720,8 @@ impl App {
         self.turn = TurnView::default();
         self.picker = None;
         self.thread_picker = None;
+        self.lost = false;
+        self.closing = None;
         self.thread = snapshot.thread_id.map(|id| (id, true));
         self.replayed_until = snapshot.last_seq;
         self.skills = snapshot.skills;
@@ -605,6 +747,25 @@ impl App {
         self.update_header();
     }
 
+    /// The TUI is about to exit: let go of the thread. An embedded turn is cancelled (recorded as cancelled), the
+    /// journal flushed and the thread released. A daemon goes on with its turn. Returns the line to print
+    fn leave(&mut self) -> Option<String> {
+        self.receive_events();
+        let saved = self
+            .thread
+            .filter(|(_, saved)| *saved)
+            .map(|(id, _)| id.short());
+        if self.client.is_remote() && self.running.is_some() && !self.lost {
+            if let Some(id) = saved {
+                return Some(format!("Thread {id} is still running. Reattach: capy -c"));
+            }
+            // Nothing on disk names this thread, so nobody could come back to it
+            let _ = self.client.blocking(Command::TurnCancel);
+        }
+        self.client.close_blocking();
+        saved.map(|id| format!("Thread {id} saved. Continue: capy -c"))
+    }
+
     /// Show another session: the current one is closed (its thread flushed and released) and the new one adopted
     fn switch_to(&mut self, client: Client) {
         let old = std::mem::replace(&mut self.client, client);
@@ -619,10 +780,13 @@ impl App {
                 .show(ToastKind::Error, "Wait until this reply finishes");
             return;
         }
-        let config = self.base.config(None, Some(&self.model), Vec::new());
-        let client = Session::spawn(config, self.runtime.handle());
-        self.switch_to(client);
-        self.toast.show(ToastKind::Success, "New thread");
+        match self.host.open(None, &self.model, &self.runtime) {
+            Ok(client) => {
+                self.switch_to(client);
+                self.toast.show(ToastKind::Success, "New thread");
+            }
+            Err(e) => self.toast.show(ToastKind::Error, e),
+        }
     }
 
     /// `/resume`: list this project's threads in place of the input box
@@ -632,7 +796,7 @@ impl App {
                 .show(ToastKind::Error, "Wait until this reply finishes");
             return;
         }
-        let Some(store) = &self.base.store else {
+        let Some(store) = self.host.store() else {
             self.toast.show(
                 ToastKind::Error,
                 "Threads aren't kept here (no HOME or CAPY_HOME)",
@@ -676,7 +840,7 @@ impl App {
 
     /// `/resume ID`: a unique prefix names the thread
     fn resume_by_prefix(&mut self, prefix: &str) {
-        let Some(store) = &self.base.store else {
+        let Some(store) = self.host.store() else {
             return self.toast.show(
                 ToastKind::Error,
                 "Threads aren't kept here (no HOME or CAPY_HOME)",
@@ -701,17 +865,10 @@ impl App {
                 .toast
                 .show(ToastKind::Success, "Already in this thread");
         }
-        let Some(store) = &self.base.store else {
-            return;
+        let client = match self.host.open(Some(id), &self.model, &self.runtime) {
+            Ok(client) => client,
+            Err(e) => return self.toast.show(ToastKind::Error, e),
         };
-        let resume = match session::open(store, id) {
-            Ok(resume) => resume,
-            Err(e) => return self.toast.show(ToastKind::Error, e.to_string()),
-        };
-        let config = self
-            .base
-            .config(Some(resume), Some(&self.model), Vec::new());
-        let client = Session::spawn(config, self.runtime.handle());
         self.switch_to(client);
         self.toast
             .show(ToastKind::Success, format!("Resumed thread {}", id.short()));
@@ -775,6 +932,8 @@ impl App {
         // While a turn runs, wake every 50ms to check for the session's events.
         // That's the simplest approach; switching to tokio's select! later would wake us as soon as a reply arrives
         let waiting = self.running.is_some().then_some(Duration::from_millis(50));
+        // A daemon's thread can change while this client is idle: another client may send a message
+        let shared = (self.client.is_remote() && !self.lost).then_some(Duration::from_millis(100));
         // Same while MCP servers are still connecting, to show how it went. The session passes their notices on, so
         // the last one can arrive a moment after the last server is done: keep waking a little longer
         let connecting = (crate::mcp::connecting() || Instant::now() < self.mcp_awake_until)
@@ -783,6 +942,7 @@ impl App {
             self.toast.next_frame(),
             self.messages.next_tick(),
             waiting,
+            shared,
             connecting,
             self.updates.next_wakeup(),
             self.splash.next_frame(),
@@ -1146,7 +1306,6 @@ impl App {
         // The session refuses images a text-only model can't see, and expands a /skill invocation. It echoes the
         // message as the screen shows it (images as labels) in its user_message event
         let send = TurnSend {
-            client_msg_id: None,
             text: text.clone(),
             images: images
                 .iter()
@@ -1157,7 +1316,7 @@ impl App {
                     height: image.height,
                 })
                 .collect(),
-            expand_skills: true,
+            ..TurnSend::text("")
         };
         if let Err(e) = self.request(Command::TurnSend(send)) {
             self.input.restore(Submission { text, images });
@@ -1306,12 +1465,41 @@ impl App {
     /// Take in what the session has sent. try_recv doesn't block: it returns right away if there's nothing.
     /// Returns true if anything arrived
     fn receive_events(&mut self) -> bool {
+        use tokio::sync::mpsc::error::TryRecvError;
         let mut received = false;
-        while let Ok(envelope) = self.client.events.try_recv() {
-            received = true;
-            self.on_event(envelope);
+        loop {
+            match self.client.events.try_recv() {
+                Ok(envelope) => {
+                    received = true;
+                    self.on_event(envelope);
+                }
+                Err(TryRecvError::Empty) => return received,
+                Err(TryRecvError::Disconnected) if self.lost => return received,
+                Err(TryRecvError::Disconnected) => {
+                    self.on_lost();
+                    return true;
+                }
+            }
         }
-        received
+    }
+
+    /// The connection ended without this client leaving. Coming back on its own is phase 3
+    fn on_lost(&mut self) {
+        self.lost = true;
+        let what = match self.closing {
+            Some(ClosingReason::Lagged) => "This window fell too far behind and was disconnected",
+            Some(_) => "The process running this thread was stopped",
+            None => "The process running this thread stopped unexpectedly",
+        };
+        if self.running.take().is_some() {
+            self.turn.done(&mut self.messages);
+        }
+        let next = match self.thread {
+            Some((id, true)) => format!("To go on: /new, or quit and run capy -r {}", id.short()),
+            _ => "Type /new to start over".to_string(),
+        };
+        self.messages
+            .push_local(Role::Assistant, format!("⚠ {what}. {next}"));
     }
 
     /// One event from the session, live or replayed. The display of a turn is left to TurnView
@@ -1341,22 +1529,7 @@ impl App {
                 let stop = session::parse_stop(&stop);
                 self.turn.reply(messages, &text, &stop, &tool_calls);
             }
-            Event::ApprovalRequested {
-                approval_id,
-                call_id,
-                title,
-                reason,
-                preview,
-            } => {
-                self.turn.ask_approval(messages, &call_id);
-                if let Some(running) = &mut self.running {
-                    running.approval = Some(Approval {
-                        id: approval_id,
-                        prompt: ApprovalPrompt::new(title, &reason, &preview),
-                        call_id,
-                    });
-                }
-            }
+            Event::ApprovalRequested(approval) => self.ask(approval),
             Event::ApprovalResolved {
                 approval_id,
                 call_id,
@@ -1409,6 +1582,14 @@ impl App {
                 self.running = None;
             }
             Event::ModelChanged { model } => self.model = CurrentModel::new(&model),
+            Event::Synced { turn: None } => {}
+            Event::Synced { turn: Some(turn) } => {
+                self.turn.catch_up(messages, &turn);
+                if let Some(approval) = turn.pending_approval {
+                    self.ask(approval);
+                }
+            }
+            Event::Closing { reason, .. } => self.closing = Some(reason),
             Event::Notice { level, show, text } => match show {
                 Show::Toast => {
                     let kind = match level {
@@ -1421,6 +1602,19 @@ impl App {
                     messages.push(Role::Assistant, text);
                 }
             },
+        }
+    }
+
+    /// A tool call needs approval: show the panel
+    fn ask(&mut self, approval: ApprovalInfo) {
+        self.turn
+            .ask_approval(&mut self.messages, &approval.call_id);
+        if let Some(running) = &mut self.running {
+            running.approval = Some(Approval {
+                id: approval.approval_id,
+                prompt: ApprovalPrompt::new(approval.title, &approval.reason, &approval.preview),
+                call_id: approval.call_id,
+            });
         }
     }
 
@@ -1696,6 +1890,9 @@ fn usage_display_names(totals: &[(UsageModel, Usage)]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+#[path = "ui/daemon_tests.rs"]
+mod daemon_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

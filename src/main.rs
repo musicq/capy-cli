@@ -1,11 +1,14 @@
 mod agent;
 mod attachment;
 mod cli;
+mod client;
+mod daemon;
 mod headless;
 mod llm;
 mod mcp;
 mod paths;
 mod prompt;
+mod proto;
 mod session;
 mod skills;
 mod thread;
@@ -36,9 +39,13 @@ fn main() -> ExitCode {
         Some(cli::Command::Threads(args)) => {
             return thread::command::run(args, llm::REGISTRY.threads().keep_days);
         }
+        Some(cli::Command::Daemon(args)) => return daemon::run(args),
         None => {}
     }
     if cli.print {
+        if daemon::enabled() {
+            return print_in_daemon(&cli).into();
+        }
         return print(cli).into();
     }
     match ui::run(cli.launch(), cli.restore_ui) {
@@ -98,36 +105,111 @@ fn print(cli: Cli) -> Exit {
         Ok(prompt) => prompt,
         Err(e) => return usage(e),
     };
-    let options = headless::Options {
+    let options = headless_options(&cli, model, effort);
+    headless::run(options, thread, prompt, registry.warning.as_deref())
+}
+
+fn headless_options(
+    cli: &Cli,
+    model: &'static llm::Model,
+    effort: Option<&'static str>,
+) -> headless::Options {
+    headless::Options {
         model,
         effort,
         format: cli.output_format,
         allow_risky: cli.allow_risky,
         max_turns: cli.max_turns,
         verbose: cli.verbose,
-    };
-    headless::run(options, thread, prompt, registry.warning.as_deref())
+    }
 }
 
-/// The thread a headless run writes to: a new one, the project's latest (`-c`) or a named one (`--resume ID`)
-fn headless_thread(registry: &llm::Registry, cli: &Cli) -> Result<headless::Thread, Exit> {
+/// `capy -p` with CAPY_DAEMON=1: the thread runs in its daemon, one that is there already or a new one that exits
+/// after the run. A continued thread is not opened here: its daemon owns it
+fn print_in_daemon(cli: &Cli) -> Exit {
     let usage = |e: String| {
         eprintln!("capy: {e}");
         Exit::Usage
     };
+    let registry = &*llm::REGISTRY;
     let store = thread::ThreadStore::from_env(registry.threads().persist);
-    let wanted = match cli.launch() {
-        Launch::New => {
-            return Ok(headless::Thread {
-                store,
-                resume: None,
+    let id = match headless_id(store.as_ref(), cli) {
+        Ok(id) => id,
+        Err(exit) => return exit,
+    };
+    let Some(store) = store else {
+        return usage("no capy home for the background process (set HOME or CAPY_HOME)".into());
+    };
+    let choose = |default| {
+        cli::choose_model_from(
+            registry,
+            default,
+            cli.model.as_deref(),
+            cli.effort.as_deref(),
+        )
+    };
+    let startup = (registry.startup(), registry.startup_effort());
+    // A new thread's flags can be checked before anything is started
+    if id.is_none()
+        && let Err(e) = choose(startup)
+    {
+        return usage(e);
+    }
+    let stdin = io::stdin();
+    let prompt = match cli::read_prompt(
+        cli.prompt.as_deref(),
+        stdin.is_terminal(),
+        &mut stdin.lock(),
+    ) {
+        Ok(prompt) => prompt,
+        Err(e) => return usage(e),
+    };
+    headless::run_in_daemon(&store, id, prompt, |current| {
+        // The thread's own model and effort, unless -m or --effort say otherwise
+        let default = registry
+            .find(&format!("{}/{}", current.provider, current.id))
+            .map_or(startup, |model| {
+                let effort = current.effort.as_deref();
+                let effort =
+                    effort.and_then(|effort| model.efforts.iter().copied().find(|&l| l == effort));
+                (model, effort)
             });
-        }
+        choose(default).map(|(model, effort)| headless_options(cli, model, effort))
+    })
+}
+
+/// The thread a headless run writes to: a new one, the project's latest (`-c`) or a named one (`--resume ID`)
+fn headless_thread(registry: &llm::Registry, cli: &Cli) -> Result<headless::Thread, Exit> {
+    let store = thread::ThreadStore::from_env(registry.threads().persist);
+    let resume = match (headless_id(store.as_ref(), cli)?, &store) {
+        (Some(id), Some(store)) => match session::open(store, id) {
+            Ok(resume) => Some(resume),
+            Err(e) => {
+                eprintln!("capy: {e}");
+                return Err(Exit::Failed);
+            }
+        },
+        _ => None,
+    };
+    Ok(headless::Thread { store, resume })
+}
+
+/// Which thread `-c` or `--resume ID` names. None: a new one
+fn headless_id(
+    store: Option<&thread::ThreadStore>,
+    cli: &Cli,
+) -> Result<Option<thread::ThreadId>, Exit> {
+    let usage = |e: String| {
+        eprintln!("capy: {e}");
+        Exit::Usage
+    };
+    let wanted = match cli.launch() {
+        Launch::New => return Ok(None),
         Launch::Pick => return Err(usage("--resume needs a thread id with -p".into())),
         Launch::Continue => None,
         Launch::Resume(id) => Some(id),
     };
-    let Some(found) = &store else {
+    let Some(store) = store else {
         return Err(usage(
             "no capy home to keep threads in (set HOME or CAPY_HOME)".into(),
         ));
@@ -135,28 +217,15 @@ fn headless_thread(registry: &llm::Registry, cli: &Cli) -> Result<headless::Thre
     let cwd = std::env::current_dir()
         .map_err(|e| usage(format!("can't read the working directory: {e}")))?;
     let project = prompt::project_dir(&cwd);
-    let id = match thread::pick(found, &project, wanted.as_deref()) {
-        Ok(Some(id)) => id,
+    match thread::pick(store, &project, wanted.as_deref()) {
+        Ok(Some(id)) => Ok(Some(id)),
         Ok(None) => {
             eprintln!("capy: no earlier thread in this project; starting a new one");
-            return Ok(headless::Thread {
-                store,
-                resume: None,
-            });
+            Ok(None)
         }
         Err(e @ (thread::Error::NotFound(_) | thread::Error::Ambiguous(..))) => {
-            return Err(usage(e.to_string()));
+            Err(usage(e.to_string()))
         }
-        Err(e) => {
-            eprintln!("capy: {e}");
-            return Err(Exit::Failed);
-        }
-    };
-    match session::open(found, id) {
-        Ok(resume) => Ok(headless::Thread {
-            store,
-            resume: Some(resume),
-        }),
         Err(e) => {
             eprintln!("capy: {e}");
             Err(Exit::Failed)

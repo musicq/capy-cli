@@ -245,6 +245,15 @@ pub fn create_new_private(path: &Path) -> io::Result<File> {
 /// Write `bytes` to `path` so that readers see the old file or the new one, never a part: a `0600` temporary file
 /// next to it, `sync_data`, then a rename over it.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, bytes, true)
+}
+
+/// `write_private_atomic` without the sync, for files that mean nothing after a power cut (`run/<id>.json`)
+pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, bytes, false)
+}
+
+fn replace(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()
@@ -260,7 +269,9 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         let mut file = create_new_private(&tmp)?;
         file.write_all(bytes)?;
-        file.sync_data()?;
+        if sync {
+            file.sync_data()?;
+        }
         fs::rename(&tmp, path)
     })();
     if result.is_err() {

@@ -94,6 +94,9 @@ pub enum Command {
     Update(crate::update::UpdateArgs),
     /// List this project's threads, newest first; remove or prune them
     Threads(ThreadsArgs),
+    /// Host one thread in the background (started by capy itself, see daemon/mod.rs)
+    #[command(hide = true)]
+    Daemon(crate::daemon::DaemonArgs),
 }
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]

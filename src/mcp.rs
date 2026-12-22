@@ -159,6 +159,11 @@ pub fn status() -> String {
     global().status()
 }
 
+/// Every configured server and how it is doing, for `daemon.status`
+pub fn servers() -> Vec<crate::session::McpServer> {
+    global().summaries()
+}
+
 /// Whether any server is still connecting, so the UI keeps waking up to show the result
 pub fn connecting() -> bool {
     global().connecting()
@@ -382,6 +387,28 @@ impl Mcp {
         self.servers
             .iter()
             .any(|server| matches!(*lock(&server.state), State::Connecting))
+    }
+
+    fn summaries(&self) -> Vec<crate::session::McpServer> {
+        self.servers
+            .iter()
+            .map(|server| {
+                let (state, error) = match &*lock(&server.state) {
+                    State::Disabled => ("disabled", None),
+                    State::Connecting => ("connecting", None),
+                    State::Connected { peer, .. } if peer.is_transport_closed() => {
+                        ("failed", Some("disconnected".to_string()))
+                    }
+                    State::Connected { .. } => ("connected", None),
+                    State::Failed(reason) => ("failed", Some(reason.clone())),
+                };
+                crate::session::McpServer {
+                    name: server.config.name.clone(),
+                    state: state.to_string(),
+                    error,
+                }
+            })
+            .collect()
     }
 
     fn status(&self) -> String {

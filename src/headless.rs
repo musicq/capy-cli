@@ -15,6 +15,9 @@
 //! Threads: a run is a thread like a TUI conversation, journalled the same way. `-c` and `--resume ID` continue
 //! one (the host opens it and passes it in [`Thread`]); its earlier events are not printed again. The result
 //! object names the thread (`thread_id`) when it is saved.
+//!
+//! The session runs in this process ([`run`]), or with CAPY_DAEMON=1 in the thread's daemon ([`run_in_daemon`]). Then
+//! the model is set and the policies sent with the message, because the daemon may be one a TUI started.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -26,9 +29,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::OutputFormat;
+use crate::client::{self, Client};
+use crate::daemon::spawn;
 use crate::llm::{Model, Usage};
 use crate::prompt::SessionPrompt;
-use crate::session::{self, ApprovalPolicy, Client, Command, Resume, Session, TurnSend};
+use crate::proto::Hello;
+use crate::session::{self, ApprovalPolicy, Command, ModelInfo, Response, Resume, TurnSend};
 use crate::thread::{ThreadId, ThreadStore};
 use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, model_cost};
 
@@ -87,16 +93,19 @@ impl Options {
         let mut config = session::Config::new(&crate::llm::REGISTRY, prompt, skills);
         config.model = self.model;
         config.effort = self.effort;
-        config.approval = if self.allow_risky {
+        // Its model is the one chosen for it (the thread's by default)
+        config.thread_model = false;
+        config.approval = self.approval();
+        config.max_requests = self.max_turns;
+        config
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        if self.allow_risky {
             ApprovalPolicy::Allow
         } else {
             ApprovalPolicy::DenyContinue
-        };
-        config.max_requests = self.max_turns;
-        // Only this run's events are printed, and its model is the one chosen for it (the thread's by default)
-        config.replay = false;
-        config.thread_model = false;
-        config
+        }
     }
 }
 
@@ -202,12 +211,9 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
                 }
                 self.result = text.clone();
             }
-            session::Event::ApprovalRequested {
-                approval_id,
-                reason,
-                ..
-            } => {
-                self.reasons.insert(*approval_id, reason.clone());
+            session::Event::ApprovalRequested(approval) => {
+                self.reasons
+                    .insert(approval.approval_id, approval.reason.clone());
             }
             session::Event::ApprovalResolved {
                 approval_id,
@@ -436,21 +442,17 @@ fn one_line(text: &str) -> String {
 /// Run one task with a real session, stdout, stderr and Ctrl+C
 pub fn run(options: Options, thread: Thread, prompt: String, warning: Option<&str>) -> Exit {
     if let Some(warning) = warning {
-        eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
+        warn(warning);
     }
-    let runtime = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            eprintln!("capy: couldn't start the async runtime: {e}");
-            return Exit::Failed;
-        }
+    let Some(runtime) = start_runtime() else {
+        return Exit::Failed;
     };
     // MCP servers, like the TUI's: process-wide, started by the process that hosts the session. A one-shot run
     // can't use a server that connects later, so wait until each has connected or failed (bounded by its
     // startup_timeout_sec) before the first request
     let mcp = crate::mcp::start(runtime.handle());
     if let Some(warning) = &mcp.warning {
-        eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
+        warn(warning);
     }
     while crate::mcp::connecting() {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -464,6 +466,103 @@ pub fn run(options: Options, thread: Thread, prompt: String, warning: Option<&st
     // Stop stdio servers before exiting, as the TUI does
     runtime.block_on(crate::mcp::shutdown());
     exit
+}
+
+fn start_runtime() -> Option<tokio::runtime::Runtime> {
+    tokio::runtime::Runtime::new()
+        .inspect_err(|e| eprintln!("capy: couldn't start the async runtime: {e}"))
+        .ok()
+}
+
+/// The TUI's warnings start with a sign; on stderr it is a word
+fn warn(warning: &str) {
+    eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
+}
+
+/// Run one task in the thread's daemon: thread `id`, or a new one. `choose` picks the options once the thread's
+/// current model is known; its error is a usage error
+pub fn run_in_daemon(
+    store: &ThreadStore,
+    id: Option<ThreadId>,
+    prompt: String,
+    choose: impl FnOnce(&ModelInfo) -> Result<Options, String>,
+) -> Exit {
+    let target = match id {
+        Some(id) => spawn::Target::existing(store, id),
+        None => spawn::Target::new_thread()
+            .map_err(|e| format!("can't read the working directory: {e}")),
+    };
+    let target = match target {
+        Ok(target) => spawn::Target {
+            exit_when_done: true,
+            ..target
+        },
+        Err(e) => {
+            eprintln!("capy: {e}");
+            return Exit::Failed;
+        }
+    };
+    let Some(runtime) = start_runtime() else {
+        return Exit::Failed;
+    };
+    runtime.block_on(async {
+        let mut client = match spawn::open(store, &target, &Hello::print()).await {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("capy: {e}");
+                return Exit::Failed;
+            }
+        };
+        for warning in &client.snapshot.warnings {
+            warn(warning);
+        }
+        let options = match choose(&client.snapshot.model) {
+            Ok(options) => options,
+            Err(e) => {
+                eprintln!("capy: {e}");
+                return Exit::Usage;
+            }
+        };
+        let mut run = Run::new(&options, io::stdout(), io::stderr());
+        run.thread = client.snapshot.thread_id;
+        run.start(&client.snapshot.workspace_root);
+        if let Err(e) = get_ready(&client, &options).await {
+            return run.failed(e.message);
+        }
+        follow(&mut client, run, prompt).await
+    })
+}
+
+/// Before the first request: the daemon's MCP servers have connected or failed, and the thread is on this run's model
+async fn get_ready(client: &Client, options: &Options) -> Result<(), session::CommandError> {
+    loop {
+        let Response::Status(status) = client.request(Command::DaemonStatus).await? else {
+            break;
+        };
+        if status.mcp.iter().any(|server| server.state == "connecting") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
+        for server in status.mcp {
+            if let Some(reason) = server.error {
+                warn(&format!("MCP server {} failed: {reason}", server.name));
+            }
+        }
+        break;
+    }
+    let current = &client.snapshot.model;
+    let same = current.provider == options.model.provider
+        && current.id == options.model.id
+        && current.effort.as_deref() == options.effort;
+    if !same {
+        let command = Command::SetModel {
+            model: options.model.name(),
+            effort: options.effort.map(str::to_string),
+            save: false,
+        };
+        client.request(command).await?;
+    }
+    Ok(())
 }
 
 /// The run itself, once the runtime and MCP servers are up
@@ -499,9 +598,16 @@ fn drive(
     let mut config = options.config(session_prompt, skills);
     config.store = thread.store;
     config.resume = thread.resume;
-    let mut client = Session::spawn(config, runtime.handle());
+    // Only this run's events are printed: the hello of a print client asks for no replay
+    let mut client = match client::embedded(config, Hello::print(), runtime.handle()) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("capy: {e}");
+            return Exit::Failed;
+        }
+    };
     for warning in &client.snapshot.warnings {
-        eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
+        warn(warning);
     }
     let mut run = Run::new(&options, io::stdout(), io::stderr());
     run.thread = client.snapshot.thread_id;
@@ -536,16 +642,28 @@ async fn follow<O: Write, E: Write>(
     // The prompt goes to the model as typed: -p doesn't expand /skill invocations
     let send = TurnSend {
         expand_skills: false,
+        approval: Some(run.options.approval()),
+        max_requests: run.options.max_turns,
         ..TurnSend::text(prompt)
     };
-    if let Err(e) = client.request(Command::TurnSend(send)).await {
-        return run.failed(e.message);
-    }
+    let own = match client.request(Command::TurnSend(send)).await {
+        Ok(Response::Turn { turn }) => turn,
+        Ok(_) => return run.failed("the session didn't start a turn".into()),
+        Err(e) => return run.failed(e.message),
+    };
+    // Another client of the thread's daemon may have finished a turn since this one attached: that isn't ours
+    let mut started = false;
     loop {
         tokio::select! {
             event = client.events.recv() => match event {
-                Some(envelope) => if run.on_event(&envelope.event) {
-                    return run.finish();
+                Some(envelope) => {
+                    started |= matches!(envelope.event,
+                        session::Event::TurnStarted { turn, .. } if turn == own);
+                    let wanted = started
+                        || matches!(envelope.event, session::Event::ThreadStarted { .. });
+                    if wanted && run.on_event(&envelope.event) {
+                        return run.finish();
+                    }
                 },
                 None => return run.failed("the session stopped".into()),
             },
@@ -671,7 +789,7 @@ mod tests {
             let mut config = options.config(prompt, SkillCatalog::default());
             let (manual, runs) = std::sync::mpsc::channel();
             config.manual = Some(manual);
-            let client = Session::spawn(config, runtime.handle());
+            let client = client::embedded(config, Hello::print(), runtime.handle()).unwrap();
             let send = TurnSend {
                 expand_skills: false,
                 ..TurnSend::text("task")

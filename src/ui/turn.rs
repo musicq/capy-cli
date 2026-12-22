@@ -5,11 +5,11 @@
 //! -> reply text (shown as it arrives) -> one entry per tool call (the result is filled in when it comes back)
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::messages::{MessageList, Role};
 use crate::llm::StopReason;
-use crate::session::CallInfo;
+use crate::session::{CallInfo, InProgress};
 
 #[derive(Default)]
 pub struct TurnView {
@@ -31,6 +31,22 @@ impl TurnView {
         self.thinking_since = Some(Instant::now());
         self.text = None;
         self.started_tools.clear();
+    }
+
+    /// This client attached in the middle of a turn: show the request being streamed as far as it is
+    pub fn catch_up(&mut self, messages: &mut MessageList, progress: &InProgress) {
+        if progress.request.is_none() {
+            return;
+        }
+        self.request_start();
+        self.thinking_since =
+            Instant::now().checked_sub(Duration::from_millis(progress.elapsed_ms));
+        if !progress.partial_text.is_empty() {
+            self.text_delta(messages, progress.partial_text.clone());
+        }
+        for name in &progress.started_tools {
+            self.tool_call_start(messages, name.clone());
+        }
     }
 
     /// Elapsed seconds before the first visible output. None hides the status.

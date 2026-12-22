@@ -287,7 +287,6 @@ impl ThreadStore {
         self
     }
 
-    #[allow(dead_code, reason = "the tests use it")]
     pub fn home(&self) -> &Home {
         &self.home
     }
@@ -337,7 +336,6 @@ impl ThreadStore {
     }
 
     /// Is there a journal for this thread?
-    #[allow(dead_code, reason = "the tests use it")]
     pub fn exists(&self, id: ThreadId) -> bool {
         self.home.journal_file(id).is_file()
     }
@@ -455,15 +453,19 @@ impl ThreadStore {
         })
     }
 
+    /// One thread's summary, without opening it
+    pub fn meta(&self, id: ThreadId) -> Option<ThreadMeta> {
+        ThreadMeta::read(&self.home.meta_file(id))
+            .filter(|meta| meta.id == id)
+            .or_else(|| self.meta_from_journal(id))
+    }
+
     /// Every thread, most recently active first. Reads `meta.json` only (the journal when that is missing or
     /// damaged); contacts no process. Threads whose files can't be read are left out.
     pub fn list(&self) -> Result<Vec<ThreadSummary>, Error> {
         let mut rows = Vec::new();
         for id in self.ids()? {
-            let meta = ThreadMeta::read(&self.home.meta_file(id))
-                .filter(|meta| meta.id == id)
-                .or_else(|| self.meta_from_journal(id));
-            if let Some(meta) = meta {
+            if let Some(meta) = self.meta(id) {
                 rows.push(ThreadSummary {
                     live: self.is_live(id),
                     meta,
