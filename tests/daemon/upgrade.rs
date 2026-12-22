@@ -532,7 +532,7 @@ fn without_a_readable_handover_the_next_version_starts_cold() {
         &format!(
             r#"echo "$*" > {args}
 while [ "$1" != --handover-fd ]; do set -- "$@" "$1"; shift; done
-eval "cat <&$2" > {kept}
+cat /dev/fd/$2 > {kept}
 exec 9</dev/null
 shift 2
 exec "$real" "$@" --handover-fd 9"#,
