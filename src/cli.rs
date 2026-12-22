@@ -82,6 +82,10 @@ pub struct Cli {
         default_missing_value = ""
     )]
     pub resume: Option<String>,
+
+    /// The state file of the capy that restarted into this one after `/update` (see ui/restart.rs)
+    #[arg(long, value_name = "FILE", hide = true, conflicts_with = "print")]
+    pub restore_ui: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -271,6 +275,19 @@ mod tests {
         assert!(!cli.print);
         assert!(cli.prompt.is_none());
         assert_eq!(cli.output_format, OutputFormat::Text);
+    }
+
+    /// Older versions restart into this one with exactly these arguments: they can't change
+    #[test]
+    fn the_restart_after_an_update_parses() {
+        let cli = parse(&["-r", "0193a5b2-7c3d", "--restore-ui", "/h/run/ui-7.json"]).unwrap();
+        assert_eq!(cli.launch(), Launch::Resume("0193a5b2-7c3d".into()));
+        assert_eq!(cli.restore_ui, Some(PathBuf::from("/h/run/ui-7.json")));
+        let cli = parse(&["--restore-ui", "/h/run/ui-7.json"]).unwrap();
+        assert_eq!(cli.launch(), Launch::New);
+        assert!(parse(&["-p", "x", "--restore-ui", "f"]).is_err());
+        let help = <Cli as clap::CommandFactory>::command().render_long_help();
+        assert!(!help.to_string().contains("restore-ui"));
     }
 
     #[test]

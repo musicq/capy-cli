@@ -79,6 +79,24 @@ impl ModelLabel {
         line.render(self.area, buf);
     }
 
+    /// The same, leaving `reserved` cells to its right free if the label still fits then: another label goes there.
+    /// Returns the cells used; more than border.width - reserved means there is no room for the other one
+    pub fn render_beside(
+        &mut self,
+        name: &ModelName,
+        border: Rect,
+        reserved: u16,
+        buf: &mut Buffer,
+    ) -> u16 {
+        let mut room = border;
+        room.width = border.width.saturating_sub(reserved);
+        if self.line(name, room.width).is_none() {
+            room = border;
+        }
+        self.render(name, room, buf);
+        self.area.width
+    }
+
     /// The longest form that fits in room cells, padded with one blank cell on each side.
     /// In order: provider/id · effort, id · effort, id, then the id cut with "…"; None if not even that fits
     fn line(&self, name: &ModelName, room: u16) -> Option<Line<'static>> {

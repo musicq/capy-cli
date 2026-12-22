@@ -41,7 +41,7 @@ fn main() -> ExitCode {
     if cli.print {
         return print(cli).into();
     }
-    match ui::run(cli.launch()) {
+    match ui::run(cli.launch(), cli.restore_ui) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("capy: {e}");

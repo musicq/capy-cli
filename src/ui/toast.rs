@@ -18,8 +18,9 @@ use super::theme::ACCENT;
 
 /// How long sliding in and sliding out take
 const SLIDE: Duration = Duration::from_millis(180);
-/// How long it stays once fully shown
+/// How long it stays once fully shown: at least this, longer for a text that takes longer to read
 const STAY: Duration = Duration::from_millis(1800);
+const STAY_PER_CHAR: Duration = Duration::from_millis(50);
 /// Frame interval while animating
 const FRAME: Duration = Duration::from_millis(16);
 /// Distance of the card from the top and right of the screen
@@ -54,6 +55,12 @@ struct Notice {
     shown_at: Instant,
 }
 
+impl Notice {
+    fn stay(&self) -> Duration {
+        STAY.max(STAY_PER_CHAR * self.text.chars().count() as u32)
+    }
+}
+
 /// Only one at a time: a new notification replaces the old one and restarts the animation
 #[derive(Default)]
 pub struct Toast {
@@ -78,14 +85,15 @@ impl Toast {
 
     /// How long until the next redraw is needed. None = no notification (or it's finished), no need to wake on a timer
     pub fn next_frame(&self) -> Option<Duration> {
-        let elapsed = self.current.as_ref()?.shown_at.elapsed();
+        let notice = self.current.as_ref()?;
+        let (elapsed, stay) = (notice.shown_at.elapsed(), notice.stay());
         if elapsed < SLIDE {
             // Sliding in
             Some(FRAME)
-        } else if elapsed < SLIDE + STAY {
+        } else if elapsed < SLIDE + stay {
             // Staying still: wake when it's time to slide out
-            Some(SLIDE + STAY - elapsed)
-        } else if elapsed < SLIDE + STAY + SLIDE {
+            Some(SLIDE + stay - elapsed)
+        } else if elapsed < SLIDE + stay + SLIDE {
             // Sliding out
             Some(FRAME)
         } else {
@@ -95,19 +103,39 @@ impl Toast {
 
     /// How much of the card shows now, 0..=1. None when finished
     fn visible(&self) -> Option<f32> {
-        let elapsed = self.current.as_ref()?.shown_at.elapsed();
+        let notice = self.current.as_ref()?;
+        let (elapsed, stay) = (notice.shown_at.elapsed(), notice.stay());
         let t = |d: Duration| d.as_secs_f32() / SLIDE.as_secs_f32();
         if elapsed < SLIDE {
             Some(ease_out(t(elapsed)))
-        } else if elapsed < SLIDE + STAY {
+        } else if elapsed < SLIDE + stay {
             Some(1.0)
-        } else if elapsed < SLIDE + STAY + SLIDE {
+        } else if elapsed < SLIDE + stay + SLIDE {
             // Sliding out = sliding in played backwards
-            Some(ease_out(1.0 - t(elapsed - SLIDE - STAY)))
+            Some(ease_out(1.0 - t(elapsed - SLIDE - stay)))
         } else {
             None
         }
     }
+}
+
+/// Break a text between words so that each line fits in `room` cells. A word longer than that is left whole (and cut
+/// when drawn); a text that fits is left exactly as it is
+fn wrap(text: &str, room: usize) -> Vec<String> {
+    if text.width() <= room {
+        return vec![text.to_string()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.width() + 1 + word.width() <= room => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
 }
 
 /// Easing: fast at the start, slow at the end (cubic ease-out), more natural than constant speed
@@ -123,13 +151,23 @@ impl Widget for &Toast {
         };
 
         // Card content: icon + text, one space on each side, plus the left and right borders
-        let line = Line::from(vec![
-            Span::styled(notice.kind.icon(), Style::new().fg(notice.kind.color())),
-            Span::raw(" "),
-            Span::raw(notice.text.as_str()),
-        ]);
-        let width = (line.width() as u16 + 4).min(area.width);
-        let height = 3;
+        // A text too long for the screen continues on more lines, under the first one's text
+        let room = usize::from(area.width.saturating_sub(MARGIN_RIGHT + 4 + 2)).max(1);
+        let lines: Vec<Line> = wrap(&notice.text, room)
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let icon = if i == 0 { notice.kind.icon() } else { " " };
+                Line::from(vec![
+                    Span::styled(icon, Style::new().fg(notice.kind.color())),
+                    Span::raw(" "),
+                    Span::raw(text),
+                ])
+            })
+            .collect();
+        let content = lines.iter().map(Line::width).max().unwrap_or(0);
+        let width = (content as u16 + 4).min(area.width);
+        let height = lines.len() as u16 + 2;
         if area.height < MARGIN_TOP + height {
             return;
         }
@@ -137,7 +175,7 @@ impl Widget for &Toast {
         // First draw the whole card on a separate small canvas
         let card_area = Rect::new(0, 0, width, height);
         let mut card = Buffer::empty(card_area);
-        Paragraph::new(line)
+        Paragraph::new(lines)
             .block(
                 Block::bordered()
                     .border_type(BorderType::Rounded)
@@ -198,6 +236,28 @@ mod tests {
                 assert!(last.symbol().width() <= 1, "{ms}ms: {:?}", last.symbol());
             }
         }
+    }
+
+    #[test]
+    fn long_texts_wrap_and_stay_longer() {
+        assert_eq!(wrap("a  b", 10), ["a  b"]);
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(
+            wrap("https://example.com x", 8),
+            ["https://example.com", "x"]
+        );
+        let mut toast = Toast::default();
+        toast.show(ToastKind::Error, "word ".repeat(20).trim());
+        toast.current.as_mut().unwrap().shown_at -= SLIDE + STAY + Duration::from_millis(100);
+        assert_eq!(toast.visible(), Some(1.0));
+        let area = Rect::new(0, 0, 40, 8);
+        let mut buf = Buffer::empty(area);
+        (&toast).render(area, &mut buf);
+        let screen: String = (0..8)
+            .flat_map(|y| (0..40).map(move |x| (x, y)))
+            .map(|pos| buf[pos].symbol())
+            .collect();
+        assert_eq!(screen.matches("word").count(), 20, "{screen}");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget};
+use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthStr;
 
 use super::theme::{ACCENT, MUTED, USAGE_COST, USAGE_DIM, USAGE_METER};
@@ -31,7 +32,8 @@ pub struct ModelUsage<'a> {
 }
 
 /// Which summary the border label shows; persists for the session
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UsageView {
     #[default]
     Tokens,
@@ -61,7 +63,7 @@ pub enum Cost {
 /// The usage meter on the input box's top border. Remembers its view, drawn area, hover and press state
 #[derive(Default)]
 pub struct UsageMeter {
-    view: UsageView,
+    pub view: UsageView,
     /// Billable DeepSeek requests across all models, separate from token counts.
     pub web_requests: u64,
     /// Where the meter was last drawn; empty when hidden (no usage yet, narrow terminal, or panel up)

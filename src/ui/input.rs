@@ -56,6 +56,18 @@ pub struct Submission {
     pub images: Vec<Attachment>,
 }
 
+/// What is in the input box, for another process to put back (ui/restart.rs): the text with its [image N]
+/// placeholders, and the images they stand for
+#[derive(Clone, Debug, Default)]
+pub struct Draft {
+    pub text: String,
+    /// Row and column, in characters
+    pub cursor: (usize, usize),
+    pub images: Vec<Attachment>,
+    /// The height set by dragging the top border, in text rows
+    pub lines: Option<u16>,
+}
+
 impl Default for InputBox {
     fn default() -> Self {
         Self {
@@ -118,6 +130,47 @@ impl InputBox {
         };
         self.images = submission.images;
         self.paste(&text);
+    }
+
+    pub fn draft(&self) -> Draft {
+        let DataCursor(row, col) = self.textarea.cursor();
+        Draft {
+            text: self.textarea.lines().join("\n"),
+            cursor: (row, col),
+            images: self.images.clone(),
+            lines: self.manual_lines,
+        }
+    }
+
+    /// Replace what's in the box with a draft
+    pub fn set_draft(&mut self, draft: Draft) {
+        self.browsing = None;
+        self.textarea = new_textarea();
+        self.textarea.insert_str(draft.text);
+        let (row, col) = draft.cursor;
+        // Jump stops at the ends of the text
+        self.textarea.move_cursor(CursorMove::Jump(
+            u16::try_from(row).unwrap_or(u16::MAX),
+            u16::try_from(col).unwrap_or(u16::MAX),
+        ));
+        self.images = draft.images;
+        self.manual_lines = draft.lines;
+    }
+
+    /// Whether the first line is exactly this command
+    pub fn first_line_is(&self, command: &str) -> bool {
+        self.textarea.lines()[0].trim() == command
+    }
+
+    /// Take the first line out. The rest stays as it is, placeholders and images included, with the cursor at its end
+    pub fn remove_first_line(&mut self) {
+        let lines = self.textarea.lines();
+        // The newline goes too, if there is one
+        let chars = lines[0].chars().count() + usize::from(lines.len() > 1);
+        self.textarea.move_cursor(CursorMove::Jump(0, 0));
+        self.textarea.delete_str(chars);
+        self.textarea.move_cursor(CursorMove::Bottom);
+        self.textarea.move_cursor(CursorMove::End);
     }
 
     /// Plain Up/Down with the input history (oldest first). Returns true when the key was used for the history;
@@ -509,6 +562,47 @@ mod tests {
             width,
             height: 10,
         }
+    }
+
+    #[test]
+    fn a_draft_moves_to_another_box() {
+        let mut input = InputBox::default();
+        input.paste("/update\nsee ");
+        input.attach(image(1));
+        input.paste(" and ");
+        input.attach(image(2));
+        input.paste("\nthänks");
+        input.manual_lines = Some(9);
+        assert!(input.first_line_is("/update") && !input.first_line_is("/up"));
+        input.remove_first_line();
+        assert_eq!(text(&input), "see [image 1] and [image 2]\nthänks");
+        assert_eq!(cursor(&input), (1, 6));
+        input.textarea.move_cursor(CursorMove::Jump(0, 4));
+
+        let mut other = InputBox::default();
+        other.paste("something else");
+        other.set_draft(input.draft());
+        assert_eq!(text(&other), text(&input));
+        assert_eq!(cursor(&other), (0, 4));
+        assert_eq!(other.manual_lines, Some(9));
+        let sent = other.submit().unwrap();
+        assert_eq!(sent.images.len(), 2);
+        assert_eq!(sent.images[1].data, "image-2");
+
+        // Only the command: an empty box is left
+        input.set_draft(Draft {
+            text: "/update".into(),
+            ..Draft::default()
+        });
+        input.remove_first_line();
+        assert_eq!(text(&input), "");
+        // A cursor that isn't in the text stops at its end
+        input.set_draft(Draft {
+            text: "ab".into(),
+            cursor: (7, 70_000),
+            ..Draft::default()
+        });
+        assert_eq!(cursor(&input), (0, 2));
     }
 
     fn text(input: &InputBox) -> String {

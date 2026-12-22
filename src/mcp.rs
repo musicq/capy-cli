@@ -169,6 +169,11 @@ pub async fn shutdown() {
     global().shutdown().await
 }
 
+/// Connect the servers again after `shutdown`, for a restart that didn't happen
+pub fn restart(runtime: &Handle) {
+    global().reconnect(runtime);
+}
+
 /// The client side of the handshake: capy's name and no optional capabilities (no sampling, roots...)
 #[derive(Clone)]
 struct Client;
@@ -194,6 +199,8 @@ struct Mcp {
     path: String,
     /// The connect tasks, aborted at shutdown if still running
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Kept for reconnect
+    notices: OnceLock<Sender<Notice>>,
 }
 
 /// Shared with the connect tasks, which add each server's tools
@@ -267,6 +274,7 @@ impl Mcp {
             warning,
             path,
             tasks: Mutex::new(Vec::new()),
+            notices: OnceLock::new(),
         }
     }
 
@@ -280,7 +288,22 @@ impl Mcp {
         Self::new(loaded.servers, warning, shown)
     }
 
+    /// Start over: every enabled server connects again and lists its tools anew, under the same names
+    fn reconnect(&self, runtime: &Handle) {
+        let Some(notices) = self.notices.get() else {
+            return;
+        };
+        lock(&self.tools).clear();
+        for server in &self.servers {
+            if server.config.enabled {
+                *lock(&server.state) = State::Connecting;
+            }
+        }
+        self.connect_all(runtime, notices.clone());
+    }
+
     fn connect_all(&self, runtime: &Handle, notices: Sender<Notice>) {
+        let _ = self.notices.set(notices.clone());
         let mut tasks = lock(&self.tasks);
         for server in &self.servers {
             if !server.config.enabled {
@@ -960,6 +983,20 @@ mod tests {
         }
         let result = mcp.call(&echo).await;
         assert!(result.is_error, "{}", result.content);
+
+        // A restart that didn't happen connects them again: the same tools, once
+        mcp.reconnect(&Handle::current());
+        assert!(mcp.connecting());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while mcp.connecting() {
+            assert!(Instant::now() < deadline, "servers didn't come back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let again: Vec<_> = mcp.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(again, names);
+        let result = mcp.call(&echo).await;
+        assert_eq!(result.content, "echo: hi there");
+        mcp.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

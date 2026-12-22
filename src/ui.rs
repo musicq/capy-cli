@@ -10,10 +10,12 @@ mod messages;
 mod model_label;
 mod model_picker;
 mod pointer;
+mod restart;
 mod theme;
 mod thread_picker;
 mod toast;
 mod turn;
+mod update;
 pub(crate) mod usage_meter;
 
 use std::collections::{HashMap, HashSet};
@@ -62,6 +64,7 @@ use theme::{ACCENT, MUTED};
 use thread_picker::{ThreadAction, ThreadPicker, ThreadRow};
 use toast::{Toast, ToastKind};
 use turn::TurnView;
+use update::Updates;
 use usage_meter::{ModelUsage, UsageMeter};
 
 /// Whether a slash name ("/model") is one of the TUI's own commands. They win over a skill of the same name,
@@ -70,8 +73,9 @@ pub(crate) fn is_builtin_command(slash_name: &str) -> bool {
     commands::is_builtin(slash_name)
 }
 
-/// The TUI: draws one session and sends it what the user does. `launch` says which thread it opens with
-pub fn run(launch: Launch) -> io::Result<()> {
+/// The TUI: draws one session and sends it what the user does. `launch` says which thread it opens with.
+/// `restore`: the state file of the version that restarted into this one (see restart.rs)
+pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
     let registry = &*llm::REGISTRY;
     let settings = registry.threads();
     let store = ThreadStore::from_env(settings.persist);
@@ -83,6 +87,15 @@ pub fn run(launch: Launch) -> io::Result<()> {
     {
         notes.push(format!("⚠ Couldn't remove old threads: {e}"));
     }
+    let restored = restore.as_deref().and_then(|file| {
+        restart::read(file)
+            .inspect_err(|e| {
+                notes.push(format!(
+                    "⚠ The input box from before the update couldn't be restored: {e:#}"
+                ));
+            })
+            .ok()
+    });
     // Open the thread before the terminal is taken over, so a refusal is an ordinary error message
     let mut pick = false;
     let resume = match launch {
@@ -104,9 +117,17 @@ pub fn run(launch: Launch) -> io::Result<()> {
             let found = crate::thread::pick(store, &prompt.history_dir(), wanted)
                 .map_err(|e| io::Error::other(e.to_string()))?;
             match found {
-                Some(id) => {
-                    Some(session::open(store, id).map_err(|e| io::Error::other(e.to_string()))?)
-                }
+                Some(id) => match session::open(store, id) {
+                    Ok(resume) => Some(resume),
+                    // Don't drop the user into the shell after an update: go on with their draft in a new thread
+                    Err(e) if restored.is_some() => {
+                        notes.push(format!(
+                            "⚠ Couldn't reopen the thread: {e}. This is a new one; try /resume"
+                        ));
+                        None
+                    }
+                    Err(e) => return Err(io::Error::other(e.to_string())),
+                },
                 None => {
                     notes.push("No earlier thread in this project; this is a new one".to_string());
                     None
@@ -130,7 +151,33 @@ pub fn run(launch: Launch) -> io::Result<()> {
     if pick {
         app.open_thread_picker();
     }
-    let result = ratatui::run(|terminal| {
+    if let Some(state) = restored {
+        app.restore_ui(state);
+    }
+    if let Some(file) = &restore {
+        restart::discard(file);
+    }
+    let result = loop {
+        let result = in_terminal(&mut app);
+        if result.is_err() || !app.is_restarting() {
+            break result;
+        }
+        // Comes back only if the new version couldn't be started: carry on with this one
+        app.restart(restart::exec);
+    };
+    // Cancel a running turn (recorded as cancelled), flush the journal and release the thread
+    app.client.close_blocking();
+    // After the terminal is restored: stopping MCP servers can take a moment
+    app.runtime.block_on(crate::mcp::shutdown());
+    if let Some((id, true)) = app.thread {
+        println!("Thread {} saved. Continue: capy -c", id.short());
+    }
+    result
+}
+
+/// Take over the terminal, run the App until it exits, and give the terminal back
+fn in_terminal(app: &mut App) -> io::Result<()> {
+    ratatui::run(|terminal| {
         // In normal mode the terminal sends the same byte for Enter and Shift+Enter, so the program can't tell them apart.
         // Terminals that support the kitty keyboard protocol (kitty, Ghostty, WezTerm, recent iTerm2...) can turn on
         // "disambiguate" mode, so Shift+Enter carries SHIFT. It must be turned off before exiting, to restore the terminal
@@ -159,15 +206,7 @@ pub fn run(launch: Launch) -> io::Result<()> {
             execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
         }
         result
-    });
-    // Cancel a running turn (recorded as cancelled), flush the journal and release the thread
-    app.client.close_blocking();
-    // After the terminal is restored: stopping MCP servers can take a moment
-    app.runtime.block_on(crate::mcp::shutdown());
-    if let Some((id, true)) = app.thread {
-        println!("Thread {} saved. Continue: capy -c", id.short());
-    }
-    result
+    })
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -306,9 +345,12 @@ struct App {
     header_dir: String,
     /// Keep waking to show MCP notices until then (see next_wakeup)
     mcp_awake_until: Instant,
-    /// The background update check's one line ("capy 0.4.0 is available — run `capy update`"), if it runs.
-    /// Client side: it is about this executable, not the session
-    update_notice: Option<std::sync::mpsc::Receiver<String>>,
+    /// The update watcher and the label `↑ 0.4.0`. Client side: it is about this executable, not the session
+    updates: Updates,
+    /// The line about an update capy can't install itself, until it can go into the message area
+    update_hint: Option<String>,
+    /// `/update` was accepted: leave the terminal and restart into the new version
+    restart: Option<restart::Restart>,
     /// Agent runs the session hands to tests instead of running the agent; kept so they stay open
     #[cfg(test)]
     _manual_runs: std::sync::mpsc::Receiver<session::ManualRun>,
@@ -486,10 +528,10 @@ impl App {
         let splash =
             Splash::new(!cfg!(test) && header::splash_wanted(std::env::var_os("CAPY_NO_SPLASH")));
         // Tests build whole Apps; they must never check for updates or touch ~/.capy
-        let update_notice = if cfg!(test) {
-            None
+        let updates = if cfg!(test) {
+            Updates::default()
         } else {
-            crate::update::spawn_background(runtime.handle())
+            Updates::new(crate::update::Context::new(), runtime.handle())
         };
         let mut app = App {
             messages: MessageList::default(),
@@ -520,7 +562,9 @@ impl App {
             splash,
             header_dir,
             mcp_awake_until: Instant::now(),
-            update_notice,
+            updates,
+            update_hint: None,
+            restart: None,
             #[cfg(test)]
             _manual_runs: manual_runs,
         };
@@ -555,7 +599,7 @@ impl App {
         self.usage_meter.web_requests = snapshot.web_requests;
         self.running = (snapshot.state != State::Idle).then(RunningTurn::default);
         for warning in snapshot.warnings {
-            self.messages.push(Role::Assistant, warning);
+            self.messages.push_local(Role::Assistant, warning);
         }
         self.receive_events();
         self.update_header();
@@ -689,7 +733,7 @@ impl App {
             if self.receive_events() {
                 redraw = true;
             }
-            if self.receive_update_notice() {
+            if self.receive_updates() {
                 redraw = true;
             }
             // A new splash frame is due, or the model changed: the header changed, draw it.
@@ -735,17 +779,12 @@ impl App {
         // the last one can arrive a moment after the last server is done: keep waking a little longer
         let connecting = (crate::mcp::connecting() || Instant::now() < self.mcp_awake_until)
             .then_some(Duration::from_millis(200));
-        // And until the update check has answered
-        let checking = self
-            .update_notice
-            .is_some()
-            .then_some(Duration::from_millis(500));
         [
             self.toast.next_frame(),
             self.messages.next_tick(),
             waiting,
             connecting,
-            checking,
+            self.updates.next_wakeup(),
             self.splash.next_frame(),
         ]
         .into_iter()
@@ -810,6 +849,8 @@ impl App {
                     && self
                         .input
                         .recall(key.code == KeyCode::Up, self.inputs.entries()) => {}
+            // `/update` doesn't send the box: what's below that line is a draft to keep
+            KeyCode::Enter if key.modifiers.is_empty() && self.update_line() => {}
             // All other keys go to the input box
             _ => {
                 if let Some(submission) = self.input.handle_key(key) {
@@ -864,6 +905,9 @@ impl App {
     /// Choosing a popup row: complete it and send it as if typed. "/con" runs /config, "/mo" opens the model picker
     fn run_item(&mut self, item: &Item) {
         self.input.replace_first_line(&item.label);
+        if self.update_line() {
+            return;
+        }
         if let Some(submission) = self.input.submit() {
             self.submit(submission);
         }
@@ -876,6 +920,10 @@ impl App {
         // While a panel is up the label isn't shown, its area is empty and it gets no clicks
         if self.model_label.handle_mouse(mouse) {
             self.open_picker();
+        }
+        // The update label next to it, like typing /update
+        if self.updates.handle_mouse(mouse) {
+            self.update_and_restart();
         }
         // The command popup lies over the message area: over it, the mouse is the popup's, unless a selection drag
         // in the message area is going on. A click on a row runs it, like Enter
@@ -994,7 +1042,10 @@ impl App {
             Pointer::Hand
         } else if self.command_popup.contains(pos) || self.messages.on_scrollbar(pos) {
             Pointer::Arrow
-        } else if self.messages.on_toggle(pos) || self.model_label.contains(pos) {
+        } else if self.messages.on_toggle(pos)
+            || self.model_label.contains(pos)
+            || self.updates.contains(pos)
+        {
             Pointer::Hand
         } else {
             Pointer::Text
@@ -1240,7 +1291,7 @@ impl App {
             }
             Err(e) => format!("⚠ {}", e.message),
         };
-        self.messages.push(Role::Assistant, reply);
+        self.messages.push_local(Role::Assistant, reply);
     }
 
     /// The markdown /config, /skills or /mcp shows: the session's view, which is the one in effect
@@ -1373,26 +1424,6 @@ impl App {
         }
     }
 
-    /// The update check's line, once: a toast, and a note in the message area that stays (never sent to the model)
-    fn receive_update_notice(&mut self) -> bool {
-        let Some(receiver) = &self.update_notice else {
-            return false;
-        };
-        match receiver.try_recv() {
-            Ok(text) => {
-                self.update_notice = None;
-                self.toast.show(ToastKind::Success, text.clone());
-                self.messages.push(Role::Assistant, format!("↑ {text}"));
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.update_notice = None;
-                false
-            }
-        }
-    }
-
     /// The model or thread picker is up in place of the input box
     fn panel_open(&self) -> bool {
         self.picker.is_some() || self.thread_picker.is_some()
@@ -1469,6 +1500,7 @@ impl App {
         // invisible label can't be hovered or clicked
         if self.is_asking() || self.panel_open() {
             self.model_label.hide();
+            self.updates.hide();
             self.usage_meter.hide();
         }
         // With the approval panel or the picker up, the popup isn't drawn: this also forgets where it was, for the mouse
@@ -1496,7 +1528,15 @@ impl App {
                 id: &self.model.id,
                 effort: self.model.effort,
             };
-            self.model_label.render(&model, border, frame.buffer_mut());
+            // The update label goes right after it
+            let used = self.model_label.render_beside(
+                &model,
+                border,
+                self.updates.width(),
+                frame.buffer_mut(),
+            );
+            let rest = Rect::new(border.x + used, border.y, border.width - used, 1);
+            self.updates.render(rest, frame.buffer_mut());
             // The request status and elapsed seconds sit on the left of the top border.
             let top_border = Rect::new(
                 bottom_area.x + 2,
@@ -1796,7 +1836,7 @@ mod tests {
     }
 
     /// The whole screen as text, one string per row
-    fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    pub(super) fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let frame = terminal.draw(|frame| app.render(frame)).unwrap();
         (0..height)
@@ -1804,7 +1844,7 @@ mod tests {
             .collect()
     }
 
-    fn key(app: &mut App, code: KeyCode) {
+    pub(super) fn key(app: &mut App, code: KeyCode) {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
         // The event loop brings the header up to date at the top of every round
         app.update_header();
@@ -1974,7 +2014,7 @@ mod tests {
     }
 
     /// The bottom row (the input box's bottom border) at this width, 24 rows high
-    fn bottom_row(app: &mut App, width: u16) -> String {
+    pub(super) fn bottom_row(app: &mut App, width: u16) -> String {
         screen(app, width, 24).pop().unwrap()
     }
 
@@ -2046,7 +2086,7 @@ mod tests {
         assert!(!app.model_label.contains(Position::new(5, 23)));
     }
 
-    fn send(app: &mut App, text: &str) {
+    pub(super) fn send(app: &mut App, text: &str) {
         app.send(Submission {
             text: text.into(),
             images: vec![],
@@ -2054,7 +2094,7 @@ mod tests {
         app.update_header();
     }
 
-    fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+    pub(super) fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
         let event = MouseEvent {
             kind,
             column,
@@ -2065,7 +2105,7 @@ mod tests {
         app.update_header();
     }
 
-    fn click(app: &mut App, column: u16, row: u16) {
+    pub(super) fn click(app: &mut App, column: u16, row: u16) {
         mouse(
             app,
             MouseEventKind::Down(event::MouseButton::Left),
@@ -2089,7 +2129,7 @@ mod tests {
     }
 
     /// The row of the screen that contains text
-    fn row_of(rows: &[String], text: &str) -> u16 {
+    pub(super) fn row_of(rows: &[String], text: &str) -> u16 {
         rows.iter().position(|row| row.contains(text)).unwrap() as u16
     }
 
@@ -2606,7 +2646,7 @@ mod tests {
         assert!(text.contains("type /model to choose one"), "{text}");
     }
 
-    fn typed(app: &mut App, text: &str) {
+    pub(super) fn typed(app: &mut App, text: &str) {
         for c in text.chars() {
             key(app, KeyCode::Char(c));
         }
@@ -2642,34 +2682,38 @@ mod tests {
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
         // Right above the input box, from its left edge; the input box stays where it was
-        assert!(rows[10].starts_with("╭──"), "{rows:#?}");
+        assert!(rows[9].starts_with("╭──"), "{rows:#?}");
         assert_eq!(
-            rows[11].trim_end(),
+            rows[10].trim_end(),
             "│ › /model   Switch model                │"
         );
         assert_eq!(
-            rows[12].trim_end(),
+            rows[11].trim_end(),
             "│   /effort  Change thinking effort      │"
         );
         assert_eq!(
-            rows[13].trim_end(),
+            rows[12].trim_end(),
             "│   /config  Show config and key sources │"
         );
         assert_eq!(
-            rows[14].trim_end(),
+            rows[13].trim_end(),
             "│   /skills  List loaded skills          │"
         );
         assert_eq!(
-            rows[15].trim_end(),
+            rows[14].trim_end(),
             "│   /mcp     Show MCP servers and tools  │"
         );
         assert_eq!(
-            rows[16].trim_end(),
+            rows[15].trim_end(),
             "│   /new     Start a new thread          │"
         );
         assert_eq!(
-            rows[17].trim_end(),
+            rows[16].trim_end(),
             "│   /resume  Resume an earlier thread    │"
+        );
+        assert_eq!(
+            rows[17].trim_end(),
+            "│   /update  Restart into a new version  │"
         );
         assert!(rows[18].starts_with("╰ ↑↓ choose · Enter select · Esc close ──╯"));
         assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
@@ -2693,14 +2737,14 @@ mod tests {
         typed(&mut app, "/");
         // Up from the first wraps to the last; the input box keeps its text
         key(&mut app, KeyCode::Up);
-        assert!(popup_rows(&mut app)[6].contains("› /resume"));
+        assert!(popup_rows(&mut app)[7].contains("› /update"));
         key(&mut app, KeyCode::Down);
         assert!(popup_rows(&mut app)[0].contains("› /model"));
         ctrl(&mut app, 'n');
         assert!(popup_rows(&mut app)[1].contains("› /effort"));
         ctrl(&mut app, 'p');
         ctrl(&mut app, 'p');
-        assert!(popup_rows(&mut app)[6].contains("› /resume"));
+        assert!(popup_rows(&mut app)[7].contains("› /update"));
         assert_eq!(app.input.command_line(), Some("/"));
         // A recalled command isn't offered: Up and Down keep going through the history
         let mut app = App::new().unwrap();
@@ -2884,7 +2928,7 @@ mod tests {
         assert!(popup_rows(&mut app)[2].contains("› /config"));
         // The border is the popup's too: an arrow, and it doesn't start a selection in the message area
         mouse(&mut app, MouseEventKind::Moved, 6, skills_row + 1);
-        let border = popup_row_of(&rows, "/resume") + 1;
+        let border = popup_row_of(&rows, "/update") + 1;
         mouse(&mut app, MouseEventKind::Moved, 6, border);
         assert_eq!(app.pointer, Pointer::Arrow);
         // A command runs
@@ -3259,6 +3303,10 @@ mod tests {
         assert!(rows[3].contains("/skills"));
         assert!(rows[4].contains("/mcp"));
         assert!(rows[6].contains("/resume"));
+        assert!(rows[7].contains("/update"));
+        // Up wraps to the last row, past the eight that fit
+        key(&mut app, KeyCode::Up);
+        let rows = popup_rows(&mut app);
         assert!(rows[7].contains("/review"));
         assert!(rows[7].contains("Review code for bugs"));
         key(&mut app, KeyCode::Esc);
@@ -3315,7 +3363,7 @@ mod tests {
     // ---- threads: replay, /new, /resume ----
 
     /// An App on a scripted model that really runs the agent, keeping its threads in `store`
-    fn threaded_app(
+    pub(super) fn threaded_app(
         model: &'static llm::Model,
         store: &ThreadStore,
         resume: Option<session::Resume>,
@@ -3334,19 +3382,19 @@ mod tests {
         .unwrap()
     }
 
-    fn temp_store() -> (tempfile::TempDir, ThreadStore) {
+    pub(super) fn temp_store() -> (tempfile::TempDir, ThreadStore) {
         let dir = tempfile::tempdir().unwrap();
         let store = ThreadStore::new(crate::paths::Home::new(dir.path().join("capy")));
         (dir, store)
     }
 
-    fn scripted(lines: &[serde_json::Value]) -> &'static llm::Model {
+    pub(super) fn scripted(lines: &[serde_json::Value]) -> &'static llm::Model {
         let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
         Box::leak(Box::new(llm::scripted::model(&text.join("\n")).unwrap()))
     }
 
     /// Take in the session's events until the running turn is over
-    fn finish_turn(app: &mut App) {
+    pub(super) fn finish_turn(app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while app.running.is_some() {
             assert!(Instant::now() < deadline, "the turn didn't end");

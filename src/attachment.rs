@@ -11,6 +11,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use image::{DynamicImage, ImageFormat};
 
+use crate::session::ImageIn;
+
 /// Longest side at most this many pixels. Anthropic recommends at most 1568; larger images get shrunk by the server anyway, wasting tokens
 const MAX_SIDE: u32 = 1568;
 /// Raw image at most this big. Anthropic's limit is 5MB per image; above that, PNG becomes JPEG
@@ -25,6 +27,33 @@ pub struct Attachment {
     pub data: String,
     pub width: u32,
     pub height: u32,
+}
+
+impl Attachment {
+    /// As it goes to the session, or to a file
+    pub fn to_wire(&self) -> ImageIn {
+        ImageIn {
+            mime: self.mime.to_string(),
+            data: self.data.clone(),
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    /// Back from a file. None for a type capy never attaches
+    pub fn from_wire(image: ImageIn) -> Option<Self> {
+        let mime = match image.mime.as_str() {
+            "image/png" => "image/png",
+            "image/jpeg" => "image/jpeg",
+            _ => return None,
+        };
+        Some(Self {
+            mime,
+            data: image.data,
+            width: image.width,
+            height: image.height,
+        })
+    }
 }
 
 /// The label shown on screen for an image of this size

@@ -180,6 +180,26 @@ impl Document {
 }
 
 impl Document {
+    /// How many lines the header takes, its empty line included
+    pub fn header_rows(&self) -> usize {
+        match self.lines.iter().take_while(|line| line.bleed).count() {
+            0 => 0,
+            rows => rows + 1,
+        }
+    }
+
+    /// The lines of a message, the empty line after it included. None if it has none (inside a closed run)
+    pub fn rows_of(&self, msg: usize) -> Option<Range<usize>> {
+        let header = self.header_rows();
+        let lines = &self.lines[header..];
+        let start = lines.iter().position(|line| line.msg == msg)?;
+        let len = lines[start..]
+            .iter()
+            .take_while(|line| line.msg == msg)
+            .count();
+        Some(header + start..header + start + len)
+    }
+
     /// Put the header's lines in front of the messages, followed by the usual empty line. They are all decoration
     /// (no source), so the header scrolls with the conversation but can't be selected or copied, like the empty
     /// lines between messages. They are tagged with message 0, which is harmless: lines without content never take part in selection

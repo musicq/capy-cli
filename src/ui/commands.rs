@@ -13,6 +13,9 @@ use crate::skills;
 /// Maximum terminal columns for a skill description in the slash popup.
 const SKILL_DESCRIPTION_WIDTH: usize = 56;
 
+/// `/update`. App handles it before a message is sent, so that a draft below it stays (see restart.rs)
+pub const UPDATE: &str = "/update";
+
 pub struct Command {
     /// With the slash, e.g. "/model"
     pub name: &'static str,
@@ -49,9 +52,9 @@ pub const COMMANDS: &[Command] = &[
         listed: true,
         takes_args: false,
         run: |app, _, text| {
-            app.messages.push(Role::User, text);
+            app.messages.push_local(Role::User, text);
             let markdown = app.info(Topic::Config);
-            app.messages.push(Role::Assistant, markdown);
+            app.messages.push_local(Role::Assistant, markdown);
         },
     },
     Command {
@@ -60,9 +63,9 @@ pub const COMMANDS: &[Command] = &[
         listed: true,
         takes_args: false,
         run: |app, _, text| {
-            app.messages.push(Role::User, text);
+            app.messages.push_local(Role::User, text);
             let markdown = app.info(Topic::Skills);
-            app.messages.push(Role::Assistant, markdown);
+            app.messages.push_local(Role::Assistant, markdown);
         },
     },
     Command {
@@ -71,9 +74,9 @@ pub const COMMANDS: &[Command] = &[
         listed: true,
         takes_args: false,
         run: |app, _, text| {
-            app.messages.push(Role::User, text);
+            app.messages.push_local(Role::User, text);
             let markdown = app.info(Topic::Mcp);
-            app.messages.push(Role::Assistant, markdown);
+            app.messages.push_local(Role::Assistant, markdown);
         },
     },
     Command {
@@ -94,14 +97,21 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: UPDATE,
+        description: "Restart into a new version",
+        listed: true,
+        takes_args: false,
+        run: |app, _, _| app.update_and_restart(),
+    },
+    Command {
         name: "/md",
         description: "Markdown rendering demo",
         listed: false,
         takes_args: false,
         run: |app, _, text| {
-            app.messages.push(Role::User, text);
+            app.messages.push_local(Role::User, text);
             app.messages
-                .push(Role::Assistant, MARKDOWN_DEMO.to_string());
+                .push_local(Role::Assistant, MARKDOWN_DEMO.to_string());
         },
     },
 ];
@@ -135,7 +145,7 @@ fn run_model(app: &mut App, args: Option<&str>, text: String) {
     match args.and_then(|args| args.split_whitespace().next()) {
         None => app.open_picker(),
         Some(name) => {
-            app.messages.push(Role::User, text);
+            app.messages.push_local(Role::User, text);
             app.switch_model(name);
         }
     }
@@ -255,6 +265,8 @@ mod tests {
         assert_eq!(parse("/md").unwrap().0.name, "/md");
         assert_eq!(parse("/new").unwrap().0.name, "/new");
         assert!(parse("/new thread please").is_none());
+        assert_eq!(parse("/update").unwrap().0.name, "/update");
+        assert!(parse("/update the readme").is_none());
         let (command, args) = parse("/resume 0193a5b2").unwrap();
         assert_eq!((command.name, args), ("/resume", Some("0193a5b2")));
         assert_eq!(parse("/resume").unwrap().1, None);
@@ -277,9 +289,10 @@ mod tests {
         assert_eq!(
             names("/"),
             [
-                "/model", "/effort", "/config", "/skills", "/mcp", "/new", "/resume"
+                "/model", "/effort", "/config", "/skills", "/mcp", "/new", "/resume", "/update"
             ]
         );
+        assert_eq!(names("/u"), ["/update"]);
         assert_eq!(names("/m"), ["/model", "/mcp"]);
         assert_eq!(names("/n"), ["/new"]);
         assert_eq!(names("/r"), ["/resume"]);
@@ -309,13 +322,13 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "/model", "/effort", "/config", "/skills", "/mcp", "/new", "/resume", "/alpha",
-                "/review"
+                "/model", "/effort", "/config", "/skills", "/mcp", "/new", "/resume", "/update",
+                "/alpha", "/review"
             ]
         );
-        assert_eq!(items[7].description, "Short description");
-        assert!(items[8].description.ends_with('…'));
-        assert!(items[8].description.len() <= SKILL_DESCRIPTION_WIDTH + '…'.len_utf8());
+        assert_eq!(items[8].description, "Short description");
+        assert!(items[9].description.ends_with('…'));
+        assert!(items[9].description.len() <= SKILL_DESCRIPTION_WIDTH + '…'.len_utf8());
         assert_eq!(
             completions("/Rev", &catalog)
                 .into_iter()

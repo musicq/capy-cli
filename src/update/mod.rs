@@ -20,7 +20,7 @@ mod manifest;
 use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Args;
@@ -248,7 +248,7 @@ impl InstallKind {
             Self::Managed => "run `capy update`",
             Self::Dev => "this is a development build; rebuild it",
             Self::Homebrew => "brew upgrade capy",
-            Self::Cargo => "cargo install capy-cli",
+            Self::Cargo => "cargo install --locked --git https://github.com/musicq/capy-cli",
             Self::Npm => "update it with npm",
             Self::Other => {
                 "update it the way you installed it, or reinstall with https://github.com/musicq/capy-cli/releases/latest/download/install.sh"
@@ -388,6 +388,19 @@ impl State {
         install::write_atomic(&Self::path(home), &bytes)
     }
 
+    /// Whether a background check is due: none was made, by any capy on this machine, for `interval` seconds
+    fn due(&self, interval: u64) -> bool {
+        self.last_check
+            .is_none_or(|last| now_secs().saturating_sub(last) >= interval)
+    }
+
+    /// When `update.json` last changed; None if it doesn't exist
+    fn modified(home: &Path) -> Option<SystemTime> {
+        std::fs::metadata(Self::path(home))
+            .and_then(|meta| meta.modified())
+            .ok()
+    }
+
     /// Remember a verified manifest's version
     fn saw(&mut self, version: &Version) {
         if self.highest_seen.as_ref().is_none_or(|seen| version > seen) {
@@ -408,41 +421,131 @@ pub fn now_secs() -> u64 {
 // ---------------------------------------------------------------------------------------------------------------
 // The TUI hook
 
-/// Start the background check for the TUI: at most one network request per interval per machine, nothing when
-/// updates are off, in CI or for development builds. The receiver gets one line to show, at most once, e.g.
-/// "capy 0.4.0 is available — run `capy update`". In `auto` mode a managed install is staged first, so the line
-/// says it is installed and the next start uses it
-pub fn spawn_background(runtime: &tokio::runtime::Handle) -> Option<mpsc::Receiver<String>> {
-    let ctx = Context::new()?;
+/// How often an open TUI looks at `update.json` for another process's work, and whether a check is due
+const WATCH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What the TUI should show about updates
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// `current` points at this version, which isn't the one running: restarting switches to it
+    Staged(Version),
+    /// Nothing to restart into; one line that says what the user can do
+    Hint(String),
+}
+
+/// Follow updates for as long as the TUI is open: a check at start and whenever one is due (at most one network
+/// request per interval per machine), and a look at `update.json` once a minute to notice what another capy
+/// staged. The receiver gets what there is to show each time that changes, starting with the first round's
+/// answer; None means nothing (any more). No watcher at all when updates are off, in CI or for development builds
+pub fn spawn_watcher(
+    ctx: Arc<Context>,
+    runtime: &tokio::runtime::Handle,
+) -> Option<mpsc::Receiver<Option<Notice>>> {
     if !ctx.background_allowed() {
         return None;
     }
     let (tx, rx) = mpsc::channel();
-    runtime.spawn(async move {
-        if let Some(text) = background(&ctx).await {
-            let _ = tx.send(text);
-        }
-    });
+    runtime.spawn(watch(ctx, tx, WATCH_INTERVAL));
     Some(rx)
 }
 
+/// The watcher's loop. Ends when the receiver is gone
+pub(crate) async fn watch(ctx: Arc<Context>, tx: mpsc::Sender<Option<Notice>>, every: Duration) {
+    // When this process last ran a round of its own. update.json normally says when a check is due, but if it
+    // can't be written, every minute would look due
+    let mut last_round: Option<u64> = None;
+    let mut seen = None;
+    let mut said = None;
+    loop {
+        // Read before looking, so a change made meanwhile is noticed next time
+        let modified = State::modified(&ctx.home);
+        let interval = ctx.settings.check_interval.as_secs();
+        let round = match last_round {
+            None => true,
+            Some(last) => {
+                now_secs().saturating_sub(last) >= interval && State::load(&ctx.home).due(interval)
+            }
+        };
+        let notice = if round {
+            last_round = Some(now_secs());
+            Some(background(&ctx).await)
+        } else if modified != seen {
+            Some(glance(&ctx))
+        } else {
+            None
+        };
+        seen = modified;
+        if let Some(notice) = notice
+            && said.as_ref() != Some(&notice)
+        {
+            if tx.send(notice.clone()).is_err() {
+                return;
+            }
+            said = Some(notice);
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 /// One background round: check if due, stage in `auto` mode, and say what the user should know
-pub async fn background(ctx: &Context) -> Option<String> {
-    let mut state = State::load(&ctx.home);
-    let due = state.last_check.is_none_or(|last| {
-        now_secs().saturating_sub(last) >= ctx.settings.check_interval.as_secs()
-    });
+pub async fn background(ctx: &Context) -> Option<Notice> {
     let mut release = None;
-    if due && let Ok(Outcome::Available(found)) = check::check(ctx, false).await {
+    if State::load(&ctx.home).due(ctx.settings.check_interval.as_secs())
+        && let Ok(Outcome::Available(found)) = check::check(ctx, false).await
+    {
         release = Some(found);
     }
-    // Another TUI may have checked (and installed) already
-    state = State::load(&ctx.home);
-    let version = match (&release, &ctx.settings.pin) {
-        (Some(release), _) => release.version.clone(),
-        (None, Some(_)) => return None,
-        (None, None) => {
-            let latest = state.latest.clone()?;
+    if ctx.kind == InstallKind::Managed
+        && ctx.settings.mode == Mode::Auto
+        && let Some(release) = &release
+        && install::current_version(&ctx.home).as_ref() != Some(&release.version)
+    {
+        // A failure is recorded in update.json, and the user is told to run `capy update`, which shows it
+        let _ = install::install(ctx, release).await;
+    }
+    if let Some(version) = staged(ctx) {
+        return Some(Notice::Staged(version));
+    }
+    available(ctx, release.map(|release| release.version))
+}
+
+/// What another capy's change to `update.json` means here, without any network. In `auto` mode a version that is
+/// known but not staged is no news: whoever found it is installing it right now
+fn glance(ctx: &Context) -> Option<Notice> {
+    if let Some(version) = staged(ctx) {
+        return Some(Notice::Staged(version));
+    }
+    if ctx.kind == InstallKind::Managed && ctx.settings.mode == Mode::Auto {
+        return None;
+    }
+    available(ctx, None)
+}
+
+/// The version a restart would switch to: what `current` points at, when that is newer than the running one (or
+/// the pinned one). After a rollback `current` is older, and there is nothing to offer. Only managed installs:
+/// the others don't start through `current`
+pub fn staged(ctx: &Context) -> Option<Version> {
+    if ctx.kind != InstallKind::Managed {
+        return None;
+    }
+    let current = install::current_version(&ctx.home)?;
+    let wanted = current > ctx.running
+        || (current != ctx.running && ctx.settings.pin.as_ref() == Some(&current));
+    let usable = wanted
+        && ctx.home.join("current/capy").is_file()
+        && !State::load(&ctx.home).bad.contains(&current);
+    usable.then_some(current)
+}
+
+/// The line about a newer version that isn't staged. `found`: what this round's check offered; without one, the
+/// last answer anyone on this machine got
+fn available(ctx: &Context, found: Option<Version>) -> Option<Notice> {
+    let version = match found {
+        Some(version) => version,
+        None if ctx.settings.pin.is_some() => return None,
+        None => {
+            let state = State::load(&ctx.home);
+            let latest = state.latest?;
             if latest <= ctx.running || state.skip.contains(&latest) || state.bad.contains(&latest)
             {
                 return None;
@@ -450,24 +553,19 @@ pub async fn background(ctx: &Context) -> Option<String> {
             latest
         }
     };
-    if ctx.kind != InstallKind::Managed {
-        return Some(format!("capy {version} is available: {}", ctx.kind.hint()));
-    }
-    if install::current_version(&ctx.home).as_ref() == Some(&version) {
-        return Some(format!(
-            "capy {version} is installed. Restart capy to use it."
-        ));
-    }
-    match (ctx.settings.mode, release) {
-        (Mode::Auto, Some(release)) => match install::install(ctx, &release).await {
-            Ok(_) => Some(format!(
-                "capy {version} is installed. Restart capy to use it."
-            )),
-            // Recorded in update.json; the user can see it with `capy update`
-            Err(_) => Some(format!("capy {version} is available — run `capy update`")),
-        },
-        _ => Some(format!("capy {version} is available — run `capy update`")),
-    }
+    Some(Notice::Hint(if ctx.kind == InstallKind::Managed {
+        format!("capy {version} is available — run `capy update`")
+    } else {
+        format!("capy {version} is available: {}", ctx.kind.hint())
+    }))
+}
+
+/// Make sure the staged version starts before giving up the terminal for it: run `<home>/current/capy --version`.
+/// Returns that path, the one to exec
+pub fn preflight(ctx: &Context, version: &Version) -> anyhow::Result<PathBuf> {
+    let exe = ctx.home.join("current/capy");
+    install::probe(&exe, version)?;
+    Ok(exe)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -701,7 +799,7 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     /// A throwaway minisign key pair, made fresh for each test. Ed25519: SLH-DSA signing is slow in debug builds
     pub struct TestKey {
@@ -1196,12 +1294,15 @@ pub(crate) mod tests {
         // notify: says so, installs nothing
         let mut ctx = context(home.path(), &server, &key, "0.3.0");
         ctx.settings.mode = Mode::Notify;
-        let text = runtime.block_on(background(&ctx)).unwrap();
-        assert_eq!(text, "capy 0.4.0 is available — run `capy update`");
+        let hint = runtime.block_on(background(&ctx)).unwrap();
+        assert_eq!(
+            hint,
+            Notice::Hint("capy 0.4.0 is available — run `capy update`".into())
+        );
         assert!(install::current_version(home.path()).is_none());
         let checks = server.hits().len();
         // Not due again: no request, the cached answer is repeated
-        assert_eq!(runtime.block_on(background(&ctx)).unwrap(), text);
+        assert_eq!(runtime.block_on(background(&ctx)).unwrap(), hint);
         assert_eq!(server.hits().len(), checks);
 
         // auto: stages it (after the interval)
@@ -1209,8 +1310,8 @@ pub(crate) mod tests {
         state.last_check = Some(0);
         state.save(home.path()).unwrap();
         ctx.settings.mode = Mode::Auto;
-        let text = runtime.block_on(background(&ctx)).unwrap();
-        assert_eq!(text, "capy 0.4.0 is installed. Restart capy to use it.");
+        let staged_4 = Notice::Staged(Version::parse("0.4.0").unwrap());
+        assert_eq!(runtime.block_on(background(&ctx)).unwrap(), staged_4);
         assert_eq!(
             install::current_version(home.path()),
             Some(Version::parse("0.4.0").unwrap())
@@ -1221,11 +1322,139 @@ pub(crate) mod tests {
         cargo.kind = InstallKind::Cargo;
         assert_eq!(
             runtime.block_on(background(&cargo)).unwrap(),
-            "capy 0.4.0 is available: cargo install capy-cli"
+            Notice::Hint("capy 0.4.0 is available: cargo install --locked --git https://github.com/musicq/capy-cli".into())
         );
 
         // The new version itself has nothing to say
         let new = context(home.path(), &server, &key, "0.4.0");
         assert_eq!(runtime.block_on(background(&new)), None);
+    }
+    /// What another capy leaves behind when it stages `version`: the version directory, `current`, update.json
+    pub fn stage(home: &Path, version: &str) {
+        let dir = home.join("versions").join(version);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("capy");
+        std::fs::write(&exe, format!("#!/bin/sh\necho 'capy {version}'\n")).unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        point_current(home, version);
+    }
+
+    pub fn point_current(home: &Path, version: &str) {
+        let tmp = home.join(".current.test");
+        std::os::unix::fs::symlink(Path::new("versions").join(version), &tmp).unwrap();
+        std::fs::rename(&tmp, home.join("current")).unwrap();
+        let version = Version::parse(version).unwrap();
+        let mut state = State::load(home);
+        state.last_check = Some(now_secs());
+        state.installed = Some(version.clone());
+        state.saw(&version);
+        state.save(home).unwrap();
+    }
+
+    #[test]
+    fn staged_is_what_current_points_at_when_it_is_newer_or_pinned() {
+        let home = tempfile::tempdir().unwrap();
+        let (server, key) = (Server::start(), TestKey::new());
+        let v = |v: &str| Version::parse(v).unwrap();
+        let mut ctx = context(home.path(), &server, &key, "0.3.0");
+        assert_eq!(staged(&ctx), None);
+        stage(home.path(), "0.3.0");
+        assert_eq!(staged(&ctx), None);
+        stage(home.path(), "0.4.0");
+        assert_eq!(staged(&ctx), Some(v("0.4.0")));
+        assert_eq!(
+            preflight(&ctx, &v("0.4.0")).unwrap(),
+            home.path().join("current/capy")
+        );
+        assert!(preflight(&ctx, &v("0.5.0")).is_err());
+        // Rolled back below the running version: nothing to offer, unless it is pinned
+        stage(home.path(), "0.2.0");
+        assert_eq!(staged(&ctx), None);
+        ctx.settings.pin = Some(v("0.2.0"));
+        assert_eq!(staged(&ctx), Some(v("0.2.0")));
+        // Installs capy doesn't manage don't start through `current`
+        ctx.kind = InstallKind::Homebrew;
+        assert_eq!(staged(&ctx), None);
+    }
+
+    #[test]
+    fn the_watcher_picks_up_another_processs_staging() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (server, key) = (Server::start(), TestKey::new());
+        // Checked a moment ago: this process has no reason to go to the network
+        State {
+            last_check: Some(now_secs()),
+            ..State::default()
+        }
+        .save(home.path())
+        .unwrap();
+        let ctx = Arc::new(context(home.path(), &server, &key, "0.3.0"));
+        let (tx, rx) = mpsc::channel();
+        let watcher = runtime.spawn(watch(ctx, tx, Duration::from_millis(5)));
+        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next(), None);
+
+        // Another capy found 0.4.0 and is still downloading it: nothing to say yet, `next` below skips no message
+        let mut state = State::load(home.path());
+        state.saw(&Version::parse("0.4.0").unwrap());
+        state.save(home.path()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        stage(home.path(), "0.4.0");
+        assert_eq!(
+            next(),
+            Some(Notice::Staged(Version::parse("0.4.0").unwrap()))
+        );
+        // Rolled back elsewhere: the offer is withdrawn
+        stage(home.path(), "0.3.0");
+        assert_eq!(next(), None);
+        assert_eq!(server.hits(), Vec::<String>::new());
+
+        // It ends with the TUI
+        drop(rx);
+        stage(home.path(), "0.4.0");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), watcher)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn the_watcher_checks_again_when_the_interval_is_over() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (server, key) = (Server::start(), TestKey::new());
+        let mut ctx = context(home.path(), &server, &key, "0.3.0");
+        ctx.settings.check_interval = Duration::from_secs(1);
+        let (tx, rx) = mpsc::channel();
+        runtime.spawn(watch(Arc::new(ctx), tx, Duration::from_millis(5)));
+        let next = || rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Nothing is published at start; a later check of the same process finds and stages the release
+        assert_eq!(next(), None);
+        server.publish(&key, TEST_TARGET, "0.4.0", &archive(TEST_TARGET, "0.4.0"));
+        assert_eq!(
+            next(),
+            Some(Notice::Staged(Version::parse("0.4.0").unwrap()))
+        );
+    }
+
+    #[test]
+    fn an_unwritable_state_file_does_not_mean_a_request_a_minute() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (server, key) = (Server::start(), TestKey::new());
+        // A directory in its place: it can be neither read nor replaced
+        std::fs::create_dir(home.path().join("update.json")).unwrap();
+        let ctx = Arc::new(context(home.path(), &server, &key, "0.3.0"));
+        let (tx, rx) = mpsc::channel();
+        runtime.spawn(watch(ctx, tx, Duration::from_millis(5)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), None);
+        let hits = server.hits().len();
+        assert!(hits > 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(server.hits().len(), hits);
     }
 }

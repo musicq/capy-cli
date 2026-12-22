@@ -42,6 +42,8 @@ pub const MUTED: Color = Color::DarkGray;
 /// The model label on the left of the input box's bottom border: a mid grey, readable on light and dark terminals
 /// and quiet; its provider and effort add DIM on top
 pub const MODEL_LABEL: Color = Color::Rgb(128, 128, 128);
+/// The update label next to it: the header's yuzu, so it is noticed once without shouting
+pub const UPDATE_LABEL: Color = Color::Rgb(216, 150, 42);
 
 // The model picker (see model_picker.rs), the approval panel's sibling. Mid-tones again, for light and dark terminals;
 // the model ids use the terminal's own foreground, and the quiet columns (provider, effort, vision) use MODEL_LABEL.

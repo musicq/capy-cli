@@ -1370,13 +1370,8 @@ and 7, this list describes the code:
   [--check | --rollback | --status]` and the hidden `--install-self`,
   `[update] mode / check_interval_hours / pin`, `install.sh`, dist config and
   the generated workflow, `release-manifest.yml`, `docs/release.md`.
-- Not yet (needs phases 1b and 3): the border label, `/update`, UI state
-  save and restore, client `exec` in place. The TUI runs the background check
-  at start and shows one toast plus one line in the message area: "capy X is
-  installed. Restart capy to use it." (`auto`, after staging) or "capy X is
-  available — run `capy update`" (`notify`, or staging failed), or the
-  install's own hint for installs capy doesn't manage. `auto` stages only in
-  the round that verified the manifest; a later start just reports.
+- `auto` stages only in the round that verified the manifest; a later start
+  just reports. The label, `/update` and the restart are in the next list.
 - `latest.json` is built and signed by `examples/release_manifest.rs` (the
   `minisign` crate, a dev-dependency), not the `minisign` tool. It refuses to
   sign unless the result verifies against `src/update/release.pub`, the file
@@ -1414,6 +1409,54 @@ and 7, this list describes the code:
   `llm/config.rs` loads.
 - `install.sh` also downloads the archive's `.sha256` to catch a damaged
   download; trust for the first install is still HTTPS to github.com.
+
+**As built (client update in the TUI, embedded mode).** Section 6 without a
+background process; phase 3 changes the restart target to `capy attach`:
+
+- Code: `update::spawn_watcher` (noticing), `src/ui/update.rs` (news and
+  label), `src/ui/restart.rs` (state file, `exec`, restore).
+- **Noticing.** One task per TUI wakes once a minute. It runs a round when one
+  is due by `update.json`, and otherwise only looks when the file's
+  modification time changed. In `auto` mode a version that is known but not
+  staged is no news there: another capy is installing it. If `update.json`
+  can't be written, a process still checks only once per interval. The watcher
+  doesn't run where background checks are off.
+- **"Staged"** means `current` points at a version newer than the running one
+  (or at the pinned one) and the install is managed. A rollback elsewhere
+  removes the label. `/update` asks the disk again, so it also works when
+  background checks are off.
+- **Toast:** `capy 0.4.0 is ready. Click “↑ 0.4.0” or type /update.` It names
+  the label's real text instead of “update”. During a turn it says "After this
+  turn, click …". There is no line in the message area any more, except for a
+  hint (`notify`, a failed install, installs capy doesn't manage), and that
+  line waits for the end of a running turn. Toasts wrap on narrow screens, and
+  long ones stay longer.
+- **Label:** on a narrow border the model label shortens first, then the
+  update label disappears.
+- **`/update` with a draft:** `/update` alone on the first line is the command;
+  the lines below it are the draft and are kept, images included. During a
+  turn the line stays in the box.
+- **Restart.** First, with the TUI still up: run `current/capy --version` and
+  write the state file, so most failures are only a toast. Then restore the
+  terminal, stop the MCP servers and `exec`. The session is not closed first:
+  between turns the journal is complete, and the thread's lock is released by
+  `exec`. So after a failed `exec` the old client goes on with nothing lost
+  (MCP servers are connected again).
+- **`-r <id> --restore-ui <file>` and the state file are an interface between
+  versions:** any older capy may restart into a newer one (or, with `pin`, the
+  reverse). Add optional fields only; `format` is for incompatible changes. The
+  writer's version is in `from`, not `version`, because garbage collection
+  keeps every version a `run/*.json` names in `version`.
+- **Scroll position and open rows** are stored by message and tool call of the
+  thread, not by screen line, because local output is not replayed. For that,
+  messages that aren't part of the thread are marked `local`.
+- **A new thread** (no message yet) also gets its model and effort back. With
+  `persist = false` the conversation is lost, as designed, and the new client
+  says so.
+- **State file checks:** a file that is damaged, has another `format` or was
+  written by another pid is ignored with a warning. Only
+  `run/ui-<own pid>.json` is ever deleted. If the thread can't be reopened, the
+  new client starts a new one with the draft and a warning instead of exiting.
 
 ### Phase 5a: daemon upgrade at idle
 

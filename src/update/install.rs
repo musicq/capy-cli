@@ -331,7 +331,7 @@ async fn probe_blocking(exe: PathBuf, version: Version) -> anyhow::Result<()> {
 
 /// Run `<exe> --version` and expect `capy <version>`: catches a wrong architecture or a damaged file before
 /// anything points at it
-fn probe(exe: &Path, version: &Version) -> anyhow::Result<()> {
+pub fn probe(exe: &Path, version: &Version) -> anyhow::Result<()> {
     let mut child = Command::new(exe)
         .arg("--version")
         .stdin(Stdio::null())

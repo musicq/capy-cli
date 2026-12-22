@@ -359,10 +359,27 @@ check_interval_hours = 6   # background checks, at most this often per machine
   you left is skipped until a newer release comes out.
 - `capy update --status`: installed versions, the last check and its error.
 
-The TUI checks in the background when it starts. When a new version is
-ready it says so in a toast and a line in the message area ("capy 0.4.0 is
-installed. Restart capy to use it."). In `notify` mode, or if the background
-install failed, the line says to run `capy update`. `capy -p` never checks.
+The TUI checks in the background when it starts and whenever a check is due
+while it is open. When a new version is installed and ready, a toast says so
+and a label like `↑ 0.4.0` appears next to the model name under the input box.
+It also appears, within a minute, when another capy or `capy update` installed
+the version.
+
+Click the label or type `/update` to restart into the new version in the same
+terminal. The thread opens again with your draft, attached images, scroll
+position, open tool rows, input box height and usage display. The output of
+local commands such as `/config` is not restored.
+
+- To keep a draft, click the label, or type `/update` on a line of its own
+  above the draft.
+- `/update` is refused while a reply is running, because restarting would stop
+  the reply.
+- With `[threads] persist = false`, `/update` starts a new thread: the
+  conversation is not on disk, so it is lost. The draft is kept.
+- `/update` never downloads anything. If no update is ready, it says so.
+
+In `notify` mode, or if the background install failed, there is no label; a
+line in the message area says to run `capy update`. `capy -p` never checks.
 
 Every release manifest is signed with capy's release key and checked
 before anything is downloaded; the archive must match the signed size and
@@ -371,7 +388,8 @@ SHA-256, and the new binary must report the expected version before
 except with `pin` or `--rollback`.
 
 Installs capy doesn't manage (Homebrew, `cargo install`, npm, a copy
-elsewhere) are never replaced: capy only tells you how to update them.
+elsewhere) are never replaced: capy only tells you how to update them, and
+`/update` does the same.
 Development builds (`cargo build`, `cargo run`) don't check on their own.
 
 | Variable | Effect |

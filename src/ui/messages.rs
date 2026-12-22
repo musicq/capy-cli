@@ -12,6 +12,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::widgets::Widget;
+use serde::{Deserialize, Serialize};
 
 use super::header::Header;
 use layout::{Document, Toggle, VisualLine};
@@ -43,6 +44,9 @@ pub struct Message {
     pub done: bool,
     /// Set only on the first message of a folded run of tool calls; see Fold
     pub fold: Option<Fold>,
+    /// Only on this screen, not part of the thread: a local command's output, a startup warning. A replay of the
+    /// thread won't have it, so a saved view counts messages without these
+    pub local: bool,
 }
 
 /// A run of consecutive tool calls from a finished turn, shown as one summary line until it's clicked open.
@@ -69,8 +73,44 @@ impl Message {
             detail_scroll: 0,
             done: false,
             fold: None,
+            local: false,
         }
     }
+}
+
+/// Where the message area is scrolled to and which tool rows are open, in terms that hold for the same thread drawn
+/// again by another process (ui/restart.rs): local output isn't counted, and lines are relative to their message,
+/// so a different width only shifts the view within that message
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct View {
+    pub scroll: Scroll,
+    /// Only the rows that are open
+    pub tools: Vec<OpenRow>,
+}
+
+/// What the first visible line is
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scroll {
+    /// Following the newest message
+    #[default]
+    Bottom,
+    /// This line of the header above the first message
+    Header { line: usize },
+    /// This line of the thread's message number `message`
+    Message { message: usize, line: usize },
+}
+
+/// A tool row that was clicked open
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRow {
+    /// Which tool call of the thread, counted from the start
+    pub call: usize,
+    /// Its own output is shown, scrolled down this far
+    pub detail: Option<usize>,
+    /// The folded run that starts at this call is open
+    pub run: bool,
 }
 
 /// Result of the message area handling a mouse event
@@ -113,6 +153,8 @@ pub struct MessageList {
     pressed_toggle: Option<(usize, Toggle)>,
     /// The top position to keep on the next render after expanding/collapsing
     keep_top: Option<u16>,
+    /// A restored scroll position, applied on the next render, once there is a layout to find it in
+    restore_scroll: Option<Scroll>,
     /// The capy header, drawn above the first message and scrolling away with the conversation
     header: Option<Header>,
 }
@@ -159,6 +201,96 @@ impl MessageList {
         // A new message jumps back to the bottom
         self.scroll_up = 0;
         self.messages.len() - 1
+    }
+
+    /// Add a message that is not part of the thread (see Message::local)
+    pub fn push_local(&mut self, role: Role, text: String) {
+        let index = self.push(role, text);
+        self.messages[index].local = true;
+    }
+
+    /// The scroll position and the open tool rows, to restore in another process. Uses the last layout drawn
+    pub fn view(&self) -> View {
+        let tools = self
+            .messages
+            .iter()
+            .filter(|msg| matches!(msg.role, Role::Tool))
+            .enumerate()
+            .map(|(call, msg)| OpenRow {
+                call,
+                detail: msg.expanded.then_some(msg.detail_scroll),
+                run: msg.fold.is_some_and(|fold| fold.expanded),
+            })
+            .filter(|row| row.detail.is_some() || row.run)
+            .collect();
+        View {
+            scroll: self.scroll(),
+            tools,
+        }
+    }
+
+    fn scroll(&self) -> Scroll {
+        let Some((_, doc)) = self.layout.as_ref().filter(|_| self.scroll_up > 0) else {
+            return Scroll::Bottom;
+        };
+        let top = usize::from(self.top());
+        let header = doc.header_rows();
+        if top < header {
+            return Scroll::Header { line: top };
+        }
+        let Some(line) = doc.lines.get(top) else {
+            return Scroll::Bottom;
+        };
+        // Local output at the top won't be there: start at the next message of the thread instead
+        let Some(shown) = (line.msg..self.messages.len()).find(|&i| !self.messages[i].local) else {
+            return Scroll::Bottom;
+        };
+        let line = match doc.rows_of(shown) {
+            Some(rows) if shown == line.msg => top - rows.start,
+            _ => 0,
+        };
+        let message = self.messages[..shown].iter().filter(|m| !m.local).count();
+        Scroll::Message { message, line }
+    }
+
+    /// Put a saved view back, after the thread was replayed. Rows that no longer exist are skipped
+    pub fn restore_view(&mut self, view: &View) {
+        let mut calls: Vec<&mut Message> = self
+            .messages
+            .iter_mut()
+            .filter(|msg| matches!(msg.role, Role::Tool))
+            .collect();
+        for row in &view.tools {
+            let Some(msg) = calls.get_mut(row.call) else {
+                continue;
+            };
+            if let Some(scroll) = row.detail.filter(|_| msg.detail.is_some()) {
+                msg.expanded = true;
+                msg.detail_scroll = scroll;
+            }
+            if row.run
+                && let Some(fold) = &mut msg.fold
+            {
+                fold.expanded = true;
+            }
+        }
+        self.layout = None;
+        self.restore_scroll = Some(view.scroll);
+    }
+
+    /// The line a saved scroll position means in this layout. None: the bottom
+    fn find_scroll(&self, doc: &Document, scroll: Scroll) -> Option<usize> {
+        match scroll {
+            Scroll::Bottom => None,
+            Scroll::Header { line } => Some(line.min(doc.header_rows())),
+            Scroll::Message { message, line } => {
+                let index = (0..self.messages.len())
+                    .filter(|&i| !self.messages[i].local)
+                    .nth(message)?;
+                let rows = doc.rows_of(index)?;
+                Some((rows.start + line).min(rows.end - 1))
+            }
+        }
     }
 
     /// Change the text of a message (a tool result came back and goes under its call)
@@ -499,6 +631,12 @@ impl Widget for &mut MessageList {
         if let Some(top) = self.keep_top.take() {
             self.scroll_up = self.max_scroll().saturating_sub(top);
         }
+        if let Some(scroll) = self.restore_scroll.take() {
+            let top = self
+                .find_scroll(doc, scroll)
+                .map_or(self.max_scroll(), |line| line as u16);
+            self.scroll_up = self.max_scroll().saturating_sub(top);
+        }
         self.scroll_up = self.scroll_up.min(self.max_scroll());
         let top = self.top();
 
@@ -554,6 +692,105 @@ mod tests {
         list.finish(3);
         list.push(Role::Assistant, "All tidy.".to_string());
         list
+    }
+
+    /// The message area on 8 rows, as text
+    fn draw_at(list: &mut MessageList, width: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, width, 8);
+        let mut buf = Buffer::empty(area);
+        list.render(area, &mut buf);
+        (0..area.height)
+            // Not the scrollbar in the last column: it depends on everything else in the list
+            .map(|y| (0..width - 1).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_view_round_trips_without_the_local_output() {
+        let long = |i: usize| format!("message {i}: {}", "words and ".repeat(12));
+        let thread = |list: &mut MessageList| {
+            for i in 0..3 {
+                list.push(Role::User, long(i));
+            }
+            let start = running_turn();
+            list.messages.extend(start.messages);
+            list.fold_tool_runs();
+            for i in 3..8 {
+                list.push(Role::User, long(i));
+            }
+        };
+        let mut old = MessageList::default();
+        old.push_local(Role::Assistant, "⚠ a startup warning".into());
+        thread(&mut old);
+        old.push_local(Role::User, "/config".into());
+        old.push_local(Role::Assistant, "a\n\nlong\n\nlist".into());
+        // Tool calls 0..3 are messages 5..8 here
+        old.messages[5].fold.as_mut().unwrap().expanded = true;
+        old.messages[6].expanded = true;
+        old.messages[6].detail_scroll = 1;
+
+        // The bottom is the bottom, whatever is there
+        draw_at(&mut old, 40);
+        assert_eq!(old.view().scroll, Scroll::Bottom);
+
+        // Every position that starts inside the thread looks the same after the round trip
+        let mut compared = 0;
+        for up in 1..60 {
+            old.scroll_up = up;
+            let before = draw_at(&mut old, 40);
+            let view = old.view();
+            let json = serde_json::to_string(&view).unwrap();
+            let mut new = MessageList::default();
+            thread(&mut new);
+            new.restore_view(&serde_json::from_str(&json).unwrap());
+            let after = draw_at(&mut new, 40);
+            // Starting inside the warning, the new list starts at the message after it
+            let (_, doc) = old.layout.as_ref().unwrap();
+            let in_warning = usize::from(old.top()) < doc.rows_of(0).unwrap().end;
+            let local = in_warning
+                || before.iter().any(|row| {
+                    ["warning", "/config", "long", "list", " a "]
+                        .iter()
+                        .any(|t| row.contains(t))
+                });
+            if !local && new.scroll_up > 0 {
+                assert_eq!(after, before, "{up}");
+                compared += 1;
+            }
+            assert_eq!(new.view().tools, view.tools);
+        }
+        assert!(compared > 20, "{compared}");
+        assert_eq!(
+            old.view().tools,
+            [
+                OpenRow {
+                    call: 0,
+                    detail: None,
+                    run: true
+                },
+                OpenRow {
+                    call: 1,
+                    detail: Some(1),
+                    run: false
+                }
+            ]
+        );
+        // At another width the same message is still at the top
+        old.scroll_up = 25;
+        draw_at(&mut old, 40);
+        let Scroll::Message { message, .. } = old.view().scroll else {
+            panic!()
+        };
+        let mut new = MessageList::default();
+        thread(&mut new);
+        new.restore_view(&old.view());
+        draw_at(&mut new, 60);
+        assert!(matches!(new.view().scroll, Scroll::Message { message: m, .. } if m == message));
+        // A view of some other thread: no panic
+        let mut empty = MessageList::default();
+        empty.restore_view(&old.view());
+        draw_at(&mut empty, 40);
+        assert_eq!(empty.view(), View::default());
     }
 
     #[test]
