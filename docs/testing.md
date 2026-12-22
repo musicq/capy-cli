@@ -116,3 +116,39 @@ Each call gets a fresh id (`test/scripted-N`), so tests never share a script.
 `vision`, `efforts`, `effort` and `price` can be changed before leaking; `id`
 cannot (it finds the script). `scripted::consumed(model)` says how many
 requests have taken a step.
+
+## The daemon
+
+With `CAPY_DAEMON=1` threads run in a background process (`capy daemon`, see
+`docs/design/daemon.md`). Its tests are in three places:
+
+```sh
+cargo test --test daemon         # real daemons and `capy -p` clients, on sockets
+cargo test --bin capy daemon::   # protocol, handshake, files, lifetime policy
+cargo test --bin capy ui::daemon # several TUIs on one thread, in process
+```
+
+`tests/daemon.rs` gives every test its own `CAPY_HOME` directly under `/tmp`:
+a socket path may have at most 103 bytes on macOS, and the usual temporary
+directory is too deep. Its `Sandbox` kills the daemons a test leaves. Hold a
+reply with `wait_for_file` rather than `pause_ms`, so a test doesn't depend on
+how fast the machine is. These variables shorten the daemon's waiting times
+(milliseconds):
+
+| Variable | Default | Waits for |
+| --- | --- | --- |
+| `CAPY_DAEMON_LINGER_MS` | 10 minutes | a client to come back, when idle |
+| `CAPY_DAEMON_FIRST_CLIENT_MS` | 30 seconds | the client that started it |
+| `CAPY_DAEMON_APPROVAL_MS` | 24 hours | someone to answer an approval |
+| `CAPY_DAEMON_WRITE_MS` | 5 seconds | a client to take a write |
+
+By hand, with a throwaway home:
+
+```sh
+export CAPY_HOME=$(mktemp -d /tmp/capyXXXX) CAPY_TEST_LLM_SCRIPT=script.jsonl CAPY_DAEMON=1
+capy                             # say something, quit
+capy -c                          # the same daemon, still warm
+cat $CAPY_HOME/run/*.json $CAPY_HOME/logs/daemon.log
+# End the daemons of this home, not of others
+sed -n 's/.*"pid":\([0-9]*\).*/\1/p' $CAPY_HOME/run/*.json | xargs kill
+```

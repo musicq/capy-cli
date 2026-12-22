@@ -1328,6 +1328,69 @@ As built (phase 1c wired the 1b storage library into the session):
 - Crates: `rustix` (setsid, signals, later `fcntl` and `waitpid`; already in
   `Cargo.lock`), `tracing` and `tracing-subscriber` (daemon log).
 
+**As built** (where the code differs from or adds to the text above):
+
+- **One server, two transports.** `daemon/conn.rs` serves a client over any
+  byte stream. Without `CAPY_DAEMON` the TUI and `-p` talk to it over
+  `tokio::io::duplex`, so the wire format is exercised by every session and UI
+  test. `src/client.rs` is the only thing the TUI and `-p` know; the engine's
+  own interface is `session::Handle`.
+- **Client queues instead of `broadcast`** (4.6). The session keeps one bounded
+  queue (4,096 events) per client. Attaching takes the snapshot, the replay,
+  the in-progress turn and the new queue in one step inside the session, so
+  there is no gap and no double. A client whose queue is full, or that takes no
+  byte for 5 seconds, is dropped. It gets `closing {reason: "lagged"}` in the
+  first case only; in the second it can't be told.
+- **Replay comes from memory.** The session keeps the durable events it
+  projected from the journal and sends those, instead of reading the file
+  again. It works the same with `persist = false`.
+- **Protocol additions**, all optional fields: `hello.replay` (`-p` sends
+  `false`: it wants no history), and `approval` and `max_requests` in
+  `turn.send`. The last two replace the daemon arguments of 8.1: `-p` may join
+  a daemon that a TUI started, so the policy belongs to the turn.
+- **`daemon.upgrade` is `unknown_method`** and `upgrade.exec` isn't announced
+  until 5a. An event over 8 MiB is replaced by a notice, because a longer line
+  would cost the client its connection. A new value of an enum (a state, an
+  outcome) is not additive and needs a version bump; only `closing.reason`
+  accepts unknown ones.
+- **Start.** The daemon calls `setsid` itself, so capy needs no `unsafe`
+  `pre_exec`. Its stdout is a pipe to the client until it is ready: why it
+  can't start (a damaged journal, a refused socket directory) reaches the user
+  as is. The client waits 10 seconds in all, not 5. A thread that is locked
+  while no `run/<id>.json` shows up for a second belongs to an embedded capy
+  and is reported as in use.
+- **End.** The daemon removes its files while it still holds the lock, so it
+  can't remove a successor's. `SIGTERM` records the turn as `interrupted`,
+  like a crash. A daemon that starts also sweeps the files other dead daemons
+  left (each only with that thread's lock held).
+- **No `umask(077)`** (section 9): the user's files that tools write would
+  inherit it. The socket is `chmod`ed to `0600` inside a `0700` directory.
+- **Lifetime.** A thread that isn't saved (nothing said yet, or
+  `persist = false`) is never lingered for: nobody could name it again.
+  Quitting the TUI during such a turn cancels it. A daemon whose first client
+  never comes leaves after 30 seconds. `--exit-when-done` is a linger time of
+  zero. An approval waits its 24 hours only while no attached client can
+  answer; a `-p` client doesn't count.
+- **Panics** are logged. Only a crash of the session ends the daemon, not one
+  of a single connection.
+- **Quitting during a turn** prints
+  `Thread 0193a5b2c4d1 is still running. Reattach: capy -c`. The `· Stop: …`
+  half of 2.3 waits for `capy threads stop` (phase 3).
+- **When the daemon goes away** the TUI says so and keeps the screen; `/new`
+  and `/resume` work. `-p` fails.
+- **`/update` with a daemon** restarts only the client. It is still refused
+  during a turn, and its state file and command line are unchanged.
+- **Settings for tests:** `CAPY_DAEMON_LINGER_MS`,
+  `CAPY_DAEMON_FIRST_CLIENT_MS`, `CAPY_DAEMON_APPROVAL_MS` and
+  `CAPY_DAEMON_WRITE_MS`. There is no `[daemon]` table in `config.toml` yet.
+- **Left for phase 3:** reconnecting (`resume_after` works, no client sends it
+  yet; the TUI should then also send `client_msg_id`), respawning after a
+  crash, the embedded fallback, `[daemon]` and `CAPY_NO_DAEMON`,
+  `capy attach`, `capy threads stop`, `-p --detach`, `-p` serving its socket,
+  the live state from `run/<id>.json` in listings, and `/update` during a turn.
+  The TUI wakes every 100 ms while attached to a daemon, because events can
+  come at any time; a wake-up from the reader task would be better.
+
 ### Phase 3: thin TUI by default
 
 - Default transport becomes the background daemon, with the embedded fallback
