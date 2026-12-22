@@ -31,12 +31,22 @@ const LOCK_RETRY: Duration = Duration::from_millis(10);
 pub struct ThreadLock {
     id: ThreadId,
     path: PathBuf,
-    _file: File,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    file: File,
 }
 
 impl ThreadLock {
     pub fn id(&self) -> ThreadId {
         self.id
+    }
+}
+
+/// For a daemon that hands its lock to the next version of itself. The lock belongs to the open file, so whoever has
+/// the descriptor has the lock
+#[cfg(unix)]
+impl std::os::fd::AsFd for ThreadLock {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
     }
 }
 
@@ -307,11 +317,7 @@ impl ThreadStore {
             match file.try_lock() {
                 Ok(()) => {
                     if same_file(&file, &path)? {
-                        return Ok(ThreadLock {
-                            id,
-                            path,
-                            _file: file,
-                        });
+                        return Ok(ThreadLock { id, path, file });
                     }
                     // The previous owner removed the file between our open and our lock: start over
                 }
@@ -324,6 +330,23 @@ impl ThreadStore {
                 }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
+        }
+    }
+
+    /// The lock on `file`, which this process already had before it became another version of capy. Fails when it isn't
+    /// this thread's lock file, or someone else has it
+    pub fn adopt_lock(&self, id: ThreadId, file: File) -> Result<ThreadLock, Error> {
+        let path = self.home.lock_file(id);
+        if !same_file(&file, &path)? {
+            return Err(Error::Misuse(format!(
+                "the inherited lock is not {}",
+                path.display()
+            )));
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(ThreadLock { id, path, file }),
+            Err(TryLockError::WouldBlock) => Err(Error::Locked(id)),
+            Err(TryLockError::Error(e)) => Err(e.into()),
         }
     }
 

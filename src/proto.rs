@@ -83,7 +83,7 @@ pub struct ClientInfo {
     /// `tui`, `print` or `cli`
     pub kind: String,
     pub version: String,
-    /// The client's executable. A daemon will follow its newest client (section 5.4)
+    /// The client's executable. A daemon follows its newest client (section 5.4)
     #[serde(default)]
     pub exe: Option<String>,
 }
@@ -170,17 +170,21 @@ pub struct Incompatible {
     pub daemon: DaemonInfo,
     /// A turn is running
     pub busy: bool,
-    /// The daemon will replace itself with the client's version once idle (from phase 5a on)
+    /// The daemon will replace itself with the client's version once idle, so trying again helps
     pub will_upgrade: bool,
     /// For the user
     pub message: String,
 }
 
 impl Incompatible {
-    pub fn new(ours: Range, theirs: Range, busy: bool) -> Self {
+    pub fn new(ours: Range, theirs: Range, busy: bool, will_upgrade: bool) -> Self {
         let message = if theirs.max < ours.min {
             format!(
                 "This thread is hosted by capy {VERSION}, which is newer. Restart capy to update."
+            )
+        } else if will_upgrade {
+            format!(
+                "This thread is still running on capy {VERSION}. It switches when its turn ends."
             )
         } else {
             format!(
@@ -192,7 +196,7 @@ impl Incompatible {
             protocol: ours,
             daemon: DaemonInfo::this(),
             busy,
-            will_upgrade: false,
+            will_upgrade,
             message,
         }
     }
@@ -387,10 +391,12 @@ mod tests {
 
     #[test]
     fn incompatible_says_who_has_to_move() {
-        let old_client = Incompatible::new(range(2, 3), range(1, 1), true);
+        let old_client = Incompatible::new(range(2, 3), range(1, 1), true, false);
         assert!(old_client.message.contains("Restart capy to update"));
-        let new_client = Incompatible::new(range(1, 1), range(2, 3), false);
+        let new_client = Incompatible::new(range(1, 1), range(2, 3), false, false);
         assert!(new_client.message.contains("too old for this client"));
+        let waiting = Incompatible::new(range(1, 1), range(2, 3), true, true);
+        assert!(waiting.will_upgrade && waiting.message.contains("switches when its turn ends"));
         let value = serde_json::to_value(FromDaemon::Incompatible(old_client)).unwrap();
         assert_eq!(value["capy"], "incompatible");
         assert_eq!(value["protocol"], json!({"min": 2, "max": 3}));
@@ -420,6 +426,10 @@ mod tests {
                 topic: Topic::Skills,
             },
             Command::DaemonStatus,
+            Command::DaemonUpgrade {
+                exe: "/opt/capy".into(),
+                allow_downgrade: true,
+            },
             Command::DaemonShutdown { force: true },
             Command::Ping,
         ];
@@ -507,7 +517,7 @@ mod tests {
         );
         // An error code from a newer daemon keeps its message
         let Some(ToClient::Reply(3, Err(error))) =
-            parse(json!({"id": 3, "error": {"code": "upgrading", "message": "one moment"}}))
+            parse(json!({"id": 3, "error": {"code": "hibernating", "message": "one moment"}}))
         else {
             panic!("not an error reply");
         };

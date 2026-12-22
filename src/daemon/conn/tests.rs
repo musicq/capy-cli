@@ -392,8 +392,12 @@ async fn the_other_requests_answer_as_documented() {
     assert_eq!(status["pid"], std::process::id());
     assert!(status["uptime_ms"].is_u64() && status["mcp"].is_array());
 
-    // From the future, malformed, and not a request at all
+    // Only a daemon can be upgraded
     let reply = raw.call("daemon.upgrade", json!({"exe": "/x"})).await;
+    assert_eq!(reply["error"]["code"], "unknown_method");
+
+    // From the future, malformed, and not a request at all
+    let reply = raw.call("turn.rewind", json!({})).await;
     assert_eq!(reply["error"]["code"], "unknown_method");
     let reply = raw.call("info.get", json!({"topic": "weather"})).await;
     assert_eq!(reply["error"]["code"], "invalid_params");

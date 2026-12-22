@@ -127,7 +127,11 @@ pub async fn open(store: &ThreadStore, target: &Target, hello: &Hello) -> Result
 }
 
 /// One attempt. None: nobody is listening, or whoever is was about to exit
-async fn connect(home: &Home, id: ThreadId, hello: &Hello) -> Result<Option<Client>, String> {
+pub(super) async fn connect(
+    home: &Home,
+    id: ThreadId,
+    hello: &Hello,
+) -> Result<Option<Client>, String> {
     // The daemon's own record first: it may have started with another XDG_RUNTIME_DIR
     let socket = match RunInfo::read(home, id) {
         Some(info) => info.socket,

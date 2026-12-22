@@ -39,7 +39,7 @@ impl Shared {
 
     fn app(&self) -> App {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
-        let options = conn::Options::socket(Duration::from_secs(60));
+        let options = conn::Options::socket(Duration::from_secs(60), None);
         self.runtime
             .spawn(conn::serve(theirs, self.session.clone(), options));
         let runtime = tokio::runtime::Runtime::new().unwrap();

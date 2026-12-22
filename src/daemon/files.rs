@@ -32,6 +32,24 @@ impl RunInfo {
     pub fn read(home: &Home, id: ThreadId) -> Option<Self> {
         serde_json::from_slice(&fs::read(home.run_info_file(id)).ok()?).ok()
     }
+
+    /// Every one there is, also those of dead daemons
+    pub fn all(home: &Home) -> Vec<(ThreadId, Self)> {
+        let ids = with_run_file(home).into_iter();
+        ids.filter_map(|id| Some((id, Self::read(home, id)?)))
+            .collect()
+    }
+}
+
+/// The threads that have a run file. Other names there (`ui-<pid>.json`) aren't a daemon's
+pub fn with_run_file(home: &Home) -> Vec<ThreadId> {
+    let entries = fs::read_dir(home.run_dir()).into_iter().flatten();
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| path.file_stem()?.to_str()?.parse().ok())
+        .collect()
 }
 
 /// The daemon's own two files. They go when this is dropped, so also when the daemon fails to start: drop it before
@@ -55,6 +73,29 @@ impl RunFiles {
                 socket: home.socket_path(id)?,
                 state: State::Idle,
                 started_ms: now_ms(),
+            },
+        };
+        write(&files.path, &files.info)?;
+        Ok(files)
+    }
+
+    /// Take over the files of the image this process had before (daemon/upgrade.rs). The socket stays as it is: this
+    /// process already listens on it
+    pub fn adopt(home: &Home, id: ThreadId) -> io::Result<Self> {
+        let before = RunInfo::read(home, id);
+        let files = Self {
+            path: home.run_info_file(id),
+            info: RunInfo {
+                thread: id,
+                pid: std::process::id(),
+                version: VERSION.to_string(),
+                protocol: PROTOCOL,
+                socket: match &before {
+                    Some(info) => info.socket.clone(),
+                    None => home.socket_path(id)?,
+                },
+                state: State::Idle,
+                started_ms: before.map_or_else(now_ms, |info| info.started_ms),
             },
         };
         write(&files.path, &files.info)?;
@@ -122,22 +163,7 @@ fn remove_stale(home: &Home, id: ThreadId) {
 /// Remove the files of daemons that died without cleaning up (kill -9, a reboot). A thread whose lock is free has
 /// no daemon, and taking the lock makes sure none starts meanwhile
 pub fn sweep(home: &Home, store: &ThreadStore) {
-    let Ok(entries) = fs::read_dir(home.run_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
-            continue;
-        }
-        // Other names (`ui-<pid>.json`) aren't ours
-        let Some(id) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(|stem| stem.parse::<ThreadId>().ok())
-        else {
-            continue;
-        };
+    for id in with_run_file(home) {
         if store.is_live(id) {
             continue;
         }

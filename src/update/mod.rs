@@ -366,7 +366,7 @@ pub struct State {
     pub highest_seen: Option<Version>,
     /// Versions rolled back from; a newer release clears them
     pub skip: Vec<Version>,
-    /// Versions whose daemon failed to start (phase 5a fills this)
+    /// Versions whose daemon failed to start. Nothing fills this yet
     pub bad: Vec<Version>,
     pub last_error: Option<String>,
 }
@@ -521,6 +521,19 @@ fn glance(ctx: &Context) -> Option<Notice> {
     available(ctx, None)
 }
 
+/// What `~/.capy/current` points at: its version and the real path of its executable
+pub fn current(home: &Path) -> Option<(Version, PathBuf)> {
+    let version = install::current_version(home)?;
+    let exe = install::exe(home, &version);
+    exe.is_file().then_some((version, exe))
+}
+
+/// A version the user rolled back from, or one that is known not to work: nothing moves to it on its own
+pub fn is_avoided(home: &Path, version: &Version) -> bool {
+    let state = State::load(home);
+    state.skip.contains(version) || state.bad.contains(version)
+}
+
 /// The version a restart would switch to: what `current` points at, when that is newer than the running one (or
 /// the pinned one). After a rollback `current` is older, and there is nothing to offer. Only managed installs:
 /// the others don't start through `current`
@@ -638,8 +651,9 @@ async fn run_command(
         )?;
         writeln!(
             out,
-            "Running capy processes keep their version until they restart."
+            "Open capy windows keep their version until they restart."
         )?;
+        tell_daemons(ctx, &from, &to, out).await?;
         return Ok(());
     }
     if ctx.env.no_update {
@@ -684,6 +698,36 @@ async fn run_command(
         "Installed capy {version}. New capy processes use it; running ones keep {}.",
         ctx.running
     )?;
+    Ok(())
+}
+
+/// After a rollback: the background processes on the abandoned version switch back too, each when its thread is idle
+async fn tell_daemons(
+    ctx: &Context,
+    from: &Version,
+    to: &Version,
+    out: &mut dyn io::Write,
+) -> io::Result<()> {
+    let home = crate::paths::Home::new(&ctx.home);
+    let exe = install::exe(&ctx.home, to);
+    let answers = crate::daemon::upgrade::ask_all(&home, from, &exe).await;
+    let told = answers.iter().filter(|(_, answer)| answer.is_ok()).count();
+    if told > 0 {
+        let threads = if told == 1 { "thread" } else { "threads" };
+        writeln!(
+            out,
+            "The background process of {told} {threads} switches back to {to} once idle."
+        )?;
+    }
+    for (id, answer) in &answers {
+        if let Err(problem) = answer {
+            writeln!(
+                out,
+                "⚠ The background process of thread {} stays on {from}: {problem}",
+                id.short()
+            )?;
+        }
+    }
     Ok(())
 }
 

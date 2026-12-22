@@ -8,12 +8,16 @@
 //! and run file are there are stale. On exit the socket and run file are removed while the lock is still held, so a
 //! successor's files are never touched.
 //!
+//! A daemon doesn't stay on the version it was started with: when its thread is idle it becomes the version its client
+//! has, in the same process (upgrade.rs).
+//!
 //! Opt-in for now: only used with `CAPY_DAEMON=1` ([`enabled`]). Unix only, like the socket.
 
 pub mod conn;
 mod files;
 mod log;
 pub mod spawn;
+pub mod upgrade;
 
 use std::io::Write;
 use std::os::unix::net::UnixListener as StdListener;
@@ -33,6 +37,8 @@ use crate::session::{self, End, Handle, Session, State, Status};
 use crate::skills::SkillCatalog;
 use crate::thread::{self, ThreadId, ThreadLock, ThreadStore};
 use files::RunFiles;
+pub use files::with_run_file;
+use upgrade::{Inherited, Resumed, Stayed, Upgrader};
 
 /// Exit code of a daemon that found its thread taken: the other owner serves the clients (EX_TEMPFAIL)
 const EXIT_TAKEN: u8 = 75;
@@ -48,14 +54,30 @@ pub fn enabled() -> bool {
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct DaemonArgs {
     /// The thread to host (a whole id)
-    #[arg(long, value_name = "ID")]
-    pub thread: ThreadId,
+    #[arg(long, value_name = "ID", required_unless_present = "preflight")]
+    pub thread: Option<ThreadId>,
     /// The thread doesn't exist yet; without this it must
     #[arg(long)]
     pub new: bool,
     /// Don't linger: exit as soon as no turn runs and no client is attached (`capy -p`)
     #[arg(long)]
     pub exit_when_done: bool,
+    // From here on: how one version of capy starts another. Every version has to understand these (upgrade.rs)
+    /// Say what this executable is and can read, and exit
+    #[arg(long, exclusive = true)]
+    pub preflight: bool,
+    /// Go on as the daemon this process was until now, with what it left open
+    #[arg(long, requires_all = ["listener_fd", "lock_fd"], conflicts_with_all = ["new", "exit_when_done"])]
+    pub adopt: bool,
+    /// The listening socket
+    #[arg(long, value_name = "FD", requires = "adopt")]
+    pub listener_fd: Option<i32>,
+    /// The thread's lock file
+    #[arg(long, value_name = "FD", requires = "adopt")]
+    pub lock_fd: Option<i32>,
+    /// What else the previous version had to say
+    #[arg(long, value_name = "FD", requires = "adopt")]
+    pub handover_fd: Option<i32>,
 }
 
 /// The waiting times. The variables are for tests
@@ -69,6 +91,10 @@ struct Times {
     approval: Duration,
     /// A client that doesn't take a write
     write: Duration,
+    /// The next version's answer to `--preflight`
+    preflight: Duration,
+    /// How often an idle daemon looks whether there is a newer version
+    recheck: Duration,
 }
 
 impl Times {
@@ -84,6 +110,8 @@ impl Times {
             first_client: ms("CAPY_DAEMON_FIRST_CLIENT_MS", Duration::from_secs(30)),
             approval: ms("CAPY_DAEMON_APPROVAL_MS", Duration::from_secs(24 * 60 * 60)),
             write: ms("CAPY_DAEMON_WRITE_MS", Duration::from_secs(5)),
+            preflight: ms("CAPY_DAEMON_PREFLIGHT_MS", Duration::from_secs(3)),
+            recheck: ms("CAPY_DAEMON_RECHECK_MS", Duration::from_secs(5 * 60)),
         };
         if exit_when_done {
             times.linger = Duration::ZERO;
@@ -94,6 +122,12 @@ impl Times {
 
 /// Run the daemon. Until it is ready, a problem is written to stdout for the client that started it
 pub fn run(args: &DaemonArgs) -> ExitCode {
+    if args.preflight {
+        return match upgrade::print_preflight() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     // Its own session, so closing the terminal or Ctrl+C in it doesn't reach the daemon. This fails, harmlessly,
     // when a shell started it by hand as a group leader
     let _ = rustix::process::setsid();
@@ -119,33 +153,56 @@ pub fn run(args: &DaemonArgs) -> ExitCode {
 /// A daemon that owns its thread and listens, but doesn't answer yet
 struct Ready {
     config: session::Config,
+    home: Home,
     lock: Arc<ThreadLock>,
     listener: StdListener,
     files: RunFiles,
     times: Times,
+    /// Switch to a newer version without being told
+    follow: bool,
+    resumed: Resumed,
 }
 
 /// Everything that can fail before the daemon is up. None: another process has the thread
 fn prepare(args: &DaemonArgs) -> Result<Option<Ready>, String> {
+    // Before anything else opens a file
+    let inherited = args.adopt.then(|| Inherited::take(args));
+    let id = args.thread.ok_or("no thread to host")?;
     let home = Home::from_env().ok_or("neither CAPY_HOME nor HOME is set")?;
-    if let Err(e) = log::init(&home, args.thread) {
+    if let Err(e) = log::init(&home, id) {
         // stderr is the log too, when a client started this
         eprintln!("capy daemon: couldn't open the log: {e}");
     }
     let registry = &*crate::llm::REGISTRY;
     let store = ThreadStore::new(home.clone()).with_persist(registry.threads().persist);
-    let lock = match store.lock(args.thread) {
+    let mut listener = None;
+    let mut resumed = Resumed::default();
+    let lock = match inherited.transpose()?.map(Inherited::into_parts) {
+        None => store.lock(id),
+        Some((socket, lock, handover)) => {
+            listener = Some(socket);
+            resumed = Inherited::read(handover, id);
+            store.adopt_lock(id, lock)
+        }
+    };
+    let lock = match lock {
         Ok(lock) => Arc::new(lock),
         Err(thread::Error::Locked(_)) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    // With the lock held, leftovers of this thread are from a dead daemon. A client that lost the race for the
-    // lock sees the new run file and waits for the socket
-    let files = RunFiles::claim(&home, args.thread).map_err(|e| e.to_string())?;
+    let files = if resumed.adopted {
+        RunFiles::adopt(&home, id)
+    } else {
+        // With the lock held, leftovers of this thread are from a dead daemon. A client that lost the race for the
+        // lock sees the new run file and waits for the socket
+        RunFiles::claim(&home, id)
+    };
+    let files = files.map_err(|e| e.to_string())?;
     files::sweep(&home, &store);
 
     let mut warnings: Vec<String> = registry.warning.clone().into_iter().collect();
-    let config = if args.new && !store.exists(args.thread) {
+    // An adopted thread without a message isn't on disk yet either
+    let config = if (args.new || resumed.adopted) && !store.exists(id) {
         let prompt = SessionPrompt::capture()
             .map_err(|e| format!("can't read the working directory: {e}"))?;
         let external = crate::skills::external_skills_enabled(
@@ -175,17 +232,25 @@ fn prepare(args: &DaemonArgs) -> Result<Option<Ready>, String> {
     let config = session::Config {
         store: Some(store),
         warnings,
+        carry: resumed.carry.take(),
         ..config
     };
-    let listener = files
-        .listen()
-        .map_err(|e| format!("couldn't listen on {}: {e}", files.socket().display()))?;
+    let listener = match listener {
+        Some(listener) => listener,
+        None => files
+            .listen()
+            .map_err(|e| format!("couldn't listen on {}: {e}", files.socket().display()))?,
+    };
     Ok(Some(Ready {
         config,
+        home,
         lock,
         listener,
         files,
         times: Times::from_env(args.exit_when_done),
+        // One started for a single `capy -p` is gone before it matters
+        follow: !args.exit_when_done,
+        resumed,
     }))
 }
 
@@ -201,10 +266,13 @@ impl Ready {
         };
         let Self {
             mut config,
+            home,
             lock,
             listener,
             mut files,
             times,
+            follow,
+            mut resumed,
         } = self;
         let mcp = crate::mcp::start(runtime.handle());
         config.warnings.extend(mcp.warning);
@@ -212,7 +280,17 @@ impl Ready {
         let session = Session::spawn(config, runtime.handle());
         let code = runtime.block_on(async {
             let mut connections = JoinSet::new();
-            let end = supervise(listener, &session, &mut files, times, &mut connections).await;
+            let upgrader = Upgrader::new(home, lock.clone(), follow, resumed.floor.take(), &times);
+            let end = supervise(
+                listener,
+                &session,
+                &mut files,
+                times,
+                &mut connections,
+                upgrader,
+                &resumed,
+            )
+            .await;
             // The session is over and its journal synced. The files go while the thread is still ours, then the
             // thread is free for another process, whatever stopping the MCP servers takes
             files.remove();
@@ -247,6 +325,8 @@ async fn supervise(
     files: &mut RunFiles,
     times: Times,
     connections: &mut JoinSet<()>,
+    mut upgrader: Upgrader,
+    resumed: &Resumed,
 ) -> Result<&'static str, String> {
     let setup = async || -> std::io::Result<_> {
         listener.set_nonblocking(true)?;
@@ -264,9 +344,12 @@ async fn supervise(
         }
     };
     let mut changes = session.status();
-    let mut seen_client = false;
+    // After a switch the clients come back. Without a saved thread it's as if none had come yet: wait for them
+    let mut seen_client = resumed.adopted && changes.borrow().saved;
     // What the current status is heading for, and since when
-    let mut pending: Option<(Due, u64, Instant)> = None;
+    let mut pending: Option<(Due, u64, Instant)> = resumed
+        .lingering_since(times.linger)
+        .map(|since| (Due::Leave(Leave::Lingered), 0, since));
     tracing::info!("listening on {}", files.socket().display());
     loop {
         let status = changes.borrow_and_update().clone();
@@ -294,7 +377,8 @@ async fn supervise(
             },
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => if is_ours(&stream) {
-                    let options = conn::Options::socket(times.write);
+                    let upgrades = Some(upgrader.upgrades().clone());
+                    let options = conn::Options::socket(times.write, upgrades);
                     connections.spawn(conn::serve(stream, session.clone(), options));
                 },
                 Err(e) => {
@@ -307,6 +391,24 @@ async fn supervise(
             _ = terminate.recv() => {
                 session.close(End::Interrupted).await;
                 return Ok("SIGTERM");
+            }
+            image = upgrader.due(&status, seen_client, session) => {
+                let linger_until = match pending {
+                    Some((due @ Due::Leave(Leave::Lingered), _, since)) => Some(since + due.wait(&times)),
+                    _ => None,
+                };
+                let stayed = tokio::select! {
+                    biased;
+                    // Not lost in the switch: the next version wouldn't know of it
+                    _ = terminate.recv() => {
+                        session.close(End::Interrupted).await;
+                        return Ok("SIGTERM");
+                    }
+                    stayed = upgrader.switch(&image, &listener, session, connections, linger_until) => stayed,
+                };
+                if stayed == Stayed::Disconnected {
+                    seen_client = status.saved;
+                }
             }
             due = timer => {
                 pending = None;

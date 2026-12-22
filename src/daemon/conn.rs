@@ -14,12 +14,14 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::error::TryRecvError;
 
+use super::upgrade::{self, Upgrades};
 use crate::proto::{
     self, CAPABILITIES, DaemonInfo, FrameReader, FromClient, FromDaemon, Hello, Incompatible,
     PROTOCOL, Range, Welcome,
 };
 use crate::session::{
-    Attach, Attached, ClosingReason, Envelope, Event, Handle, Level, Show, State,
+    Attach, Attached, ClosingReason, Command, CommandResult, Envelope, Event, Handle, Level,
+    Response, Show, State,
 };
 
 /// How long a new connection has to say hello
@@ -30,12 +32,14 @@ const QUEUE: usize = 4096;
 const BATCH: usize = 64 * 1024;
 
 /// How a connection treats its client
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
     pub protocol: Range,
     pub queue: usize,
     /// Drop the client when a write makes no progress for this long
     pub write_timeout: Option<Duration>,
+    /// Where a daemon hears which versions its clients have. None: this process can't be upgraded
+    pub upgrades: Option<Upgrades>,
 }
 
 impl Options {
@@ -45,15 +49,17 @@ impl Options {
             protocol: PROTOCOL,
             queue: tokio::sync::Semaphore::MAX_PERMITS,
             write_timeout: None,
+            upgrades: None,
         }
     }
 
     /// A client on a socket
-    pub fn socket(write_timeout: Duration) -> Self {
+    pub fn socket(write_timeout: Duration, upgrades: Option<Upgrades>) -> Self {
         Self {
             protocol: PROTOCOL,
             queue: QUEUE,
             write_timeout: Some(write_timeout),
+            upgrades,
         }
     }
 }
@@ -88,19 +94,23 @@ where
     let Some(protocol) = options.protocol.common(hello.protocol) else {
         tracing::warn!("{who}: no common protocol version ({:?})", hello.protocol);
         let busy = session.status().borrow().state != State::Idle;
-        let refusal = Incompatible::new(options.protocol, hello.protocol, busy);
+        let upgrades = options.upgrades.as_ref();
+        let will_upgrade = upgrades.is_some_and(|upgrades| upgrades.refused(&hello.client));
+        let refusal = Incompatible::new(options.protocol, hello.protocol, busy, will_upgrade);
         out.push(proto::encode(&FromDaemon::Incompatible(refusal)));
         let _ = out.flush().await;
         return;
     };
+    let _present = options.upgrades.as_ref().map(|u| u.arrived(&hello.client));
     let attach = attach(&hello, options.queue);
     // None: the session is ending. The client sees the connection close before a welcome and tries again
     let Some(mut attached) = session.attach(attach).await else {
         return;
     };
     tracing::info!("{who}: attached");
-    let ended = match greet(&mut out, &mut attached, protocol).await {
-        Ok(()) => exchange(&mut frames, &mut out, &mut attached, &session).await,
+    let upgrades = options.upgrades.as_ref();
+    let ended = match greet(&mut out, &mut attached, protocol, upgrades.is_some()).await {
+        Ok(()) => exchange(&mut frames, &mut out, &mut attached, &session, upgrades).await,
         Err(e) => Err(e),
     };
     match ended {
@@ -131,11 +141,14 @@ async fn greet<W: AsyncWrite + Unpin>(
     out: &mut Writer<W>,
     attached: &mut Attached,
     protocol: u32,
+    upgrades: bool,
 ) -> io::Result<()> {
+    let capabilities = CAPABILITIES.iter().copied();
+    let capabilities = capabilities.chain(upgrades.then_some(upgrade::CAPABILITY));
     out.push(proto::encode(&FromDaemon::Welcome(Box::new(Welcome {
         protocol,
         daemon: DaemonInfo::this(),
-        capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+        capabilities: capabilities.map(str::to_string).collect(),
         thread: attached.snapshot.clone(),
     }))));
     for envelope in std::mem::take(&mut attached.replay) {
@@ -157,6 +170,7 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     out: &mut Writer<W>,
     attached: &mut Attached,
     session: &Handle,
+    upgrades: Option<&Upgrades>,
 ) -> io::Result<&'static str> {
     enum Next {
         Event(Option<Arc<Envelope>>),
@@ -198,7 +212,7 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     continue;
                 };
                 let result = match request.command {
-                    Ok(command) => session.request(command).await,
+                    Ok(command) => answer(command, session, upgrades).await,
                     Err(e) => Err(e),
                 };
                 closing |= drain(out, attached).await?;
@@ -207,6 +221,25 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
         }
     }
+}
+
+/// The session answers, except for what concerns the process it is in
+async fn answer(command: Command, session: &Handle, upgrades: Option<&Upgrades>) -> CommandResult {
+    let Some(upgrades) = upgrades else {
+        return session.request(command).await;
+    };
+    if let Command::DaemonUpgrade {
+        exe,
+        allow_downgrade,
+    } = &command
+    {
+        return upgrades.request(exe, *allow_downgrade);
+    }
+    let mut result = session.request(command).await;
+    if let Ok(Response::Status(status)) = &mut result {
+        status.upgrade = upgrades.pending();
+    }
+    result
 }
 
 /// Write what is queued already. True if `closing` was among it

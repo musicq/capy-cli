@@ -26,6 +26,8 @@ use sha2::{Digest, Sha256};
 use super::check::{client, without_url};
 use super::manifest::{MAX_ARCHIVE_BYTES, Rejected, Release};
 use super::{Context, InstallKind, State};
+use crate::paths::Home;
+use crate::thread::ThreadStore;
 
 /// The largest `capy` executable unpacked from an archive (a gzip bomb stops here)
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
@@ -146,6 +148,11 @@ pub fn installed_versions(home: &Path) -> Vec<Version> {
 
 fn version_dir(home: &Path, version: &Version) -> PathBuf {
     home.join("versions").join(version.to_string())
+}
+
+/// The executable of an installed version
+pub fn exe(home: &Path, version: &Version) -> PathBuf {
+    version_dir(home, version).join("capy")
 }
 
 /// Point `current` at `versions/<version>`: a new symlink, renamed over the old one in one step
@@ -402,22 +409,23 @@ fn gc(ctx: &Context, state: &State) {
     }
 }
 
-/// The versions that live daemons report in `run/<thread>.json` (phase 2 writes these: `{"version": …}`)
+/// The versions that live daemons report in `run/<thread>.json`. A daemon that was killed leaves its file behind but
+/// not its lock, and keeps nothing
 fn daemon_versions(home: &Path) -> Vec<Version> {
-    let Ok(entries) = fs::read_dir(home.join("run")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|e| fs::read(e.path()).ok())
+    let home = Home::new(home);
+    let store = ThreadStore::new(home.clone());
+    // Only the version is read: a newer capy may write the rest differently
+    crate::daemon::with_run_file(&home)
+        .into_iter()
+        .filter(|id| store.is_live(*id))
+        .filter_map(|id| fs::read(home.run_info_file(id)).ok())
         .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .filter_map(|json| Version::parse(json.get("version")?.as_str()?).ok())
         .collect()
 }
 
 /// `capy update --rollback`: flip `current` back to the previous version and skip the one left until a newer
-/// release. Returns (from, to)
+/// release. Returns (from, to). The caller tells the daemons that run `from`
 pub fn rollback(ctx: &Context) -> anyhow::Result<(Version, Version)> {
     let _lock = lock_blocking(&ctx.home)?;
     let mut state = State::load(&ctx.home);
@@ -441,7 +449,6 @@ pub fn rollback(ctx: &Context) -> anyhow::Result<(Version, Version)> {
     state
         .save(&ctx.home)
         .context("couldn't write update.json")?;
-    // Phase 5a: tell live daemons on `from` to switch at their idle point (daemon.upgrade, allow_downgrade)
     Ok((from, to))
 }
 
@@ -547,6 +554,7 @@ mod tests {
         Server, TEST_TARGET, TestKey, archive, archive_printing, context, sha256_hex,
     };
     use super::*;
+    use crate::thread::ThreadId;
     use crate::update::manifest::Asset;
 
     fn v(text: &str) -> Version {
@@ -820,13 +828,14 @@ mod tests {
         }
         fs::create_dir_all(h.join("versions/.tmp-stale")).unwrap();
         fs::create_dir_all(h.join("versions/not-a-version")).unwrap();
-        // A live daemon still runs 0.2.0
-        fs::create_dir_all(h.join("run")).unwrap();
-        fs::write(
-            h.join("run/0193a5b2.json"),
-            r#"{"pid":4242,"version":"0.2.0","state":"running"}"#,
-        )
-        .unwrap();
+        // A live daemon still runs 0.2.0. One that ran 0.1.0 was killed
+        let run_home = Home::new(h);
+        let [live, dead] = [ThreadId::new(), ThreadId::new()];
+        let _lock = ThreadStore::new(run_home.clone()).lock(live).unwrap();
+        for (id, version) in [(live, "0.2.0"), (dead, "0.1.0")] {
+            let info = serde_json::json!({"pid": 4242, "version": version, "state": "hibernating"});
+            fs::write(run_home.run_info_file(id), info.to_string()).unwrap();
+        }
         fs::write(h.join("run/broken.json"), "{").unwrap();
         // current = 0.3.0 before the update; this process runs 0.2.5
         flip(h, &v("0.3.0")).unwrap();

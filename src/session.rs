@@ -47,8 +47,10 @@ use crate::thread::{
     ThreadMeta, ThreadStarted, ThreadStore, TurnOutcome, journal::StoredToolResult,
 };
 use crate::tools;
+pub use handover::{Announce, Carry, Freeze};
 use project::Projector;
 
+mod handover;
 mod project;
 
 /// Under `deny-continue`, after this many denied actions the model is clearly stuck on something it can't do
@@ -63,7 +65,7 @@ pub const MAX_DENIALS: u32 = 8;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Command {
-    /// Start a turn with a user message. Errors: `busy`, `no_vision`, `skill_failed`
+    /// Start a turn with a user message. Errors: `busy`, `no_vision`, `skill_failed`, `upgrading`
     #[serde(rename = "turn.send")]
     TurnSend(TurnSend),
     /// Stop the running turn. A no-op when idle
@@ -91,6 +93,14 @@ pub enum Command {
     /// Version, pid, state, attached clients, MCP servers
     #[serde(rename = "daemon.status")]
     DaemonStatus,
+    /// Replace the daemon by this executable the next time the thread is idle. An older version only with
+    /// `allow_downgrade`. The daemon answers it (daemon/upgrade.rs); a session without one can't
+    #[serde(rename = "daemon.upgrade")]
+    DaemonUpgrade {
+        exe: String,
+        #[serde(default)]
+        allow_downgrade: bool,
+    },
     /// End the process that hosts the thread. Error `busy` while a turn runs, unless `force`: then the turn is
     /// cancelled first
     #[serde(rename = "daemon.shutdown")]
@@ -111,6 +121,7 @@ pub const METHODS: &[&str] = &[
     "models.list",
     "info.get",
     "daemon.status",
+    "daemon.upgrade",
     "daemon.shutdown",
     "ping",
 ];
@@ -210,6 +221,10 @@ pub enum Response {
         markdown: String,
     },
     Status(HostStatus),
+    /// `daemon.upgrade` was accepted; it happens once the thread is idle
+    Scheduled {
+        scheduled: bool,
+    },
     /// Last: it matches any object
     Empty {},
 }
@@ -224,6 +239,9 @@ pub struct HostStatus {
     /// Attached clients, the asking one included
     pub clients: usize,
     pub mcp: Vec<McpServer>,
+    /// The version (or the executable) the daemon switches to once the thread is idle
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -261,6 +279,9 @@ pub enum ErrorCode {
     Stale,
     UnknownModel,
     BadEffort,
+    /// The daemon is being replaced by another version right now. Nothing was done; it can be sent again after
+    /// reconnecting
+    Upgrading,
     /// The daemon is older than the client and doesn't have this method
     UnknownMethod,
     InvalidParams,
@@ -412,7 +433,9 @@ pub enum ClosingReason {
     Shutdown,
     /// This client read too slowly
     Lagged,
-    /// A reason from a newer capy (`upgrade`)
+    /// The daemon becomes another version. It answers on the same socket again in a moment
+    Upgrade,
+    /// A reason from a newer capy
     #[serde(other)]
     Other,
 }
@@ -620,6 +643,12 @@ enum Inbox {
     Mcp(crate::mcp::Notice),
     /// Nobody who could answer was attached for the whole wait: deny this approval, if that is still so
     ExpireApproval { id: u64, waited: Duration },
+    /// Hold still for a daemon upgrade, if the thread can be handed over now
+    Freeze(oneshot::Sender<Freeze>),
+    /// The upgrade didn't happen after all: go on, and tell the clients that come back
+    Thaw(Option<Announce>),
+    /// Something the host has to say
+    Notice { level: Level, text: String },
     /// End the session if it is still idle with no client attached; says whether it did
     CloseIfUnattended(oneshot::Sender<bool>),
     /// End the session: stop a running turn, flush the journal, release the thread's lock, then reply
@@ -853,6 +882,8 @@ pub struct Config {
     pub lock: Option<Arc<ThreadLock>>,
     /// Continue this thread instead of starting a new one
     pub resume: Option<Resume>,
+    /// What the previous image of this daemon handed over (daemon/upgrade.rs)
+    pub carry: Option<Carry>,
     /// On resume, the thread's model and effort win over `model` and `effort` (the TUI). `capy -p` picks its own
     pub thread_model: bool,
     /// Hand each agent run to a test instead of running the agent loop
@@ -875,6 +906,7 @@ impl Config {
             store: None,
             lock: None,
             resume: None,
+            carry: None,
             thread_model: true,
             #[cfg(test)]
             manual: None,
@@ -924,6 +956,10 @@ pub struct Session {
     activity: u64,
     /// `daemon.shutdown` was accepted: end once it is answered
     shutdown: bool,
+    /// The host is about to replace this process: nothing may change any more
+    frozen: bool,
+    /// For the clients that come back after an upgrade, or after one that failed
+    announce: Option<Announce>,
     started: Instant,
     thread: ThreadState,
     projector: Projector,
@@ -1019,6 +1055,7 @@ impl Session {
             store,
             lock,
             resume,
+            carry,
             thread_model,
             #[cfg(test)]
             manual,
@@ -1053,6 +1090,8 @@ impl Session {
                     status,
                     activity: 0,
                     shutdown: false,
+                    frozen: false,
+                    announce: None,
                     started: Instant::now(),
                     thread: ThreadState {
                         id: lock.as_ref().map_or_else(ThreadId::new, |lock| lock.id()),
@@ -1107,6 +1146,8 @@ impl Session {
                     status,
                     activity: 0,
                     shutdown: false,
+                    frozen: false,
+                    announce: None,
                     started: Instant::now(),
                     thread: ThreadState {
                         id: lock.id(),
@@ -1161,6 +1202,9 @@ impl Session {
         };
         if host_effort && let Some(level) = effort {
             session.set_effort(level);
+        }
+        if let Some(carry) = carry {
+            session.take_over(carry);
         }
         session.warnings = warnings;
         if let Some(notices) = notices {
@@ -1222,6 +1266,9 @@ impl Session {
     /// Take a client in. The session handles one message at a time, so the snapshot, the replay, the turn in
     /// progress and the start of the queue all belong to the same moment
     fn attach(&mut self, attach: Attach) -> Option<Attached> {
+        if self.frozen {
+            return None;
+        }
         let inbox = self.inbox.upgrade()?;
         let (events, queue) = mpsc::channel(attach.queue);
         self.next_subscriber += 1;
@@ -1249,6 +1296,7 @@ impl Session {
             events,
         });
         self.activity += 1;
+        self.greet();
         Some(attached)
     }
 
@@ -1423,6 +1471,11 @@ impl Session {
             }
             Inbox::Mcp(notice) => self.emit(mcp_notice(notice)),
             Inbox::ExpireApproval { id, waited } => self.expire_approval(id, waited),
+            Inbox::Freeze(reply) => {
+                let _ = reply.send(self.freeze());
+            }
+            Inbox::Thaw(problem) => self.thaw(problem),
+            Inbox::Notice { level, text } => self.emit(handover::notice(level, text)),
             // Handled by the loop
             Inbox::Close { .. } | Inbox::CloseIfUnattended(_) => {}
             #[cfg(test)]
@@ -1431,6 +1484,9 @@ impl Session {
     }
 
     async fn on_command(&mut self, command: Command) -> CommandResult {
+        if self.frozen && handover::changes_something(&command) {
+            return Err(handover::upgrading());
+        }
         match command {
             Command::TurnSend(send) => self.send(send),
             Command::TurnCancel => {
@@ -1468,7 +1524,12 @@ impl Session {
                 state: self.state(),
                 clients: self.subscribers.len(),
                 mcp: crate::mcp::servers(),
+                upgrade: None,
             })),
+            Command::DaemonUpgrade { .. } => Err(CommandError::new(
+                ErrorCode::UnknownMethod,
+                "this thread has no background process to upgrade",
+            )),
             Command::DaemonShutdown { force } => {
                 if self.running.is_some() && !force {
                     return Err(CommandError::busy());

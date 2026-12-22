@@ -271,6 +271,7 @@ dependencies = [
  "image",
  "minisign",
  "minisign-verify",
+ "nix 0.32.0",
  "pulldown-cmark",
  "ratatui",
  "ratatui-textarea",
