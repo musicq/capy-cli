@@ -15,6 +15,12 @@ Tests must never touch the real `~/.capy`. Unit tests get no config file
 anything they write. Integration tests start capy with a cleared environment
 and `HOME` pointing at a temporary directory (see `tests/scripted_llm.rs`).
 
+`CAPY_HOME` replaces `~/.capy` for every file capy owns (`src/paths.rs`), so
+`CAPY_HOME=$(mktemp -d) capy` is a clean capy for trying things by hand.
+`~/.agents/skills` and `~/.claude/skills` still come from `HOME`. Code that
+needs a path takes a `paths::Home`, or the two variables' values, so tests
+never change the process environment.
+
 ## The scripted model: a fake LLM
 
 Setting `CAPY_TEST_LLM_SCRIPT` to a script file adds the model

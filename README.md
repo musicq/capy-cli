@@ -1,0 +1,84 @@
+# capy
+
+A coding agent in your terminal. You describe a task; capy reads and edits
+files, runs commands and reports back.
+
+- **Models:** Anthropic (Claude) and DeepSeek are built in. Other services
+  with an OpenAI- or Anthropic-compatible API can be added in the config.
+- **Tools:** reading, writing and editing files, `ls`, `glob`, `grep` and
+  `bash`. Risky commands and edits outside the project ask first.
+- **Web search and fetch** through DeepSeek, for every model, when a DeepSeek
+  key is set.
+- **MCP servers** and [Agent Skills](https://agentskills.io), including the
+  skills you already have in `.claude/skills` and `.agents/skills`.
+- **Threads:** conversations are saved on disk, so you can quit and pick them
+  up later.
+- **Headless mode:** `capy -p` runs one task for scripts and other agents.
+
+## Install
+
+macOS and Linux, arm64 and x86_64:
+
+```sh
+curl -fsSL https://github.com/musicq/capy-cli/releases/latest/download/install.sh | sh
+```
+
+This puts capy in `~/.capy` and links it as `~/.local/bin/capy`, which must be
+on your `PATH`. Installed this way, capy keeps itself up to date.
+
+Use the script rather than downloading an archive in a browser: macOS marks
+browser downloads as quarantined and blocks capy, which is not notarized.
+Files fetched by the script are not marked.
+
+> No release has been published yet. Until the first one, build from source.
+
+From source, with a recent stable Rust toolchain:
+
+```sh
+cargo install --locked --git https://github.com/musicq/capy-cli
+```
+
+Capy doesn't update a build installed with cargo. Run the command again to get
+a newer one.
+
+## First run
+
+Set an API key and start capy in your project:
+
+```sh
+export DEEPSEEK_API_KEY=...    # the default model, and web search
+export ANTHROPIC_API_KEY=...   # Claude models
+cd ~/code/app
+capy
+```
+
+One key is enough. Capy starts with `deepseek/deepseek-flash`; type `/model` to
+switch, and capy remembers your choice. `/config` shows which keys it found.
+[CONFIG.md](CONFIG.md) covers other key sources, custom models, MCP servers
+and skills.
+
+Capy keeps its files in `~/.capy`. Set `CAPY_HOME` to use another directory.
+
+## Usage
+
+```sh
+capy                 # start a new thread in this directory
+capy -c              # continue this project's most recent thread
+capy -r              # choose a thread to resume; `capy -r ID` opens one directly
+capy threads         # list this project's threads; also `threads rm ID` and `threads prune`
+capy -p "explain the failing test"        # run one task, print the answer and exit
+cat build.log | capy -p "why did this fail?"
+capy update          # install the newest release; also --check, --status and --rollback
+```
+
+In the TUI, type `/` to see the commands and your skills. `capy -p` denies
+anything that would ask for approval unless you pass `--allow-risky`.
+`capy --help` lists every flag.
+
+## Documentation
+
+- [CONFIG.md](CONFIG.md): models, keys, skills, MCP servers, threads, updates
+- [HEADLESS.md](HEADLESS.md): `capy -p`, output formats and exit codes
+- [docs/testing.md](docs/testing.md): running and writing tests
+- [docs/release.md](docs/release.md): making a release
+- [docs/design/daemon.md](docs/design/daemon.md): design of threads, background processes and updates

@@ -474,10 +474,9 @@ from it:
   write nothing (no journal, meta or blobs; records still get their `seq`).
   Locks still work. Threads already on disk open as usual.
 - **Not done in this slice:** parsing `[threads] keep_days` and `persist` in
-  `llm/config.rs` (done in phase 1c, see 10). `config.toml`, `history.jsonl` and `skills/` still
-  build `~/.capy` from `HOME` and ignore `CAPY_HOME`. Moving them to
-  `paths::Home` changes behaviour in shared files, so it is left for the
-  wiring step.
+  `llm/config.rs` (done in phase 1c, see 10).
+- **`CAPY_HOME` everywhere (done after phase 4):** `config.toml`,
+  `history.jsonl` and `skills/` also resolve through `paths::Home`.
 
 ## 4. Protocol
 
@@ -1308,8 +1307,7 @@ As built (phase 1c wired the 1b storage library into the session):
   `prune` live in `thread/command.rs`.
 - **Left for phase 2:** `seq` on the socket (the envelope already has it),
   broadcast to several clients, detach instead of cancel on quit, `attach`,
-  `threads stop`. `config.toml`, `history.jsonl` and `skills/` still use
-  `HOME`, not `paths::Home`.
+  `threads stop`.
 
 ### Phase 2: protocol and daemon process (opt-in)
 
@@ -1412,8 +1410,8 @@ and 7, this list describes the code:
   directory next to a `Cargo.toml`. `capy update --check` still works there,
   for testing with `CAPY_UPDATE_URL`.
 - `update::home()` is `paths::Home` (`CAPY_HOME` or `~/.capy`), and the
-  updater reads `[update]` from that root's `config.toml`. `llm/config.rs`
-  still reads `$HOME/.capy/config.toml` and ignores `CAPY_HOME`.
+  updater reads `[update]` from that root's `config.toml`, the same file
+  `llm/config.rs` loads.
 - `install.sh` also downloads the archive's `.sha256` to catch a damaged
   download; trust for the first install is still HTTPS to github.com.
 

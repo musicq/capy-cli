@@ -1,5 +1,10 @@
 # Models and credentials
 
+Capy keeps its files in `~/.capy`: this config file, input history, user
+skills, threads and installed versions. Set `CAPY_HOME` to use another
+directory instead (empty counts as unset); wherever this page says `~/.capy`,
+read that directory.
+
 Capy reads `~/.capy/config.toml` once at startup. The file is optional.
 Without it, Capy starts with `deepseek/deepseek-flash`. Use `/model` to pick
 a model, or `/model anthropic/claude-opus-5-5` to switch by name.
@@ -303,9 +308,9 @@ in the file still apply.
 
 ## Threads
 
-Every conversation is a thread, saved under `~/.capy/threads/<id>/` (or
-`$CAPY_HOME/threads/`) from its first message on. Quitting leaves it there;
-starting capy and quitting without typing saves nothing.
+Every conversation is a thread, saved under `~/.capy/threads/<id>/` from its
+first message on. Quitting leaves it there; starting capy and quitting without
+typing saves nothing.
 
 ```toml
 [threads]
@@ -374,7 +379,6 @@ Development builds (`cargo build`, `cargo run`) don't check on their own.
 | `CAPY_NO_UPDATE=1` | No check and no download, not even `capy update`. |
 | `CI` | No background check (an explicit `capy update` still runs). |
 | `CAPY_UPDATE_URL` | Release base URL instead of `https://github.com/musicq/capy-cli/releases` (mirrors, tests). The signature is still required. |
-| `CAPY_HOME` | The update files live here instead of `~/.capy`. |
 
 A bad `[update]` table falls back to the defaults with a warning from
 `capy update`; the rest of the file is unaffected.
