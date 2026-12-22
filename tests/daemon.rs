@@ -734,8 +734,9 @@ fn an_approval_waits_for_a_client_and_is_denied_when_none_comes() {
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(raw.call("daemon.status", json!({}))["state"], "approval");
     drop(raw);
+    // Not by the run file: it is written a moment later, and says "idle" before the turn as well
     wait_for("the turn to end", || {
-        (sandbox.info(&id)?["state"] == "idle").then_some(())
+        sandbox.log().contains("turn 1 ended").then_some(())
     });
     let (_raw, _, replay) = sandbox.attach(&id, json!({}));
     let resolved = data(&replay, "approval_resolved");
