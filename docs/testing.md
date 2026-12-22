@@ -170,6 +170,5 @@ scripts/test-upgrade.sh
 It builds a second capy with `CAPY_VERSION_OVERRIDE=0.99.0` in `target/next` (the
 variable is read by the compiler, not by capy) and runs all upgrade tests with
 that binary, including the ones `cargo test` ignores. Run it after changes to
-`src/daemon`, `src/session/handover.rs`, `src/proto.rs` or the updater. The
-repository has no CI workflow for tests yet; when there is one, it should run
-this script too.
+`src/daemon`, `src/session/handover.rs`, `src/proto.rs` or the updater. CI
+(`.github/workflows/ci.yml`) runs it after `cargo test` on Linux and macOS.

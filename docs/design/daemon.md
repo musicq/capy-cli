@@ -1600,8 +1600,8 @@ background process; phase 3 changes the restart target to `capy attach`:
 - **Not done:** filling `bad` in `update.json` when a new version dies while
   starting (5.6). Clients then find the lock free and start a daemon, as after
   any crash. `[daemon] follow_updates` waits for the `[daemon]` table of
-  phase 3. There is no CI workflow for tests yet, so `scripts/test-upgrade.sh`
-  is run by hand.
+  phase 3. CI (`.github/workflows/ci.yml`, added after this phase) runs
+  `scripts/test-upgrade.sh`.
 
 ### Phase 5b: MCP server adoption
 
