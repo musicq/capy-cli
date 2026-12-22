@@ -83,8 +83,12 @@ pub struct Restart {
 
 /// Replace this process with the command. Returns only if that failed
 pub fn exec(exe: &Path, args: &[OsString]) -> io::Error {
-    use std::os::unix::process::CommandExt;
-    std::process::Command::new(exe).args(args).exec()
+    let line = std::iter::once(exe.into()).chain(args.iter().cloned());
+    let result = crate::exec::arguments(line.collect()).and_then(|args| crate::exec::execv(&args));
+    match result {
+        Ok(never) => match never {},
+        Err(e) => e,
+    }
 }
 
 /// Read the state file named on the command line. The error says why it can't be used

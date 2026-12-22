@@ -16,11 +16,10 @@
 //! the handover file. They may only gain optional parts. An incompatible change needs a new number in [`HANDOVER`].
 
 use std::collections::HashMap;
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -633,15 +632,8 @@ impl Upgrader {
             args.push(flag.into());
             args.push(fd.as_raw_fd().to_string().into());
         }
-        let args = args
-            .into_iter()
-            .map(|arg| CString::new(arg.into_vec()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let result = inheritable(&fds, true).and_then(|()| {
-            // Not Command::exec: that one resets SIGPIPE first, and if it fails the next client that hangs up would
-            // kill this process
-            nix::unistd::execv(&args[0], &args).map_err(io::Error::from)
-        });
+        let args = crate::exec::arguments(args)?;
+        let result = inheritable(&fds, true).and_then(|()| crate::exec::execv(&args));
         inheritable(&fds, false)?;
         result
     }

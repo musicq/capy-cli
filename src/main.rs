@@ -3,6 +3,7 @@ mod attachment;
 mod cli;
 mod client;
 mod daemon;
+mod exec;
 mod headless;
 mod llm;
 mod mcp;
