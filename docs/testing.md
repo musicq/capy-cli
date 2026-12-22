@@ -72,6 +72,7 @@ A line has these fields, all optional:
 | `{"tool_call": {"id": "…", "name": "…", "arguments": {…}}}` | A tool call starts. Give `arguments` whole here, or leave it out and stream it with `tool_args`. |
 | `{"tool_args": "…"}` | A piece of the last tool call's arguments, as JSON text. The pieces are joined and parsed when the reply ends: nothing is `{}`, text that is not JSON stays a string (as with a real model, the tool then reports the error). |
 | `{"pause_ms": 500}` | Wait before the next event. A cancelled turn (Esc, Ctrl+C) ends the pause at once. |
+| `{"wait_for_file": "/tmp/x/go"}` | Wait until this file exists. The test creates it when it has seen what it waits for, so it does not depend on timing. A cancelled turn ends this at once too. |
 | `{"usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}}` | A usage delta, as the adapters report it. Missing counts are 0. |
 
 The reply that capy stores is assembled from the events, in their order.

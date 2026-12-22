@@ -12,7 +12,7 @@
 //! that run in parallel never share one.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -87,6 +87,8 @@ enum Event {
     ToolArgs(String),
     /// Wait this long before the next event. Ends early (and the request with it) when the receiver is gone.
     PauseMs(u64),
+    /// Wait until this file exists, for tests that must not depend on timing. Ends early like a pause.
+    WaitForFile(PathBuf),
     /// A usage delta, as the adapters report it.
     Usage(UsageSpec),
 }
@@ -341,6 +343,14 @@ async fn play(step: Step, tx: &EventSender) -> anyhow::Result<()> {
                     () = tokio::time::sleep(Duration::from_millis(ms)) => {}
                     // Cancelled: nobody reads the rest, so stop like an adapter whose stream was dropped
                     () = tx.closed() => bail!("no receiver"),
+                }
+            }
+            Event::WaitForFile(path) => {
+                while !path.exists() {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                        () = tx.closed() => bail!("no receiver"),
+                    }
                 }
             }
             Event::Usage(usage) => {
@@ -730,6 +740,24 @@ mod tests {
         assert_eq!(error, None);
         assert_eq!(done(&events).text(), "ab");
         assert!(start.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn a_stream_can_wait_for_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("go");
+        let model = leak(
+            &serde_json::json!({"events": [{"text": "a"}, {"wait_for_file": gate}, {"text": "b"}]})
+                .to_string(),
+        );
+        let messages = user("x");
+        let running = tokio::spawn(async move { request(model, &messages).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!running.is_finished());
+        std::fs::write(&gate, "").unwrap();
+        let (events, error) = running.await.unwrap();
+        assert_eq!(error, None);
+        assert_eq!(done(&events).text(), "ab");
     }
 
     #[test]
