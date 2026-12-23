@@ -86,10 +86,18 @@ impl Shared {
     }
 
     pub(super) fn app(&self) -> App {
+        self.app_without(&[])
+    }
+
+    /// The same, as if the process were a version without these
+    pub(super) fn app_without(&self, capabilities: &[&str]) -> App {
         let mut phone = Phone(self.line.clone());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let client = runtime.block_on(async {
-            let connection = phone.dial(Hello::tui()).await.unwrap();
+            let mut connection = phone.dial(Hello::tui()).await.unwrap();
+            for capability in capabilities {
+                connection = connection.without(capability);
+            }
             Client::new(connection, Hello::tui(), Some(Box::new(phone)), None)
         });
         App::with_client(
@@ -114,14 +122,14 @@ impl Shared {
     }
 
     /// Break every connection, and let nobody back in until mend()
-    fn cut(&self) {
+    pub(super) fn cut(&self) {
         self.line.cut.store(true, Ordering::SeqCst);
         for connection in self.line.connections.lock().unwrap().drain(..) {
             connection.abort();
         }
     }
 
-    fn mend(&self) {
+    pub(super) fn mend(&self) {
         self.line.cut.store(false, Ordering::SeqCst);
     }
 

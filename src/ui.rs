@@ -11,12 +11,14 @@ mod model_label;
 mod palette;
 mod pointer;
 mod restart;
+mod tasks;
 mod terminal;
 mod theme;
 mod toast;
 mod turn;
 mod update;
 pub(crate) mod usage_meter;
+mod waiting;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -33,10 +35,11 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement,
 };
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::{DefaultTerminal, Frame};
+use unicode_width::UnicodeWidthStr;
 
 use crate::attachment::{self, Attachment};
 use crate::cli::Launch;
@@ -48,7 +51,8 @@ use crate::prompt::SessionPrompt;
 use crate::proto::Hello;
 use crate::session::{
     self, ApprovalInfo, Command, CommandError, CommandResult, Envelope, ErrorCode, ImageIn, Level,
-    ModelInfo, Outcome, Response, Show, SkillInfo, Snapshot, State, Topic, TurnSend,
+    ModelInfo, Outcome, Response, Show, SkillInfo, Snapshot, State, Topic, TurnSend, WaitMode,
+    WaitingMessage,
 };
 use crate::skills::{self, SkillCatalog};
 use crate::tasks::{TaskInfo, TaskState};
@@ -69,7 +73,7 @@ use palette::{
 };
 use pointer::Pointer;
 use terminal::{Next, TerminalEvents};
-use theme::{ACCENT, MUTED};
+use theme::{ACCENT, MODEL_LABEL, MUTED};
 use toast::{Toast, ToastKind};
 use turn::TurnView;
 use update::Updates;
@@ -87,6 +91,9 @@ const RECONNECTING: &str = "Reconnecting to this thread. Try again in a moment";
 
 /// Why a command or a message has to wait
 const REPLY_RUNNING: &str = "Wait until this reply finishes";
+/// The same for a message, when the thread's process is from before messages could wait
+const OLD_PROCESS: &str = "Wait until this reply finishes: this thread's background process is an older capy that takes no \
+                           messages meanwhile";
 const STILL_SENDING: &str = "Your last message is still waiting for the connection";
 /// Why there are no earlier threads
 const NO_STORE: &str = "Threads aren't kept here (no HOME or CAPY_HOME)";
@@ -480,12 +487,22 @@ struct App {
     runtime: tokio::runtime::Runtime,
     /// A turn is running. None = idle, a new message can be sent
     running: Option<RunningTurn>,
-    /// The background tasks that run
-    tasks: HashSet<u64>,
+    /// The background tasks that run, by number
+    tasks: Vec<TaskInfo>,
+    /// The messages that wait, as the session last reported them (see waiting.rs)
+    queue: Vec<WaitingMessage>,
+    /// What the thread's process can do (proto.rs)
+    capabilities: Vec<String>,
+    /// When the open page about tasks was last brought up to date
+    refreshed: Instant,
+    /// The question before quitting would stop a background task. In front of everything
+    quitting: Option<Picker>,
     /// How the running turn is shown
     turn: TurnView,
     /// The status on the input box's border as drawn last time; only redraw when it changes
     drawn_status: Option<Status>,
+    /// The seconds the only background task has run, as drawn last time
+    drawn_task_time: Option<u64>,
     /// The startup animation that draws the header at the top of the message area
     splash: Splash,
     /// The working directory as the header shows it (home as ~). Fixed for the session
@@ -527,6 +544,10 @@ enum Sent {
     },
     /// The model of a thread that has no message yet, for its new process
     Model,
+    /// A waiting message is taken back
+    Take,
+    /// What the open page shows
+    Refresh,
 }
 
 /// What the left of the input box's top border says
@@ -543,6 +564,8 @@ struct OpenPage {
     /// The input box's first line, when the page was chosen in the command list for it: Esc goes back there, and
     /// choosing something takes the line away. None: opened directly, so there's nothing to go back to
     line: Option<String>,
+    /// The page it was opened from, for Esc
+    below: Option<Box<OpenPage>>,
 }
 
 /// A turn the session is running
@@ -786,9 +809,14 @@ impl App {
             usage_meter: UsageMeter::default(),
             runtime,
             running: None,
-            tasks: HashSet::new(),
+            tasks: Vec::new(),
+            queue: Vec::new(),
+            capabilities: Vec::new(),
+            refreshed: Instant::now(),
+            quitting: None,
             turn: TurnView::default(),
             drawn_status: None,
+            drawn_task_time: None,
             splash,
             header_dir,
             updates,
@@ -806,6 +834,7 @@ impl App {
     fn adopt(&mut self) {
         self.link = LinkState::Up;
         self.waiting.clear();
+        self.capabilities = self.client.capabilities.clone();
         self.show(self.client.snapshot.clone());
         self.receive_events();
         self.update_header();
@@ -834,12 +863,28 @@ impl App {
             .collect();
         self.usage_meter.web_requests = snapshot.web_requests;
         self.running = (snapshot.state != State::Idle).then(RunningTurn::default);
-        let running = |task: &TaskInfo| task.state == TaskState::Running;
-        let tasks = snapshot.tasks.iter().filter(|task| running(task));
-        self.tasks = tasks.map(|task| task.id).collect();
+        self.quitting = None;
+        self.show_waiting(snapshot.queue, snapshot.tasks);
         for warning in snapshot.warnings {
             self.messages.push_local(Role::Assistant, warning);
         }
+    }
+
+    /// What waits and what runs, from a snapshot
+    fn show_waiting(&mut self, queue: Vec<WaitingMessage>, tasks: Vec<TaskInfo>) {
+        self.queue = queue;
+        self.tasks = tasks;
+        self.tasks.retain(|task| task.state == TaskState::Running);
+    }
+
+    /// Whether the thread's process has this capability
+    fn can(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
+    /// Whether the thread is on disk, so that it can be opened again
+    fn is_saved(&self) -> bool {
+        self.thread.is_some_and(|(_, saved)| saved)
     }
 
     /// The TUI is about to exit: let go of the thread. An embedded turn is cancelled (recorded as cancelled), the
@@ -859,6 +904,18 @@ impl App {
             // Nothing on disk names this thread, so nobody could come back to it
             let _ = self.request(Command::TurnCancel);
         }
+        if let Some(id) = &saved
+            && self.client.is_remote()
+            && !self.tasks.is_empty()
+        {
+            let what = match self.tasks.len() {
+                1 => "A background task is".to_string(),
+                n => format!("{n} background tasks are"),
+            };
+            return Some(format!(
+                "{what} still running in thread {id}. Reattach: capy -c · Stop: capy threads stop {id}"
+            ));
+        }
         self.client.close_blocking();
         let unsent = self
             .sending()
@@ -877,6 +934,9 @@ impl App {
 
     /// `/new`: a fresh thread on the current model
     fn new_thread(&mut self) -> Result<(), String> {
+        if self.leaving_stops_tasks() {
+            return Err(tasks::LEAVING_STOPS.to_string());
+        }
         let client = self.host.open(None, &self.model, &self.runtime)?;
         self.switch_to(client);
         self.toast.show(ToastKind::Success, "New thread");
@@ -926,6 +986,9 @@ impl App {
                 .show(ToastKind::Success, "Already in this thread");
             return Ok(());
         }
+        if self.leaving_stops_tasks() {
+            return Err(tasks::LEAVING_STOPS.to_string());
+        }
         let client = self.host.open(Some(id), &self.model, &self.runtime)?;
         self.switch_to(client);
         self.toast
@@ -965,6 +1028,13 @@ impl App {
             if self.receive_events() {
                 redraw = true;
             }
+            if self.take_held() {
+                redraw = true;
+            }
+            if self.turn.tick(&mut self.messages) {
+                redraw = true;
+            }
+            self.refresh_page();
             if self.receive_updates() {
                 redraw = true;
             }
@@ -998,6 +1068,7 @@ impl App {
                     self.toast.next_frame().is_some()
                         || self.next_autoscroll().is_some()
                         || self.status() != self.drawn_status
+                        || self.task_time() != self.drawn_task_time
                 }
                 Next::Closed => return Ok(()),
             };
@@ -1015,6 +1086,8 @@ impl App {
             self.toast.next_frame(),
             self.next_autoscroll(),
             self.turn.next_second(),
+            tasks::only(&self.tasks).map(|ms| Duration::from_millis(1000 - ms % 1000)),
+            self.next_refresh(),
             reconnecting,
             self.updates.next_wakeup(),
             self.splash.next_frame(),
@@ -1040,6 +1113,10 @@ impl App {
         }
     }
 
+    fn task_time(&self) -> Option<u64> {
+        tasks::only(&self.tasks).map(|ms| ms / 1000)
+    }
+
     /// Bring the header up to date: the splash frame due now, the current model. Returns whether it changed
     fn update_header(&mut self) -> bool {
         let header = Header {
@@ -1059,7 +1136,13 @@ impl App {
         self.splash.skip();
         match key.code {
             // In raw mode the terminal doesn't turn Ctrl+C into an interrupt signal; it's an ordinary key: c + CONTROL
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit(),
+            _ if self.quitting.is_some() => {
+                if let Some(question) = &mut self.quitting {
+                    let action = question.handle_key(key);
+                    self.answer_quit(action);
+                }
+            }
             // While the agent waits for approval, keys go to the approval panel, not the input box
             _ if self.is_asking() => {
                 if let Some(choice) = self.approval_mut().and_then(|a| a.prompt.handle_key(key)) {
@@ -1086,6 +1169,8 @@ impl App {
             // Page the message area. TextArea also uses PageUp/PageDown to scroll itself by default, so intercept them here
             KeyCode::PageUp => self.messages.page_up(),
             KeyCode::PageDown => self.messages.page_down(),
+            // With nothing typed, the last message that waits comes back before the history does
+            KeyCode::Up if key.modifiers.is_empty() && self.take_last() => {}
             // Plain Up/Down go through earlier inputs when the box is empty or showing one; otherwise they move the cursor
             KeyCode::Up | KeyCode::Down
                 if key.modifiers.is_empty()
@@ -1099,20 +1184,27 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
                     && self.run_first_line() => {}
+            // While a reply runs, Tab keeps the message for after it. A command is for capy either way
+            KeyCode::Tab if key.modifiers.is_empty() && self.running.is_some() => {
+                if !self.run_first_line()
+                    && let Some(submission) = self.input.submit()
+                {
+                    self.submit(submission, WaitMode::Queue);
+                }
+            }
             // All other keys go to the input box
             _ => {
                 if let Some(submission) = self.input.handle_key(key) {
-                    self.submit(submission);
+                    self.submit(submission, WaitMode::Steer);
                 }
             }
         }
     }
 
-    /// Send what the input box gave up. Recorded when sent, even if send then refuses it (a reply still running):
-    /// it was typed and sent
-    fn submit(&mut self, submission: Submission) {
+    /// Send what the input box gave up. Recorded when sent, even if send then refuses it: it was typed and sent
+    fn submit(&mut self, submission: Submission, mode: WaitMode) {
         self.inputs.record(&submission.text);
-        self.send(submission);
+        self.send(submission, mode);
     }
 
     /// The command popup's rows for the input box as it is now, and whether it's open. Empty = closed: the text
@@ -1158,10 +1250,11 @@ impl App {
         self.inputs.record(&item.label);
         let Some(command) = command else {
             self.input.remove_first_line();
-            return self.send(Submission {
+            let submission = Submission {
                 text: item.label.clone(),
                 images: Vec::new(),
-            });
+            };
+            return self.send(submission, WaitMode::Steer);
         };
         if command.has_page {
             let line = self.input.command_line().map(str::to_string);
@@ -1199,10 +1292,11 @@ impl App {
             return true;
         }
         self.input.remove_first_line();
-        self.submit(Submission {
+        let submission = Submission {
             text: line,
             images: Vec::new(),
-        });
+        };
+        self.submit(submission, WaitMode::Steer);
         true
     }
 
@@ -1212,13 +1306,20 @@ impl App {
             Some(command) if command.name == commands::UPDATE => self.cannot_update_yet(),
             Some(command) if command.during_reply => None,
             _ if self.sending() => Some(STILL_SENDING),
-            _ => self.running.is_some().then_some(REPLY_RUNNING),
+            _ if self.running.is_none() => None,
+            Some(_) => Some(REPLY_RUNNING),
+            None if self.can("waiting") => None,
+            None => Some(OLD_PROCESS),
         }
     }
 
     /// Show a page of the command palette. Esc closes it, unless run_item says what to go back to
     fn open_page(&mut self, page: Page) {
-        self.page = Some(OpenPage { page, line: None });
+        self.page = Some(OpenPage {
+            page,
+            line: None,
+            below: None,
+        });
     }
 
     /// A click on the model label: /model, whether the command list is open or not
@@ -1246,8 +1347,13 @@ impl App {
     fn act(&mut self, action: PageAction) {
         match action {
             PageAction::None => {}
-            PageAction::Close => self.page = None,
+            PageAction::Close => {
+                self.page = self.page.take().and_then(|open| open.below).map(|b| *b);
+                self.refresh_soon();
+            }
             PageAction::Copy(text) => self.copy(&text),
+            PageAction::Stop(id) => self.stop_task(id),
+            PageAction::Choose(Pick::Task(id)) => self.open_task(id),
             PageAction::Choose(pick) => self.picked(pick),
         }
     }
@@ -1260,6 +1366,8 @@ impl App {
             Pick::Model { name, effort } => self.pick_model(name, effort),
             Pick::Effort(level) => self.confirm_effort(level),
             Pick::Thread(id) => self.resume_thread(id),
+            // Not answers that close a page: see act and answer_quit
+            Pick::Task(_) | Pick::Quit(_) => return,
         };
         match (result, &mut self.page) {
             (Ok(()), _) => {
@@ -1276,6 +1384,11 @@ impl App {
     fn on_mouse(&mut self, mouse: MouseEvent) -> io::Result<()> {
         // Like a key, any mouse event ends the splash before it's handled
         self.splash.skip();
+        if let Some(question) = &mut self.quitting {
+            let action = question.handle_mouse(mouse);
+            self.answer_quit(action);
+            return self.update_pointer(Position::new(mouse.column, mouse.row));
+        }
         // The command palette lies over everything else: over it, the mouse is the palette's, unless a drag that began
         // in the message area or on the input box's border is going on. A click on a row runs it, like Enter
         let items = self.sync_popup();
@@ -1370,7 +1483,12 @@ impl App {
         // A click may just have run a command and closed the popup: then it has no rows for the hand pointer
         self.sync_popup();
         let approval = self.running.as_ref().and_then(|r| r.approval.as_ref());
-        let wanted = if let Some(approval) = approval {
+        let wanted = if let Some(question) = &self.quitting {
+            match question.on_row(pos) {
+                true => Pointer::Hand,
+                false => Pointer::Arrow,
+            }
+        } else if let Some(approval) = approval {
             // While the panel is shown the input box isn't on screen, so ignore its border; the panel gets the normal arrow
             if self.messages.is_dragging()
                 || approval.prompt.contains(pos)
@@ -1427,6 +1545,9 @@ impl App {
     /// copied in Finder), read them as image attachments; otherwise paste it into the input box as text
     fn on_paste(&mut self, text: String) {
         self.splash.skip();
+        if let Some(question) = &mut self.quitting {
+            return question.paste(&text);
+        }
         // While a page is open, pasted text goes into its filter
         if let Some(page) = self.shown_page() {
             return page.paste(&text);
@@ -1521,6 +1642,10 @@ impl App {
                 self.input.restore(submission);
                 self.toast.show(ToastKind::Error, e.message);
             }
+            (Sent::Take, Ok(Response::Taken { text, images })) => self.taken(text, images),
+            // It was sent just now
+            (Sent::Take, Err(e)) => self.toast.show(ToastKind::Error, e.message),
+            (Sent::Refresh, Ok(response)) => self.on_refresh(response),
             // Already resolved or the turn is over: close the panel anyway
             (
                 Sent::Answer {
@@ -1548,15 +1673,16 @@ impl App {
             .any(|(sent, _)| matches!(sent, Sent::Message(_)))
     }
 
-    /// Send a user message: the session checks it, records it and starts the agent
-    fn send(&mut self, submission: Submission) {
+    /// Send a user message: the session checks it, records it and starts the agent. While a reply runs it waits,
+    /// `mode` says for what
+    fn send(&mut self, submission: Submission, mode: WaitMode) {
         // Local commands stay out of the conversation sent to the model. They run from the same table the command
         // popup lists, so the two can't drift apart
         let parsed = match submission.images.is_empty() {
             true => commands::parse(&submission.text),
             false => None,
         };
-        // The previous reply isn't back yet, so don't send: put the text and images back in the input box so nothing is lost
+        // It can't be sent now: put the text and images back in the input box so nothing is lost
         if let Some(why) = self.must_wait(parsed.map(|(command, _)| command)) {
             self.input.restore(submission);
             self.toast.show(ToastKind::Error, why);
@@ -1588,7 +1714,13 @@ impl App {
             ..TurnSend::text("")
         };
         let submission = Submission { text, images };
-        self.deliver(&Command::TurnSend(send), Sent::Message(submission));
+        // Also when nothing seems to run: a finished task may have started a reply just now
+        let command = match mode {
+            _ if !self.can("waiting") => Command::TurnSend(send),
+            WaitMode::Steer => Command::TurnSteer(send),
+            WaitMode::Queue => Command::TurnQueue(send),
+        };
+        self.deliver(&command, Sent::Message(submission));
     }
 
     /// Levels offered by the /effort page, in cycling order.
@@ -1735,10 +1867,15 @@ impl App {
     fn on_restored(&mut self, restored: Restored) {
         let Restored {
             snapshot,
+            capabilities,
             respawned,
             reset,
             ..
         } = restored;
+        self.capabilities = capabilities;
+        if !reset {
+            self.show_waiting(snapshot.queue.clone(), snapshot.tasks.clone());
+        }
         let wanted = matches!(self.link, LinkState::Reconnecting { wanted: true, .. });
         self.link = LinkState::Up;
         if reset {
@@ -1813,11 +1950,11 @@ impl App {
             .is_some_and(|(seq, until)| seq <= until);
         let messages = &mut self.messages;
         match envelope.event {
-            // The TUI shows it with the next commit
-            Event::ToolStarted { .. } => {}
             Event::ThreadStarted { id, saved } => self.thread = Some((id, saved)),
             Event::Usage { .. } | Event::ModelChanged { .. } if replayed => {}
             Event::TurnStarted { .. } => self.running = Some(RunningTurn::default()),
+            // Not from the user: it tells the model what the lines about the ended tasks said
+            Event::UserMessage { tasks, .. } if !tasks.is_empty() => {}
             Event::UserMessage { shown, .. } => {
                 messages.push(Role::User, shown);
             }
@@ -1833,6 +1970,7 @@ impl App {
                 self.turn.reply(messages, &text, &stop, &tool_calls);
             }
             Event::ApprovalRequested(approval) => self.ask(approval),
+            Event::ToolStarted { call_id } => self.turn.tool_started(call_id, Duration::ZERO),
             Event::ApprovalResolved {
                 approval_id,
                 call_id,
@@ -1903,13 +2041,21 @@ impl App {
                     }
                 }
             }
-            // Not shown yet
-            Event::QueueChanged { .. } => {}
+            Event::QueueChanged { messages } => self.queue = messages,
             Event::TaskStarted { task } => {
-                self.tasks.insert(task.id);
+                // The snapshot knows better what still runs, and so does a client that was away
+                if !replayed && self.tasks.iter().all(|known| known.id != task.id) {
+                    self.tasks.push(task);
+                }
+                self.refresh_soon();
             }
             Event::TaskEnded { task } => {
-                self.tasks.remove(&task.id);
+                self.tasks.retain(|known| known.id != task.id);
+                messages.push(Role::Notice, tasks::notice(&task));
+                if self.tasks.is_empty() {
+                    self.quitting = None;
+                }
+                self.refresh_soon();
             }
             // The client turns it into a change of the connection
             Event::Closing { .. } => {}
@@ -1984,6 +2130,19 @@ impl App {
         self.deliver(&command, sent);
     }
 
+    /// What the keys do now, longest form first
+    fn key_hints(&self) -> &'static [&'static str] {
+        match self.running {
+            None => &["Enter send"],
+            Some(_) if self.can("waiting") => &[
+                "Enter steer · Tab queue · Esc stop reply",
+                "Enter steer · Tab queue · Esc stop",
+                "Enter steer · Tab queue",
+            ],
+            Some(_) => &["Esc stop reply"],
+        }
+    }
+
     /// Cancel the running turn. The session stops the agent, counts any usage already reported and gives
     /// unfinished calls their "cancelled" results; its turn_ended marks them on screen
     fn cancel(&mut self) {
@@ -2003,9 +2162,17 @@ impl App {
             Some(approval) => approval.prompt.height().min(max_height),
             None => self.input.height(screen.width, max_height),
         };
-        let [messages_area, bottom_area] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(bottom_height)])
-                .areas(screen);
+        // What waits is listed above the input box, as far as there is room
+        let queue_height = match self.is_asking() {
+            true => 0,
+            false => waiting::height(&self.queue).min(max_height - bottom_height),
+        };
+        let [messages_area, queue_area, bottom_area] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(queue_height),
+            Constraint::Length(bottom_height),
+        ])
+        .areas(screen);
         // Too short to show the whole header above the input box: don't animate a picture that can't be seen,
         // show the finished header straight away and let the message area show what fits
         if self.splash.is_playing() && messages_area.height < header::height(messages_area.width) {
@@ -2014,6 +2181,14 @@ impl App {
         }
 
         frame.render_widget(&mut self.messages, messages_area);
+        // Lined up with the text in the input box
+        let queue_area = queue_area.inner(Margin::new(2, 0));
+        let lines = waiting::lines(
+            &self.queue,
+            queue_area.width.into(),
+            queue_area.height.into(),
+        );
+        frame.render_widget(Text::from(lines), queue_area);
         // While the approval panel is up the model label isn't on screen; clear its area so an invisible label can't be
         // hovered or clicked. The same goes for an open page: it is back once the approval is answered
         if self.is_asking() {
@@ -2030,6 +2205,11 @@ impl App {
             // No cursor during approval: typing doesn't go into the input box then
             frame.render_widget(&mut approval.prompt, bottom_area);
         } else {
+            let placeholder = match self.running {
+                Some(_) if self.can("waiting") => "Type a message while it works",
+                _ => "Ask anything, or type / for commands",
+            };
+            self.input.set_placeholder(placeholder);
             frame.render_widget(&mut self.input, bottom_area);
             // The model goes on the input box's bottom border, left-aligned, 2 cells in from each side to stay clear of
             // the rounded corners
@@ -2053,6 +2233,14 @@ impl App {
             );
             let rest = Rect::new(border.x + used, border.y, border.width - used, 1);
             self.updates.render(rest, frame.buffer_mut());
+            // What Enter does now, on the right, when the labels leave it room
+            let used = self.updates.width().min(rest.width);
+            let rest = Rect::new(rest.x + used, rest.y, rest.width - used, 1);
+            let hint = self.key_hints().iter().map(|hint| format!(" {hint} "));
+            if let Some(hint) = hint.into_iter().find(|h| h.width() < rest.width.into()) {
+                let hint = Line::styled(hint, Style::new().fg(MODEL_LABEL)).right_aligned();
+                frame.render_widget(hint, rest);
+            }
             // The request status and elapsed seconds sit on the left of the top border.
             let top_border = Rect::new(
                 bottom_area.x + 2,
@@ -2086,6 +2274,27 @@ impl App {
                     price: model.price,
                 })
                 .collect();
+            // The background tasks go left of it: as long as that leaves them any room, both are there
+            self.drawn_task_time = self.task_time();
+            let labels = tasks::labels(&self.tasks);
+            let meter = self.usage_meter.width(&usage_rows);
+            let beside = meter_border.width.saturating_sub(meter + 1);
+            let fits = |room: u16| labels.iter().find(|l| l.width() <= room.into());
+            let (label, meter_border) = match (fits(beside), fits(meter_border.width)) {
+                (Some(label), _) if meter > 0 => (Some((label, meter + 1)), meter_border),
+                // The tasks matter more
+                (_, Some(label)) => (Some((label, 0)), Rect::ZERO),
+                _ => (None, meter_border),
+            };
+            if let Some((label, right)) = label {
+                let area = Rect {
+                    x: top_border.right() - right - label.width() as u16,
+                    width: label.width() as u16,
+                    ..top_border
+                };
+                let label = Line::styled(label.clone(), Style::new().fg(ACCENT).bold());
+                frame.render_widget(label, area);
+            }
             self.usage_meter
                 .render(&usage_rows, meter_border, frame.buffer_mut());
             // The command palette goes over everything drawn so far: an open page, or else the command list
@@ -2098,9 +2307,9 @@ impl App {
             };
             let buf = frame.buffer_mut();
             let cursor = if let Some(open) = &mut self.page {
-                let esc = match open.line {
-                    Some(_) => "back",
-                    None => "close",
+                let esc = match (&open.line, &open.below) {
+                    (None, None) => "close",
+                    _ => "back",
                 };
                 // A text page has none: typing goes nowhere then
                 open.page.render(place, esc, buf)
@@ -2118,6 +2327,16 @@ impl App {
             // The real cursor can only be set through Frame: the palette or the input box computes the position, and
             // it's placed here
             if let Some(pos) = cursor {
+                frame.set_cursor_position(pos);
+            }
+        }
+        if let Some(question) = &mut self.quitting {
+            let place = Place {
+                total: 2,
+                messages: messages_area,
+                screen,
+            };
+            if let Some(pos) = question.render(place, "stay", frame.buffer_mut()) {
                 frame.set_cursor_position(pos);
             }
         }
@@ -2230,6 +2449,9 @@ fn usage_display_names(totals: &[(UsageModel, Usage)]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+#[path = "ui/background_tests.rs"]
+mod background_tests;
 #[cfg(test)]
 #[path = "ui/daemon_tests.rs"]
 mod daemon_tests;
@@ -2519,16 +2741,18 @@ mod tests {
                 data: "AA".into(),
             }]));
         app.switch_model("deepseek/deepseek-v4-pro");
-        app.send(Submission {
+        let submission = Submission {
             text: "follow up".into(),
             images: vec![],
-        });
+        };
+        app.send(submission, WaitMode::Steer);
         assert!(app.running.is_none());
         assert_eq!(app.client.history().len(), 1);
-        app.send(Submission {
+        let submission = Submission {
             text: "/model anthropic/claude-opus-5-5".into(),
             images: vec![],
-        });
+        };
+        app.send(submission, WaitMode::Steer);
         assert!(app.model.vision);
     }
 
@@ -2578,8 +2802,7 @@ mod tests {
             row.starts_with("╰─ deepseek/deepseek-flash · high ─"),
             "{row}"
         );
-        // The rest of the border is plain: no permission badge any more
-        assert!(row.ends_with("──────╯"), "{row}");
+        assert!(row.ends_with("─ Enter send ─╯"), "{row}");
     }
 
     #[test]
@@ -2634,10 +2857,11 @@ mod tests {
     }
 
     pub(super) fn send(app: &mut App, text: &str) {
-        app.send(Submission {
+        let submission = Submission {
             text: text.into(),
             images: vec![],
-        });
+        };
+        app.send(submission, WaitMode::Steer);
         app.update_header();
     }
 
@@ -2755,7 +2979,7 @@ mod tests {
         let rows = screen(&mut app, 80, 24);
         // The same box as the command list's
         assert!(rows[2].starts_with("  ╭─ Command Palette › Model ─"));
-        assert_eq!(rows[15], list[15]);
+        assert_eq!(rows[16], list[16]);
         assert!(rows[3].starts_with("  │ >  "), "{rows:#?}");
         assert!(
             rows[5].starts_with("  │  ●  deepseek    deepseek-flash "),
@@ -3505,10 +3729,10 @@ mod tests {
         assert!(rows[2].starts_with("  ╭─ Command Palette ──"), "{rows:#?}");
         assert!(rows[3].starts_with("  │ >  "), "{rows:#?}");
         assert!(
-            rows[14].starts_with("  │  Start a new thread  "),
+            rows[15].starts_with("  │  Start a new thread  "),
             "{rows:#?}"
         );
-        assert!(rows[15].starts_with("  ╰──") && rows[15].trim_end().ends_with("──╯"));
+        assert!(rows[16].starts_with("  ╰──") && rows[16].trim_end().ends_with("──╯"));
         assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
         // /md still runs, but isn't offered
         assert_eq!(
@@ -3518,6 +3742,7 @@ mod tests {
                 "thread  resume",
                 "agent  model",
                 "agent  effort",
+                "agent  tasks",
                 "agent  skills",
                 "agent  mcp",
                 "capy  config",
@@ -3531,9 +3756,9 @@ mod tests {
             ["capy  config", "agent  mcp", "capy  update"]
         );
         let rows = screen(&mut app, 80, 24);
-        assert!(rows[2].contains("Command Palette") && rows[15].starts_with("  ╰──"));
+        assert!(rows[2].contains("Command Palette") && rows[16].starts_with("  ╰──"));
         assert!(rows[3].starts_with("  │ > C "), "{rows:#?}");
-        assert!(rows[14].contains("Show config and key sources"));
+        assert!(rows[15].contains("Show config and key sources"));
         typed(&mut app, "x");
         assert!(popup_rows(&mut app).is_empty());
         assert!(!app.command_popup.contains(Position::new(3, 10)));
@@ -4169,8 +4394,8 @@ mod tests {
         // Slash popup lists /review after the built-in commands
         typed(&mut app, "/");
         let rows = popup_rows(&mut app);
-        assert_eq!(rows.len(), 9, "{rows:#?}");
-        assert_eq!(rows[7..], ["capy  update", "skill  review"]);
+        assert_eq!(rows.len(), 10, "{rows:#?}");
+        assert_eq!(rows[8..], ["capy  update", "skill  review"]);
         // Up wraps to the last row; its description is below the list
         key(&mut app, KeyCode::Up);
         assert_eq!(popup_selected(&mut app), "skill  review");

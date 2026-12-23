@@ -81,6 +81,16 @@ pub const COMMANDS: &[Command] = &[
         run: run_effort,
     },
     Command {
+        name: "/tasks",
+        category: "agent",
+        description: "Show background tasks",
+        listed: true,
+        takes_args: false,
+        during_reply: true,
+        has_page: true,
+        run: |app, _, _| app.open_tasks(),
+    },
+    Command {
         name: "/skills",
         category: "agent",
         description: "List loaded skills",
@@ -346,7 +356,8 @@ mod tests {
         assert_eq!(
             names("/"),
             [
-                "/new", "/resume", "/model", "/effort", "/skills", "/mcp", "/config", "/update"
+                "/new", "/resume", "/model", "/effort", "/tasks", "/skills", "/mcp", "/config",
+                "/update"
             ]
         );
         assert_eq!(names("/ef"), ["/effort"]);
@@ -404,7 +415,8 @@ mod tests {
         assert_eq!(
             categories,
             [
-                "thread", "thread", "agent", "agent", "agent", "agent", "capy", "capy", "skill"
+                "thread", "thread", "agent", "agent", "agent", "agent", "agent", "capy", "capy",
+                "skill"
             ]
         );
     }
@@ -422,9 +434,9 @@ mod tests {
             None,
         ));
         let items = completions("/", &catalog);
-        let labels: Vec<&str> = items[8..].iter().map(|i| i.label.as_str()).collect();
+        let labels: Vec<&str> = items[9..].iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["/alpha", "/review"]);
-        assert_eq!(items[9].description, "Review code");
+        assert_eq!(items[10].description, "Review code");
         let found = completions("/Rev", &catalog);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "/review");

@@ -34,6 +34,12 @@ impl List {
         self.set_len(len);
     }
 
+    /// The rows were brought up to date; this one is highlighted now. The view stays where it is
+    pub fn update(&mut self, len: usize, selected: usize) {
+        self.selected = selected;
+        self.set_len(len);
+    }
+
     pub fn set_len(&mut self, len: usize) {
         self.len = len;
         self.selected = self.selected.min(len.saturating_sub(1));

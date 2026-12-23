@@ -114,21 +114,32 @@ impl UsageMeter {
         self.pressed = false;
     }
 
-    /// Draw on the input box's top border row, right-aligned.
-    /// border is the available slice (already clear of the corners and any "thinking" text on the left).
-    /// Before the first usage arrives, or when there isn't enough room, nothing is drawn
-    pub fn render(&mut self, models: &[ModelUsage<'_>], border: Rect, buf: &mut Buffer) {
+    /// What it says, with one blank cell on each side so it reads clearly against the border and is easier to click
+    fn label(&self, models: &[ModelUsage<'_>]) -> Option<String> {
         let total_tokens = sum_usage(models).total();
         if total_tokens == 0 && self.web_requests == 0 {
-            self.area = Rect::default();
-            return;
+            return None;
         }
         let label = match self.view {
             UsageView::Tokens => format_tokens(total_tokens),
             UsageView::Cost => format_cost(total_cost(models, self.web_requests)),
         };
-        // One blank cell on each side so it reads clearly against the border and is easier to click
-        let text = format!(" {label} ");
+        Some(format!(" {label} "))
+    }
+
+    /// The cells it takes; 0 when there is nothing to show
+    pub fn width(&self, models: &[ModelUsage<'_>]) -> u16 {
+        self.label(models).map_or(0, |label| label.width() as u16)
+    }
+
+    /// Draw on the input box's top border row, right-aligned.
+    /// border is the available slice (already clear of the corners and any "thinking" text on the left).
+    /// Before the first usage arrives, or when there isn't enough room, nothing is drawn
+    pub fn render(&mut self, models: &[ModelUsage<'_>], border: Rect, buf: &mut Buffer) {
+        let Some(text) = self.label(models) else {
+            self.area = Rect::default();
+            return;
+        };
         let width = text.width() as u16;
         if width > border.width {
             self.area = Rect::default();

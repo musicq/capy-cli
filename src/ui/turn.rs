@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::messages::{MessageList, Role};
+use super::tasks::clock;
 use crate::llm::StopReason;
 use crate::session::{CallInfo, InProgress};
 
@@ -23,6 +24,8 @@ pub struct TurnView {
     started_tools: Vec<(usize, String)>,
     /// Tool calls without a result yet: call id -> (message index, the call's title)
     running_tools: HashMap<String, (usize, String)>,
+    /// The command that runs now: call id, since when, and the seconds shown
+    command: Option<(String, Instant, u64)>,
 }
 
 impl TurnView {
@@ -37,6 +40,10 @@ impl TurnView {
     /// reconnect a part of it is on screen already and only grows. It can't be of an earlier request: that one's
     /// reply was replayed and closed it
     pub fn catch_up(&mut self, messages: &mut MessageList, progress: &InProgress) {
+        if let Some(tool) = &progress.tool {
+            let ago = Duration::from_millis(tool.elapsed_ms);
+            self.tool_started(tool.call_id.clone(), ago);
+        }
         if progress.request.is_none() {
             return;
         }
@@ -61,9 +68,10 @@ impl TurnView {
         Some(self.thinking_since?.elapsed().as_secs())
     }
 
-    /// How long until thinking_seconds changes
+    /// How long until a time that is shown changes
     pub fn next_second(&self) -> Option<Duration> {
-        let elapsed = self.thinking_since?.elapsed();
+        let command = self.command.as_ref().map(|(_, since, _)| *since);
+        let elapsed = self.thinking_since.or(command)?.elapsed();
         Some(Duration::from_secs(elapsed.as_secs() + 1) - elapsed)
     }
 
@@ -178,6 +186,32 @@ impl TurnView {
             messages.set_text(*index, format!("{name}\n✗ {how}"));
             messages.finish(*index);
         }
+    }
+
+    /// A call runs, since `ago`. A shell command can take long: it shows for how long it has
+    pub fn tool_started(&mut self, call_id: String, ago: Duration) {
+        let call = self.running_tools.get(&call_id);
+        let is_command = call.is_some_and(|(_, title)| title.split(' ').next() == Some("bash"));
+        let since = Instant::now().checked_sub(ago);
+        self.command = since.filter(|_| is_command).map(|at| (call_id, at, 0));
+    }
+
+    /// Bring that time up to date. Returns whether it changed
+    pub fn tick(&mut self, messages: &mut MessageList) -> bool {
+        let Some((call_id, since, shown)) = &mut self.command else {
+            return false;
+        };
+        let elapsed = since.elapsed();
+        let Some((index, title)) = self.running_tools.get(call_id) else {
+            self.command = None;
+            return false;
+        };
+        if std::mem::replace(shown, elapsed.as_secs()) == elapsed.as_secs() {
+            return false;
+        }
+        let time = clock(elapsed.as_millis() as u64);
+        messages.set_text(*index, format!("{title}\n{time}"));
+        true
     }
 
     /// A tool result came back; fill it in under its call. The session summarised it (tools::summarize, detail)

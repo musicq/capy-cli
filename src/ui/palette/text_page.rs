@@ -1,4 +1,4 @@
-//! A page of text to read: `/config`, `/skills` and `/mcp`. The message area's own code lays it out, scrolls it and
+//! A page of text to read: `/config`, `/skills`, `/mcp` and the output of a background task. The message area's own code lays it out, scrolls it and
 //! selects in it; this puts that in the palette's box
 
 use std::time::Duration;
@@ -10,24 +10,72 @@ use ratatui::widgets::Widget;
 
 use super::{Modal, PageAction, Place};
 use crate::ui::messages::{MessageList, MouseResult};
+use crate::ui::tasks::TaskText;
 
 /// Lines per wheel notch, as in the message area
 const WHEEL_LINES: u16 = 3;
 
 pub struct TextPage {
-    title: &'static str,
+    title: String,
     text: MessageList,
+    task: Option<Task>,
     /// Where the box was drawn last time
     area: Rect,
 }
 
+/// The background task it is about
+struct Task {
+    id: u64,
+    running: bool,
+    /// The user pressed S
+    stopping: bool,
+}
+
 impl TextPage {
-    pub fn new(title: &'static str, markdown: String) -> Self {
+    pub fn new(title: &str, markdown: String) -> Self {
         Self {
-            title,
+            title: title.to_string(),
             text: MessageList::page(markdown),
+            task: None,
             area: Rect::default(),
         }
+    }
+
+    pub fn task(id: u64, text: TaskText) -> Self {
+        Self {
+            title: format!("Tasks › Task {id}"),
+            task: Some(Task {
+                id,
+                running: text.running,
+                stopping: false,
+            }),
+            text: MessageList::task_page(text),
+            area: Rect::default(),
+        }
+    }
+
+    /// The task as it is now
+    pub fn update_task(&mut self, id: u64, text: TaskText) {
+        if let Some(task) = self.task.as_mut().filter(|task| task.id == id) {
+            task.running = text.running;
+            self.text.update_task_page(text);
+        }
+    }
+
+    /// It is about this task, which runs
+    pub fn running_task(&self) -> Option<u64> {
+        let task = self.task.as_ref().filter(|task| task.running);
+        task.map(|task| task.id)
+    }
+
+    pub fn stopping(&mut self, id: u64) {
+        if let Some(task) = self.task.as_mut().filter(|task| task.id == id) {
+            task.stopping = true;
+        }
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| task.stopping)
     }
 
     /// Ctrl+C isn't here: it's a global key and App takes it first
@@ -41,6 +89,11 @@ impl TextPage {
             KeyCode::PageUp => self.text.page_up(),
             KeyCode::PageDown => self.text.page_down(),
             KeyCode::Esc => return PageAction::Close,
+            KeyCode::Char('s' | 'S') if !ctrl && !self.is_stopping() => {
+                if let Some(id) = self.running_task() {
+                    return PageAction::Stop(id);
+                }
+            }
             _ => {}
         }
         PageAction::None
@@ -87,11 +140,15 @@ impl TextPage {
     }
 
     pub fn render(&mut self, place: Place, esc: &str, buf: &mut Buffer) {
-        let Some(modal) = Modal::open(place, Some(self.title), None, None, buf) else {
+        let Some(modal) = Modal::open(place, Some(&self.title), None, None, buf) else {
             return self.hide();
         };
         self.area = modal.area;
-        modal.note(&format!("↑↓ scroll · drag to copy · Esc {esc}"), buf);
+        let stop = match self.running_task() {
+            Some(_) if !self.is_stopping() => " · S stop task",
+            _ => "",
+        };
+        modal.note(&format!("↑↓ scroll · drag to copy{stop} · Esc {esc}"), buf);
         self.text.render(modal.body, buf);
         if let Some(percent) = self.text.percent() {
             modal.position(&format!("{percent}%"), buf);

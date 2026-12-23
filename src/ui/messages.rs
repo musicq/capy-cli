@@ -15,6 +15,7 @@ use ratatui::widgets::Widget;
 use serde::{Deserialize, Serialize};
 
 use super::header::Header;
+use super::tasks::TaskText;
 pub use layout::wrap;
 use layout::{Document, TextPos, Toggle, VisualLine};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
@@ -29,6 +30,10 @@ pub enum Role {
     Assistant,
     /// A tool call: what was called and how it went
     Tool,
+    /// What became of a background task, as tasks::notice says it
+    Notice,
+    /// A command palette page about a background task: the text is its output
+    Task(TaskText),
     /// The text of a command palette page, alone in a list of its own: no marker in front, and quieter markdown
     Page,
 }
@@ -162,6 +167,8 @@ pub struct MessageList {
     header: Option<Header>,
     /// It's text to read from the top: what is at the top stays there when the size changes, rather than the bottom
     keeps_top: bool,
+    /// The text was brought up to date and scroll_up is right already: don't look for what was at the top
+    settled: bool,
 }
 
 impl MessageList {
@@ -174,6 +181,38 @@ impl MessageList {
         };
         list.messages.push(Message::new(Role::Page, markdown));
         list
+    }
+
+    /// A page about a background task, from its top
+    pub fn task_page(text: TaskText) -> Self {
+        let mut list = Self::page(String::new());
+        list.messages[0].role = Role::Task(text);
+        list
+    }
+
+    /// The same page with what is known now. The view stays where it is, or at the end if it is scrolled there
+    pub fn update_task_page(&mut self, new: TaskText) {
+        // The mouse holds on to places in this text
+        if self.selecting || self.is_dragging() {
+            return;
+        }
+        let at_end = self.scroll_up == 0 && self.max_scroll() > 0;
+        let Some(Role::Task(text)) = self.messages.first_mut().map(|page| &mut page.role) else {
+            return;
+        };
+        // The beginning of a long output is cut, and moves with every line that is added. Who reads in the middle of
+        // it would lose their place
+        let slides = new.output.starts_with("... (") && self.scroll_up > 0 && new.running;
+        let output = std::mem::take(&mut text.output);
+        *text = new;
+        if slides {
+            text.output = output;
+        }
+        self.layout = None;
+        if !at_end {
+            self.keep_top = Some(self.top());
+        }
+        self.settled = self.page_height > 0;
     }
 
     /// Set what the header shows (a splash frame, the model after /model). Returns whether it changed;
@@ -197,7 +236,8 @@ impl MessageList {
                     Role::User => "user",
                     Role::Assistant => "assistant",
                     Role::Tool => "tool",
-                    Role::Page => "page",
+                    Role::Notice => "notice",
+                    Role::Task(_) | Role::Page => "page",
                 };
                 format!(
                     "{role} done={} fold={:?}: {}\n{}",
@@ -660,8 +700,8 @@ impl Widget for &mut MessageList {
         // 1 cell on each side, roughly lined up with the text in the input box
         let area = text_area.inner(Margin::new(1, 0));
         self.text_area = area;
-        let anchor =
-            (self.keeps_top && self.page_height > 0).then(|| (self.top(), self.top_text()));
+        let anchor = (self.keeps_top && self.page_height > 0 && !std::mem::take(&mut self.settled))
+            .then(|| (self.top(), self.top_text()));
 
         // Width changed (or never laid out): redo the layout
         // The text width follows from the full width, so it's enough as the cache key for the header too

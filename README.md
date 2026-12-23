@@ -75,7 +75,14 @@ capy update          # install the newest release; also --check, --status and --
 ```
 
 Quitting during a reply leaves the thread running; `capy -c` attaches to it
-again. In the TUI, type `/` to see the commands and your skills. `capy -p` denies
+again. In the TUI, type `/` to see the commands and your skills.
+
+You can go on typing while capy works: Enter sends the message into the running
+reply (a command that is running moves to the background), Tab keeps it for
+afterwards, and Esc stops the reply. `/tasks` lists the commands that run in the
+background, with their output.
+
+`capy -p` denies
 anything that would ask for approval unless you pass `--allow-risky`.
 `capy --help` lists every flag.
 

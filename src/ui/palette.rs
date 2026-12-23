@@ -23,7 +23,7 @@ use super::pointer::Pointer;
 use super::theme::{ACCENT, ERROR, MODEL_LABEL, ON_ACCENT};
 use crate::skills::truncate_description;
 pub use list::List;
-pub use picker::{Choice, KeyStatus, ModelRow, Picker, ThreadRow};
+pub use picker::{Choice, KeyStatus, ModelRow, Picker, TaskRow, ThreadRow};
 pub use text_page::TextPage;
 
 /// Show at most this many rows; longer lists scroll inside the palette
@@ -229,8 +229,8 @@ impl Modal {
     }
 }
 
-/// "Command Palette", or "Command Palette › Model" with the page's name standing out. Only the page's name when the
-/// box is too narrow for both
+/// "Command Palette", or "Command Palette › Model" with the page's name standing out. A page of a page ("Tasks › Task
+/// 1") has the way to it in the quiet part. Only the page's name when the box is too narrow for all of it
 fn title(page: Option<&str>, width: u16) -> Line<'static> {
     let quiet = Style::new().fg(MODEL_LABEL);
     let name = Style::new().fg(ACCENT).bold();
@@ -238,7 +238,11 @@ fn title(page: Option<&str>, width: u16) -> Line<'static> {
     match page {
         None => spans.push(Span::styled(TITLE, name)),
         Some(page) => {
-            let path = format!("{TITLE} › ");
+            let (way, page) = match page.rsplit_once(" › ") {
+                Some((way, page)) => (format!("{way} › "), page),
+                None => (String::new(), page),
+            };
+            let path = format!("{TITLE} › {way}");
             // The corners, "─ " and the blank after it
             if path.width() + page.width() + 5 <= usize::from(width) {
                 spans.push(Span::styled(path, quiet));
@@ -363,6 +367,8 @@ pub enum PageAction {
     Choose(Choice),
     /// Text was selected; it goes to the clipboard
     Copy(String),
+    /// S on the page of this task
+    Stop(u64),
 }
 
 impl Page {

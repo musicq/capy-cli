@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use super::markdown;
 use super::{Message, Role};
 use crate::ui::highlight::{self, Palette};
+use crate::ui::tasks::TaskText;
 use crate::ui::theme::{
     ACCENT, DETAIL_TEXT, DIFF_ADD, DIFF_DEL, ERROR, MUTED, TOOL, TOOL_DIM, TOOL_DONE, TOOL_NAME,
     TOOL_OK, USER_TEXT,
@@ -135,14 +136,16 @@ impl Document {
         while let Some(msg) = messages.get(msg_index) {
             // Width available for content = total width - the role marker/indent in front
             let prefix = match msg.role {
-                Role::Page => 0,
+                Role::Page | Role::Task(_) => 0,
                 _ => PREFIX_WIDTH,
             };
             let text_width = usize::from(width).saturating_sub(prefix);
             let mut builder = MessageBuilder::new(msg_index, &msg.role, text_width);
             // The first message after what this iteration draws
             let mut next = msg_index + 1;
-            match msg.role {
+            match &msg.role {
+                Role::Notice => render_notice(&mut builder, &msg.text),
+                Role::Task(task) => render_task(&mut builder, task),
                 Role::User => render_plain(&mut builder, &msg.text),
                 Role::Assistant => markdown::render(&mut builder, &msg.text),
                 Role::Page => markdown::render_page(&mut builder, &msg.text),
@@ -170,7 +173,7 @@ impl Document {
             doc.texts
                 .extend(std::iter::repeat_n(String::new(), next - msg_index - 1));
             // A page is alone, and ends with its text
-            if matches!(msg.role, Role::Page) {
+            if matches!(msg.role, Role::Page | Role::Task(_)) {
                 break;
             }
             // An empty line between messages, tool calls included: rows packed tight were hard to tell apart.
@@ -251,6 +254,58 @@ fn render_plain(builder: &mut MessageBuilder, text: &str) {
     }
 }
 
+/// `✓ task 1 finished · 2:04 · exit 0`. The first character says how it went
+fn render_notice(builder: &mut MessageBuilder, text: &str) {
+    let (head, rest) = text.split_at(text.find(" · ").unwrap_or(text.len()));
+    let (mark, what) = head.split_at(head.chars().next().map_or(0, char::len_utf8));
+    let (mark_style, style) = match mark {
+        "✓" => (Style::new().fg(ACCENT).bold(), Style::new()),
+        "✗" => (Style::new().fg(ERROR).bold(), Style::new().fg(ERROR)),
+        "?" => (Style::new().bold(), Style::new().bold()),
+        _ => (Style::new().fg(TOOL_DIM), Style::new()),
+    };
+    let runs = [
+        (mark.to_string(), mark_style),
+        (what.to_string(), style),
+        (rest.to_string(), Style::new().fg(TOOL_DIM)),
+    ];
+    builder.paragraph(&runs, &[], &[Part::Decor("  ".to_string(), Style::new())]);
+}
+
+/// Cells of the labels on a task's page
+const LABEL: usize = 10;
+
+/// A task's page: the command and its state, then the output as it is
+fn render_task(builder: &mut MessageBuilder, task: &TaskText) {
+    let quiet = Style::new().fg(TOOL_DIM);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let mut field = |label: &str, runs: &[(String, Style)]| {
+        let label = Part::Text(format!("{label:<LABEL$}"), quiet);
+        let indent = Part::Decor(" ".repeat(LABEL), quiet);
+        builder.paragraph(runs, &[label], &[indent]);
+    };
+    for (i, line) in task.command.lines().enumerate() {
+        let label = if i == 0 { "Command" } else { "" };
+        field(label, &[(line.to_string(), bold)]);
+    }
+    let (word, rest) = task.state.clone();
+    let state = if task.running { bold.fg(ACCENT) } else { bold };
+    field("State", &[(word, state), (rest, Style::new())]);
+    if task.saved {
+        let place = "kept in the thread's folder".to_string();
+        field("Log file", &[(place, Style::new())]);
+    }
+    builder.push_line(Vec::new(), true);
+    if task.output.is_empty() {
+        let so_far = if task.running { " so far" } else { "" };
+        let nothing = format!("It has printed nothing{so_far}");
+        return builder.paragraph(&[(nothing, quiet)], &[], &[]);
+    }
+    for line in task.output.split('\n') {
+        builder.paragraph(&[(line.to_string(), Style::new())], &[], &[]);
+    }
+}
+
 /// Expanded content takes at most this many rows; more scrolls within that height
 const DETAIL_HEIGHT: usize = 10;
 
@@ -291,6 +346,9 @@ fn render_tool(builder: &mut MessageBuilder, msg: &Message, nested: bool) {
             (_, true) => ERROR,
             // Not final yet: running…, waiting for you
             (false, false) => TOOL_DIM,
+            // Not final either: it goes on in the background
+            (true, false) if status.starts_with("moved to background") => TOOL_DIM,
+            (true, false) if status.starts_with("background task") => TOOL_DIM,
             (true, false) => TOOL_OK,
         };
         runs.push(("  · ".to_string(), Style::new().fg(TOOL_DIM)));
@@ -573,7 +631,8 @@ impl MessageBuilder {
             Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             // Tool call: a diamond on the first line, results indented below
             Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
-            Role::Page => (("", Style::new()), ("", Style::new())),
+            Role::Notice => (("  ", Style::new()), ("  ", Style::new())),
+            Role::Page | Role::Task(_) => (("", Style::new()), ("", Style::new())),
         };
         MessageBuilder {
             msg,

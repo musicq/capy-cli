@@ -1,4 +1,4 @@
-//! The pages with a list to choose from: `/model`, `/effort` and `/resume`.
+//! The pages with a list to choose from: `/model`, `/effort`, `/resume` and `/tasks`, and the question before quitting.
 //!
 //! ↑↓ (or Ctrl+P / Ctrl+N) and PageUp/PageDown move, typing filters, Enter or a click chooses the row, Esc leaves.
 //! On a model whose thinking effort can change, ←→ (or a click on ‹ ›) change it, and choosing the row switches with it
@@ -85,6 +85,15 @@ pub struct ThreadRow {
     pub current: bool,
 }
 
+/// One background task, as plain strings
+pub struct TaskRow {
+    pub id: u64,
+    /// On one line
+    pub command: String,
+    /// "running 1:12"
+    pub state: String,
+}
+
 /// What the user chose
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Choice {
@@ -95,12 +104,28 @@ pub enum Choice {
     },
     Effort(&'static str),
     Thread(ThreadId),
+    Task(u64),
+    /// Whether to quit
+    Quit(bool),
 }
 
 enum Rows {
     Models(Vec<ModelRow>),
     Efforts(&'static [&'static str]),
     Threads(Vec<ThreadRow>),
+    Tasks(Vec<TaskRow>),
+    /// Stay, or quit and stop so many tasks
+    Quit(usize),
+}
+
+impl Rows {
+    /// The two answers to the question before quitting
+    fn answers(tasks: usize) -> [&'static str; 2] {
+        match tasks {
+            1 => ["Stay", "Stop the task and quit"],
+            _ => ["Stay", "Stop the tasks and quit"],
+        }
+    }
 }
 
 impl Rows {
@@ -109,6 +134,8 @@ impl Rows {
             Rows::Models(rows) => rows.len(),
             Rows::Efforts(levels) => levels.len(),
             Rows::Threads(rows) => rows.len(),
+            Rows::Tasks(rows) => rows.len(),
+            Rows::Quit(_) => 2,
         }
     }
 
@@ -121,6 +148,11 @@ impl Rows {
                 let row = &rows[row];
                 has(&row.title) || has(&row.id.short()) || has(&row.model)
             }
+            Rows::Tasks(rows) => {
+                let row = &rows[row];
+                has(&row.command) || has(&row.id.to_string()) || has(&row.state)
+            }
+            Rows::Quit(tasks) => has(Self::answers(*tasks)[row]),
         }
     }
 }
@@ -171,6 +203,34 @@ impl Picker {
         Self::new(Rows::Threads(rows), current)
     }
 
+    pub fn tasks(rows: Vec<TaskRow>) -> Self {
+        Self::new(Rows::Tasks(rows), None)
+    }
+
+    /// The question before quitting stops this many tasks. Enter alone stays
+    pub fn quit(tasks: usize) -> Self {
+        Self::new(Rows::Quit(tasks), None)
+    }
+
+    pub fn lists_tasks(&self) -> bool {
+        matches!(self.rows, Rows::Tasks(_))
+    }
+
+    /// The tasks as they are now. The highlight stays on its task, wherever that is
+    pub fn update_tasks(&mut self, new: Vec<TaskRow>) {
+        let selected = self.selected();
+        let Rows::Tasks(rows) = &mut self.rows else {
+            return;
+        };
+        let id = selected.map(|row| rows[row].id);
+        *rows = new;
+        let row = rows.iter().position(|row| Some(row.id) == id);
+        self.find_matches();
+        let at = row.and_then(|row| self.matches.iter().position(|&i| i == row));
+        let before = self.list.selected();
+        self.list.update(self.matches.len(), at.unwrap_or(before));
+    }
+
     fn new(rows: Rows, current: Option<usize>) -> Self {
         // Threads are newest first, and that is where to start; the others start on the one in use
         let start = match rows {
@@ -198,6 +258,8 @@ impl Picker {
             Rows::Models(_) => "Model",
             Rows::Efforts(_) => "Effort",
             Rows::Threads(_) => "Resume",
+            Rows::Tasks(_) => "Tasks",
+            Rows::Quit(_) => "Quit",
         }
     }
 
@@ -312,6 +374,8 @@ impl Picker {
             },
             Rows::Efforts(levels) => Choice::Effort(levels[row]),
             Rows::Threads(rows) => Choice::Thread(rows[row].id),
+            Rows::Tasks(rows) => Choice::Task(rows[row].id),
+            Rows::Quit(_) => Choice::Quit(row == 1),
         })
     }
 
@@ -328,14 +392,18 @@ impl Picker {
         }
     }
 
-    /// Work out the matches again after the filter changed. The highlight stays on its row if that still matches,
-    /// otherwise it goes to the one in use, otherwise to the top
-    fn refilter(&mut self) {
-        let before = self.selected();
+    fn find_matches(&mut self) {
         let needle: String = self.filter.chars().flat_map(char::to_lowercase).collect();
         self.matches = (0..self.rows.len())
             .filter(|&row| self.rows.matches(row, &needle))
             .collect();
+    }
+
+    /// Work out the matches again after the filter changed. The highlight stays on its row if that still matches,
+    /// otherwise it goes to the one in use, otherwise to the top
+    fn refilter(&mut self) {
+        let before = self.selected();
+        self.find_matches();
         let at = |row: usize| self.matches.iter().position(|&i| i == row);
         let selected = before
             .and_then(at)
@@ -403,6 +471,15 @@ impl Picker {
                     cells.quiet(&rows[row].when, columns.lead, "");
                     cells.name(&rows[row].title, columns.name, &needle);
                 }
+                Rows::Tasks(rows) => {
+                    let row = &rows[row];
+                    cells.quiet(&row.id.to_string(), columns.lead, &needle);
+                    cells.name(&row.command, columns.name, &needle);
+                    cells.quiet(&row.state, columns.state, &needle);
+                }
+                Rows::Quit(tasks) => {
+                    cells.name(Rows::answers(*tasks)[row], columns.name, &needle);
+                }
             }
             Line::from(cells.spans).render(line, buf);
         }
@@ -412,6 +489,9 @@ impl Picker {
                 Rows::Efforts(_) => "no matching effort",
                 Rows::Threads(rows) if rows.is_empty() => "no threads in this project yet",
                 Rows::Threads(_) => "no matching thread",
+                Rows::Tasks(rows) if rows.is_empty() => "no background tasks in this thread yet",
+                Rows::Tasks(_) => "no matching task",
+                Rows::Quit(_) => "no matching answer",
             };
             let width = usize::from(modal.body.width) - 1;
             let quiet = Style::new().fg(MODEL_LABEL);
@@ -445,6 +525,13 @@ impl Picker {
                 let parts: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
                 parts.join(" · ")
             }
+            Rows::Tasks(_) => format!("↑↓ choose · Enter show output · Esc {esc}"),
+            Rows::Quit(1) => {
+                "A background task is still running, and quitting stops it".to_string()
+            }
+            Rows::Quit(n) => {
+                format!("{n} background tasks are still running, and quitting stops them")
+            }
         }
     }
 }
@@ -452,12 +539,14 @@ impl Picker {
 /// How wide the columns are; 0 = not shown. They go by all the rows, so they don't jump while filtering
 #[derive(Default)]
 struct Columns {
-    /// In front of the name: a model's provider, a thread's time
+    /// In front of the name: a model's provider, a thread's time, a task's number
     lead: usize,
     name: usize,
     effort: usize,
     vision: usize,
     key: usize,
+    /// How a task is doing
+    state: usize,
 }
 
 impl Columns {
@@ -480,10 +569,23 @@ impl Columns {
                 columns.lead = widest(&mut rows.iter().map(|r| r.when.width())).max(9);
                 widest(&mut rows.iter().map(|r| r.title.width()))
             }
+            Rows::Tasks(rows) => {
+                columns.lead = widest(&mut rows.iter().map(|r| r.id.to_string().len()));
+                // Room for one more digit, so that nothing moves every minute
+                columns.state = widest(&mut rows.iter().map(|r| r.state.width() + 1));
+                widest(&mut rows.iter().map(|r| r.command.width()))
+            }
+            Rows::Quit(_) => 0,
         };
         let wanted = longest.min(MIN_NAME_WIDTH);
         loop {
-            let quiet = [columns.lead, columns.effort, columns.vision, columns.key];
+            let quiet = [
+                columns.lead,
+                columns.effort,
+                columns.vision,
+                columns.key,
+                columns.state,
+            ];
             let taken: usize = quiet.iter().filter(|&&w| w > 0).map(|w| w + GAP).sum();
             columns.name = width.saturating_sub(MARK + GAP + taken + END);
             if columns.name >= wanted || taken == 0 {
@@ -495,6 +597,7 @@ impl Columns {
                 &mut columns.key,
                 &mut columns.lead,
                 &mut columns.effort,
+                &mut columns.state,
             ] {
                 if std::mem::take(column) > 0 {
                     break;

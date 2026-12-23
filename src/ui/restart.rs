@@ -129,7 +129,7 @@ impl App {
     /// Why this client can't restart now
     fn cannot_restart(&self) -> Option<&'static str> {
         // Only a background process keeps them while this one is replaced
-        if matches!(self.host, Host::Embedded(_)) && !self.tasks.is_empty() {
+        if matches!(self.host, Host::Embedded(_)) && self.leaving_stops_tasks() {
             return Some(TASKS_RUNNING);
         }
         self.running.as_ref()?;

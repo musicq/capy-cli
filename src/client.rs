@@ -67,6 +67,8 @@ pub struct Client {
     pub updates: mpsc::UnboundedReceiver<Update>,
     /// The thread as it was when the client first connected
     pub snapshot: Snapshot,
+    /// What the other side can do (proto.rs), when the client first connected
+    pub capabilities: Vec<String>,
     /// The session, when it runs in this process
     engine: Option<Handle>,
     wake: Arc<Notify>,
@@ -88,6 +90,7 @@ pub enum Update {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Restored {
     pub snapshot: Snapshot,
+    pub capabilities: Vec<String>,
     pub daemon: DaemonInfo,
     /// Another process has the thread now: the one before died, or was stopped
     pub respawned: bool,
@@ -397,6 +400,7 @@ impl Link {
         self.pid = daemon.pid;
         self.tell(Update::Restored(Box::new(Restored {
             snapshot: connection.welcome.thread.clone(),
+            capabilities: connection.welcome.capabilities.clone(),
             daemon,
             respawned,
             reset,
@@ -482,6 +486,7 @@ impl Link {
                                 retry = Instant::now() + UPGRADE_RETRY;
                             } else if let Some(request) = self.waiting.remove(&id) {
                                 let _ = request.reply.send(result);
+                                self.wake.notify_one();
                             }
                         }
                         Ok(None) => {}
@@ -562,6 +567,7 @@ impl Client {
         let (up, up_rx) = watch::channel(true);
         let wake = Arc::new(Notify::new());
         let snapshot = connection.welcome.thread.clone();
+        let capabilities = connection.welcome.capabilities.clone();
         let pid = connection.welcome.daemon.pid;
         for envelope in std::mem::take(&mut connection.replay) {
             if envelope.event != (Event::Synced { turn: None }) {
@@ -585,6 +591,7 @@ impl Client {
             next_id: AtomicU64::new(1),
             updates: updates_rx,
             snapshot,
+            capabilities,
             engine,
             wake,
             up: up_rx,
@@ -633,7 +640,7 @@ impl Client {
         }
     }
 
-    /// Wait until something was added to `updates` since the last call. For one waiter
+    /// Wait until something was added to `updates`, or a reply came, since the last call. For one waiter
     pub async fn changed(&self) {
         self.wake.notified().await;
     }
@@ -724,6 +731,12 @@ impl Client {
 
 #[cfg(test)]
 impl Connection {
+    /// As if it were a version without this
+    pub fn without(mut self, capability: &str) -> Self {
+        self.welcome.capabilities.retain(|c| c != capability);
+        self
+    }
+
     /// As if another process had answered
     pub fn with_pid(mut self, pid: u32) -> Self {
         self.welcome.daemon.pid = pid;

@@ -11,8 +11,9 @@ use ratatui::widgets::{Block, BorderType, Padding, Widget};
 use ratatui_textarea::{CursorMove, DataCursor, TextArea, WrapMode};
 use regex::Regex;
 
-use super::theme::ACCENT;
+use super::theme::{ACCENT, MODEL_LABEL};
 use crate::attachment::Attachment;
+use crate::skills::truncate_description;
 
 /// Minimum rows of the text area; when growing with the content, at most this many (beyond that it scrolls).
 /// Dragging the top border with the mouse can make it taller than AUTO_MAX_LINES
@@ -39,6 +40,7 @@ pub struct InputBox {
     images: Vec<Attachment>,
     /// Up/Down is going through earlier inputs; see recall
     browsing: Option<Browsing>,
+    placeholder: &'static str,
 }
 
 /// The earlier input shown in the box while going through the history with Up/Down
@@ -78,6 +80,7 @@ impl Default for InputBox {
             resizing: false,
             images: Vec::new(),
             browsing: None,
+            placeholder: "",
         }
     }
 }
@@ -130,13 +133,22 @@ impl InputBox {
             (false, false) => format!("{} {tokens}", submission.text),
         };
         self.images.extend(submission.images);
-        if self.textarea.lines().iter().all(String::is_empty) {
+        if self.is_empty() {
             return self.paste(&text);
         }
         self.textarea.move_cursor(CursorMove::Jump(0, 0));
         self.textarea.insert_newline();
         self.textarea.move_cursor(CursorMove::Jump(0, 0));
         self.paste(&text);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.textarea.lines().iter().all(String::is_empty)
+    }
+
+    /// What an empty box says
+    pub fn set_placeholder(&mut self, text: &'static str) {
+        self.placeholder = text;
     }
 
     pub fn draft(&self) -> Draft {
@@ -276,6 +288,8 @@ impl InputBox {
                 }
                 None
             }
+            // It would be a tab like Tab's, and nobody means that
+            KeyCode::BackTab => None,
             // Other keys go to TextArea's default mapping: typing, deleting, arrow keys, and
             // Ctrl+A/E line start/end, Ctrl+K delete to line end, Ctrl+W / Alt+Backspace delete a word, Ctrl+R redo, etc.
             _ => {
@@ -502,6 +516,13 @@ impl Widget for &mut InputBox {
             .block()
             .map_or(area, |block| block.inner(area));
         color_placeholders(inner, buf);
+        // TextArea's own placeholder starts a cell to the right of the text
+        if self.is_empty() && !inner.is_empty() {
+            let width = usize::from(inner.width);
+            let style = Style::new().fg(MODEL_LABEL);
+            let text = truncate_description(self.placeholder, width);
+            buf.set_stringn(inner.x, inner.y, text, width, style);
+        }
 
         // While hovered or dragged, the top border row becomes a heavy line in the accent colour.
         // The corners are ┍ ┑ (thin vertical, heavy horizontal) so they join the thin vertical borders below
