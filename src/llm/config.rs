@@ -168,6 +168,8 @@ struct Entry {
     api_key_env: Option<String>,
     /// Cap the reply if the service needs a different limit from the adapter's default.
     max_tokens: Option<u32>,
+    /// How many tokens fit, prompt and reply together. Without it capy shows no percentage and doesn't compact by itself.
+    context_window: Option<u64>,
     /// Opt into the Messages effort control with this initial level.
     effort: Option<String>,
     /// Require an explicit opt-in before sending images to an unfamiliar model.
@@ -553,6 +555,11 @@ impl Config {
                 );
             }
             model.max_tokens = entry.max_tokens;
+            ensure!(
+                entry.context_window.is_none_or(|window| window >= 1_000),
+                "context_window is in tokens and must be at least 1000"
+            );
+            model.context_window = entry.context_window;
             model.vision = entry.vision.unwrap_or_default();
             model.price = entry.price.unwrap_or_default();
             Self::apply_provider(&self.providers, &mut model);

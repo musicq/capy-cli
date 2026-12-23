@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -20,6 +21,7 @@ use serde_json::Value;
 
 use super::store::{BlobStore, ThreadMeta};
 use super::{Error, ThreadId, now_ms};
+use crate::compact::{self, Trigger, TurnKind};
 use crate::llm::{
     self, Api, AssistantContent, AssistantMessage, Message, StopReason, ToolCall, ToolResult,
     UserContent,
@@ -60,8 +62,13 @@ pub enum RecordBody {
         model: String,
         #[serde(default)]
         effort: Option<String>,
+        /// None: a turn that has a message
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<TurnKind>,
     },
     UserMessage(UserMessage),
+    /// The conversation before this was replaced for the model. The records before it are still what people see
+    Compaction(CompactionRecord),
     /// A message was taken in while a turn ran, and waits. It was sent when a `user_message` names its id
     MessageWaiting(WaitingRecord),
     /// A waiting message was taken back
@@ -127,6 +134,7 @@ impl RecordBody {
             | RecordBody::TurnEnded { turn, .. } => Some(*turn),
             RecordBody::UserMessage(m) => Some(m.turn),
             RecordBody::ToolResult(r) => Some(r.turn),
+            RecordBody::Compaction(c) => Some(c.turn),
             RecordBody::ThreadStarted(_)
             | RecordBody::ModelChanged { .. }
             | RecordBody::MessageWaiting(_)
@@ -219,6 +227,26 @@ pub struct UserMessage {
     /// capy itself says how these tasks ended
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionRecord {
+    pub turn: u64,
+    pub trigger: Trigger,
+    /// Which model wrote the summary, `provider/id`
+    pub model: String,
+    #[serde(default)]
+    pub focus: Option<String>,
+    /// The part people read
+    pub summary: String,
+    /// The checkpoint exactly as the model gets it, whatever a later capy would make of it
+    pub content: Vec<UserPart>,
+    /// So many messages before this record are still sent as they are, after the checkpoint
+    #[serde(default)]
+    pub keep: usize,
+    pub tokens_before: u64,
+    /// An estimate
+    pub tokens_after: u64,
 }
 
 /// A message as the user sent it, before anything is expanded
@@ -559,16 +587,16 @@ fn tool_result(stored: &StoredToolResult, blobs: &BlobStore) -> ToolResult {
 ///
 /// The result is always a valid request history: a tool call that never got a result (which only a bug or a
 /// repair that could not write leaves behind) gets an in-memory "interrupted" result before the next message,
-/// and a result whose call is not pending is left out.
-pub fn rebuild_history(records: &[Record], blobs: &BlobStore) -> Vec<Message> {
-    fn close_pending(history: &mut Vec<Message>, pending: &mut Vec<String>) {
+/// and a result whose call is not pending is left out. It begins with the last compaction, if there was one.
+pub fn rebuild_history(records: &[Record], blobs: &BlobStore) -> Vec<Arc<Message>> {
+    fn close_pending(history: &mut Vec<Arc<Message>>, pending: &mut Vec<String>) {
         for call_id in pending.drain(..) {
-            history.push(Message::ToolResult(ToolResult {
+            history.push(Arc::new(Message::ToolResult(ToolResult {
                 call_id,
                 content: INTERRUPTED_TEXT.to_string(),
                 is_error: true,
                 images: Vec::new(),
-            }));
+            })));
         }
     }
 
@@ -578,18 +606,26 @@ pub fn rebuild_history(records: &[Record], blobs: &BlobStore) -> Vec<Message> {
         match &record.body {
             RecordBody::UserMessage(message) => {
                 close_pending(&mut history, &mut pending);
-                history.push(Message::User(user_content(&message.content, blobs)));
+                history.push(Arc::new(Message::User(user_content(
+                    &message.content,
+                    blobs,
+                ))));
             }
             RecordBody::AssistantMessage { message, .. } => {
                 close_pending(&mut history, &mut pending);
                 pending = message.call_ids().map(str::to_string).collect();
-                history.push(Message::Assistant(message.to_message()));
+                history.push(Arc::new(Message::Assistant(message.to_message())));
             }
             RecordBody::ToolResult(result) => {
                 if let Some(at) = pending.iter().position(|id| *id == result.call_id) {
                     pending.remove(at);
-                    history.push(Message::ToolResult(tool_result(result, blobs)));
+                    history.push(Arc::new(Message::ToolResult(tool_result(result, blobs))));
                 }
+            }
+            RecordBody::Compaction(compaction) => {
+                close_pending(&mut history, &mut pending);
+                let checkpoint = user_content(&compaction.content, blobs);
+                history = compact::apply(&history, checkpoint, compaction.keep);
             }
             _ => {}
         }
@@ -846,6 +882,16 @@ impl Journal {
         self.append(RecordBody::UserMessage(message))
     }
 
+    /// `compaction` with this checkpoint, its images moved to the blob store
+    pub fn compaction(
+        &mut self,
+        mut record: CompactionRecord,
+        checkpoint: &[UserContent],
+    ) -> Result<Record, Error> {
+        record.content = self.parts(checkpoint)?;
+        self.append(RecordBody::Compaction(record))
+    }
+
     /// `message_waiting` with these images, moved to the blob store
     pub fn message_waiting(
         &mut self,
@@ -1036,6 +1082,7 @@ pub(crate) fn totals(records: &[Record]) -> Totals {
                 turn,
                 model,
                 effort,
+                ..
             } => {
                 totals.model = Some(model.clone());
                 totals.effort = effort.clone();
@@ -1094,7 +1141,7 @@ mod tests {
 
     #[test]
     fn unknown_types_fields_and_parts_are_skipped() {
-        let record = Record::parse(br#"{"seq":5,"ts":1,"type":"compaction","summary":"x"}"#)
+        let record = Record::parse(br#"{"seq":5,"ts":1,"type":"daydream","summary":"x"}"#)
             .unwrap()
             .unwrap();
         assert_eq!(record.body, RecordBody::Unknown);

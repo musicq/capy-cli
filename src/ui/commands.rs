@@ -61,6 +61,16 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "/compact",
+        category: "thread",
+        description: "Summarize the conversation to free up context",
+        listed: true,
+        takes_args: true,
+        during_reply: false,
+        has_page: false,
+        run: |app, args, _| app.compact(args),
+    },
+    Command {
         name: "/model",
         category: "agent",
         description: "Switch model",
@@ -332,6 +342,11 @@ mod tests {
         assert_eq!(parse("/md").unwrap().0.name, "/md");
         assert_eq!(parse("/new").unwrap().0.name, "/new");
         assert!(parse("/new thread please").is_none());
+        let (command, args) = parse("/compact keep the API decisions").unwrap();
+        assert_eq!(
+            (command.name, args),
+            ("/compact", Some("keep the API decisions"))
+        );
         assert_eq!(parse("/update").unwrap().0.name, "/update");
         assert!(parse("/update the readme").is_none());
         let (command, args) = parse("/resume 0193a5b2").unwrap();
@@ -356,8 +371,8 @@ mod tests {
         assert_eq!(
             names("/"),
             [
-                "/new", "/resume", "/model", "/effort", "/tasks", "/skills", "/mcp", "/config",
-                "/update"
+                "/new", "/resume", "/compact", "/model", "/effort", "/tasks", "/skills", "/mcp",
+                "/config", "/update"
             ]
         );
         assert_eq!(names("/ef"), ["/effort"]);
@@ -383,10 +398,17 @@ mod tests {
         // Names that start with it first, then the rest, each in the list's order
         assert_eq!(
             names("/M"),
-            ["/model", "/mcp", "/resume", "/cmd-tool", "/new-model"]
+            [
+                "/model",
+                "/mcp",
+                "/resume",
+                "/compact",
+                "/cmd-tool",
+                "/new-model"
+            ]
         );
         // Categories match from their start only
-        assert_eq!(names("/thr"), ["/new", "/resume"]);
+        assert_eq!(names("/thr"), ["/new", "/resume", "/compact"]);
         assert!(names("/hread").is_empty());
         assert_eq!(names("/skill"), ["/skills", "/cmd-tool", "/new-model"]);
         // What matched, for the highlight
@@ -415,8 +437,8 @@ mod tests {
         assert_eq!(
             categories,
             [
-                "thread", "thread", "agent", "agent", "agent", "agent", "agent", "capy", "capy",
-                "skill"
+                "thread", "thread", "thread", "agent", "agent", "agent", "agent", "agent", "capy",
+                "capy", "skill"
             ]
         );
     }
@@ -434,9 +456,9 @@ mod tests {
             None,
         ));
         let items = completions("/", &catalog);
-        let labels: Vec<&str> = items[9..].iter().map(|i| i.label.as_str()).collect();
+        let labels: Vec<&str> = items[10..].iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["/alpha", "/review"]);
-        assert_eq!(items[10].description, "Review code");
+        assert_eq!(items[11].description, "Review code");
         let found = completions("/Rev", &catalog);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "/review");

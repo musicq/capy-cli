@@ -303,6 +303,7 @@ mod tests {
                 turn: 1,
                 model: "anthropic/claude-opus-5-5".into(),
                 effort: None,
+                kind: None,
             })
             .unwrap();
         let message = crate::thread::journal::UserMessage {

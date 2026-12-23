@@ -57,7 +57,7 @@ impl Harness {
     }
 }
 
-fn png() -> String {
+pub(super) fn png() -> String {
     use base64::Engine as _;
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::RgbaImage::new(1, 1)
@@ -67,18 +67,18 @@ fn png() -> String {
 }
 
 /// A file that makes the scripted model go on once it exists
-struct Gate(tempfile::TempDir);
+pub(super) struct Gate(tempfile::TempDir);
 
 impl Gate {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self(tempfile::tempdir().unwrap())
     }
 
-    fn path(&self) -> std::path::PathBuf {
+    pub fn path(&self) -> std::path::PathBuf {
         self.0.path().join("open")
     }
 
-    fn open(&self) {
+    pub fn open(&self) {
         std::fs::write(self.path(), "").unwrap();
     }
 }

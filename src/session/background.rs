@@ -142,7 +142,7 @@ impl Session {
             return;
         }
         self.background.alone += 1;
-        self.begin_turn(self.approval, self.max_requests);
+        self.begin_turn(None, self.approval, self.max_requests);
         self.tell_about_tasks();
         self.start_run();
     }

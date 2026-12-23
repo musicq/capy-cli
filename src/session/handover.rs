@@ -94,6 +94,7 @@ pub(super) fn changes_something(command: &Command) -> bool {
         Command::TurnSend(_)
             | Command::TurnSteer(_)
             | Command::TurnQueue(_)
+            | Command::ThreadCompact { .. }
             | Command::QueueTake { .. }
             | Command::TaskStop { .. }
             | Command::SetModel { .. }

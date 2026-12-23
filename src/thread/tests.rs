@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
@@ -114,6 +115,7 @@ fn start_turn(journal: &mut Journal, turn: u64, text: &str) {
             turn,
             model: "anthropic/claude-opus-5-5".into(),
             effort: Some("high".into()),
+            kind: None,
         })
         .unwrap();
     journal
@@ -132,10 +134,10 @@ fn end_turn(journal: &mut Journal, turn: u64) {
 }
 
 /// Every tool call in the history is followed by its result, before the next user or assistant message
-fn assert_valid_history(history: &[Message]) {
+fn assert_valid_history(history: &[Arc<Message>]) {
     let mut pending: Vec<String> = Vec::new();
     for message in history {
-        match message {
+        match &**message {
             Message::User(_) => assert!(pending.is_empty(), "unanswered calls: {pending:?}"),
             Message::Assistant(reply) => {
                 assert!(pending.is_empty(), "unanswered calls: {pending:?}");
@@ -165,6 +167,7 @@ fn a_full_turn_round_trips_through_the_journal() {
             turn: 1,
             model: "anthropic/claude-opus-5-5".into(),
             effort: Some("high".into()),
+            kind: None,
         })
         .unwrap();
     let user = vec![
@@ -542,7 +545,7 @@ fn history_stays_valid_when_an_ended_turn_left_a_call_open() {
     let opened = fx.store.open(&lock).unwrap();
     assert_valid_history(&opened.history);
     assert_eq!(opened.history.len(), 4);
-    let Message::ToolResult(r) = &opened.history[2] else {
+    let Message::ToolResult(r) = &*opened.history[2] else {
         panic!()
     };
     assert_eq!(r.call_id, "lost");
@@ -592,7 +595,7 @@ fn unknown_records_from_a_newer_capy_are_skipped_and_keep_their_seq() {
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
     writeln!(
         file,
-        r#"{{"seq":4,"ts":5,"type":"compaction","summary":"…"}}"#
+        r#"{{"seq":4,"ts":5,"type":"daydream","summary":"…"}}"#
     )
     .unwrap();
     drop(file);
@@ -749,6 +752,7 @@ fn thread_files_are_private() {
             turn: 1,
             model: "a/b".into(),
             effort: None,
+            kind: None,
         })
         .unwrap();
     journal
@@ -808,6 +812,7 @@ fn a_missing_blob_becomes_a_note_not_a_failure() {
             turn: 1,
             model: "a/b".into(),
             effort: None,
+            kind: None,
         })
         .unwrap();
     journal
@@ -826,7 +831,7 @@ fn a_missing_blob_becomes_a_note_not_a_failure() {
     drop(journal);
     fs::remove_dir_all(fx.home().blobs_dir(lock.id())).unwrap();
     let opened = fx.store.open(&lock).unwrap();
-    let Message::User(content) = &opened.history[0] else {
+    let Message::User(content) = &*opened.history[0] else {
         panic!()
     };
     assert!(matches!(&content[1], UserContent::Text(t) if t.starts_with("[image not available")));
@@ -1079,7 +1084,8 @@ fn the_record_shapes_match_the_design() {
         record(RecordBody::TurnStarted {
             turn: 1,
             model: "a/b".into(),
-            effort: None
+            effort: None,
+            kind: None
         }),
         json!({"seq":1,"ts":2,"type":"turn_started","turn":1,"model":"a/b","effort":null})
     );

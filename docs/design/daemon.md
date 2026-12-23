@@ -365,7 +365,8 @@ Every record has `seq` (0, 1, 2, … per thread), `ts` (Unix milliseconds) and
 | `model_changed` | `model`, `effort` | The thread's model or effort changes. |
 
 [background-tasks.md](background-tasks.md) adds `message_waiting`,
-`message_taken`, `task_started` and `task_ended`.
+`message_taken`, `task_started` and `task_ended`. [compaction.md](compaction.md)
+adds `compaction`.
 
 Thinking and signatures are stored because the next request must send them
 back unchanged. Streaming deltas are not stored.
@@ -575,7 +576,8 @@ daemon → client   {"event":"tool_result","seq":41,"data":{…}}       durable 
 | `ping` | | `{}` |
 
 The methods and events for messages during a turn and for background tasks are
-in [background-tasks.md](background-tasks.md), section 5.
+in [background-tasks.md](background-tasks.md), section 5. Those for compaction
+are in [compaction.md](compaction.md), section 10.
 
 Approvals are **not** a request from the daemon that a connection must
 answer. An approval is state in the session, announced by an event and

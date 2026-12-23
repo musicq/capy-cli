@@ -67,6 +67,8 @@ pub struct Model {
     pub(super) api_key_env: Option<String>,
     /// Output limit per request. Leave it out for the server default unless the API requires a limit.
     pub max_tokens: Option<u32>,
+    /// How much the model can take, prompt and reply together, in tokens. None: nobody said
+    pub context_window: Option<u64>,
     /// Default thinking effort. None leaves the choice to the server and avoids unsupported parameters.
     pub effort: Option<&'static str>,
     /// In cycling order. Empty for models without an effort control.
@@ -99,11 +101,20 @@ impl Model {
             api_key: None,
             api_key_env: None,
             max_tokens: None,
+            context_window: None,
             effort: None,
             efforts: &[],
             vision: false,
             price: Price::default(),
             compat: Compat::default(),
+        }
+    }
+
+    /// What a request asks for: never more than the model allows
+    pub(super) fn output_limit(&self, wanted: Option<u32>) -> Option<u32> {
+        match (self.max_tokens, wanted) {
+            (Some(limit), Some(wanted)) => Some(limit.min(wanted)),
+            (limit, wanted) => wanted.or(limit),
         }
     }
 
@@ -155,6 +166,8 @@ pub(super) fn builtins() -> Vec<Model> {
     // https://api-docs.deepseek.com/quick_start/pricing/
     let deepseek = |id, vision, input, output, cache_read| Model {
         max_tokens: Some(393_216),
+        // The page says "1M"
+        context_window: Some(1_000_000),
         effort: Some("high"),
         efforts: &["none", "low", "high", "max"],
         vision,
@@ -183,6 +196,7 @@ pub(super) fn builtins() -> Vec<Model> {
     // https://platform.claude.com/docs/en/about-claude/pricing
     let claude = |id, effort, refusal_fallbacks, input, output, cache_read, cache_write| Model {
         max_tokens: Some(128_000),
+        context_window: Some(1_000_000),
         effort: Some(effort),
         efforts: CLAUDE_EFFORTS,
         vision: true,

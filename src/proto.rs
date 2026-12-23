@@ -150,7 +150,7 @@ pub struct Welcome {
 
 /// What this daemon can do beyond the bare protocol
 /// `tasks`: `task.list`, `task.output` and `task.stop`. `waiting`: `turn.steer`, `turn.queue`, `queue.list` and `queue.take`
-pub const CAPABILITIES: &[&str] = &["images", "skills", "mcp", "tasks", "waiting"];
+pub const CAPABILITIES: &[&str] = &["images", "skills", "mcp", "tasks", "waiting", "compact"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonInfo {
@@ -417,6 +417,9 @@ mod tests {
             Command::TurnSend(TurnSend::text("hi")),
             Command::TurnSteer(TurnSend::text("no, the other one")),
             Command::TurnQueue(TurnSend::text("then this")),
+            Command::ThreadCompact {
+                focus: Some("the API".into()),
+            },
             Command::QueueList,
             Command::QueueTake { id: 2 },
             Command::TaskList,

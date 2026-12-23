@@ -121,12 +121,12 @@ it failed.
 thinking, no images, and tool results cut as in section 2. This is also the way when
 
 - the model can't see images and there are some,
-- the provider refuses the thinking blocks (section 4),
 - less than 8,000 tokens would be left for the summary.
 
 It aims at 70% of the known window or of the size that was refused, whichever is less. To get there it shortens the
-oldest part first: tool results, then tool calls, then whole messages. An earlier checkpoint always stays in full. If
-the provider refuses that too, capy tries 50% and 35%, and then gives up.
+oldest part first: tool results, then tool calls, then whole messages, of which the beginning and the end stay as long
+as there is room. An earlier checkpoint always stays in full. If the provider refuses that too, capy tries 50% and 35%,
+and then gives up.
 
 Network errors are handled as in any request: capy has no retries today, and compaction doesn't add any.
 
@@ -146,8 +146,8 @@ and only for Claude.
 **A problem that is there already.** The system prompt names the model, and MCP tools can appear or change during a
 thread. Both change what earlier Claude thinking is tied to, so by the documentation a thread that switches between
 Claude models can get a 400 (`bound to a different conversation`). This wasn't tried, as it needs a real key. It isn't
-part of compaction, but it can hit the summary request, which then uses the text form. The thread's normal requests need
-their own fix (step 0).
+part of compaction, but it can hit any request. Such a request, also the one for the summary, is sent once more without
+the thinking of earlier replies, which Claude allows (step 0).
 
 ## 5. The journal
 
@@ -155,7 +155,7 @@ One new record, written when the summary is complete:
 
 ```json
 {"seq":812,"ts":…,"type":"compaction","turn":31,"trigger":"auto","model":"anthropic/claude-opus-5-5","focus":null,
- "summary":"## Goal …","content":[{"type":"text","text":"[This message is from capy …"}],"keep_from":811,
+ "summary":"## Goal …","content":[{"type":"text","text":"[This message is from capy …"}],"keep":0,
  "tokens_before":812400,"tokens_after":38200}
 ```
 
@@ -163,10 +163,10 @@ One new record, written when the summary is complete:
   `user_message`. A later capy with another way to build it still sends the same bytes, so the cache and Claude's
   thinking stay valid.
 - `summary` is the part people read.
-- `keep_from` is the `seq` of the first new message (section 2), or null. Messages from there on are sent as they are.
+- `keep` is how many new messages (section 2) at the end of the history stay as they are, after the checkpoint.
 
-**Resume.** `rebuild_history` starts at the last `compaction`: its `content`, then the messages from `keep_from`, then
-those after the record. Without one, nothing changes. The same function builds the session's history right after a
+**Resume.** `rebuild_history` goes through the records as before. At a `compaction` it replaces all but the last `keep`
+messages with its `content`. Without one, nothing changes. The same function builds the session's history right after a
 compaction, so a live and a resumed thread can't differ.
 
 **Old messages.** The projection goes through all records as before, so a client gets the whole conversation, with
@@ -235,7 +235,7 @@ messages are `Arc`s, so this costs no copy of images. Replacing the history then
 
 **The agent writes the summary**, not the session: a session must keep answering clients. `Step` is answered either with
 `Go(messages)` or with `Compact(plan)`. The plan has the prepared requests. The agent runs them, sends usage as always,
-and reports `Compacted(summary)` or `CompactFailed(error)`. The session builds the checkpoint, writes the record,
+and reports `Compacted` with the summary or the error. The session builds the checkpoint, writes the record,
 replaces its history and answers the next `Step`. Stopping the agent stops the summary, with the code that Esc uses
 today.
 

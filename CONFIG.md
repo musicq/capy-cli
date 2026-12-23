@@ -39,6 +39,7 @@ api = "openai"
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 max_tokens = 32000
+context_window = 200000
 vision = false
 price = { input = 1.0, output = 5.0, cache_read = 0.1, cache_write = 1.25 }
 ```
@@ -95,6 +96,8 @@ A matching provider and ID replaces the entire model definition. Custom
 entries default to text only, with no reasoning extensions or server-side
 fallbacks. If `max_tokens` is omitted, Capy uses the Chat Completions
 server default or sends 16,000 for Messages, which requires a limit.
+`context_window` is how many tokens fit into the model's context, prompt and
+reply together. The built-in models have theirs.
 
 Optional `price` sets list prices in USD per million tokens for the session
 cost estimate (`input`, `output`, `cache_read`, `cache_write`, all optional
@@ -231,7 +234,7 @@ Frontmatter rules (per the Agent Skills specification):
   while keeping the short `/<skill-name> [args]` line on screen. A skill picked
   from the palette is sent without arguments, and text on the lines below the
   command stays in the input box. Built-in
-  command names (`/model`, `/effort`, `/config`, `/skills`, `/md`) always win
+  command names (`/model`, `/effort`, `/compact`, `/config`, `/skills`, `/md`) always win
   over skills with the same name.
 - **Inspect loaded skills**: Run `/skills` to list every loaded skill with its
   source label, path, and any shadowed lower-precedence copies. Like `/config`
@@ -342,6 +345,19 @@ persist = true    # false: new threads are not written to disk and can't be resu
   the startup model.
 - With `persist = false`, threads already on disk can still be resumed. A thread
   that isn't saved ends when you quit, also in the middle of a reply.
+
+### Long threads
+
+`/compact` replaces the conversation so far with a summary that the thread's
+model writes, together with your own messages and an excerpt of the last steps.
+Nothing is deleted: the messages stay on screen and on disk, and a click on the
+line `▸ Compacted · 680k → ~38k tokens` shows the summary. Text after the
+command says what to take special care of: `/compact keep the API decisions`.
+Esc cancels it, and the thread is as before. Messages you send meanwhile wait
+until it is done.
+
+A capy from before this doesn't know about compaction. If you go back to one, it
+sends the whole conversation again.
 
 ## Background processes
 

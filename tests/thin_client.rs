@@ -546,6 +546,46 @@ fn a_killed_daemon_is_replaced_and_the_screen_stays() {
 }
 
 #[test]
+fn a_compacted_thread_goes_on_from_its_summary() {
+    let sandbox = Sandbox::new(&[]);
+    let long = "a long answer ".repeat(2_000);
+    let go = sandbox.path("go");
+    let summary = "## Goal\nCount the stars\n\n## Next step\nLook up";
+    sandbox.script(&[
+        says(&long),
+        json!({"expect": {"last_user_contains": "special care of this: the stars"},
+            "events": [{"wait_for_file": go}, {"text": summary}]}),
+        json!({"expect": {"messages": 2, "last_user_text": "how many?"}, "events": [{"text": "Seven."}]}),
+    ]);
+    let mut tui = sandbox.tui(&[]);
+    tui.send("count them");
+    tui.shows("a long answer");
+    let id = sandbox.thread();
+    sandbox.logged("turn 1 ended", 1);
+    tui.shows("Enter send");
+    tui.send("/compact the stars");
+    tui.shows("✻ compacting");
+    // Written meanwhile: it waits
+    tui.send("how many?");
+    tui.shows("steer how many?");
+    std::fs::write(&go, "").unwrap();
+    tui.shows("Seven.");
+    tui.shows("▸ Compacted ·");
+    assert!(tui.quit().contains("capy -c"));
+
+    // Another process has only the file
+    sandbox.run(&["threads", "stop", &short(&id)]);
+    sandbox.script(&[
+        json!({"expect": {"messages": 4, "last_user_text": "sure?"}, "events": [{"text": "Quite sure."}]}),
+    ]);
+    // The welcome is above the screen
+    let mut tui = Tui::start(sandbox.capy(&["-c"]));
+    tui.shows("▸ Compacted ·");
+    tui.send("sure?");
+    tui.shows("Quite sure.");
+}
+
+#[test]
 fn a_thread_can_be_stopped_from_elsewhere_and_started_again() {
     let sandbox = Sandbox::new(&[]);
     sandbox.script(&[

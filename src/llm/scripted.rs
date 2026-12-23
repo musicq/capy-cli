@@ -128,10 +128,12 @@ struct Expect {
     tool_result_contains: Option<String>,
     /// The system prompt contains this.
     system_contains: Option<String>,
-    /// These tools are offered (others may be too).
+    /// These tools are offered (others may be too). An empty list: none at all.
     tools: Option<Vec<String>>,
     /// The number of messages in the history.
     messages: Option<usize>,
+    /// The most output tokens the request asks for.
+    max_tokens: Option<u32>,
 }
 
 /// The model the env variable adds, with its script loaded. None when the variable is unset or empty.
@@ -471,6 +473,9 @@ impl Expect {
             return Err(format!("expected the system prompt to contain {want:?}"));
         }
         if let Some(want) = &self.tools {
+            if want.is_empty() && !ctx.tools.is_empty() {
+                return Err("expected no tools".into());
+            }
             let missing: Vec<_> = want
                 .iter()
                 .filter(|name| !ctx.tools.iter().any(|tool| &tool.name == *name))
@@ -486,6 +491,12 @@ impl Expect {
                 "expected {want} messages, got {}",
                 ctx.messages.len()
             ));
+        }
+        if let Some(want) = self.max_tokens
+            && ctx.max_tokens != Some(want)
+        {
+            let got = ctx.max_tokens;
+            return Err(format!("expected max_tokens {want}, got {got:?}"));
         }
         Ok(())
     }

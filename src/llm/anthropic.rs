@@ -170,7 +170,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
 
     let mut body = json!({
         "model": model.id,
-        "max_tokens": model.max_tokens.unwrap_or(16_000),
+        "max_tokens": model.output_limit(ctx.max_tokens).unwrap_or(16_000),
         "stream": true,
         "messages": messages,
     });

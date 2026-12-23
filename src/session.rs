@@ -42,6 +42,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::agent::{self, AgentEvent};
+use crate::compact::{Trigger, TurnKind};
 use crate::llm::{
     Message, Model, Price, Registry, StopReason, StreamEvent, ToolCall, ToolResult, Usage,
     UserContent,
@@ -55,12 +56,14 @@ use crate::thread::{
 };
 use crate::tools;
 use background::Background;
+use compaction::{Compacting, Gauge};
 pub use handover::{Announce, Carry, Freeze};
 use project::Projector;
 use waiting::Waiting;
 pub use waiting::{WaitMode, WaitingMessage};
 
 mod background;
+mod compaction;
 mod handover;
 mod project;
 mod waiting;
@@ -89,6 +92,13 @@ pub enum Command {
     /// Idle: the same as `turn.send`. Errors as for `turn.steer`
     #[serde(rename = "turn.queue")]
     TurnQueue(TurnSend),
+    /// Replace the conversation by a summary to free up context. It is a turn without a user message. `focus`: what the
+    /// summary should pay attention to. Errors: `busy`, `nothing_to_compact`, `upgrading`
+    #[serde(rename = "thread.compact")]
+    ThreadCompact {
+        #[serde(default)]
+        focus: Option<String>,
+    },
     /// The messages that weren't sent yet
     #[serde(rename = "queue.list")]
     QueueList,
@@ -156,6 +166,7 @@ pub const METHODS: &[&str] = &[
     "turn.send",
     "turn.steer",
     "turn.queue",
+    "thread.compact",
     "queue.list",
     "queue.take",
     "task.list",
@@ -351,6 +362,8 @@ pub enum ErrorCode {
     Stale,
     UnknownModel,
     BadEffort,
+    /// There is too little in the thread for `thread.compact`
+    NothingToCompact,
     /// The daemon is being replaced by another version right now. Nothing was done; it can be sent again after
     /// reconnecting (client.rs does)
     Upgrading,
@@ -399,6 +412,24 @@ pub enum Event {
         turn: u64,
         model: String,
         effort: Option<String>,
+        /// None: a user's message, or the end of a background task
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<TurnKind>,
+    },
+    /// The model starts to summarize the conversation. It is over at `compacted`, the next `request_started` or
+    /// `turn_ended`
+    CompactionStarted {
+        trigger: Trigger,
+        tokens_before: u64,
+    },
+    /// The model goes on with a summary instead of the conversation before this. `tokens_after` is an estimate
+    Compacted {
+        trigger: Trigger,
+        #[serde(default)]
+        focus: Option<String>,
+        summary: String,
+        tokens_before: u64,
+        tokens_after: u64,
     },
     /// The user message as the screen shows it (images as labels, a skill invocation as typed).
     /// Clients draw it when this arrives, so every client shows the same order
@@ -484,7 +515,7 @@ pub enum Event {
     },
     /// The replay after attaching is over; live events follow. `turn` is the turn in progress, if there is one
     Synced {
-        turn: Option<InProgress>,
+        turn: Option<Box<InProgress>>,
     },
     /// The last event before the daemon closes the connection. With `reconnect` the client should come back
     Closing {
@@ -509,6 +540,15 @@ pub struct InProgress {
     /// The tool that runs now
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<RunningTool>,
+    /// The conversation is being summarized
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacting: Option<CompactingInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactingInfo {
+    pub trigger: Trigger,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -553,6 +593,7 @@ impl Event {
                 | Event::TaskStarted { .. }
                 | Event::TaskEnded { .. }
                 | Event::UserMessage { .. }
+                | Event::Compacted { .. }
                 | Event::Reply { .. }
                 | Event::ApprovalResolved { .. }
                 | Event::ToolResult { .. }
@@ -1059,6 +1100,9 @@ pub struct Session {
     efforts: HashMap<(&'static str, &'static str), &'static str>,
     /// The conversation sent to the model. The agent gets all of it before each request
     history: Vec<Arc<Message>>,
+    /// Its first message is a checkpoint: it stands for everything before
+    checkpoint: bool,
+    gauge: Gauge,
     /// Token totals, one entry per model in order of first use
     usage: Vec<UsageRow>,
     web_requests: u64,
@@ -1124,6 +1168,17 @@ struct Request {
 /// The turn in progress
 struct Running {
     turn: u64,
+    kind: Option<TurnKind>,
+    /// The first message of this turn in the history
+    first_message: usize,
+    /// The compaction that runs
+    compacting: Option<Compacting>,
+    /// What `/compact` was told to pay attention to
+    focus: Option<String>,
+    /// This turn's compaction is over, whether it worked or not
+    compacted: bool,
+    /// The tokens of the current request
+    tokens: Usage,
     /// The model serving this turn, so usage is attributed to it even if the model changes later
     model: &'static Model,
     effort: Option<&'static str>,
@@ -1208,6 +1263,8 @@ impl Session {
                     model,
                     efforts: HashMap::new(),
                     history: Vec::new(),
+                    checkpoint: false,
+                    gauge: Gauge::default(),
                     usage: Vec::new(),
                     web_requests: 0,
                     approval,
@@ -1265,7 +1322,11 @@ impl Session {
                     skills: catalog,
                     model,
                     efforts: HashMap::new(),
-                    history: crate::llm::shared(history),
+                    history,
+                    checkpoint: records
+                        .iter()
+                        .any(|r| matches!(r.body, RecordBody::Compaction(_))),
+                    gauge: Gauge::default(),
                     usage: Vec::new(),
                     web_requests: 0,
                     approval,
@@ -1430,7 +1491,7 @@ impl Session {
             snapshot: self.snapshot(),
             replay,
             synced: Event::Synced {
-                turn: self.in_progress(),
+                turn: self.in_progress().map(Box::new),
             },
             events: queue,
             id,
@@ -1460,6 +1521,10 @@ impl Session {
             tool: running.tool.as_ref().map(|(call_id, since)| RunningTool {
                 call_id: call_id.clone(),
                 elapsed_ms: since.elapsed().as_millis() as u64,
+            }),
+            compacting: running.compacting.as_ref().map(|c| CompactingInfo {
+                trigger: c.trigger,
+                elapsed_ms: c.started.elapsed().as_millis() as u64,
             }),
         })
     }
@@ -1655,6 +1720,7 @@ impl Session {
             Command::TurnSend(send) => self.send(send),
             Command::TurnSteer(send) => self.wait(send, WaitMode::Steer),
             Command::TurnQueue(send) => self.wait(send, WaitMode::Queue),
+            Command::ThreadCompact { focus } => self.compact(focus),
             Command::QueueList => Ok(Response::Queue {
                 messages: self.waiting.list(),
             }),
@@ -1731,6 +1797,7 @@ impl Session {
         // The thread comes into being with its first message
         self.ensure_thread();
         let turn = self.begin_turn(
+            None,
             send.approval.unwrap_or(self.approval),
             send.max_requests.or(self.max_requests),
         );
@@ -1750,7 +1817,13 @@ impl Session {
         } = send;
         let model = self.running_model();
         // A switch can also leave images in the conversation sent on the next turn
-        if !model.vision && (!images.is_empty() || self.history.iter().any(|m| has_image(m))) {
+        if !model.vision
+            && (!images.is_empty()
+                || self
+                    .history
+                    .iter()
+                    .any(|m| matches!(&**m, Message::User(content) if has_image(content))))
+        {
             return Err(CommandError::new(
                 ErrorCode::NoVision,
                 format!(
@@ -1959,7 +2032,12 @@ impl Session {
     }
 
     /// Open a turn on the current model and announce it
-    fn begin_turn(&mut self, policy: ApprovalPolicy, max_requests: Option<u32>) -> u64 {
+    fn begin_turn(
+        &mut self,
+        kind: Option<TurnKind>,
+        policy: ApprovalPolicy,
+        max_requests: Option<u32>,
+    ) -> u64 {
         self.turns += 1;
         let turn = self.turns;
         self.keep_logs();
@@ -1968,6 +2046,12 @@ impl Session {
         let (_, events) = mpsc::unbounded_channel();
         self.running = Some(Running {
             turn,
+            kind,
+            first_message: self.history.len(),
+            compacting: None,
+            focus: None,
+            compacted: false,
+            tokens: Usage::default(),
             model: self.model,
             effort,
             policy,
@@ -1990,6 +2074,7 @@ impl Session {
             turn,
             model: self.model.name(),
             effort: effort.map(str::to_string),
+            kind,
         });
         turn
     }
@@ -2051,11 +2136,10 @@ impl Session {
             AgentEvent::Step(reply) => {
                 // The agent waits here. Once it goes on, it may start a task before its reply is seen here
                 running.last_task = self.background.tasks.last_id();
-                self.tell_about_tasks();
-                self.deliver_steers();
                 // If the agent is already gone, the news is in the history for the next turn
-                let _ = reply.send(self.history.clone());
+                let _ = reply.send(self.next_step());
             }
+            AgentEvent::Compacted(result) => self.compacted(result),
             AgentEvent::RequestStart => {
                 if let Some(max) = running.max_requests
                     && running.requests >= max
@@ -2071,6 +2155,7 @@ impl Session {
                     return;
                 }
                 running.requests += 1;
+                running.tokens = Usage::default();
                 let request = running.requests;
                 running.request = Some(Request {
                     number: request,
@@ -2094,6 +2179,7 @@ impl Session {
             }
             AgentEvent::Stream(StreamEvent::Usage(usage)) => {
                 let model = running.model;
+                running.tokens.add(usage);
                 self.add_usage(model, usage, 0);
             }
             // Thinking isn't sent: clients show a timer. Done never reaches here: the agent sends Reply
@@ -2102,6 +2188,7 @@ impl Session {
             AgentEvent::ForgetThinking => crate::llm::forget_thinking(&mut self.history),
             AgentEvent::Reply(reply) => {
                 running.request = None;
+                let tokens = running.tokens;
                 for call in reply.tool_calls() {
                     running.unfinished.push(call.id.clone());
                 }
@@ -2118,6 +2205,7 @@ impl Session {
                 );
                 // The history keeps the full reply (including thinking); the next request must send it back unchanged
                 self.history.push(Arc::new(Message::Assistant(reply)));
+                self.measured(tokens);
             }
             AgentEvent::Approve {
                 call,
@@ -2376,6 +2464,9 @@ impl Session {
         });
         if outcome == Outcome::Completed {
             self.go_on();
+        } else if running.kind == Some(TurnKind::Compact) {
+            // The model still has to hear of tasks that ended meanwhile
+            self.hold_messages();
         } else {
             self.hold_messages();
             // Nor is the model asked again for tasks that ended before this
@@ -2513,9 +2604,9 @@ fn journal_blobs(thread: &ThreadState) -> Option<&thread::store::BlobStore> {
     thread.journal.as_ref().map(Journal::blobs)
 }
 
-fn has_image(message: &Message) -> bool {
-    matches!(message, Message::User(content)
-        if content.iter().any(|part| matches!(part, UserContent::Image { .. })))
+fn has_image(content: &[UserContent]) -> bool {
+    let image = |part: &UserContent| matches!(part, UserContent::Image { .. });
+    content.iter().any(image)
 }
 
 /// The text of a user message shown on screen: the original text followed by a label per image
@@ -2600,7 +2691,7 @@ impl Session {
     fn on_test(&mut self, op: TestOp) {
         match op {
             TestOp::StartTurn(reply) => {
-                self.begin_turn(self.approval, self.max_requests);
+                self.begin_turn(None, self.approval, self.max_requests);
                 let (tx, events) = mpsc::unbounded_channel();
                 if let Some(running) = &mut self.running {
                     running.events = events;

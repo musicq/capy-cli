@@ -44,6 +44,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::attachment::{self, Attachment};
 use crate::cli::Launch;
 use crate::client::{self, Client, Down, Reply, Restored, Update};
+use crate::compact::TurnKind;
 use crate::daemon;
 use crate::daemon::spawn::{self, OpenError, Outdated};
 use crate::llm::{self, Price, Usage};
@@ -94,6 +95,8 @@ const REPLY_RUNNING: &str = "Wait until this reply finishes";
 /// The same for a message, when the thread's process is from before messages could wait
 const OLD_PROCESS: &str = "Wait until this reply finishes: this thread's background process is an older capy that takes no \
                            messages meanwhile";
+const OLD_CANT_COMPACT: &str = "This thread's background process is an older capy that can't compact. It switches to this \
+                                version when it is idle";
 const STILL_SENDING: &str = "Your last message is still waiting for the connection";
 /// Why there are no earlier threads
 const NO_STORE: &str = "Threads aren't kept here (no HOME or CAPY_HOME)";
@@ -556,6 +559,7 @@ enum Status {
     Reconnecting,
     /// For so many seconds
     Thinking(u64),
+    Compacting(u64),
 }
 
 /// A page of the command palette that is open
@@ -571,6 +575,8 @@ struct OpenPage {
 /// A turn the session is running
 #[derive(Default)]
 struct RunningTurn {
+    /// It is `/compact`, not an answer
+    compact: bool,
     /// The session is waiting for the user's approval
     approval: Option<Approval>,
 }
@@ -1109,7 +1115,10 @@ impl App {
             LinkState::Reconnecting { since, .. } if since.elapsed() >= RECONNECT_QUIET => {
                 Some(Status::Reconnecting)
             }
-            _ => self.turn.thinking_seconds().map(Status::Thinking),
+            _ => {
+                let compacting = self.turn.compacting_seconds().map(Status::Compacting);
+                compacting.or_else(|| self.turn.thinking_seconds().map(Status::Thinking))
+            }
         }
     }
 
@@ -1783,6 +1792,16 @@ impl App {
         }
     }
 
+    /// /compact. What becomes of it arrives as events
+    fn compact(&mut self, focus: Option<&str>) -> Result<(), String> {
+        if !self.can("compact") {
+            return Err(OLD_CANT_COMPACT.to_string());
+        }
+        let focus = focus.map(str::to_string);
+        let request = self.request(Command::ThreadCompact { focus });
+        request.map(|_| ()).map_err(|e| e.message)
+    }
+
     /// Open the model page (/model, or a click on the model label)
     fn open_models(&mut self) -> Result<(), String> {
         let rows = match self.request(Command::ModelsList) {
@@ -1983,7 +2002,24 @@ impl App {
         match envelope.event {
             Event::ThreadStarted { id, saved } => self.thread = Some((id, saved)),
             Event::Usage { .. } | Event::ModelChanged { .. } if replayed => {}
-            Event::TurnStarted { .. } => self.running = Some(RunningTurn::default()),
+            Event::TurnStarted { kind, .. } => {
+                self.running = Some(RunningTurn {
+                    compact: kind == Some(TurnKind::Compact),
+                    approval: None,
+                })
+            }
+            Event::CompactionStarted { .. } => self.turn.compaction_started(),
+            Event::Compacted {
+                trigger,
+                focus,
+                summary,
+                tokens_before,
+                tokens_after,
+            } => {
+                let tokens = (tokens_before, tokens_after);
+                self.turn
+                    .compacted(messages, trigger, focus, summary, tokens);
+            }
             // Not from the user: it tells the model what the lines about the ended tasks said
             Event::UserMessage { tasks, .. } if !tasks.is_empty() => {}
             Event::UserMessage { shown, .. } => {
@@ -2035,7 +2071,13 @@ impl App {
                 self.usage_meter.web_requests += web_requests;
             }
             Event::TurnEnded { outcome, error, .. } => {
+                let compact = self.running.as_ref().is_some_and(|running| running.compact);
                 match outcome {
+                    Outcome::Completed if compact => self.turn.done(messages),
+                    _ if compact => {
+                        let why = error.unwrap_or_default();
+                        self.turn.not_compacted(messages, outcome, &why);
+                    }
                     Outcome::Cancelled => self.turn.cancel(messages),
                     Outcome::Interrupted => {
                         self.turn.interrupted(messages);
@@ -2163,8 +2205,13 @@ impl App {
 
     /// What the keys do now, longest form first
     fn key_hints(&self) -> &'static [&'static str] {
-        match self.running {
+        match &self.running {
             None => &["Enter send"],
+            Some(running) if running.compact && self.can("waiting") => &[
+                "Enter steer · Tab queue · Esc cancel",
+                "Enter steer · Tab queue",
+            ],
+            Some(running) if running.compact => &["Esc cancel"],
             Some(_) if self.can("waiting") => &[
                 "Enter steer · Tab queue · Esc stop reply",
                 "Enter steer · Tab queue · Esc stop",
@@ -2434,6 +2481,7 @@ const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
 fn status_title(status: Status, effort: Option<&str>) -> Line<'static> {
     let (word, rest) = match status {
         Status::Reconnecting => ("reconnecting…", " ".to_string()),
+        Status::Compacting(seconds) => ("compacting", format!(" {seconds}s · esc to cancel ")),
         Status::Thinking(seconds) => {
             let word = if effort == Some("none") {
                 "waiting"
@@ -2487,6 +2535,9 @@ fn usage_display_names(totals: &[(UsageModel, Usage)]) -> Vec<String> {
 #[cfg(test)]
 #[path = "ui/background_tests.rs"]
 mod background_tests;
+#[cfg(test)]
+#[path = "ui/compaction_tests.rs"]
+mod compaction_tests;
 #[cfg(test)]
 #[path = "ui/daemon_tests.rs"]
 mod daemon_tests;
@@ -2669,10 +2720,11 @@ mod tests {
 
         key(&mut app, KeyCode::Char('/'));
         assert!(!app.splash.is_playing());
-        let rows = screen(&mut app, 80, 24);
+        // Tall enough for the header above the palette
+        let rows = screen(&mut app, 80, 30);
         assert!(rows[1].contains("capy  v0.1.0"));
         // The key that skipped it opened the command list
-        assert!(rows[2].contains(" Command Palette "), "{rows:#?}");
+        assert!(rows[4].contains(" Command Palette "), "{rows:#?}");
 
         // The rest of the typing works as usual, and Enter sends
         for c in "model".chars() {
@@ -3013,15 +3065,15 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         let rows = screen(&mut app, 80, 24);
         // The same box as the command list's
-        assert!(rows[2].starts_with("  ╭─ Command Palette › Model ─"));
+        assert!(rows[1].starts_with("  ╭─ Command Palette › Model ─"));
         assert_eq!(rows[16], list[16]);
-        assert!(rows[3].starts_with("  │ >  "), "{rows:#?}");
+        assert!(rows[2].starts_with("  │ >  "), "{rows:#?}");
         assert!(
-            rows[5].starts_with("  │  ●  deepseek    deepseek-flash "),
+            rows[4].contains("│  ●  deepseek    deepseek-flash "),
             "{rows:#?}"
         );
         assert!(on_bar(&mut app).contains("‹ high ›"));
-        assert!(rows[6].starts_with("  │                 deepseek-v4-pro"));
+        assert!(rows[5].starts_with("  │                 deepseek-v4-pro"));
         assert_eq!(
             note(&mut app),
             "↑↓ choose · ←→ effort · Enter switch · Esc back"
@@ -3484,7 +3536,8 @@ mod tests {
     fn esc_goes_back_to_the_command_list_as_it_was_and_then_closes() {
         let mut app = App::new().unwrap();
         typed(&mut app, "/c");
-        // config, mcp, update: the second one
+        // compact, config, mcp, update: the third one
+        key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Down);
         let list = screen(&mut app, 80, 24);
         for _ in 0..2 {
@@ -3501,7 +3554,7 @@ mod tests {
         assert_eq!(draft(&app), "");
         assert!(app.messages.dump().is_empty());
         // Ctrl+C quits from a page too
-        typed(&mut app, "/co");
+        typed(&mut app, "/con");
         key(&mut app, KeyCode::Enter);
         assert_eq!(page(&mut app).as_deref(), Some("Config"));
         ctrl(&mut app, 'c');
@@ -3658,7 +3711,7 @@ mod tests {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
         typed(&mut app, "cl");
-        assert_eq!(cursor(&mut app), Some(Position::new(8, 3)));
+        assert_eq!(cursor(&mut app), Some(Position::new(8, 2)));
         key(&mut app, KeyCode::Esc);
         ctrl(&mut app, 'u');
         typed(&mut app, "/config");
@@ -3774,8 +3827,8 @@ mod tests {
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
         // In the middle of the message area; the input box stays where it was
-        assert!(rows[2].starts_with("  ╭─ Command Palette ──"), "{rows:#?}");
-        assert!(rows[3].starts_with("  │ >  "), "{rows:#?}");
+        assert!(rows[1].starts_with("  ╭─ Command Palette ──"), "{rows:#?}");
+        assert!(rows[2].starts_with("  │ >  "), "{rows:#?}");
         assert!(
             rows[15].starts_with("  │  Start a new thread  "),
             "{rows:#?}"
@@ -3790,6 +3843,7 @@ mod tests {
             [
                 "thread  new",
                 "thread  resume",
+                "thread  compact",
                 "agent  model",
                 "agent  effort",
                 "agent  tasks",
@@ -3800,15 +3854,20 @@ mod tests {
             ]
         );
         typed(&mut app, "C");
-        // The name that starts with it, then the one with it inside, then the rest of the category
+        // The names that start with it, then the one with it inside, then the rest of the category
         assert_eq!(
             popup_rows(&mut app),
-            ["capy  config", "agent  mcp", "capy  update"]
+            [
+                "thread  compact",
+                "capy  config",
+                "agent  mcp",
+                "capy  update"
+            ]
         );
         let rows = screen(&mut app, 80, 24);
-        assert!(rows[2].contains("Command Palette") && rows[16].starts_with("  ╰──"));
-        assert!(rows[3].starts_with("  │ > C "), "{rows:#?}");
-        assert!(rows[15].contains("Show config and key sources"));
+        assert!(rows[1].contains("Command Palette") && rows[16].starts_with("  ╰──"));
+        assert!(rows[2].starts_with("  │ > C "), "{rows:#?}");
+        assert!(rows[15].contains("Summarize the conversation to free up context"));
         typed(&mut app, "x");
         assert!(popup_rows(&mut app).is_empty());
         assert!(!app.command_popup.contains(Position::new(3, 10)));
@@ -3824,13 +3883,13 @@ mod tests {
         };
         let mut app = App::new().unwrap();
         typed(&mut app, "/ef");
-        assert_eq!(cursor(&mut app), Position::new(8, 3));
+        assert_eq!(cursor(&mut app), Position::new(8, 2));
         // It follows the input box's cursor, and typing goes in there
         key(&mut app, KeyCode::Left);
-        assert_eq!(cursor(&mut app), Position::new(7, 3));
+        assert_eq!(cursor(&mut app), Position::new(7, 2));
         key(&mut app, KeyCode::Backspace);
         assert_eq!(app.input.command_line(), Some("/f"));
-        assert_eq!(cursor(&mut app), Position::new(6, 3));
+        assert_eq!(cursor(&mut app), Position::new(6, 2));
         // Closed, it goes back to the input box
         key(&mut app, KeyCode::Esc);
         assert_eq!(cursor(&mut app), Position::new(2, 20));
@@ -4258,7 +4317,12 @@ mod tests {
         key(&mut app, KeyCode::Up);
         assert_eq!(
             popup_rows(&mut app),
-            ["agent  model", "agent  mcp", "thread  resume"]
+            [
+                "agent  model",
+                "agent  mcp",
+                "thread  resume",
+                "thread  compact"
+            ]
         );
 
         // Behind a page the list isn't there for the mouse
@@ -4662,8 +4726,8 @@ mod tests {
         // Slash popup lists /review after the built-in commands
         typed(&mut app, "/");
         let rows = popup_rows(&mut app);
-        assert_eq!(rows.len(), 10, "{rows:#?}");
-        assert_eq!(rows[8..], ["capy  update", "skill  review"]);
+        assert_eq!(rows.len(), 11, "{rows:#?}");
+        assert_eq!(rows[9..], ["capy  update", "skill  review"]);
         // Up wraps to the last row; its description is below the list
         key(&mut app, KeyCode::Up);
         assert_eq!(popup_selected(&mut app), "skill  review");

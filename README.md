@@ -80,7 +80,8 @@ again. In the TUI, type `/` to see the commands and your skills.
 You can go on typing while capy works: Enter sends the message into the running
 reply (a command that is running moves to the background), Tab keeps it for
 afterwards, and Esc stops the reply. `/tasks` lists the commands that run in the
-background, with their output.
+background, with their output. When a thread gets long, `/compact` replaces what
+the model has of it with a summary; everything stays on screen.
 
 `capy -p` denies
 anything that would ask for approval unless you pass `--allow-risky`.
@@ -93,3 +94,4 @@ anything that would ask for approval unless you pass `--allow-risky`.
 - [docs/testing.md](docs/testing.md): running and writing tests
 - [docs/release.md](docs/release.md): making a release
 - [docs/design/daemon.md](docs/design/daemon.md): design of threads, background processes and updates
+- [docs/design/compaction.md](docs/design/compaction.md): design of compaction

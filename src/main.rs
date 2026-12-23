@@ -2,6 +2,7 @@ mod agent;
 mod attachment;
 mod cli;
 mod client;
+mod compact;
 mod daemon;
 mod exec;
 mod headless;

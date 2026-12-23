@@ -116,6 +116,7 @@ pub struct ToolSpec {
 }
 
 /// Messages as a history and a request hold them
+#[cfg(test)]
 pub fn shared(messages: Vec<Message>) -> Vec<Arc<Message>> {
     messages.into_iter().map(Arc::new).collect()
 }
@@ -193,6 +194,8 @@ pub struct Context {
     /// Shared with the session's history, so a request copies no images
     pub messages: Vec<Arc<Message>>,
     pub tools: Vec<ToolSpec>,
+    /// Less than the model's own output limit, for a request that has less room. None: the model's
+    pub max_tokens: Option<u32>,
 }
 
 /// Token counts reported by one model request. Adapters emit deltas as they arrive

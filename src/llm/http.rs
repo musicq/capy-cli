@@ -92,6 +92,8 @@ pub enum Refusal {
     /// different now. The rest of the conversation is fine
     /// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
     OldThinking,
+    /// The conversation doesn't fit the model's context window
+    TooLong,
 }
 
 /// An error that is a [`Refusal`], with what the server said
@@ -114,6 +116,33 @@ pub fn refusal(error: &anyhow::Error) -> Option<Refusal> {
     error.downcast_ref::<Refused>().map(|refused| refused.why)
 }
 
+/// An error in a few words, for a line that only names the reason. The log has all of it
+pub fn short_reason(error: &anyhow::Error) -> String {
+    let network = |e: &reqwest::Error| match () {
+        () if e.is_timeout() => Some("the network request timed out"),
+        () if e.is_connect() => Some("couldn't connect to the server"),
+        () if e.is_body() || e.is_decode() => Some("the connection was lost"),
+        () => None,
+    };
+    let known = error.chain().find_map(|e| network(e.downcast_ref()?));
+    if let Some(reason) = known {
+        return reason.into();
+    }
+    let text = format!("{error:#}");
+    // `… returned 500 …: {"error":{"message":"…"}}`: the message says it
+    let json = text.find('{').and_then(|at| {
+        let value: serde_json::Value = serde_json::from_str(&text[at..]).ok()?;
+        let message = value["error"]["message"].as_str()?;
+        Some(format!("{}{message}", &text[..at]))
+    });
+    let text = json.unwrap_or(text);
+    let line = text.lines().next().unwrap_or_default().trim();
+    match line.char_indices().nth(200) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    }
+}
+
 /// A server's error answer. `body` says what is wrong, mostly in JSON
 pub(super) fn refused(provider: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
     let message = format!("{provider} returned {status}: {body}");
@@ -128,7 +157,14 @@ fn known(status: u16, body: &str) -> Option<Refusal> {
     let says = |phrase: &str| body.contains(phrase);
     let thinking = says("bound to a different conversation")
         || (says("signature") && says("thinking") && says("invalid"));
-    (status == 400 && thinking).then_some(Refusal::OldThinking)
+    if status == 400 && thinking {
+        return Some(Refusal::OldThinking);
+    }
+    // DeepSeek and others that copy the OpenAI API use its words; the first one is Anthropic's
+    let long = says("prompt is too long")
+        || says("maximum context length")
+        || says("context_length_exceeded");
+    (status == 413 || (matches!(status, 400 | 422) && long)).then_some(Refusal::TooLong)
 }
 
 /// Send a request. On failure (wrong key, no balance, bad parameters...) the server explains why in the body, so read it and include it in the error
@@ -168,6 +204,43 @@ mod tests {
         assert_eq!(why(400, signature), Some(Refusal::OldThinking));
         assert_eq!(why(400, "max_tokens: too large"), None);
         assert_eq!(why(500, bound), None);
+    }
+
+    #[test]
+    fn a_reason_is_short() {
+        let status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+        let body = r#"{"type":"error","error":{"type":"api_error","message":"Internal error"}}"#;
+        let reason = short_reason(&refused("anthropic", status, body));
+        assert_eq!(
+            reason,
+            "anthropic returned 500 Internal Server Error: Internal error"
+        );
+        let long = short_reason(&anyhow::anyhow!("{}\nsecond line", "x".repeat(500)));
+        assert_eq!(long.chars().count(), 201);
+    }
+
+    #[test]
+    fn a_refusal_for_length_is_told_apart() {
+        for (status, body, long) in [
+            (
+                400,
+                "prompt is too long: 1000209 tokens > 1000000 maximum",
+                true,
+            ),
+            (
+                400,
+                "This model's maximum context length is 131072 tokens. However, you requested 140000 tokens",
+                true,
+            ),
+            (422, r#"{"error":{"code":"context_length_exceeded"}}"#, true),
+            (413, "", true),
+            (400, "max_tokens: 500000 > 128000", false),
+            (429, "prompt is too long", false),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let found = refusal(&refused("test", status, body)) == Some(Refusal::TooLong);
+            assert_eq!(found, long, "{status} {body}");
+        }
     }
 
     #[test]

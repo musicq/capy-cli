@@ -56,10 +56,19 @@ impl Projector {
                 turn,
                 model,
                 effort,
+                kind,
             } => Event::TurnStarted {
                 turn: *turn,
                 model: model.clone(),
                 effort: effort.clone(),
+                kind: *kind,
+            },
+            RecordBody::Compaction(compaction) => Event::Compacted {
+                trigger: compaction.trigger,
+                focus: compaction.focus.clone(),
+                summary: compaction.summary.clone(),
+                tokens_before: compaction.tokens_before,
+                tokens_after: compaction.tokens_after,
             },
             RecordBody::UserMessage(message) => Event::UserMessage {
                 turn: message.turn,

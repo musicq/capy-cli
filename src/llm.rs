@@ -17,7 +17,7 @@ mod stream;
 mod types;
 
 pub use config::{REGISTRY, Registry};
-pub use http::{Refusal, WebApi, refusal};
+pub use http::{Refusal, WebApi, refusal, short_reason};
 #[cfg(test)]
 pub use model::DEFAULT_MODEL;
 pub use model::{Api, Model, Price};

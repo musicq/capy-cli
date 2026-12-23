@@ -49,6 +49,16 @@ impl UsageView {
     }
 }
 
+/// `680k`, `1.2M`: for a line that only gives an idea
+pub fn format_short(tokens: u64) -> String {
+    match tokens {
+        0..1_000 => tokens.to_string(),
+        1_000..9_950 => format!("{:.1}k", tokens as f64 / 1e3),
+        9_950..999_500 => format!("{:.0}k", tokens as f64 / 1e3),
+        _ => format!("{:.1}M", tokens as f64 / 1e6),
+    }
+}
+
 /// Estimated USD cost for one bucket, one model or the whole session
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cost {

@@ -9,14 +9,18 @@ use std::time::{Duration, Instant};
 
 use super::messages::{MessageList, Role};
 use super::tasks::clock;
+use super::usage_meter::format_short;
+use crate::compact::Trigger;
 use crate::llm::StopReason;
-use crate::session::{CallInfo, InProgress};
+use crate::session::{CallInfo, InProgress, Outcome};
 
 #[derive(Default)]
 pub struct TurnView {
     /// The request was sent and nothing visible has come out yet (waiting, or thinking): since when.
     /// The input border shows "waiting" when thinking is disabled and "thinking" otherwise.
     thinking_since: Option<Instant>,
+    /// The conversation is being summarized: since when
+    compacting_since: Option<Instant>,
     /// Reply text being streamed: (message index, text received)
     text: Option<(usize, String)>,
     /// Tool calls already started in this request: message index and tool name, in order.
@@ -32,6 +36,7 @@ impl TurnView {
     /// A model request starts
     pub fn request_start(&mut self) {
         self.thinking_since = Some(Instant::now());
+        self.compacting_since = None;
         self.text = None;
         self.started_tools.clear();
     }
@@ -44,6 +49,9 @@ impl TurnView {
             let ago = Duration::from_millis(tool.elapsed_ms);
             self.tool_started(tool.call_id.clone(), ago);
         }
+        self.compacting_since = progress.compacting.as_ref().and_then(|compacting| {
+            Instant::now().checked_sub(Duration::from_millis(compacting.elapsed_ms))
+        });
         if progress.request.is_none() {
             return;
         }
@@ -68,10 +76,56 @@ impl TurnView {
         Some(self.thinking_since?.elapsed().as_secs())
     }
 
+    /// The model starts to summarize the conversation
+    pub fn compaction_started(&mut self) {
+        self.thinking_since = None;
+        self.compacting_since = Some(Instant::now());
+    }
+
+    /// The model goes on with the summary. The conversation before it stays on screen
+    pub fn compacted(
+        &mut self,
+        messages: &mut MessageList,
+        trigger: Trigger,
+        focus: Option<String>,
+        summary: String,
+        tokens: (u64, u64),
+    ) {
+        self.compacting_since = None;
+        let by_itself = match trigger {
+            Trigger::Manual => "",
+            Trigger::Auto | Trigger::Overflow | Trigger::Other => " automatically",
+        };
+        let (before, after) = (format_short(tokens.0), format_short(tokens.1));
+        let text = format!("Compacted{by_itself} · {before} → ~{after} tokens");
+        let index = messages.push(Role::Divider, text);
+        let focus = focus.map(|focus| format!("*Focus: {focus}*\n\n"));
+        messages.set_detail(index, focus.unwrap_or_default() + &summary);
+    }
+
+    /// `/compact` ended without a summary. `why` is for the user
+    pub fn not_compacted(&mut self, messages: &mut MessageList, outcome: Outcome, why: &str) {
+        let what = match outcome {
+            Outcome::Cancelled => "cancelled".to_string(),
+            Outcome::Interrupted => "interrupted: capy stopped before it finished".to_string(),
+            Outcome::Failed | Outcome::Completed => {
+                format!("failed: {}", why.trim_end_matches('.'))
+            }
+        };
+        let text = format!("⚠ Compaction {what}. Nothing changed.");
+        messages.push(Role::Warning, text);
+        self.done(messages);
+    }
+
+    pub fn compacting_seconds(&self) -> Option<u64> {
+        Some(self.compacting_since?.elapsed().as_secs())
+    }
+
     /// How long until a time that is shown changes
     pub fn next_second(&self) -> Option<Duration> {
         let command = self.command.as_ref().map(|(_, since, _)| *since);
-        let elapsed = self.thinking_since.or(command)?.elapsed();
+        let waiting = self.compacting_since.or(self.thinking_since);
+        let elapsed = waiting.or(command)?.elapsed();
         Some(Duration::from_secs(elapsed.as_secs() + 1) - elapsed)
     }
 

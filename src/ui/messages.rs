@@ -32,6 +32,10 @@ pub enum Role {
     Tool,
     /// What became of a background task, as tasks::notice says it
     Notice,
+    /// The conversation before it was replaced by a summary for the model. The summary is the detail
+    Divider,
+    /// Something didn't work
+    Warning,
     /// A command palette page about a background task: the text is its output
     Task(TaskText),
     /// The text of a command palette page, alone in a list of its own: no marker in front, and quieter markdown
@@ -95,6 +99,8 @@ pub struct View {
     pub scroll: Scroll,
     /// Only the rows that are open
     pub tools: Vec<OpenRow>,
+    /// The summaries that are open, counted from the start of the thread
+    pub summaries: Vec<usize>,
 }
 
 /// What the first visible line is
@@ -237,6 +243,8 @@ impl MessageList {
                     Role::Assistant => "assistant",
                     Role::Tool => "tool",
                     Role::Notice => "notice",
+                    Role::Divider => "divider",
+                    Role::Warning => "warning",
                     Role::Task(_) | Role::Page => "page",
                 };
                 format!(
@@ -280,9 +288,15 @@ impl MessageList {
             })
             .filter(|row| row.detail.is_some() || row.run)
             .collect();
+        let dividers = self
+            .messages
+            .iter()
+            .filter(|msg| matches!(msg.role, Role::Divider));
+        let open = dividers.enumerate().filter(|(_, msg)| msg.expanded);
         View {
             scroll: self.scroll(),
             tools,
+            summaries: open.map(|(i, _)| i).collect(),
         }
     }
 
@@ -330,6 +344,13 @@ impl MessageList {
             {
                 fold.expanded = true;
             }
+        }
+        let dividers = self
+            .messages
+            .iter_mut()
+            .filter(|msg| matches!(msg.role, Role::Divider));
+        for (i, msg) in dividers.enumerate() {
+            msg.expanded |= view.summaries.contains(&i);
         }
         self.layout = None;
         self.restore_scroll = Some(view.scroll);

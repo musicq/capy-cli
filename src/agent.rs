@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
+use crate::compact::{self, NoSummary, Plan};
 use crate::llm::{
     self, AssistantMessage, Context, Message, Model, Provider, Refusal, StopReason, StreamEvent,
     ToolCall, ToolResult,
@@ -30,7 +31,9 @@ const CUT_OFF_FULL: &str = "the reply was cut off: the context window is full";
 pub enum AgentEvent {
     /// Before every model request: the session answers with the conversation to send, with what the user said since the
     /// last one. The session has the only copy: it has folded in everything the agent sent before this
-    Step(oneshot::Sender<Vec<Arc<Message>>>),
+    Step(oneshot::Sender<Next>),
+    /// The summary that [`Next::Compact`] asked for, or why there is none. Another `Step` follows
+    Compacted(Result<String, String>),
     /// A model request starts (the UI can show "thinking")
     RequestStart,
     /// A delta of the model's reply: some text, some thinking, a tool call starting. Only for live display in the UI
@@ -59,6 +62,16 @@ pub enum AgentEvent {
     Done,
 }
 
+/// What the agent does next, as the session decides
+pub enum Next {
+    /// Send this conversation
+    Go(Vec<Arc<Message>>),
+    /// Have it summarized first
+    Compact(Box<Plan>),
+    /// The turn has nothing more to do
+    Stop,
+}
+
 /// Run one turn on the conversation the session has
 pub async fn run_turn(
     model: &'static Model,
@@ -72,6 +85,7 @@ pub async fn run_turn(
         effort,
         messages: Vec::new(),
         tools: tools::specs(llm::REGISTRY.web.is_some(), host.background),
+        max_tokens: None,
     };
 
     if let Err(e) = turn(model, ctx, &host, &events).await {
@@ -90,14 +104,18 @@ async fn turn(
     let provider = llm::provider_for(&model.api);
     let mut recoveries = 0;
     loop {
-        ctx.messages = next_step(events).await?;
+        if !next_step(provider, model, &mut ctx, events).await? {
+            return Ok(());
+        }
         emit(events, AgentEvent::RequestStart)?;
         let reply = match request(provider, model, &ctx, events).await {
             // Once: without thinking there is nothing left to refuse
             Err(e) if llm::refusal(&e) == Some(Refusal::OldThinking) => {
                 tracing::warn!("asking again without earlier thinking: {e:#}");
                 emit(events, AgentEvent::ForgetThinking)?;
-                ctx.messages = next_step(events).await?;
+                if !next_step(provider, model, &mut ctx, events).await? {
+                    return Ok(());
+                }
                 request(provider, model, &ctx, events).await?
             }
             reply => reply?,
@@ -108,11 +126,141 @@ async fn turn(
     }
 }
 
-/// The conversation as it is now
-async fn next_step(events: &Events) -> anyhow::Result<Vec<Arc<Message>>> {
-    let (reply, messages) = oneshot::channel();
-    emit(events, AgentEvent::Step(reply))?;
-    messages.await.map_err(|_| anyhow!("the session is closed"))
+/// Get the conversation as it is now into `ctx`, after a compaction if one is due. False: the turn is over
+async fn next_step(
+    provider: &dyn Provider,
+    model: &'static Model,
+    ctx: &mut Context,
+    events: &Events,
+) -> anyhow::Result<bool> {
+    loop {
+        let (reply, next) = oneshot::channel();
+        emit(events, AgentEvent::Step(reply))?;
+        match next.await.map_err(|_| anyhow!("the session is closed"))? {
+            Next::Go(messages) => {
+                ctx.messages = messages;
+                return Ok(true);
+            }
+            Next::Compact(plan) => {
+                let summary = summarize(provider, model, ctx, &plan, events).await;
+                emit(events, AgentEvent::Compacted(summary))?;
+            }
+            Next::Stop => return Ok(false),
+        }
+    }
+}
+
+/// Have the model write the summary. The error is a reason for the user
+async fn summarize(
+    provider: &dyn Provider,
+    model: &'static Model,
+    ctx: &Context,
+    plan: &Plan,
+    events: &Events,
+) -> Result<String, String> {
+    let mut plan = plan.clone();
+    // The same system prompt, tools and effort as always, so that it comes from the prompt cache
+    let mut ctx = Context {
+        max_tokens: Some(plan.max_tokens),
+        ..ctx.clone()
+    };
+    let mut asked_again = false;
+    // The size that was refused, if one was
+    let mut refused = None;
+    while !plan.as_text && refused.is_none() {
+        ctx.messages = compact::request(&plan, asked_again);
+        match ask_for_summary(provider, model, &ctx, events).await {
+            Ok(summary) => return Ok(summary),
+            Err(Failure::SomethingElse) if !asked_again => asked_again = true,
+            Err(Failure::SomethingElse) => return Err(NO_SUMMARY.into()),
+            Err(Failure::OldThinking) if !plan.without_thinking => {
+                llm::forget_thinking(&mut plan.messages);
+                plan.without_thinking = true;
+            }
+            Err(Failure::OldThinking) => refused = Some(plan.size),
+            Err(Failure::NoRoom) => refused = Some(plan.size),
+            // It had less room than it should have
+            Err(Failure::CutOff) if plan.max_tokens < plan.wanted_tokens => {
+                refused = Some(plan.size);
+            }
+            Err(Failure::CutOff) => return Err("the summary was cut off".into()),
+            Err(Failure::Other(reason)) => return Err(reason),
+        }
+    }
+
+    ctx.tools = Vec::new();
+    for percent in compact::TEXT_PERCENT {
+        let most = plan.window.into_iter().chain(refused).min();
+        let limit = most.map(|most| most * percent / 100);
+        let room = plan
+            .window
+            .zip(limit)
+            .map(|(window, limit)| compact::room(window, limit).try_into().unwrap_or(u32::MAX));
+        ctx.max_tokens = Some(plan.wanted_tokens.min(room.unwrap_or(u32::MAX)));
+        loop {
+            ctx.messages = compact::text_request(&plan, asked_again, limit);
+            match ask_for_summary(provider, model, &ctx, events).await {
+                Ok(summary) => return Ok(summary),
+                Err(Failure::SomethingElse) if !asked_again => asked_again = true,
+                Err(Failure::SomethingElse) => return Err(NO_SUMMARY.into()),
+                Err(Failure::NoRoom) => {
+                    refused.get_or_insert(plan.size);
+                    break;
+                }
+                Err(Failure::CutOff) => return Err("the summary was cut off".into()),
+                Err(Failure::OldThinking) => return Err("the request was refused".into()),
+                Err(Failure::Other(reason)) => return Err(reason),
+            }
+        }
+    }
+    Err("the conversation is too long to summarize".into())
+}
+
+const NO_SUMMARY: &str = "the model didn't write a summary";
+
+enum Failure {
+    SomethingElse,
+    OldThinking,
+    NoRoom,
+    CutOff,
+    Other(String),
+}
+
+/// One request for the summary. Clients only hear of its usage, and its tool calls never run
+async fn ask_for_summary(
+    provider: &dyn Provider,
+    model: &'static Model,
+    ctx: &Context,
+    events: &Events,
+) -> Result<String, Failure> {
+    let mut stream = provider.stream(model, ctx);
+    loop {
+        match stream.next().await {
+            Some(Ok(StreamEvent::Done(reply))) => {
+                return compact::summary(&reply).map_err(|why| match why {
+                    NoSummary::SomethingElse => Failure::SomethingElse,
+                    NoSummary::NoRoom => Failure::NoRoom,
+                    NoSummary::CutOff => Failure::CutOff,
+                    NoSummary::Failed(reason) => Failure::Other(reason.into()),
+                });
+            }
+            Some(Ok(event @ StreamEvent::Usage(_))) => emit(events, AgentEvent::Stream(event))
+                .map_err(|e| Failure::Other(e.to_string()))?,
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                tracing::warn!("the summary request failed: {e:#}");
+                return Err(match llm::refusal(&e) {
+                    Some(Refusal::OldThinking) => Failure::OldThinking,
+                    Some(Refusal::TooLong) => Failure::NoRoom,
+                    None => Failure::Other(llm::short_reason(&e)),
+                });
+            }
+            None => {
+                let reason = "the connection closed before the summary was complete";
+                return Err(Failure::Other(reason.into()));
+            }
+        }
+    }
 }
 
 /// One model request. Its deltas go to the UI as they arrive; what it returns is the complete reply
@@ -602,11 +750,14 @@ mod tests {
         let mut answer = String::new();
         while let Some(event) = rx.recv().await {
             match event {
-                AgentEvent::Step(messages) => messages.send(history.clone()).unwrap(),
+                AgentEvent::Step(messages) => {
+                    assert!(messages.send(Next::Go(history.clone())).is_ok());
+                }
                 AgentEvent::RequestStart => println!("-> request the model"),
                 AgentEvent::Stream(_)
                 | AgentEvent::ToolStart(_)
                 | AgentEvent::WebRequest
+                | AgentEvent::Compacted(_)
                 | AgentEvent::ForgetThinking => {}
                 AgentEvent::Reply(reply) => {
                     for call in reply.tool_calls() {

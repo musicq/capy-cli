@@ -136,7 +136,7 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     if !ctx.tools.is_empty() {
         body["tools"] = ctx.tools.iter().map(tool_json).collect();
     }
-    if let Some(max_tokens) = model.max_tokens {
+    if let Some(max_tokens) = model.output_limit(ctx.max_tokens) {
         body["max_tokens"] = max_tokens.into();
     }
     if let Some(effort) = model.request_effort(ctx.effort) {

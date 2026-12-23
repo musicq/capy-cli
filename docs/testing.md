@@ -86,8 +86,9 @@ The reply that capy stores is assembled from the events, in their order.
 | `tool_results` | The ids of the tool results after the last assistant message, in order, equal this list. |
 | `tool_result_contains` | One of those tool results contains this. |
 | `system_contains` | The system prompt contains this. |
-| `tools` | Every tool named here is offered. |
+| `tools` | Every tool named here is offered. An empty list: no tool is. |
 | `messages` | The history has this many messages. |
+| `max_tokens` | The request asks for this many output tokens at most. |
 
 **Errors.** They end the request, so the turn fails with the message (exit 1
 in `capy -p`):

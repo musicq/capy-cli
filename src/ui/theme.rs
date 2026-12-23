@@ -32,6 +32,9 @@ pub const TOOL_DIM: Color = Color::Rgb(128, 128, 128);
 /// Failures: marker and status of a failed call, the failed count of a fold summary
 pub const ERROR: Color = Color::Rgb(205, 75, 85);
 
+/// Something didn't work, but nothing is lost: a failed compaction, a context window that is getting full
+pub const WARNING: Color = Color::Rgb(216, 150, 42);
+
 /// Expanded tool output: a neutral grey, clearly apart from the title above it (line numbers add DIM on top)
 pub const DETAIL_TEXT: Color = Color::Rgb(135, 135, 135);
 

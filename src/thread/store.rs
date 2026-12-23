@@ -4,6 +4,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use super::journal::{
     TurnOutcome,
 };
 use super::{Error, ThreadId, now_ms};
+use crate::compact::TurnKind;
 use crate::llm::{Message, ToolResult};
 use crate::paths::{self, Home};
 
@@ -186,8 +188,14 @@ impl ThreadMeta {
                 self.created_ms = record.ts;
                 self.capy_version = started.capy_version.clone();
             }
-            RecordBody::TurnStarted { model, effort, .. } => {
-                self.turns += 1;
+            RecordBody::TurnStarted {
+                model,
+                effort,
+                kind,
+                ..
+            } => {
+                // `/compact` isn't a turn to the user
+                self.turns += u64::from(*kind != Some(TurnKind::Compact));
                 self.model = Some(model.clone());
                 self.effort = effort.clone();
             }
@@ -257,7 +265,7 @@ pub struct Opened {
     /// Every record in order, repair records included: the replay source for clients
     pub records: Vec<Record>,
     /// The conversation as the model gets it, valid for the next request
-    pub history: Vec<Message>,
+    pub history: Vec<Arc<Message>>,
     pub totals: Totals,
     pub repair: Repair,
 }

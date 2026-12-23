@@ -11,6 +11,7 @@ use crate::llm::{self, scripted};
 use crate::proto::Hello;
 
 mod background;
+mod compaction;
 mod refusals;
 mod waiting;
 
@@ -614,7 +615,8 @@ fn the_turn_uses_the_effort_chosen_for_its_model() {
         Event::TurnStarted {
             turn: 1,
             model: model.name(),
-            effort: Some("high".into())
+            effort: Some("high".into()),
+            kind: None
         }
     );
 }

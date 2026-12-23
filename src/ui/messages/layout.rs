@@ -17,7 +17,7 @@ use crate::ui::highlight::{self, Palette};
 use crate::ui::tasks::TaskText;
 use crate::ui::theme::{
     ACCENT, DETAIL_TEXT, DIFF_ADD, DIFF_DEL, ERROR, MUTED, TOOL, TOOL_DIM, TOOL_DONE, TOOL_NAME,
-    TOOL_OK, USER_TEXT,
+    TOOL_OK, USER_TEXT, WARNING,
 };
 use syntect::parsing::SyntaxReference;
 
@@ -145,6 +145,8 @@ impl Document {
             let mut next = msg_index + 1;
             match &msg.role {
                 Role::Notice => render_notice(&mut builder, &msg.text),
+                Role::Divider => render_divider(&mut builder, msg),
+                Role::Warning => render_warning(&mut builder, &msg.text),
                 Role::Task(task) => render_task(&mut builder, task),
                 Role::User => render_plain(&mut builder, &msg.text),
                 Role::Assistant => markdown::render(&mut builder, &msg.text),
@@ -270,6 +272,50 @@ fn render_notice(builder: &mut MessageBuilder, text: &str) {
         (rest.to_string(), Style::new().fg(TOOL_DIM)),
     ];
     builder.paragraph(&runs, &[], &[Part::Decor("  ".to_string(), Style::new())]);
+}
+
+/// `──── ▸ Compacted · 680k → ~38k tokens ────` across the whole width; open, the summary follows
+fn render_divider(builder: &mut MessageBuilder, msg: &Message) {
+    let rule = Style::new().fg(MUTED);
+    let arrow = if msg.expanded { "▾ " } else { "▸ " };
+    let arrow = Part::Decor(arrow.into(), Style::new().fg(ACCENT).bold());
+    let text = Style::new().fg(TOOL_DIM);
+    // The rule starts where the markers of the other messages are
+    let width = builder.width + PREFIX_WIDTH;
+    let label = msg.text.width() + 2;
+    let first = builder.lines.len();
+    if label + 6 <= width {
+        let left = (width - label - 2) / 2;
+        let right = width - label - 2 - left;
+        builder.next_marker = Some(("", Style::new()));
+        let line = vec![
+            Part::Decor(format!("{} ", "─".repeat(left)), rule),
+            arrow,
+            Part::Text(msg.text.clone(), text),
+            Part::Decor(format!(" {}", "─".repeat(right)), rule),
+        ];
+        builder.push_line(line, true);
+    } else {
+        // No room for a rule
+        builder.next_marker = Some(("", Style::new()));
+        let runs = [(msg.text.clone(), text)];
+        builder.paragraph(&runs, &[arrow], &[]);
+    }
+    for line in &mut builder.lines[first..] {
+        line.toggle = Some(Toggle::Detail);
+    }
+    if let Some(summary) = msg.detail.as_ref().filter(|_| msg.expanded) {
+        builder.push_line(Vec::new(), true);
+        markdown::render(builder, summary);
+    }
+}
+
+fn render_warning(builder: &mut MessageBuilder, text: &str) {
+    let style = Style::new().fg(WARNING);
+    builder.next_marker = Some(("", Style::new()));
+    let (mark, rest) = text.split_once(' ').unwrap_or(("", text));
+    let first = [Part::Text(format!("{mark} "), style)];
+    builder.paragraph(&[(rest.to_string(), style)], &first, &[]);
 }
 
 /// Cells of the labels on a task's page
@@ -631,7 +677,9 @@ impl MessageBuilder {
             Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             // Tool call: a diamond on the first line, results indented below
             Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
-            Role::Notice => (("  ", Style::new()), ("  ", Style::new())),
+            Role::Notice | Role::Divider | Role::Warning => {
+                (("  ", Style::new()), ("  ", Style::new()))
+            }
             Role::Page | Role::Task(_) => (("", Style::new()), ("", Style::new())),
         };
         MessageBuilder {
