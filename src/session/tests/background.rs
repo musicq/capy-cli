@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::*;
 use crate::session::handover::Freeze;
-use crate::shell::tests::{eventually, is_running, long_sleep};
+use crate::shell::tests::{eventually, is_asleep, is_running, long_sleep};
 use crate::tasks::{StoppedBy, TaskState};
 
 fn background(id: &str, command: &str) -> serde_json::Value {
@@ -283,7 +283,7 @@ fn a_cancel_races_with_the_move() {
                     eventually("the command is gone", || !is_running(&sleep));
                 } else {
                     assert!(result.contains("background"), "{result}");
-                    assert!(is_running(&sleep));
+                    eventually("it runs", || is_asleep(&sleep));
                 }
                 let events = h.client.drain();
                 let said = events
@@ -438,7 +438,7 @@ fn a_crash_leaves_a_task_unknown_and_a_quit_stops_it() {
     let mut h = Harness::new(in_store(model, &store));
     h.send("start").unwrap();
     let id = thread_of(&h.turn_envelopes());
-    eventually("it runs", || is_running(&sleep));
+    eventually("it runs", || is_asleep(&sleep));
     let log = store.home().tasks_dir(id).join("1.log");
     eventually("it printed", || {
         std::fs::read_to_string(&log).is_ok_and(|log| log == "up\n")
@@ -471,7 +471,7 @@ fn a_crash_leaves_a_task_unknown_and_a_quit_stops_it() {
     });
     assert!(notice.unwrap().contains("check before you repeat it"));
     later.close();
-    assert!(is_running(&sleep));
+    assert!(is_asleep(&sleep));
     // Told once
     let later = reopen(model, &after, id);
     assert_eq!(later.tasks()[0].state, TaskState::Unknown);

@@ -684,15 +684,26 @@ fn in_background(command: &str) -> Value {
         "arguments": {"command": command, "background": true}}})
 }
 
-/// A process whose command line has this in it
+/// Whether a process has this in its command line. Not for checking that something runs: see [`asleep`]
 fn running(marker: &str) -> bool {
+    any_command(|command| command.contains(marker))
+}
+
+/// Whether this `sleep …` itself runs, not only the bash that is to start it: in the moment a process becomes another
+/// program, Linux shows it without a command line
+fn asleep(sleep: &str) -> bool {
+    any_command(|command| command == sleep)
+}
+
+fn any_command(is_it: impl Fn(&str) -> bool) -> bool {
     let output = Command::new("ps")
         .args(["-axo", "stat=,command="])
         .output()
         .unwrap();
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .any(|line| line.contains(marker) && !line.trim_start().starts_with('Z'))
+        .filter_map(|line| line.trim().split_once(' '))
+        .any(|(state, command)| !state.starts_with('Z') && is_it(command.trim_start()))
 }
 
 #[test]
@@ -760,7 +771,7 @@ fn stopping_a_thread_stops_its_tasks_and_a_killed_daemon_leaves_them_alone() {
     let (id, mut daemon) = sandbox.new_daemon(&[]);
     let (mut raw, ..) = sandbox.attach(&id, json!({}));
     raw.turn("start it");
-    wait_for("the command", || running(&sleep).then_some(()));
+    wait_for("the command", || asleep(&sleep).then_some(()));
     let output = sandbox.capy(&["threads", "stop", &id]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
@@ -773,7 +784,7 @@ fn stopping_a_thread_stops_its_tasks_and_a_killed_daemon_leaves_them_alone() {
     let (id, mut daemon) = sandbox.new_daemon(&[]);
     let (mut raw, ..) = sandbox.attach(&id, json!({}));
     raw.turn("start it");
-    wait_for("the command", || running(&sleep).then_some(()));
+    wait_for("the command", || asleep(&sleep).then_some(()));
     daemon.signal(rustix::process::Signal::KILL);
     daemon.ended();
     let mut daemon = sandbox.daemon(&id, &[], &[]);
@@ -788,7 +799,7 @@ fn stopping_a_thread_stops_its_tasks_and_a_killed_daemon_leaves_them_alone() {
     daemon.signal(rustix::process::Signal::TERM);
     daemon.ended();
     // It may be the user's by now for all capy knows
-    assert!(running(&sleep));
+    assert!(asleep(&sleep));
     let _ = Command::new("pkill").args(["-f", &sleep]).status();
 }
 

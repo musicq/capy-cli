@@ -160,7 +160,7 @@ fn timed_out(limit: u64, output: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::tests::{eventually, is_running, long_sleep};
+    use crate::shell::tests::{eventually, is_asleep, is_running, long_sleep};
     use serde_json::Value;
 
     async fn run(arguments: &Value) -> anyhow::Result<String> {
@@ -204,7 +204,7 @@ mod tests {
         let sleep = long_sleep();
         let arguments = json!({"command": format!("{sleep}; echo ok")});
         let call = tokio::spawn(async move { run(&arguments).await });
-        eventually("it runs", || is_running(&sleep));
+        eventually("it runs", || is_asleep(&sleep));
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
         eventually("all of it is gone", || !is_running(&sleep));

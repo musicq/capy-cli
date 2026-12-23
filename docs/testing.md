@@ -183,4 +183,27 @@ It builds a second capy with `CAPY_VERSION_OVERRIDE=0.99.0` in `target/next` (th
 variable is read by the compiler, not by capy) and runs all upgrade tests with
 that binary, including the ones `cargo test` ignores. Run it after changes to
 `src/daemon`, `src/session/handover.rs`, `src/proto.rs` or the updater. CI
-(`.github/workflows/ci.yml`) runs it after `cargo test` on Linux and macOS.
+runs it after `cargo test`.
+
+## Linux and macOS
+
+GitHub (`.github/workflows/ci.yml`) checks every push to `main` and every pull
+request on Linux only: format, lints, `cargo test` and `scripts/test-upgrade.sh`.
+macOS is covered by running the same on a Mac before a merge:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+scripts/test-upgrade.sh
+```
+
+Two differences that tests have failed over:
+
+- The temporary directory has a short path on Linux and a long one on macOS, so
+  text with a path in it wraps differently. `TMPDIR=/tmp cargo test` shows on a
+  Mac what depends on that.
+- In the moment a process becomes another program (`exec`), Linux shows it
+  without a command line, so `ps` doesn't find it by that. To check that a
+  command runs, wait for the last program in the chain (`is_asleep` in
+  `src/shell.rs`), not for the shell that starts it.

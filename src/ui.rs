@@ -4678,8 +4678,10 @@ mod tests {
         assert!(app.client.history().is_empty());
         assert_eq!(app.messages.dump(), before);
         // Paths wrap in the box: compare without the breaks
+        // How many lines they take depends on the temporary directory
+        let rows = modal(&mut app);
         let mut shown: String = String::new();
-        for line in &modal(&mut app)[1..12] {
+        for line in &rows[1..rows.len() - 2] {
             shown += line.trim_end_matches(['│', '█']).trim();
         }
         for text in [

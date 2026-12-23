@@ -614,7 +614,7 @@ fn duration(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::tests::{eventually, is_running, long_sleep};
+    use crate::shell::tests::{eventually, is_asleep, is_running, long_sleep};
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -742,7 +742,7 @@ mod tests {
         let sleep = long_sleep();
         // bash itself is over at once here, and would say 0
         tasks.start("a", &format!("{sleep} & true"), None).unwrap();
-        eventually("it runs", || is_running(&sleep));
+        eventually("it runs", || is_asleep(&sleep));
         assert!(tasks.stop(1, StoppedBy::User));
         tasks.stop(1, StoppedBy::Model);
         let task = ended(&mut news).await;
@@ -768,7 +768,7 @@ mod tests {
         // With the session go its tasks
         let sleep = long_sleep();
         tasks.start("d", &sleep, None).unwrap();
-        eventually("it runs", || is_running(&sleep));
+        eventually("it runs", || is_asleep(&sleep));
         drop(news);
         eventually("it is gone", || !is_running(&sleep));
     }

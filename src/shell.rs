@@ -421,15 +421,27 @@ pub fn read_log(path: &Path, max: usize) -> std::io::Result<String> {
 pub mod tests {
     use super::*;
 
-    /// Whether a process with this command line exists (`marker` makes it unique)
+    /// Whether a process has the marker in its command line, be it the bash that is to start the sleep. Not for
+    /// checking that something runs: see [`is_asleep`]
     pub fn is_running(marker: &str) -> bool {
+        any_command(|command| command.contains(marker))
+    }
+
+    /// Whether this [`long_sleep`] itself runs. It stays so until it ends. The bash or nohup before it can't be
+    /// relied on: in the moment a process becomes another program, Linux shows it without a command line
+    pub fn is_asleep(sleep: &str) -> bool {
+        any_command(|command| command == sleep)
+    }
+
+    fn any_command(is_it: impl Fn(&str) -> bool) -> bool {
         let output = std::process::Command::new("ps")
             .args(["-axo", "stat=,command="])
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout)
             .lines()
-            .any(|line| line.contains(marker) && !line.trim_start().starts_with('Z'))
+            .filter_map(|line| line.trim().split_once(' '))
+            .any(|(state, command)| !state.starts_with('Z') && is_it(command.trim_start()))
     }
 
     /// Wait until it is so. Processes that were killed take a moment to go
@@ -474,7 +486,7 @@ pub mod tests {
         for shape in ["SLEEP | cat", "SLEEP; echo ok", "SLEEP & wait", "(SLEEP &)"] {
             let sleep = long_sleep();
             let (shell, run) = start(&format!("echo go; {}", shape.replace("SLEEP", &sleep)));
-            eventually("it runs", || is_running(&sleep));
+            eventually("it runs", || is_asleep(&sleep));
             eventually("it printed", || shell.output().text(10).contains("go"));
             shell.stop();
             run.await.unwrap();
@@ -487,7 +499,7 @@ pub mod tests {
     async fn dropping_it_stops_it_and_a_daemon_is_left_alone() {
         let sleep = long_sleep();
         let (shell, run) = start(&format!("{sleep}; true"));
-        eventually("it runs", || is_running(&sleep));
+        eventually("it runs", || is_asleep(&sleep));
         run.abort();
         let _ = run.await;
         drop(shell);
@@ -497,9 +509,11 @@ pub mod tests {
         let sleep = long_sleep();
         let (shell, run) = start(&format!("nohup {sleep} >/dev/null 2>&1 & echo started"));
         assert_eq!(run.await.unwrap(), Exit::Code(0));
+        // bash may be over before nohup has become the sleep
+        eventually("it runs on", || is_asleep(&sleep));
         shell.stop();
         drop(shell);
-        assert!(is_running(&sleep));
+        assert!(is_asleep(&sleep));
         let _ = std::process::Command::new("pkill")
             .args(["-f", &sleep])
             .status();
@@ -529,7 +543,7 @@ pub mod tests {
         let sleep = long_sleep();
         let deaf = format!("trap '' TERM; exec >/dev/null 2>&1; {sleep} & wait; {sleep}");
         let (shell, run) = start(&deaf);
-        eventually("it runs", || is_running(&sleep));
+        eventually("it runs", || is_asleep(&sleep));
         let begin = std::time::Instant::now();
         assert!(shell.stop_gently());
         run.await.unwrap();

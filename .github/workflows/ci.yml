@@ -1,5 +1,6 @@
 # Checks every push to main and every pull request: format, lints, tests, and the
 # two-binary daemon upgrade tests (scripts/test-upgrade.sh, see docs/testing.md).
+# On Linux only: macOS is covered by running the same locally before a merge.
 name: CI
 
 on:
@@ -19,11 +20,7 @@ env:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
         with:
