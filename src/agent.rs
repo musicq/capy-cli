@@ -7,6 +7,8 @@
 //! it doesn't know who shows the conversation either, and only tells the session (session.rs) what happens
 //! (AgentEvent) through a channel
 
+use std::sync::Arc;
+
 use anyhow::{anyhow, bail};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -26,16 +28,17 @@ const CUT_OFF_FULL: &str = "the reply was cut off: the context window is full";
 
 /// What the agent tells the session
 pub enum AgentEvent {
-    /// Before every model request: the session answers with what the user said since the last one. It is in the
-    /// session's history already
-    Step(oneshot::Sender<Vec<Message>>),
+    /// Before every model request: the session answers with the conversation to send, with what the user said since the
+    /// last one. The session has the only copy: it has folded in everything the agent sent before this
+    Step(oneshot::Sender<Vec<Arc<Message>>>),
     /// A model request starts (the UI can show "thinking")
     RequestStart,
     /// A delta of the model's reply: some text, some thinking, a tool call starting. Only for live display in the UI
     Stream(StreamEvent),
-    /// The provider doesn't take the thinking of earlier replies any more: leave it out from here on
+    /// The provider doesn't take the thinking of earlier replies any more: leave it out from here on. The same request
+    /// follows once more, after another `Step`
     ForgetThinking,
-    /// The model replied with a message. The UI stores it in its history for the next turn
+    /// The model replied with a message. Goes into the history
     Reply(AssistantMessage),
     /// About to run a call that is hard to undo (tools::risk); ask the user to approve. reason says why it asks.
     /// The UI answers through reply: true allows, false denies. oneshot is a channel that sends exactly once, just right for asking one question
@@ -56,19 +59,18 @@ pub enum AgentEvent {
     Done,
 }
 
-/// Run one turn. The last entry of history is the message the user just sent.
+/// Run one turn on the conversation the session has
 pub async fn run_turn(
     model: &'static Model,
     effort: Option<&'static str>,
     system: String,
-    history: Vec<Message>,
     host: Host,
     events: Events,
 ) {
     let ctx = Context {
         system,
         effort,
-        messages: history,
+        messages: Vec::new(),
         tools: tools::specs(llm::REGISTRY.web.is_some(), host.background),
     };
 
@@ -87,28 +89,30 @@ async fn turn(
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
     let mut recoveries = 0;
-    let mut forgot = false;
     loop {
-        let (reply, news) = oneshot::channel();
-        emit(events, AgentEvent::Step(reply))?;
-        let news = news.await.map_err(|_| anyhow!("the session is closed"))?;
-        ctx.messages.extend(news);
+        ctx.messages = next_step(events).await?;
         emit(events, AgentEvent::RequestStart)?;
         let reply = match request(provider, model, &ctx, events).await {
             // Once: without thinking there is nothing left to refuse
-            Err(e) if llm::refusal(&e) == Some(Refusal::OldThinking) && !forgot => {
+            Err(e) if llm::refusal(&e) == Some(Refusal::OldThinking) => {
                 tracing::warn!("asking again without earlier thinking: {e:#}");
-                forgot = true;
                 emit(events, AgentEvent::ForgetThinking)?;
-                llm::forget_thinking(&mut ctx.messages);
+                ctx.messages = next_step(events).await?;
                 request(provider, model, &ctx, events).await?
             }
             reply => reply?,
         };
-        if !handle_reply(reply, &mut ctx.messages, host, events, &mut recoveries).await? {
+        if !handle_reply(reply, host, events, &mut recoveries).await? {
             return Ok(());
         }
     }
+}
+
+/// The conversation as it is now
+async fn next_step(events: &Events) -> anyhow::Result<Vec<Arc<Message>>> {
+    let (reply, messages) = oneshot::channel();
+    emit(events, AgentEvent::Step(reply))?;
+    messages.await.map_err(|_| anyhow!("the session is closed"))
 }
 
 /// One model request. Its deltas go to the UI as they arrive; what it returns is the complete reply
@@ -129,17 +133,15 @@ async fn request(
     }
 }
 
-/// Record the reply and its results. Return true when the model should get another request.
+/// Report the reply and its results. Return true when the model should get another request.
 async fn handle_reply(
     reply: AssistantMessage,
-    messages: &mut Vec<Message>,
     host: &Host,
     events: &Events,
     recoveries: &mut u8,
 ) -> anyhow::Result<bool> {
     let calls: Vec<_> = reply.tool_calls().cloned().collect();
     let stop = reply.stop.clone();
-    messages.push(Message::Assistant(reply.clone()));
     // The UI uses the stop reason in Reply to show a cutoff notice even for text alone.
     emit(events, AgentEvent::Reply(reply))?;
     if calls.is_empty() {
@@ -165,7 +167,7 @@ async fn handle_reply(
         }
         _ => {
             *recoveries = 0;
-            return run_calls(&calls, messages, host, events).await;
+            return run_calls(&calls, host, events).await;
         }
     };
     // Even on the last attempt, every call needs a result for the next user turn.
@@ -176,7 +178,6 @@ async fn handle_reply(
             is_error: true,
             images: Vec::new(),
         };
-        messages.push(Message::ToolResult(result.clone()));
         emit(events, AgentEvent::ToolResult(result))?;
     }
     match stop {
@@ -193,16 +194,10 @@ async fn handle_reply(
 
 /// Execute one reply's tool calls in order. Most run straight away; only the risky ones (tools::risk) wait for
 /// the user. Returns `Ok(false)` when the user denies an action and the turn should stop early.
-async fn run_calls(
-    calls: &[ToolCall],
-    messages: &mut Vec<Message>,
-    host: &Host,
-    events: &Events,
-) -> anyhow::Result<bool> {
+async fn run_calls(calls: &[ToolCall], host: &Host, events: &Events) -> anyhow::Result<bool> {
     for (i, call) in calls.iter().enumerate() {
         // Dry-run before approval so the user isn't prompted for an edit that is doomed to fail.
         if let Some(result) = tools::check(call).await {
-            messages.push(Message::ToolResult(result.clone()));
             emit(events, AgentEvent::ToolResult(result))?;
             continue;
         }
@@ -234,7 +229,6 @@ async fn run_calls(
         if tools::billed_web_call(call, &result) {
             emit(events, AgentEvent::WebRequest)?;
         }
-        messages.push(Message::ToolResult(result.clone()));
         emit(events, AgentEvent::ToolResult(result))?;
         // The user said something and the command went to the background. The rest of the reply was meant for after the
         // command, and the user's message may change it: let the model decide again
@@ -248,7 +242,6 @@ async fn run_calls(
                     is_error: true,
                     images: Vec::new(),
                 };
-                messages.push(Message::ToolResult(result.clone()));
                 emit(events, AgentEvent::ToolResult(result))?;
             }
             return Ok(true);
@@ -315,25 +308,20 @@ mod tests {
     #[tokio::test]
     async fn cutoff_skips_the_whole_batch_and_retries_with_results() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut messages = Vec::new();
         let reply = tool_reply(StopReason::MaxTokens);
-        let retry = handle_reply(reply, &mut messages, &Host::test(".").0, &tx, &mut 0)
+        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0)
             .await
             .unwrap();
         assert!(retry);
-        assert_eq!(messages.len(), 3);
-        assert!(matches!(messages[0], Message::Assistant(_)));
         assert!(matches!(rx.try_recv(), Ok(AgentEvent::Reply(_))));
-        for (id, message) in ["read", "write"].into_iter().zip(&messages[1..]) {
-            let Message::ToolResult(result) = message else {
+        for id in ["read", "write"] {
+            let Ok(AgentEvent::ToolResult(result)) = rx.try_recv() else {
                 panic!("missing result for {id}");
             };
             assert_eq!(result.call_id, id);
             assert!(result.is_error);
             assert!(result.content.contains("output limit"));
             assert!(result.content.contains("Retry with fewer calls"));
-            assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolResult(r))
-                if r.call_id == id && r.is_error && r.content == result.content));
         }
         assert!(rx.try_recv().is_err());
     }
@@ -341,34 +329,20 @@ mod tests {
     #[tokio::test]
     async fn only_two_consecutive_cutoffs_are_retried() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut messages = Vec::new();
         let mut recoveries = 0;
         for _ in 0..2 {
             let reply = tool_reply(StopReason::MaxTokens);
-            let retry = handle_reply(
-                reply,
-                &mut messages,
-                &Host::test(".").0,
-                &tx,
-                &mut recoveries,
-            )
-            .await
-            .unwrap();
+            let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries)
+                .await
+                .unwrap();
             assert!(retry);
         }
         let reply = tool_reply(StopReason::MaxTokens);
-        let error = handle_reply(
-            reply,
-            &mut messages,
-            &Host::test(".").0,
-            &tx,
-            &mut recoveries,
-        )
-        .await
-        .unwrap_err();
+        let error = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("kept hitting the output limit"));
-        // The last reply still needs results in both histories.
-        assert_eq!(messages.len(), 9);
+        // The last reply still needs results.
         assert_eq!(
             drain(&mut rx)
                 .into_iter()
@@ -381,19 +355,12 @@ mod tests {
     #[tokio::test]
     async fn complete_tool_reply_resets_cutoff_count() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut messages = Vec::new();
         let mut recoveries = 2;
         let mut reply = tool_reply(StopReason::ToolUse);
         reply.content.pop(); // Just the complete read_file call.
-        let keep_going = handle_reply(
-            reply,
-            &mut messages,
-            &Host::test(".").0,
-            &tx,
-            &mut recoveries,
-        )
-        .await
-        .unwrap();
+        let keep_going = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries)
+            .await
+            .unwrap();
         assert!(keep_going);
         assert_eq!(recoveries, 0);
     }
@@ -405,7 +372,7 @@ mod tests {
             stop: StopReason::MaxTokens,
             content: vec![AssistantContent::Text("half writ".into())],
         };
-        let retry = handle_reply(reply, &mut Vec::new(), &Host::test(".").0, &tx, &mut 0)
+        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0)
             .await
             .unwrap();
         assert!(!retry);
@@ -419,9 +386,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = tool_reply(StopReason::ContextFull);
         let host = Host::test(".").0;
-        let error = handle_reply(reply, &mut Vec::new(), &host, &tx, &mut 0)
-            .await
-            .unwrap_err();
+        let error = handle_reply(reply, &host, &tx, &mut 0).await.unwrap_err();
         assert_eq!(error.to_string(), CUT_OFF_FULL);
         assert!(matches!(rx.try_recv(), Ok(AgentEvent::Reply(_))));
         for id in ["read", "write"] {
@@ -434,7 +399,7 @@ mod tests {
             stop: StopReason::ContextFull,
             content: vec![AssistantContent::Text("half writ".into())],
         };
-        let error = handle_reply(reply, &mut Vec::new(), &host, &tx, &mut 0).await;
+        let error = handle_reply(reply, &host, &tx, &mut 0).await;
         assert_eq!(error.unwrap_err().to_string(), CUT_OFF_FULL);
     }
 
@@ -442,7 +407,7 @@ mod tests {
     async fn refusal_skips_calls_and_stops_without_retrying() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = tool_reply(StopReason::Refusal);
-        let retry = handle_reply(reply, &mut Vec::new(), &Host::test(".").0, &tx, &mut 0)
+        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0)
             .await
             .unwrap();
         assert!(!retry);
@@ -464,12 +429,9 @@ mod tests {
                 "edits": [{"old_string": "a", "new_string": "b"}],
             }),
         };
-        let mut messages = Vec::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let keep_going = run_calls(&[call], &mut messages, &Host::test(".").0, &tx)
-            .await
-            .unwrap();
+        let keep_going = run_calls(&[call], &Host::test(".").0, &tx).await.unwrap();
         assert!(keep_going);
 
         let events: Vec<_> = drain(&mut rx);
@@ -482,14 +444,6 @@ mod tests {
             }
             AgentEvent::Approve { .. } => panic!("failed dry run should not ask for approval"),
             _ => panic!("unexpected event"),
-        }
-        assert_eq!(messages.len(), 1);
-        match &messages[0] {
-            Message::ToolResult(result) => {
-                assert_eq!(result.call_id, "call_1");
-                assert!(result.is_error);
-            }
-            _ => panic!("expected ToolResult pushed into ctx.messages"),
         }
     }
 
@@ -525,8 +479,7 @@ mod tests {
             ),
         ];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut messages = Vec::new();
-        let keep_going = run_calls(&calls, &mut messages, &Host::test(dir.path()).0, &tx)
+        let keep_going = run_calls(&calls, &Host::test(dir.path()).0, &tx)
             .await
             .unwrap();
         assert!(keep_going);
@@ -559,12 +512,8 @@ mod tests {
         ];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let root = dir.path().to_path_buf();
-        let task = tokio::spawn(async move {
-            let mut messages = Vec::new();
-            run_calls(&calls, &mut messages, &Host::test(root).0, &tx)
-                .await
-                .unwrap()
-        });
+        let task =
+            tokio::spawn(async move { run_calls(&calls, &Host::test(root).0, &tx).await.unwrap() });
         // The agent waits for the answer; the UI side answers from here
         let (asked, reason, reply) = loop {
             match rx.try_recv() {
@@ -615,12 +564,8 @@ mod tests {
         )];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let root = project.path().to_path_buf();
-        let task = tokio::spawn(async move {
-            let mut messages = Vec::new();
-            run_calls(&calls, &mut messages, &Host::test(root).0, &tx)
-                .await
-                .unwrap()
-        });
+        let task =
+            tokio::spawn(async move { run_calls(&calls, &Host::test(root).0, &tx).await.unwrap() });
         let reply = loop {
             match rx.try_recv() {
                 Ok(AgentEvent::Approve { reason, reply, .. }) => {
@@ -647,16 +592,17 @@ mod tests {
             .unwrap()
             .render(model);
         let question = "Read Cargo.toml and tell me the package name. Answer with just the name.";
-        let history = vec![Message::User(vec![UserContent::Text(question.to_string())])];
+        let question = Message::User(vec![UserContent::Text(question.to_string())]);
+        let mut history = vec![Arc::new(question)];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (host, _news) = Host::test(std::env::current_dir().unwrap());
-        tokio::spawn(run_turn(model, None, system, history, host, tx));
+        tokio::spawn(run_turn(model, None, system, host, tx));
 
         let mut used_tool = false;
         let mut answer = String::new();
         while let Some(event) = rx.recv().await {
             match event {
-                AgentEvent::Step(reply) => reply.send(Vec::new()).unwrap(),
+                AgentEvent::Step(messages) => messages.send(history.clone()).unwrap(),
                 AgentEvent::RequestStart => println!("-> request the model"),
                 AgentEvent::Stream(_)
                 | AgentEvent::ToolStart(_)
@@ -667,6 +613,7 @@ mod tests {
                         println!("  call {}", tools::describe(call));
                     }
                     answer = reply.text();
+                    history.push(Arc::new(Message::Assistant(reply)));
                 }
                 AgentEvent::ToolResult(result) => {
                     used_tool = true;
@@ -675,6 +622,7 @@ mod tests {
                         result.content.len(),
                         result.is_error
                     );
+                    history.push(Arc::new(Message::ToolResult(result)));
                 }
                 AgentEvent::Approve { .. } => panic!("this question shouldn't need approval"),
                 AgentEvent::Error(e) => panic!("error: {e}"),

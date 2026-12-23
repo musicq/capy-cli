@@ -118,7 +118,7 @@ async fn authorize(
 fn request_body(model: &Model, ctx: &Context) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     for message in &ctx.messages {
-        match message {
+        match &**message {
             Message::User(content) => {
                 let blocks = content
                     .iter()
@@ -466,6 +466,7 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::types::shared;
     use crate::llm::{ToolResult, find};
 
     fn claude() -> &'static Model {
@@ -521,7 +522,7 @@ mod tests {
         let model = Model::new("compatible", "custom", Api::AnthropicMessages);
         let ctx = Context {
             effort: Some("max"),
-            messages: vec![Message::Assistant(AssistantMessage {
+            messages: shared(vec![Message::Assistant(AssistantMessage {
                 content: vec![
                     AssistantContent::Thinking {
                         text: "private".into(),
@@ -534,7 +535,7 @@ mod tests {
                     AssistantContent::Text("answer".into()),
                 ],
                 stop: StopReason::EndTurn,
-            })],
+            })]),
             ..Context::default()
         };
         let body = request_body(&model, &ctx);
@@ -623,7 +624,7 @@ data: {"type":"message_stop"}
         // Sent back: thinking with its signature, tool_use input as an object, the tool result and the following user input merged into one user message
         let ctx = Context {
             system: "you are capy".to_string(),
-            messages: vec![
+            messages: shared(vec![
                 Message::User(vec![UserContent::Text("look at a.rs".to_string())]),
                 Message::Assistant(reply),
                 Message::ToolResult(ToolResult {
@@ -633,7 +634,7 @@ data: {"type":"message_stop"}
                     images: Vec::new(),
                 }),
                 Message::User(vec![UserContent::Text("go on".to_string())]),
-            ],
+            ]),
             ..Context::default()
         };
         let body = request_body(claude(), &ctx);
@@ -671,7 +672,7 @@ data: {"type":"message_stop"}
             })
         };
         let ctx = Context {
-            messages: vec![result("a chart"), result("")],
+            messages: shared(vec![result("a chart"), result("")]),
             ..Context::default()
         };
         let body = request_body(claude(), &ctx);
@@ -741,7 +742,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
     #[test]
     fn image_block() {
         let ctx = Context {
-            messages: vec![
+            messages: shared(vec![
                 Message::User(vec![
                     UserContent::Text("look at this image".to_string()),
                     UserContent::Image {
@@ -754,7 +755,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
                     mime: "image/jpeg".to_string(),
                     data: "AA".to_string(),
                 }]),
-            ],
+            ]),
             ..Context::default()
         };
         assert_eq!(

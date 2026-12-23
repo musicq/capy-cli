@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     CommandError, CommandResult, ErrorCode, Event, ImageIn, Response, Session, TurnSend, shown_text,
 };
-use crate::llm::{Message, UserContent};
+use crate::llm::UserContent;
 use crate::thread::journal::{UserPart, WaitingRecord, load_image};
 use crate::thread::store::BlobStore;
 use crate::thread::{Record, RecordBody};
@@ -222,20 +222,20 @@ impl Session {
     }
 
     /// The running turn makes another model request: the steers become part of it
-    pub(super) fn deliver_steers(&mut self) -> Vec<Message> {
-        let mut delivered = Vec::new();
+    pub(super) fn deliver_steers(&mut self) {
+        let mut any = false;
         while let Some(entry) = self.waiting.next(WaitMode::Steer) {
-            delivered.push(self.put_in(entry));
+            self.put_in(entry);
+            any = true;
         }
-        if !delivered.is_empty() {
+        if any {
             self.queue_changed();
         }
-        delivered
     }
 
-    fn put_in(&mut self, entry: Entry) -> Message {
+    fn put_in(&mut self, entry: Entry) {
         let client_msg_id = entry.send.client_msg_id;
-        self.user_message(client_msg_id, Some(entry.id), &entry.shown, entry.content)
+        self.user_message(client_msg_id, Some(entry.id), &entry.shown, entry.content);
     }
 
     /// A turn completed: start the next one if a message waits

@@ -93,10 +93,10 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
     // user message (a user message between them would break the batch)
     let mut tool_images = Vec::new();
     for message in &ctx.messages {
-        if !matches!(message, Message::ToolResult(_)) {
+        if !matches!(**message, Message::ToolResult(_)) {
             flush_tool_images(&mut messages, &mut tool_images);
         }
-        match message {
+        match &**message {
             Message::User(content) => {
                 messages.push(json!({"role": "user", "content": user_content(content)}));
             }
@@ -454,6 +454,7 @@ fn stop_reason(finish_reason: Option<&str>) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::types::shared;
     use crate::llm::{DEFAULT_MODEL, find};
 
     fn deepseek() -> &'static Model {
@@ -494,7 +495,7 @@ mod tests {
             ] {
                 let ctx = Context {
                     effort,
-                    messages: vec![user("hi")],
+                    messages: shared(vec![user("hi")]),
                     ..Context::default()
                 };
                 assert_eq!(
@@ -536,7 +537,7 @@ mod tests {
         };
         let ctx = Context {
             system: "you are capy".to_string(),
-            messages: vec![user("hi"), Message::Assistant(reply), user("bye")],
+            messages: shared(vec![user("hi"), Message::Assistant(reply), user("bye")]),
             ..Context::default()
         };
         assert_eq!(
@@ -553,13 +554,13 @@ mod tests {
     #[test]
     fn image_content_becomes_parts() {
         let ctx = Context {
-            messages: vec![Message::User(vec![
+            messages: shared(vec![Message::User(vec![
                 UserContent::Text("why is this button crooked".to_string()),
                 UserContent::Image {
                     mime: "image/png".to_string(),
                     data: "iVBOR".to_string(),
                 },
-            ])],
+            ])]),
             ..Context::default()
         };
         assert_eq!(
@@ -575,10 +576,10 @@ mod tests {
 
         // Only an image, no text: no text block, just one image block
         let only_image = Context {
-            messages: vec![Message::User(vec![UserContent::Image {
+            messages: shared(vec![Message::User(vec![UserContent::Image {
                 mime: "image/jpeg".to_string(),
                 data: "AA".to_string(),
-            }])],
+            }])]),
             ..Context::default()
         };
         assert_eq!(
@@ -661,7 +662,7 @@ data: [DONE]
 
         // The next request: with the tool definitions, the calls just made and the tool results
         let ctx = Context {
-            messages: vec![
+            messages: shared(vec![
                 Message::Assistant(reply),
                 Message::ToolResult(ToolResult {
                     call_id: "call_1".to_string(),
@@ -669,7 +670,7 @@ data: [DONE]
                     is_error: false,
                     images: Vec::new(),
                 }),
-            ],
+            ]),
             tools: vec![ToolSpec {
                 name: "read_file".to_string(),
                 description: "read a file".to_string(),
@@ -738,11 +739,11 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"
             })
         };
         let ctx = Context {
-            messages: vec![
+            messages: shared(vec![
                 result("a", vec![image.clone()]),
                 result("b", Vec::new()),
                 Message::User(vec![UserContent::Text("next".into())]),
-            ],
+            ]),
             ..Context::default()
         };
         // Flash has vision: both tool messages first, then the images, then the user's text

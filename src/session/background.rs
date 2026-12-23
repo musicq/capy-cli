@@ -14,7 +14,7 @@ use super::{
     ApprovalPolicy, Change, CommandError, CommandResult, ErrorCode, Event, Level, Response,
     Session, Show, TaskInfo,
 };
-use crate::llm::{Message, UserContent};
+use crate::llm::UserContent;
 use crate::tasks::{News, StoppedBy, TaskState, Tasks};
 use crate::thread::journal::UserMessage;
 use crate::thread::{Record, RecordBody};
@@ -148,7 +148,7 @@ impl Session {
     }
 
     /// Put what became of the tasks into the running turn, as one message
-    pub(super) fn tell_about_tasks(&mut self) -> Option<Message> {
+    pub(super) fn tell_about_tasks(&mut self) {
         self.background.wake = None;
         let ids = std::mem::take(&mut self.background.untold);
         let tasks: Vec<TaskInfo> = ids
@@ -156,7 +156,7 @@ impl Session {
             .filter_map(|id| self.background.tasks.get(*id))
             .collect();
         if tasks.is_empty() {
-            return None;
+            return;
         }
         let mut text = "[This message is from capy, not from the user]".to_string();
         let mut shown = Vec::new();
@@ -188,7 +188,7 @@ impl Session {
             waiting: None,
             tasks: ids,
         };
-        Some(self.add_message(message, vec![UserContent::Text(text)]))
+        self.add_message(message, vec![UserContent::Text(text)]);
     }
 
     /// The process is about to end, and with it the tasks

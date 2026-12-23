@@ -404,18 +404,22 @@ async fn play(step: Step, tx: &EventSender) -> anyhow::Result<()> {
 
 impl Expect {
     fn check(&self, ctx: &Context) -> Result<(), String> {
-        let user = ctx.messages.iter().rev().find_map(|message| match message {
-            Message::User(content) => Some(
-                content
-                    .iter()
-                    .filter_map(|part| match part {
-                        UserContent::Text(text) => Some(text.as_str()),
-                        UserContent::Image { .. } => None,
-                    })
-                    .collect::<String>(),
-            ),
-            _ => None,
-        });
+        let user = ctx
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match &**message {
+                Message::User(content) => Some(
+                    content
+                        .iter()
+                        .filter_map(|part| match part {
+                            UserContent::Text(text) => Some(text.as_str()),
+                            UserContent::Image { .. } => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            });
         let user = user.as_deref();
         if let Some(want) = &self.last_user_text
             && user != Some(want.as_str())
@@ -437,11 +441,11 @@ impl Expect {
         let start = ctx
             .messages
             .iter()
-            .rposition(|message| matches!(message, Message::Assistant(_)))
+            .rposition(|message| matches!(**message, Message::Assistant(_)))
             .map_or(0, |i| i + 1);
         let results: Vec<_> = ctx.messages[start..]
             .iter()
-            .filter_map(|message| match message {
+            .filter_map(|message| match &**message {
                 Message::ToolResult(result) => Some(result),
                 _ => None,
             })
@@ -504,6 +508,7 @@ fn shown(text: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::llm::ToolResult;
+    use crate::llm::types::shared;
     use serde_json::json;
 
     fn leak(script: &str) -> &'static Model {
@@ -532,7 +537,7 @@ mod tests {
 
     fn user(text: &str) -> Context {
         Context {
-            messages: vec![Message::User(vec![UserContent::Text(text.into())])],
+            messages: shared(vec![Message::User(vec![UserContent::Text(text.into())])]),
             ..Context::default()
         }
     }
@@ -681,17 +686,19 @@ mod tests {
         }];
         assert_eq!(request(model, &ctx).await.1, None);
 
-        ctx.messages.push(Message::Assistant(AssistantMessage {
-            content: Vec::new(),
-            stop: StopReason::ToolUse,
-        }));
+        ctx.messages
+            .extend(shared(vec![Message::Assistant(AssistantMessage {
+                content: Vec::new(),
+                stop: StopReason::ToolUse,
+            })]));
         for (id, content) in [("c1", "src/"), ("c2", "Cargo.toml\nsrc/")] {
-            ctx.messages.push(Message::ToolResult(ToolResult {
-                call_id: id.into(),
-                content: content.into(),
-                is_error: false,
-                images: Vec::new(),
-            }));
+            ctx.messages
+                .extend(shared(vec![Message::ToolResult(ToolResult {
+                    call_id: id.into(),
+                    content: content.into(),
+                    is_error: false,
+                    images: Vec::new(),
+                })]));
         }
         assert_eq!(request(model, &ctx).await.1, None);
 

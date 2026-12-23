@@ -2,6 +2,8 @@
 //!
 //! Types are added when first needed: streaming deltas came in step 3, usage statistics when the meter arrived
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::model::Api;
@@ -113,11 +115,16 @@ pub struct ToolSpec {
     pub parameters: Value,
 }
 
+/// Messages as a history and a request hold them
+pub fn shared(messages: Vec<Message>) -> Vec<Arc<Message>> {
+    messages.into_iter().map(Arc::new).collect()
+}
+
 /// Leave the thinking out of every reply so far, for a provider that doesn't take it back any more
-pub fn forget_thinking(messages: &mut [Message]) {
+pub fn forget_thinking(messages: &mut [Arc<Message>]) {
     for message in messages {
-        if let Message::Assistant(reply) = message {
-            *reply = reply.without_thinking();
+        if let Message::Assistant(reply) = &**message {
+            *message = Arc::new(Message::Assistant(reply.without_thinking()));
         }
     }
 }
@@ -183,7 +190,8 @@ pub struct Context {
     pub effort: Option<&'static str>,
     /// System prompt; not sent when empty
     pub system: String,
-    pub messages: Vec<Message>,
+    /// Shared with the session's history, so a request copies no images
+    pub messages: Vec<Arc<Message>>,
     pub tools: Vec<ToolSpec>,
 }
 

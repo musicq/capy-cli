@@ -1057,8 +1057,8 @@ pub struct Session {
     model: &'static Model,
     /// Session overrides by provider and model id. The shared registry keeps its defaults
     efforts: HashMap<(&'static str, &'static str), &'static str>,
-    /// The conversation sent to the model
-    history: Vec<Message>,
+    /// The conversation sent to the model. The agent gets all of it before each request
+    history: Vec<Arc<Message>>,
     /// Token totals, one entry per model in order of first use
     usage: Vec<UsageRow>,
     web_requests: u64,
@@ -1265,7 +1265,7 @@ impl Session {
                     skills: catalog,
                     model,
                     efforts: HashMap::new(),
-                    history,
+                    history: crate::llm::shared(history),
                     usage: Vec::new(),
                     web_requests: 0,
                     approval,
@@ -1750,7 +1750,7 @@ impl Session {
         } = send;
         let model = self.running_model();
         // A switch can also leave images in the conversation sent on the next turn
-        if !model.vision && (!images.is_empty() || self.history.iter().any(has_image)) {
+        if !model.vision && (!images.is_empty() || self.history.iter().any(|m| has_image(m))) {
             return Err(CommandError::new(
                 ErrorCode::NoVision,
                 format!(
@@ -1796,7 +1796,7 @@ impl Session {
         waiting: Option<u64>,
         shown: &str,
         content: Vec<UserContent>,
-    ) -> Message {
+    ) {
         // Every caller has just started a turn or is in one
         let turn = self.turns;
         self.background.alone = 0;
@@ -1818,18 +1818,12 @@ impl Session {
     }
 
     /// Record a user message, tell the clients, and add it to the history
-    fn add_message(
-        &mut self,
-        message: thread::journal::UserMessage,
-        content: Vec<UserContent>,
-    ) -> Message {
+    fn add_message(&mut self, message: thread::journal::UserMessage, content: Vec<UserContent>) {
         self.durable(
             |journal| journal.user_message(message.clone(), &content),
             || RecordBody::UserMessage(message.clone()),
         );
-        let message = Message::User(content);
-        self.history.push(message.clone());
-        message
+        self.history.push(Arc::new(Message::User(content)));
     }
 
     /// Create the thread's journal (and take its lock) if it has none yet. When it can't be written, the thread
@@ -2003,7 +1997,6 @@ impl Session {
     /// Start an agent run of the current turn with the history so far
     fn start_run(&mut self) {
         let system = self.prompt.render(self.running_model());
-        let history = self.history.clone();
         let root = self.prompt.workspace_root().to_path_buf();
         let tasks = self.background.tasks.clone();
         #[cfg(test)]
@@ -2030,7 +2023,6 @@ impl Session {
             running.model,
             running.effort,
             system,
-            history,
             host,
             tx,
         )));
@@ -2059,10 +2051,10 @@ impl Session {
             AgentEvent::Step(reply) => {
                 // The agent waits here. Once it goes on, it may start a task before its reply is seen here
                 running.last_task = self.background.tasks.last_id();
-                let mut messages: Vec<Message> = self.tell_about_tasks().into_iter().collect();
-                messages.extend(self.deliver_steers());
-                // If the agent is already gone, they are in the history for the next turn
-                let _ = reply.send(messages);
+                self.tell_about_tasks();
+                self.deliver_steers();
+                // If the agent is already gone, the news is in the history for the next turn
+                let _ = reply.send(self.history.clone());
             }
             AgentEvent::RequestStart => {
                 if let Some(max) = running.max_requests
@@ -2125,7 +2117,7 @@ impl Session {
                     },
                 );
                 // The history keeps the full reply (including thinking); the next request must send it back unchanged
-                self.history.push(Message::Assistant(reply));
+                self.history.push(Arc::new(Message::Assistant(reply)));
             }
             AgentEvent::Approve {
                 call,
@@ -2152,7 +2144,7 @@ impl Session {
                     None => None,
                 };
                 self.tool_result(turn, &result, synthetic);
-                self.history.push(Message::ToolResult(result));
+                self.history.push(Arc::new(Message::ToolResult(result)));
             }
             AgentEvent::Error(error) => {
                 running.request = None;
@@ -2357,7 +2349,7 @@ impl Session {
             // Journalled so a resumed history is valid. Cancelled ones get no event: clients mark these calls at
             // turn_ended
             self.tool_result(turn, &result, task.is_none().then_some(synthetic));
-            self.history.push(Message::ToolResult(result));
+            self.history.push(Arc::new(Message::ToolResult(result)));
         }
         self.end(outcome, error);
     }
@@ -2615,9 +2607,10 @@ impl Session {
                 }
                 let _ = reply.send(tx);
             }
-            TestOp::PushHistory(message) => self.history.push(message),
+            TestOp::PushHistory(message) => self.history.push(Arc::new(message)),
             TestOp::History(reply) => {
-                let _ = reply.send(self.history.clone());
+                let history = self.history.iter().map(|m| Message::clone(m));
+                let _ = reply.send(history.collect());
             }
             TestOp::System(reply) => {
                 let _ = reply.send(self.prompt.render(self.model));
