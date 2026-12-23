@@ -320,7 +320,8 @@ cents.
 wherever the messages are scrolled to, and it is how capy shows time already. A line in the message area would have to
 be removed again on Esc. The bottom border says `Enter steer · Tab queue · Esc cancel`.
 
-**Done.** A divider in the messages, across the width. A click opens the summary below it, like a tool's output:
+**Done.** A divider in the messages, across the width. A click opens the summary below it, like a
+tool's output, and scrolls until all of it shows, or its beginning if it is higher than the screen:
 
 ```
 ──────────────── ▸ Compacted · 812k → ~38k tokens ────────────────

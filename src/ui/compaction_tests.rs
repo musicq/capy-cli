@@ -326,3 +326,34 @@ fn the_border_shows_how_full_the_window_is() {
     ended(&mut app, Outcome::Completed, None);
     assert!(screen(&mut app, 80, 24)[19].contains("─ ~3% · 2.4M tokens ─"));
 }
+
+#[test]
+fn a_summary_opened_at_the_bottom_scrolls_into_view() {
+    let mut app = App::new().unwrap();
+    for i in 0..40 {
+        app.messages.push(Role::User, format!("message {i}"));
+    }
+    event(&mut app, compacted(Trigger::Manual, None));
+    let rows = screen(&mut app, 80, 24);
+    click(&mut app, 40, row_of(&rows, "▸ Compacted"));
+    let rows = screen(&mut app, 80, 24);
+    let last = row_of(&rows, "Send the header");
+    assert!(row_of(&rows, "▾ Compacted") < last);
+    // Closing it leaves the line where it can be seen
+    click(&mut app, 40, row_of(&rows, "▾ Compacted"));
+    assert!(screen(&mut app, 80, 24).join("\n").contains("▸ Compacted"));
+
+    // One that is higher than the screen starts at the top
+    let long = SessionEvent::Compacted {
+        trigger: Trigger::Manual,
+        focus: None,
+        summary: "a line\n\n".repeat(40),
+        tokens_before: 90_000,
+        tokens_after: 9_000,
+    };
+    event(&mut app, long);
+    let rows = screen(&mut app, 80, 24);
+    click(&mut app, 40, row_of(&rows, "▸ Compacted · 90k"));
+    let rows = screen(&mut app, 80, 24);
+    assert!(row_of(&rows, "▾ Compacted · 90k") <= 1, "{rows:#?}");
+}

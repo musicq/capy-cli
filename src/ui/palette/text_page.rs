@@ -17,7 +17,8 @@ const WHEEL_LINES: u16 = 3;
 
 pub struct TextPage {
     title: String,
-    text: MessageList,
+    /// Boxed, as it is much larger than what the other pages hold
+    text: Box<MessageList>,
     task: Option<Task>,
     /// Where the box was drawn last time
     area: Rect,
@@ -38,7 +39,7 @@ impl TextPage {
     pub fn new(title: &str, markdown: String) -> Self {
         Self {
             title: title.to_string(),
-            text: MessageList::page(markdown),
+            text: Box::new(MessageList::page(markdown)),
             task: None,
             area: Rect::default(),
             full: false,
@@ -54,7 +55,7 @@ impl TextPage {
                 running: text.running,
                 stopping: false,
             }),
-            text: MessageList::task_page(text),
+            text: Box::new(MessageList::task_page(text)),
             area: Rect::default(),
             full,
         }

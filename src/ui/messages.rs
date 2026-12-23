@@ -169,6 +169,8 @@ pub struct MessageList {
     pressed_toggle: Option<(usize, Toggle)>,
     /// The top position to keep on the next render after expanding/collapsing
     keep_top: Option<u16>,
+    /// A summary was just opened: the next render scrolls so that all of it shows, or its beginning
+    reveal: Option<usize>,
     /// A restored scroll position, applied on the next render, once there is a layout to find it in
     restore_scroll: Option<Scroll>,
     /// The capy header, drawn above the first message and scrolling away with the conversation
@@ -433,6 +435,9 @@ impl MessageList {
                 None => return,
             },
         }
+        // After a compaction the line is the last thing on screen, and the summary would open below the edge
+        let opened = matches!(msg.role, Role::Divider) && msg.expanded;
+        self.reveal = opened.then_some(index);
         self.layout = None;
         self.keep_top = Some(self.top());
     }
@@ -768,6 +773,14 @@ impl Widget for &mut MessageList {
             self.keep_top = Some(line.map_or(top, |line| line as u16));
         }
         if let Some(top) = self.keep_top.take() {
+            self.scroll_up = self.max_scroll().saturating_sub(top);
+        }
+        if let Some(index) = self.reveal.take()
+            && let Some(first) = doc.lines.iter().position(|line| line.msg == index)
+            && let Some(last) = doc.lines.iter().rposition(|line| line.msg == index)
+        {
+            let end = (last + 1).saturating_sub(area.height.into());
+            let top = usize::from(self.top()).max(end.min(first)) as u16;
             self.scroll_up = self.max_scroll().saturating_sub(top);
         }
         if let Some(scroll) = self.restore_scroll.take() {

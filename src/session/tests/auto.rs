@@ -192,9 +192,9 @@ fn it_can_be_off_or_at_another_size() {
 
 #[test]
 fn it_stops_when_it_does_not_free_enough() {
-    // The system prompt and the tools alone are more than half of 80% of this window
-    let window = Some(14_000);
-    let long = |_| talk(13_000);
+    // The system prompt and the tools alone are more than half of 80% of this window, also without the web tools
+    let window = Some(8_000);
+    let long = |_| talk(7_500);
     let any = json!({"events": [{"text": SUMMARY}]});
     let mut h = start(
         &[long(0), any.clone(), long(1), long(2), any, long(3)],
