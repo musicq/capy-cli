@@ -96,6 +96,16 @@ fn result(call_id: &str, content: &str) -> ToolResult {
     }
 }
 
+fn message(turn: u64, client_msg_id: Option<&str>, shown: &str) -> journal::UserMessage {
+    journal::UserMessage {
+        turn,
+        client_msg_id: client_msg_id.map(str::to_string),
+        shown: shown.into(),
+        content: Vec::new(),
+        waiting: None,
+    }
+}
+
 /// Start turn `turn` with a text message
 fn start_turn(journal: &mut Journal, turn: u64, text: &str) {
     journal
@@ -106,7 +116,7 @@ fn start_turn(journal: &mut Journal, turn: u64, text: &str) {
         })
         .unwrap();
     journal
-        .user_message(turn, None, text, &[UserContent::Text(text.into())])
+        .user_message(message(turn, None, text), &[UserContent::Text(text.into())])
         .unwrap();
 }
 
@@ -164,7 +174,7 @@ fn a_full_turn_round_trips_through_the_journal() {
         },
     ];
     journal
-        .user_message(1, Some("m-1".into()), "what is in this picture?", &user)
+        .user_message(message(1, Some("m-1"), "what is in this picture?"), &user)
         .unwrap();
     let first = reply(
         vec![
@@ -742,9 +752,7 @@ fn thread_files_are_private() {
         .unwrap();
     journal
         .user_message(
-            1,
-            None,
-            "look",
+            message(1, None, "look"),
             &[UserContent::Image {
                 mime: "image/png".into(),
                 data: tiny_png(),
@@ -803,9 +811,7 @@ fn a_missing_blob_becomes_a_note_not_a_failure() {
         .unwrap();
     journal
         .user_message(
-            1,
-            None,
-            "pic",
+            message(1, None, "pic"),
             &[
                 UserContent::Text("pic".into()),
                 UserContent::Image {
@@ -1090,6 +1096,7 @@ fn the_record_shapes_match_the_design() {
                     height: None
                 }
             ],
+            waiting: None,
         })),
         json!({"seq":1,"ts":2,"type":"user_message","turn":1,"client_msg_id":"m","shown":"/skill pdf",
                "content":[{"type":"text","text":"t"},{"type":"image","mime":"image/png","blob":"ab","width":3}]})

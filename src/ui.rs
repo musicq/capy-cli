@@ -1894,6 +1894,8 @@ impl App {
                     }
                 }
             }
+            // Not shown yet
+            Event::QueueChanged { .. } => {}
             // The client turns it into a change of the connection
             Event::Closing { .. } => {}
             Event::Notice { level, show, text } => match show {

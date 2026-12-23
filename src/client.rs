@@ -186,7 +186,7 @@ where
         .await
         .map_err(|_| ConnectError::Closed)?;
     let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(read);
-    let mut frames = FrameReader::new(read, proto::MAX_OUTBOUND);
+    let mut frames = FrameReader::new(read, proto::MAX_REPLY);
     let line = next(&mut frames).await?.ok_or(ConnectError::Closed)?;
     let welcome = match serde_json::from_slice(&line) {
         Ok(FromDaemon::Welcome(welcome)) => welcome,

@@ -61,6 +61,12 @@ pub enum RecordBody {
         effort: Option<String>,
     },
     UserMessage(UserMessage),
+    /// A message was taken in while a turn ran, and waits. It was sent when a `user_message` names its id
+    MessageWaiting(WaitingRecord),
+    /// A waiting message was taken back
+    MessageTaken {
+        id: u64,
+    },
     /// A model request completed. `request` counts the requests of the turn from 0.
     AssistantMessage {
         turn: u64,
@@ -118,6 +124,8 @@ impl RecordBody {
             RecordBody::ToolResult(r) => Some(r.turn),
             RecordBody::ThreadStarted(_)
             | RecordBody::ModelChanged { .. }
+            | RecordBody::MessageWaiting(_)
+            | RecordBody::MessageTaken { .. }
             | RecordBody::Unknown => None,
         }
     }
@@ -198,6 +206,27 @@ pub struct UserMessage {
     pub shown: String,
     /// What the model gets
     pub content: Vec<UserPart>,
+    /// The `message_waiting` it was before
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<u64>,
+}
+
+/// A message as the user sent it, before anything is expanded
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitingRecord {
+    pub id: u64,
+    pub mode: crate::session::WaitMode,
+    #[serde(default)]
+    pub client_msg_id: Option<String>,
+    pub text: String,
+    #[serde(default = "yes")]
+    pub expand_skills: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<UserPart>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -458,7 +487,7 @@ fn decode_image(data: &str) -> io::Result<(Vec<u8>, Option<u32>, Option<u32>)> {
 }
 
 /// A blob back as base64, or None when it is missing or unreadable
-fn load_image(blobs: &BlobStore, blob: &str) -> Option<String> {
+pub(crate) fn load_image(blobs: &BlobStore, blob: &str) -> Option<String> {
     blobs.get(blob).map(|bytes| BASE64.encode(bytes))
 }
 
@@ -795,14 +824,27 @@ impl Journal {
         Ok(record)
     }
 
-    /// `user_message`, with images moved to the blob store
+    /// `user_message` with this content, its images moved to the blob store
     pub fn user_message(
         &mut self,
-        turn: u64,
-        client_msg_id: Option<String>,
-        shown: &str,
+        mut message: UserMessage,
         content: &[UserContent],
     ) -> Result<Record, Error> {
+        message.content = self.parts(content)?;
+        self.append(RecordBody::UserMessage(message))
+    }
+
+    /// `message_waiting` with these images, moved to the blob store
+    pub fn message_waiting(
+        &mut self,
+        mut message: WaitingRecord,
+        images: &[UserContent],
+    ) -> Result<Record, Error> {
+        message.images = self.parts(images)?;
+        self.append(RecordBody::MessageWaiting(message))
+    }
+
+    fn parts(&self, content: &[UserContent]) -> Result<Vec<UserPart>, Error> {
         let mut parts = Vec::with_capacity(content.len());
         for part in content {
             parts.push(match part {
@@ -818,12 +860,7 @@ impl Journal {
                 }
             });
         }
-        self.append(RecordBody::UserMessage(UserMessage {
-            turn,
-            client_msg_id,
-            shown: shown.to_string(),
-            content: parts,
-        }))
+        Ok(parts)
     }
 
     /// `assistant_message` for a completed request

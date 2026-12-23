@@ -24,6 +24,9 @@ pub type Events = UnboundedSender<AgentEvent>;
 
 /// What the agent tells the session
 pub enum AgentEvent {
+    /// Before every model request: the session answers with what the user said since the last one. It is in the
+    /// session's history already
+    Step(oneshot::Sender<Vec<Message>>),
     /// A model request starts (the UI can show "thinking")
     RequestStart,
     /// A delta of the model's reply: some text, some thinking, a tool call starting. Only for live display in the UI
@@ -80,6 +83,10 @@ async fn turn(
     let provider = llm::provider_for(&model.api);
     let mut recoveries = 0;
     loop {
+        let (reply, news) = oneshot::channel();
+        emit(events, AgentEvent::Step(reply))?;
+        let news = news.await.map_err(|_| anyhow!("the session is closed"))?;
+        ctx.messages.extend(news);
         emit(events, AgentEvent::RequestStart)?;
         // Forward the deltas to the UI as they arrive; Done is the complete reply
         let mut stream = provider.stream(model, &ctx);
@@ -552,12 +559,13 @@ mod tests {
         let history = vec![Message::User(vec![UserContent::Text(question.to_string())])];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let root = std::env::current_dir().unwrap();
-        run_turn(model, None, system, history, root, tx).await;
+        tokio::spawn(run_turn(model, None, system, history, root, tx));
 
         let mut used_tool = false;
         let mut answer = String::new();
-        for event in drain(&mut rx) {
+        while let Some(event) = rx.recv().await {
             match event {
+                AgentEvent::Step(reply) => reply.send(Vec::new()).unwrap(),
                 AgentEvent::RequestStart => println!("-> request the model"),
                 AgentEvent::Stream(_) | AgentEvent::WebRequest => {}
                 AgentEvent::Reply(reply) => {

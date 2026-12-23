@@ -31,6 +31,9 @@ pub const PROTOCOL: Range = Range { min: 1, max: 1 };
 pub const MAX_INBOUND: usize = 32 * 1024 * 1024;
 /// Longest line the daemon sends
 pub const MAX_OUTBOUND: usize = 8 * 1024 * 1024;
+/// Longest line a client reads. More than the daemon's events have: the reply to `queue.take` has the images of a
+/// message, which may be as large as a client sent them
+pub const MAX_REPLY: usize = MAX_INBOUND + 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Range {
@@ -146,7 +149,8 @@ pub struct Welcome {
 }
 
 /// What this daemon can do beyond the bare protocol
-pub const CAPABILITIES: &[&str] = &["images", "skills", "mcp"];
+/// `waiting`: `turn.steer`, `turn.queue`, `queue.list` and `queue.take`
+pub const CAPABILITIES: &[&str] = &["images", "skills", "mcp", "waiting"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonInfo {
@@ -411,6 +415,10 @@ mod tests {
     fn every_command_round_trips_as_a_request() {
         let commands = [
             Command::TurnSend(TurnSend::text("hi")),
+            Command::TurnSteer(TurnSend::text("no, the other one")),
+            Command::TurnQueue(TurnSend::text("then this")),
+            Command::QueueList,
+            Command::QueueTake { id: 2 },
             Command::TurnCancel,
             Command::ApprovalAnswer {
                 approval_id: 3,

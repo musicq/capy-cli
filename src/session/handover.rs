@@ -91,7 +91,12 @@ pub(super) fn notice(level: Level, text: String) -> Event {
 pub(super) fn changes_something(command: &Command) -> bool {
     matches!(
         command,
-        Command::TurnSend(_) | Command::SetModel { .. } | Command::DaemonShutdown { .. }
+        Command::TurnSend(_)
+            | Command::TurnSteer(_)
+            | Command::TurnQueue(_)
+            | Command::QueueTake { .. }
+            | Command::SetModel { .. }
+            | Command::DaemonShutdown { .. }
     )
 }
 

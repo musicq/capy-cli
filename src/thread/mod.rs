@@ -10,7 +10,7 @@
 //! // at the first user message (nothing is on disk before it):
 //! let mut journal = store.create(&lock, ThreadStarted::new(id, &prompt, catalog.skills()))?;
 //! journal.append(RecordBody::TurnStarted { turn, model, effort })?;   // write first, then emit the event
-//! journal.user_message(turn, client_msg_id, shown, &content)?;
+//! journal.user_message(message, &content)?;
 //! journal.assistant_message(turn, request, &reply)?;
 //! journal.tool_result(turn, &result, None)?;
 //! journal.append(RecordBody::TurnEnded { turn, outcome, error })?;  // fsync and meta.json happen here

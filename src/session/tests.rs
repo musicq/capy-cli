@@ -10,6 +10,8 @@ use crate::client::{Client, Update, embedded};
 use crate::llm::{self, scripted};
 use crate::proto::Hello;
 
+mod waiting;
+
 /// A session on its own runtime, and helpers to wait for what it emits
 struct Harness {
     runtime: tokio::runtime::Runtime,
@@ -169,7 +171,8 @@ fn a_turn_runs_tools_and_keeps_the_history() {
         Event::UserMessage {
             turn: 1,
             shown: "what's here?".into(),
-            client_msg_id: None
+            client_msg_id: None,
+            waiting: None,
         }
     );
     let Event::Reply {

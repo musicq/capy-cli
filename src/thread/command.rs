@@ -294,7 +294,14 @@ mod tests {
                 effort: None,
             })
             .unwrap();
-        journal.user_message(1, None, title, &[]).unwrap();
+        let message = crate::thread::journal::UserMessage {
+            turn: 1,
+            client_msg_id: None,
+            shown: title.to_string(),
+            content: Vec::new(),
+            waiting: None,
+        };
+        journal.user_message(message, &[]).unwrap();
         (id, lock)
     }
 

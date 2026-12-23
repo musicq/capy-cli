@@ -20,6 +20,9 @@
 //! The headless policies live here too: `deny-continue` (deny what would ask, tell the model why, keep going,
 //! give up after [`MAX_DENIALS`]) and `max_requests`.
 //!
+//! Messages while a turn runs (waiting.rs, docs/design/background-tasks.md): `turn.steer` puts one into the turn before
+//! its next model request, `turn.queue` keeps one for after the turn.
+//!
 //! Threads (design section 3): the session journals before it emits. Every durable event is first appended to the
 //! thread's journal as a record, and what goes to clients is the projection of the written record (`project.rs`),
 //! with the record's `seq`. The thread's directory, journal and lock are created at the first user message, so a
@@ -49,9 +52,12 @@ use crate::thread::{
 use crate::tools;
 pub use handover::{Announce, Carry, Freeze};
 use project::Projector;
+use waiting::Waiting;
+pub use waiting::{WaitMode, WaitingMessage};
 
 mod handover;
 mod project;
+mod waiting;
 
 /// Under `deny-continue`, after this many denied actions the model is clearly stuck on something it can't do
 /// here; stop paying for it
@@ -68,7 +74,24 @@ pub enum Command {
     /// Start a turn with a user message. Errors: `busy`, `no_vision`, `skill_failed`, `upgrading`
     #[serde(rename = "turn.send")]
     TurnSend(TurnSend),
-    /// Stop the running turn. A no-op when idle
+    /// A message for the running turn: the model gets it with its next request, after the tool results so far. If the
+    /// turn ends first, it starts the next one. Idle: the same as `turn.send`. `approval` and `max_requests` only count
+    /// then. Errors: `no_vision`, `skill_failed`, `upgrading`
+    #[serde(rename = "turn.steer")]
+    TurnSteer(TurnSend),
+    /// A message for after the running turn. They are sent in order, each once the reply to the one before has ended.
+    /// Idle: the same as `turn.send`. Errors as for `turn.steer`
+    #[serde(rename = "turn.queue")]
+    TurnQueue(TurnSend),
+    /// The messages that weren't sent yet
+    #[serde(rename = "queue.list")]
+    QueueList,
+    /// Take a waiting message back, with its images. Error `stale` when it was sent already. Taking the same one again
+    /// gives the same answer, so nothing is lost when the reply doesn't arrive
+    #[serde(rename = "queue.take")]
+    QueueTake { id: u64 },
+    /// Stop the running turn. A no-op when idle. Messages that wait are held then: they are only sent when a client
+    /// takes them back and sends them again
     #[serde(rename = "turn.cancel")]
     TurnCancel,
     /// Answer the pending approval. Error `stale` if it was already answered or the turn ended
@@ -115,6 +138,10 @@ pub enum Command {
 /// Every method of [`Command`]: anything else is answered with `unknown_method`
 pub const METHODS: &[&str] = &[
     "turn.send",
+    "turn.steer",
+    "turn.queue",
+    "queue.list",
+    "queue.take",
     "turn.cancel",
     "approval.answer",
     "thread.set_model",
@@ -212,6 +239,18 @@ pub enum Topic {
 pub enum Response {
     Turn {
         turn: u64,
+    },
+    /// The message waits, under this id
+    Waiting {
+        waiting: u64,
+    },
+    Queue {
+        messages: Vec<WaitingMessage>,
+    },
+    /// A message that was taken back, as it was sent
+    Taken {
+        text: String,
+        images: Vec<ImageIn>,
     },
     ModelSet(ModelSet),
     Models {
@@ -334,6 +373,13 @@ pub enum Event {
         turn: u64,
         shown: String,
         client_msg_id: Option<String>,
+        /// It waited under this id (`turn.steer`, `turn.queue`)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting: Option<u64>,
+    },
+    /// The messages that wait changed: all of them, in the order they will be sent
+    QueueChanged {
+        messages: Vec<WaitingMessage>,
     },
     /// A model request starts. `request` counts from 1 within the turn
     RequestStarted {
@@ -565,6 +611,9 @@ pub struct Snapshot {
     pub skills: Vec<SkillInfo>,
     /// Shown once at the top of the message area
     pub warnings: Vec<String>,
+    /// Messages that weren't sent yet; `queue_changed` replaces them
+    #[serde(default)]
+    pub queue: Vec<WaitingMessage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -960,6 +1009,7 @@ pub struct Session {
     log: Vec<Arc<Envelope>>,
     /// The turn each client_msg_id started
     sent: HashMap<String, u64>,
+    waiting: Waiting,
     /// Startup warnings, part of every snapshot
     warnings: Vec<String>,
     /// A clone for each Attached, to detach with. Weak: the session ends when the last handle is gone
@@ -1097,6 +1147,7 @@ impl Session {
                     next_subscriber: 0,
                     log: Vec::new(),
                     sent: HashMap::new(),
+                    waiting: Waiting::default(),
                     warnings: Vec::new(),
                     inbox: inbox.downgrade(),
                     status,
@@ -1153,6 +1204,7 @@ impl Session {
                     next_subscriber: 0,
                     log: Vec::new(),
                     sent: HashMap::new(),
+                    waiting: Waiting::default(),
                     warnings: Vec::new(),
                     inbox: inbox.downgrade(),
                     status,
@@ -1201,6 +1253,9 @@ impl Session {
                     {
                         session.sent.insert(id.clone(), message.turn);
                     }
+                    session
+                        .waiting
+                        .restore(record, journal_blobs(&session.thread));
                     if let Some(event) = session.projector.project(record) {
                         session.fold(&event);
                         session.log.push(Arc::new(Envelope {
@@ -1272,6 +1327,7 @@ impl Session {
                 })
                 .collect(),
             warnings: self.warnings.clone(),
+            queue: self.waiting.list(),
         }
     }
 
@@ -1501,6 +1557,12 @@ impl Session {
         }
         match command {
             Command::TurnSend(send) => self.send(send),
+            Command::TurnSteer(send) => self.wait(send, WaitMode::Steer),
+            Command::TurnQueue(send) => self.wait(send, WaitMode::Queue),
+            Command::QueueList => Ok(Response::Queue {
+                messages: self.waiting.list(),
+            }),
+            Command::QueueTake { id } => self.take_back(id),
             Command::TurnCancel => {
                 self.cancel_turn().await;
                 Ok(Response::Empty {})
@@ -1563,28 +1625,41 @@ impl Session {
         if self.running.is_some() {
             return Err(CommandError::busy());
         }
+        let (content, shown) = self.prepare(&send)?;
+        // The thread comes into being with its first message
+        self.ensure_thread();
+        let turn = self.begin_turn(
+            send.approval.unwrap_or(self.approval),
+            send.max_requests.or(self.max_requests),
+        );
+        self.user_message(send.client_msg_id, None, &shown, content);
+        self.start_run();
+        Ok(Response::Turn { turn })
+    }
+
+    /// What the model gets for a message, and what the screen shows. Fails when the model can't take it
+    fn prepare(&self, send: &TurnSend) -> Result<(Vec<UserContent>, String), CommandError> {
         let TurnSend {
-            client_msg_id,
             text,
             images,
             expand_skills,
-            approval,
-            max_requests,
+            ..
         } = send;
+        let model = self.running_model();
         // A switch can also leave images in the conversation sent on the next turn
-        if !self.model.vision && (!images.is_empty() || self.history.iter().any(has_image)) {
+        if !model.vision && (!images.is_empty() || self.history.iter().any(has_image)) {
             return Err(CommandError::new(
                 ErrorCode::NoVision,
                 format!(
                     "{} can't see images; use /model to switch to a model with vision",
-                    self.model.id
+                    model.id
                 ),
             ));
         }
         // Slash skill invocation: send the skill's SKILL.md body (plus folder path and args) to the model
         // while the short typed command stays on screen
         let invocation = expand_skills
-            .then(|| skills::parse_invocation(&text, &self.skills, crate::ui::is_builtin_command))
+            .then(|| skills::parse_invocation(text, &self.skills, crate::ui::is_builtin_command))
             .flatten();
         let model_text = match invocation {
             Some((skill, args)) => match skills::load_invocation_message(skill, args) {
@@ -1598,41 +1673,46 @@ impl Session {
             },
             None => text.clone(),
         };
-
         let mut content = Vec::new();
         if !model_text.is_empty() {
             content.push(UserContent::Text(model_text));
         }
-        for image in &images {
+        for image in images {
             content.push(UserContent::Image {
                 mime: image.mime.clone(),
                 data: image.data.clone(),
             });
         }
-        // The thread comes into being with its first message
-        self.ensure_thread();
-        let turn = self.begin_turn(
-            approval.unwrap_or(self.approval),
-            max_requests.or(self.max_requests),
-        );
+        Ok((content, shown_text(text, images)))
+    }
+
+    /// Put a user message into the running turn: record it, tell the clients, add it to the history
+    fn user_message(
+        &mut self,
+        client_msg_id: Option<String>,
+        waiting: Option<u64>,
+        shown: &str,
+        content: Vec<UserContent>,
+    ) -> Message {
+        // Every caller has just started a turn or is in one
+        let turn = self.turns;
         if let Some(id) = &client_msg_id {
             self.sent.insert(id.clone(), turn);
         }
-        let shown = shown_text(&text, &images);
+        let message = |content| thread::journal::UserMessage {
+            turn,
+            client_msg_id: client_msg_id.clone(),
+            shown: shown.to_string(),
+            content,
+            waiting,
+        };
         self.durable(
-            |journal| journal.user_message(turn, client_msg_id.clone(), &shown, &content),
-            || {
-                RecordBody::UserMessage(thread::journal::UserMessage {
-                    turn,
-                    client_msg_id: client_msg_id.clone(),
-                    shown: shown.clone(),
-                    content: Vec::new(),
-                })
-            },
+            |journal| journal.user_message(message(Vec::new()), &content),
+            || RecordBody::UserMessage(message(Vec::new())),
         );
-        self.history.push(Message::User(content));
-        self.start_run();
-        Ok(Response::Turn { turn })
+        let message = Message::User(content);
+        self.history.push(message.clone());
+        message
     }
 
     /// Create the thread's journal (and take its lock) if it has none yet. When it can't be written, the thread
@@ -1850,6 +1930,11 @@ impl Session {
             return;
         };
         match event {
+            AgentEvent::Step(reply) => {
+                let messages = self.deliver_steers();
+                // If the agent is already gone, they are in the history for the next turn
+                let _ = reply.send(messages);
+            }
             AgentEvent::RequestStart => {
                 if let Some(max) = running.max_requests
                     && running.requests >= max
@@ -2151,6 +2236,11 @@ impl Session {
             },
             error,
         });
+        if outcome == Outcome::Completed {
+            self.go_on();
+        } else {
+            self.hold_messages();
+        }
     }
 
     fn set_model(&mut self, name: &str, effort: Option<&str>, save: bool) -> CommandResult {
@@ -2276,6 +2366,11 @@ async fn next_agent_event(running: &mut Option<Running>) -> Option<AgentEvent> {
         Some(running) => running.events.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// The images of the thread's messages
+fn journal_blobs(thread: &ThreadState) -> Option<&thread::store::BlobStore> {
+    thread.journal.as_ref().map(Journal::blobs)
 }
 
 fn has_image(message: &Message) -> bool {

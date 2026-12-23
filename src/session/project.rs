@@ -65,6 +65,7 @@ impl Projector {
                 turn: message.turn,
                 shown: message.shown.clone(),
                 client_msg_id: message.client_msg_id.clone(),
+                waiting: message.waiting,
             },
             RecordBody::AssistantMessage { message, .. } => {
                 let reply = message.to_message();
@@ -146,7 +147,10 @@ impl Projector {
             RecordBody::ModelChanged { model, effort } => Event::ModelChanged {
                 model: self.model_info(model, effort.clone()),
             },
-            RecordBody::Unknown => return None,
+            // Clients hear of these through `queue_changed`
+            RecordBody::MessageWaiting(_)
+            | RecordBody::MessageTaken { .. }
+            | RecordBody::Unknown => return None,
         })
     }
 
