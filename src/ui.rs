@@ -2680,7 +2680,11 @@ mod tests {
         else {
             return Vec::new();
         };
-        let end = rows.iter().position(|row| row.starts_with("  ╰")).unwrap();
+        // By column: a message's bullet may stand to the left of the box
+        let end = rows
+            .iter()
+            .position(|row| row.chars().nth(2) == Some('╰'))
+            .unwrap();
         rows[top..=end]
             .iter()
             .map(|row| {
@@ -3311,7 +3315,21 @@ mod tests {
 
     #[test]
     fn a_text_page_scrolls_and_leaves_the_messages_behind_it_alone() {
-        let (mut app, _workspace, _home) = app_with_temp_skills();
+        // Its own models make the page longer than its box. The built-in ones alone may fit: how many lines
+        // they take depends on the API keys in the environment.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config: String = (0..10)
+            .map(|i| {
+                format!(
+                    "[[models]]\nprovider = \"custom{i}\"\nid = \"model\"\napi = \"openai\"\n\
+                     base_url = \"https://custom.example\"\napi_key_env = \"CAPY_TEST_UNSET_E9366AFD1E41\"\n"
+                )
+            })
+            .collect();
+        std::fs::write(&path, config).unwrap();
+        let registry = Box::leak(Box::new(llm::Registry::load(Some(&path))));
+        let mut app = App::with_registry(registry).unwrap();
         for i in 0..30 {
             app.messages
                 .push_local(Role::Assistant, format!("line {i}"));
