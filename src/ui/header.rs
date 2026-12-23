@@ -598,7 +598,7 @@ fn typed(text: &str, n: i32) -> String {
 }
 
 /// Fit text into n columns: too long, it keeps the end and starts with … (…/musicq/capy)
-fn fit(text: &str, n: i32) -> String {
+pub fn fit(text: &str, n: i32) -> String {
     let n = n.max(0) as usize;
     if unicode_width::UnicodeWidthStr::width(text) <= n {
         return text.to_string();

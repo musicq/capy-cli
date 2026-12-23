@@ -461,6 +461,8 @@ pub enum Event {
         turn: u64,
         request: u32,
     },
+    /// The model started to think in this request. Once per request; the thinking itself stays in the session
+    ThinkingStarted,
     TextDelta {
         text: String,
     },
@@ -541,6 +543,9 @@ pub struct InProgress {
     pub partial_text: String,
     /// The names of the tool calls it has started
     pub started_tools: Vec<String>,
+    /// The model has thought in it (`thinking_started`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinking: bool,
     pub pending_approval: Option<ApprovalInfo>,
     /// The tool that runs now
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1203,6 +1208,8 @@ struct Request {
     started: Instant,
     text: String,
     tools: Vec<String>,
+    /// `thinking_started` was sent
+    thinking: bool,
 }
 
 /// The turn in progress
@@ -1585,6 +1592,7 @@ impl Session {
             elapsed_ms: request.map_or(0, |r| r.started.elapsed().as_millis() as u64),
             partial_text: request.map(|r| r.text.clone()).unwrap_or_default(),
             started_tools: request.map(|r| r.tools.clone()).unwrap_or_default(),
+            thinking: request.is_some_and(|r| r.thinking),
             pending_approval: running.approval.as_ref().map(|a| a.info.clone()),
             tool: running.tool.as_ref().map(|(call_id, since)| RunningTool {
                 call_id: call_id.clone(),
@@ -2235,6 +2243,7 @@ impl Session {
                     started: Instant::now(),
                     text: String::new(),
                     tools: Vec::new(),
+                    thinking: false,
                 });
                 self.emit(Event::RequestStarted { turn, request });
             }
@@ -2255,8 +2264,16 @@ impl Session {
                 running.tokens.add(usage);
                 self.add_usage(model, usage, 0);
             }
-            // Thinking isn't sent: clients show a timer. Done never reaches here: the agent sends Reply
-            AgentEvent::Stream(StreamEvent::ThinkingDelta(_) | StreamEvent::Done(_)) => {}
+            // Thinking isn't sent, only that it started: clients show a timer. Done never reaches here: the agent
+            // sends Reply
+            AgentEvent::Stream(StreamEvent::ThinkingDelta(_)) => {
+                if let Some(request) = &mut running.request
+                    && !std::mem::replace(&mut request.thinking, true)
+                {
+                    self.emit(Event::ThinkingStarted);
+                }
+            }
+            AgentEvent::Stream(StreamEvent::Done(_)) => {}
             // The journal keeps it. If the thread is opened again it is refused, and left out, again
             AgentEvent::ForgetThinking => {
                 running.repeat_request();

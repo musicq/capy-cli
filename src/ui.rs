@@ -19,6 +19,7 @@ mod turn;
 mod update;
 pub(crate) mod usage_meter;
 mod waiting;
+mod workspace;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -74,11 +75,12 @@ use palette::{
 };
 use pointer::Pointer;
 use terminal::{Next, TerminalEvents};
-use theme::{ACCENT, MODEL_LABEL, MUTED};
+use theme::{ACCENT, MUTED};
 use toast::{Toast, ToastKind};
-use turn::TurnView;
+use turn::{Phase, TurnView};
 use update::Updates;
 use usage_meter::{ModelUsage, UsageMeter};
+use workspace::WorkspaceLabel;
 
 /// How long a request may keep the screen waiting while the connection stands
 const ANSWER: Duration = Duration::from_secs(5);
@@ -475,7 +477,7 @@ struct App {
     inputs: History,
     /// The current model, as the session last reported it
     model: CurrentModel,
-    /// The current model on the input box's bottom border: click to open the model page
+    /// The current model in the right corner of the input box's top border: click to open the model page
     model_label: ModelLabel,
     /// The open page of the command palette, in front of the command list. An approval hides it until it's answered
     page: Option<OpenPage>,
@@ -510,6 +512,8 @@ struct App {
     splash: Splash,
     /// The working directory as the header shows it (home as ~). Fixed for the session
     header_dir: String,
+    /// The working directory and git branch on the input box's bottom border
+    workspace: WorkspaceLabel,
     /// The update watcher and the label `↑ 0.4.0`. Client side: it is about this executable, not the session
     updates: Updates,
     /// The line about an update capy can't install itself, until it can go into the message area
@@ -554,11 +558,11 @@ enum Sent {
 }
 
 /// What the left of the input box's top border says
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Status {
     Reconnecting,
-    /// For so many seconds
-    Thinking(u64),
+    /// What the turn does, for so many seconds
+    Phase(Phase, u64),
     Compacting(u64),
 }
 
@@ -782,6 +786,12 @@ impl App {
         };
         let inputs = History::load(path, &snapshot.project_dir);
         let header_dir = header::shown_dir(&snapshot.workspace_root, home.as_deref());
+        // Tests would see the checkout's branch
+        let workspace = WorkspaceLabel::new(
+            snapshot.workspace_root.clone(),
+            header_dir.clone(),
+            !cfg!(test),
+        );
         let model = CurrentModel::new(&snapshot.model);
         // No splash in tests (they look at the finished header), nor with CAPY_NO_SPLASH set to anything
         let splash =
@@ -824,6 +834,7 @@ impl App {
             drawn_status: None,
             drawn_task_time: None,
             splash,
+            workspace,
             header_dir,
             updates,
             update_hint: None,
@@ -1118,7 +1129,8 @@ impl App {
             }
             _ => {
                 let compacting = self.turn.compacting_seconds().map(Status::Compacting);
-                compacting.or_else(|| self.turn.thinking_seconds().map(Status::Thinking))
+                let phase = self.turn.phase();
+                compacting.or_else(|| phase.map(|(phase, s)| Status::Phase(phase.clone(), s)))
             }
         }
     }
@@ -1452,22 +1464,25 @@ impl App {
         } else {
             mouse
         };
-        // The model label sits on the input box's bottom border: a click opens the model page, like typing /model.
-        // While the approval panel is up the label isn't shown, its area is empty and it gets no clicks
+        // The model label sits in the right corner of the input box's top border: a click opens the model page, like
+        // typing /model. While the approval panel is up the label isn't shown, its area is empty and it gets no clicks
         if self.model_label.handle_mouse(mouse) {
             self.open_models_from_label();
         }
-        // The update label next to it, like typing /update
+        // The update label on the bottom border, like typing /update
         if self.updates.handle_mouse(mouse)
             && let Err(e) = self.update_and_restart()
         {
             self.toast.show(ToastKind::Error, e);
         }
-        // The usage meter sits on the input box's top border. Keep it out of the way while dragging to resize;
-        // otherwise it handles its own hover/click before the input box's top-border resize sees the event
+        // The usage meter and the model label sit on the input box's top border. Keep them out of the way while
+        // dragging to resize; otherwise they handle their own hover/click before the top-border resize sees the event
         let over_meter = !over_popup
             && !self.input.is_resizing()
-            && (self.usage_meter.contains(pos) || self.usage_meter.is_pressed());
+            && (self.usage_meter.contains(pos)
+                || self.usage_meter.is_pressed()
+                || self.model_label.contains(pos)
+                || self.model_label.is_pressed());
         if !self.input.is_resizing() {
             self.usage_meter.handle_mouse(mouse);
         }
@@ -1549,16 +1564,13 @@ impl App {
             Pointer::Hand
         } else if self.command_popup.contains(pos) {
             Pointer::Arrow
-        } else if self.usage_meter.contains(pos) {
+        } else if self.usage_meter.contains(pos) || self.model_label.contains(pos) {
             Pointer::Hand
         } else if self.input.on_top_border(pos) {
             Pointer::ResizeVertical
         } else if self.messages.on_scrollbar(pos) {
             Pointer::Arrow
-        } else if self.messages.on_toggle(pos)
-            || self.model_label.contains(pos)
-            || self.updates.contains(pos)
-        {
+        } else if self.messages.on_toggle(pos) || self.updates.contains(pos) {
             Pointer::Hand
         } else {
             Pointer::Text
@@ -2028,6 +2040,7 @@ impl App {
                 messages.push(Role::User, shown);
             }
             Event::RequestStarted { .. } => self.turn.request_start(),
+            Event::ThinkingStarted => self.turn.thinking(),
             Event::TextDelta { text } => self.turn.text_delta(messages, text),
             Event::ToolCallStarted { name } => self.turn.tool_call_start(messages, name),
             Event::Reply {
@@ -2216,24 +2229,6 @@ impl App {
         self.deliver(&command, sent);
     }
 
-    /// What the keys do now, longest form first
-    fn key_hints(&self) -> &'static [&'static str] {
-        match &self.running {
-            None => &["Enter send"],
-            Some(running) if running.compact && self.can("waiting") => &[
-                "Enter steer · Tab queue · Esc cancel",
-                "Enter steer · Tab queue",
-            ],
-            Some(running) if running.compact => &["Esc cancel"],
-            Some(_) if self.can("waiting") => &[
-                "Enter steer · Tab queue · Esc stop reply",
-                "Enter steer · Tab queue · Esc stop",
-                "Enter steer · Tab queue",
-            ],
-            Some(_) => &["Esc stop reply"],
-        }
-    }
-
     /// Cancel the running turn. The session stops the agent, counts any usage already reported and gives
     /// unfinished calls their "cancelled" results; its turn_ended marks them on screen
     fn cancel(&mut self) {
@@ -2306,37 +2301,27 @@ impl App {
             };
             self.input.set_placeholder(placeholder);
             frame.render_widget(&mut self.input, bottom_area);
-            // The model goes on the input box's bottom border, left-aligned, 2 cells in from each side to stay clear of
-            // the rounded corners
+            // The bottom border: an update on the left, the project and its branch on the right. 2 cells in from each
+            // side to stay clear of the rounded corners
             let border = Rect::new(
                 bottom_area.x + 2,
                 bottom_area.bottom().saturating_sub(1),
                 bottom_area.width.saturating_sub(4),
                 1,
             );
-            let model = ModelName {
-                provider: &self.model.provider,
-                id: &self.model.id,
-                effort: self.model.effort,
+            // The update label's first cell is the border before it
+            let left = Rect {
+                x: border.x.saturating_sub(1),
+                width: border.width + 1,
+                ..border
             };
-            // The update label goes right after it
-            let used = self.model_label.render_beside(
-                &model,
-                border,
-                self.updates.width(),
-                frame.buffer_mut(),
-            );
+            self.updates.render(left, frame.buffer_mut());
+            // It takes its text and a cell of the border after it
+            let used = Some(self.updates.width()).filter(|&w| w <= left.width);
+            let used = used.unwrap_or(0).min(border.width);
             let rest = Rect::new(border.x + used, border.y, border.width - used, 1);
-            self.updates.render(rest, frame.buffer_mut());
-            // What Enter does now, on the right, when the labels leave it room
-            let used = self.updates.width().min(rest.width);
-            let rest = Rect::new(rest.x + used, rest.y, rest.width - used, 1);
-            let hint = self.key_hints().iter().map(|hint| format!(" {hint} "));
-            if let Some(hint) = hint.into_iter().find(|h| h.width() < rest.width.into()) {
-                let hint = Line::styled(hint, Style::new().fg(MODEL_LABEL)).right_aligned();
-                frame.render_widget(hint, rest);
-            }
-            // The request status and elapsed seconds sit on the left of the top border.
+            self.workspace.render(rest, frame.buffer_mut());
+            // What the turn does and for how long sits on the left of the top border
             let top_border = Rect::new(
                 bottom_area.x + 2,
                 bottom_area.y,
@@ -2344,8 +2329,8 @@ impl App {
                 1,
             );
             self.drawn_status = self.status();
-            let meter_border = if let Some(status) = self.drawn_status {
-                let title = status_title(status, self.model.effort);
+            let rest = if let Some(status) = self.drawn_status.clone() {
+                let title = status_title(status);
                 let used = (title.width() as u16).saturating_add(1);
                 frame.render_widget(title, top_border);
                 Rect::new(
@@ -2357,7 +2342,22 @@ impl App {
             } else {
                 top_border
             };
-            // Session usage meter on the right of the top border, clear of any thinking status on the left
+            // The model in the right corner, clear of the status
+            let model = ModelName {
+                id: &self.model.id,
+                effort: self.model.effort,
+            };
+            let used = match self.model_label.render(&model, rest, frame.buffer_mut()) {
+                0 => 0,
+                // A cell of the border between it and the cost
+                used => used + 1,
+            };
+            let meter_border = Rect {
+                width: rest.width.saturating_sub(used),
+                ..rest
+            };
+            let right = meter_border.right();
+            // The session's cost left of the model
             let usage_names = usage_display_names(&self.usage);
             let usage_rows: Vec<ModelUsage<'_>> = self
                 .usage
@@ -2373,15 +2373,10 @@ impl App {
             self.drawn_task_time = self.task_time();
             let labels = tasks::labels(&self.tasks);
             let fits = |room: u16| labels.iter().find(|l| l.width() <= room.into());
-            // The longest form of the meter that leaves room
-            let both = self
-                .usage_meter
-                .widths(&usage_rows)
-                .into_iter()
-                .find_map(|meter| {
-                    let beside = meter_border.width.checked_sub(meter + 1)?;
-                    fits(beside).map(|label| (label, meter))
-                });
+            let both = self.usage_meter.width(&usage_rows).and_then(|meter| {
+                let beside = meter_border.width.checked_sub(meter + 1)?;
+                fits(beside).map(|label| (label, meter))
+            });
             let (label, meter_border) = match (both, fits(meter_border.width)) {
                 (Some((label, meter)), _) => {
                     let x = meter_border.right() - meter;
@@ -2396,9 +2391,9 @@ impl App {
                 (_, Some(label)) => (Some((label, 0)), Rect::ZERO),
                 _ => (None, meter_border),
             };
-            if let Some((label, right)) = label {
+            if let Some((label, after)) = label {
                 let area = Rect {
-                    x: top_border.right() - right - label.width() as u16,
+                    x: right - after - label.width() as u16,
                     width: label.width() as u16,
                     ..top_border
                 };
@@ -2505,18 +2500,21 @@ fn intern_levels(levels: &[String]) -> &'static [&'static str] {
 /// The markdown rendering demo, shown when you send /md
 const MARKDOWN_DEMO: &str = include_str!("ui/demo.md");
 
-/// Show the elapsed time until the first text or tool call, even with thinking disabled.
-fn status_title(status: Status, effort: Option<&str>) -> Line<'static> {
+/// What the turn does and for how long; Esc stops it
+fn status_title(status: Status) -> Line<'static> {
+    let cancel = |seconds: u64| format!(" {seconds}s · esc to cancel ");
     let (word, rest) = match status {
-        Status::Reconnecting => ("reconnecting…", " ".to_string()),
-        Status::Compacting(seconds) => ("compacting", format!(" {seconds}s · esc to cancel ")),
-        Status::Thinking(seconds) => {
-            let word = if effort == Some("none") {
-                "waiting"
-            } else {
-                "thinking"
+        Status::Reconnecting => ("reconnecting…".to_string(), " ".to_string()),
+        Status::Compacting(seconds) => ("compacting".to_string(), cancel(seconds)),
+        Status::Phase(phase, seconds) => {
+            let word = match phase {
+                Phase::Waiting => "waiting".to_string(),
+                Phase::Thinking => "thinking".to_string(),
+                Phase::Writing => "writing".to_string(),
+                Phase::Calling(tool) => format!("calling {tool}"),
+                Phase::Running(tool) => format!("running {tool}"),
             };
-            (word, format!(" {seconds}s · esc to cancel "))
+            (word, cancel(seconds))
         }
     };
     Line::from(vec![
@@ -2579,6 +2577,7 @@ mod tests {
     use ratatui::crossterm::event::MouseButton;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::oneshot;
+    use usage_meter::UsageView;
 
     /// Drive the UI through the agent's channel without making model requests or running tools:
     /// the session starts a turn whose agent events come from the returned sender
@@ -2705,7 +2704,7 @@ mod tests {
             }
             assert!(app.running.is_none());
             assert!(!app.is_asking());
-            assert!(bottom_row(&mut app, 80).starts_with("╰─ deepseek/deepseek-flash · high ─"));
+            assert!(model_row(&mut app, 80).ends_with("─ deepseek flash high ─╮"));
         }
     }
 
@@ -2904,56 +2903,66 @@ mod tests {
         screen(app, width, 24).pop().unwrap()
     }
 
+    /// The input box's top border, with the model in its right corner, at this width, 24 rows high
+    pub(super) fn model_row(app: &mut App, width: u16) -> String {
+        let rows = screen(app, width, 24);
+        rows.into_iter().rfind(|row| row.starts_with('╭')).unwrap()
+    }
+
+    /// Click the model label at 80 columns, wherever the input box's top border is
+    fn click_model_label(app: &mut App) {
+        let rows = screen(app, 80, 24);
+        let row = rows.iter().rposition(|row| row.starts_with('╭')).unwrap();
+        click(app, 70, row as u16);
+    }
+
     fn use_model(app: &mut App, name: &str) {
         app.switch_model(name);
         assert_eq!(format!("{}/{}", app.model.provider, app.model.id), name);
     }
 
     #[test]
-    fn model_label_sits_bottom_left() {
+    fn model_label_sits_top_right_and_the_bottom_says_where() {
         let mut app = App::new().unwrap();
-        let row = bottom_row(&mut app, 80);
+        let row = model_row(&mut app, 80);
+        assert!(row.ends_with("─ deepseek flash high ─╮"), "{row}");
+        let bottom = bottom_row(&mut app, 80);
         assert!(
-            row.starts_with("╰─ deepseek/deepseek-flash · high ─"),
-            "{row}"
+            !bottom.contains("deepseek") && !bottom.contains("Enter"),
+            "{bottom}"
         );
-        assert!(row.ends_with("─ Enter send ─╯"), "{row}");
+        assert!(
+            bottom.ends_with(&format!(" {} ─╯", app.header_dir)),
+            "{bottom}"
+        );
     }
 
     #[test]
     fn model_label_follows_a_switch() {
         let mut app = App::new().unwrap();
-        bottom_row(&mut app, 80);
+        model_row(&mut app, 80);
         use_model(&mut app, "anthropic/claude-opus-5-5");
-        let row = bottom_row(&mut app, 80);
-        assert!(
-            row.starts_with("╰─ anthropic/claude-opus-5-5 · high ─"),
-            "{row}"
-        );
+        let row = model_row(&mut app, 80);
+        assert!(row.ends_with("─ opus 5.5 high ─╮"), "{row}");
         assert!(!row.contains("deepseek"));
     }
 
     #[test]
-    fn model_label_shortens_then_hides_with_the_whole_border() {
+    fn model_label_drops_the_effort_then_hides() {
         let mut app = App::new().unwrap();
         use_model(&mut app, "anthropic/claude-opus-5-5");
-        // 2 corner cells on each side; the full label is 34 cells
-        assert!(bottom_row(&mut app, 38).starts_with("╰─ anthropic/claude-opus-5-5 · high ─╯"));
-        assert!(bottom_row(&mut app, 37).starts_with("╰─ claude-opus-5-5 · high ─"));
-        assert!(bottom_row(&mut app, 27).starts_with("╰─ claude-opus-5-5 ─"));
-        let row = bottom_row(&mut app, 18);
-        assert_eq!(row, "╰─ claude-opus… ─╯");
-        assert_eq!(bottom_row(&mut app, 11), "╰─ clau… ─╯");
-        // No room for 4 characters and the ellipsis: just the border
-        assert_eq!(bottom_row(&mut app, 10), "╰────────╯");
+        // 2 corner cells on each side; the full label is 15 cells
+        assert_eq!(model_row(&mut app, 19), "╭─ opus 5.5 high ─╮");
+        assert_eq!(model_row(&mut app, 18), "╭───── opus 5.5 ─╮");
+        assert_eq!(model_row(&mut app, 14), "╭─ opus 5.5 ─╮");
+        assert_eq!(model_row(&mut app, 13), "╭───────────╮");
         for width in 4..=80 {
-            let row = bottom_row(&mut app, width);
+            let row = model_row(&mut app, width);
             let cells: Vec<char> = row.chars().collect();
-            assert_eq!(cells[0], '╰', "{width}: {row}");
-            assert_eq!(cells[cells.len() - 1], '╯', "{width}: {row}");
-            // Shortened, but never more than 4 characters and an ellipsis
+            assert_eq!(cells[0], '╭', "{width}: {row}");
+            assert_eq!(cells[cells.len() - 1], '╮', "{width}: {row}");
             assert!(
-                !row.contains("cla… ") && !row.contains("cl… "),
+                !row.contains("opus") || row.contains(" opus 5.5 "),
                 "{width}: {row}"
             );
         }
@@ -2962,13 +2971,14 @@ mod tests {
     #[test]
     fn model_label_hides_during_approval() {
         let mut app = App::new().unwrap();
-        bottom_row(&mut app, 80);
+        model_row(&mut app, 80);
+        assert!(app.model_label.contains(Position::new(70, 19)));
         let tx = start_turn(&mut app);
         let _answer = ask(&mut app, &tx, "bash");
-        let row = bottom_row(&mut app, 80);
-        assert!(!row.contains("deepseek"), "{row}");
+        let text = screen(&mut app, 80, 24).join("\n");
+        assert!(!text.contains("deepseek flash"), "{text}");
         // Gone for the mouse too: no hand pointer, no click
-        assert!(!app.model_label.contains(Position::new(5, 23)));
+        assert!(!app.model_label.contains(Position::new(70, 19)));
     }
 
     pub(super) fn send(app: &mut App, text: &str) {
@@ -3132,13 +3142,11 @@ mod tests {
         app.toast = Toast::default();
         let rows = screen(&mut app, 80, 24);
         // The label and the header show the new model
-        assert!(
-            rows[23].starts_with("╰─ anthropic/claude-haiku-5-5 · medium ─"),
-            "{rows:#?}"
-        );
+        assert!(rows[19].ends_with("─ haiku 5.5 medium ─╮"), "{rows:#?}");
         assert!(rows[2].contains("claude-haiku-5-5"), "{rows:#?}");
         // and nothing was added to the conversation or left in the input box
-        assert_eq!(rows[6..22], before[6..22]);
+        assert_eq!(rows[6..19], before[6..19]);
+        assert_eq!(rows[20..22], before[20..22]);
         key(&mut app, KeyCode::Char('x'));
         assert_eq!(draft(&app), "x");
     }
@@ -3157,7 +3165,7 @@ mod tests {
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.id, "claude-haiku-5-5");
-        assert!(bottom_row(&mut app, 80).contains("claude-haiku-5-5 · low"));
+        assert!(model_row(&mut app, 80).contains(" haiku 5.5 low "));
 
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Right);
@@ -3219,7 +3227,7 @@ mod tests {
         app.toast = Toast::default();
         let after = screen(&mut app, 80, 24);
         assert_eq!(before[6..19], after[6..19]);
-        assert!(after[23].contains("claude-opus-5-5 · xhigh"));
+        assert!(after[19].contains(" opus 5.5 xhigh "));
         assert!(app.client.history().is_empty() && app.running.is_none());
     }
 
@@ -3238,7 +3246,7 @@ mod tests {
         assert_eq!(app.model.effort, Some("medium"));
         send(&mut app, "/effort low");
         use_model(&mut app, "anthropic/claude-opus-5-5");
-        assert!(bottom_row(&mut app, 80).contains("claude-opus-5-5 · max"));
+        assert!(model_row(&mut app, 80).contains(" opus 5.5 max "));
         open_with_keys(&mut app);
         assert!(on_bar(&mut app).contains("‹ max ›"));
         let rows = screen(&mut app, 80, 24);
@@ -3345,7 +3353,7 @@ mod tests {
         let mut app = start();
         assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
         assert_eq!(app.model.effort, Some("xhigh"));
-        assert!(bottom_row(&mut app, 80).contains("claude-sonnet-5-5 · xhigh"));
+        assert!(model_row(&mut app, 80).contains(" sonnet 5.5 xhigh "));
         assert!(app.client.snapshot.warnings.is_empty());
         // /effort back to the default drops the line; /model by name saves too
         send(&mut app, "/effort high");
@@ -3369,7 +3377,7 @@ mod tests {
         assert_eq!(page(&mut app), None);
         assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
         assert_eq!(app.model.effort, Some("xhigh"));
-        assert!(bottom_row(&mut app, 80).contains("claude-opus-5-5 · xhigh"));
+        assert!(model_row(&mut app, 80).contains(" opus 5.5 xhigh "));
     }
 
     #[test]
@@ -3413,11 +3421,71 @@ mod tests {
     }
 
     #[test]
+    fn the_status_says_what_the_turn_does() {
+        let mut app = App::new().unwrap();
+        let tx = start_turn(&mut app);
+        let status = |app: &mut App| app.status().map(|status| status_title(status).to_string());
+        let says = |app: &mut App, word: &str| {
+            pump(app);
+            let shown = status(app).unwrap_or_default();
+            assert!(shown.starts_with(&format!(" ✻ {word} ")), "{shown}");
+            assert!(input_top_row(app, 80).contains(&shown));
+        };
+        tx.send(AgentEvent::RequestStart).unwrap();
+        says(&mut app, "waiting");
+        let thinking = || AgentEvent::Stream(StreamEvent::ThinkingDelta("hmm".into()));
+        tx.send(thinking()).unwrap();
+        tx.send(thinking()).unwrap();
+        says(&mut app, "thinking");
+        tx.send(AgentEvent::Stream(StreamEvent::TextDelta("Let me".into())))
+            .unwrap();
+        says(&mut app, "writing");
+        let start = StreamEvent::ToolCallStart {
+            name: "bash".into(),
+        };
+        tx.send(AgentEvent::Stream(start)).unwrap();
+        says(&mut app, "calling bash");
+
+        let call = llm::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
+        };
+        tx.send(AgentEvent::Reply(llm::AssistantMessage {
+            content: vec![
+                llm::AssistantContent::Text("Let me".into()),
+                llm::AssistantContent::ToolCall(call),
+            ],
+            stop: llm::StopReason::ToolUse,
+        }))
+        .unwrap();
+        pump(&mut app);
+        assert_eq!(app.status(), None);
+        tx.send(AgentEvent::ToolStart("c1".into())).unwrap();
+        says(&mut app, "running bash");
+        tx.send(AgentEvent::ToolResult(llm::ToolResult {
+            call_id: "c1".into(),
+            content: "a".into(),
+            is_error: false,
+            images: Vec::new(),
+        }))
+        .unwrap();
+        pump(&mut app);
+        assert_eq!(app.status(), None);
+        // The next request waits again
+        tx.send(AgentEvent::RequestStart).unwrap();
+        says(&mut app, "waiting");
+        tx.send(AgentEvent::Done).unwrap();
+        pump(&mut app);
+        assert_eq!(app.status(), None);
+    }
+
+    #[test]
     fn effort_none_shows_waiting_then_only_the_text_reply() {
         let mut app = App::new().unwrap();
         send(&mut app, "/effort none");
         assert_eq!(app.toast.text(), Some("Effort: none"));
-        assert!(bottom_row(&mut app, 80).starts_with("╰─ deepseek/deepseek-flash · none ─"));
+        assert!(model_row(&mut app, 80).ends_with("─ deepseek flash none ─╮"));
         assert!(app.client.history().is_empty());
 
         let tx = start_turn(&mut app);
@@ -3522,7 +3590,7 @@ mod tests {
             ctrl(&mut app, 'u');
         }
         // With no palette open there is only the toast: the label, and a typed line
-        click(&mut app, 5, 23);
+        click_model_label(&mut app);
         assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
         app.toast = Toast::default();
         typed(&mut app, "/model deepseek/deepseek-v4-pro");
@@ -3750,12 +3818,12 @@ mod tests {
     #[test]
     fn clicking_the_model_label_opens_the_model_page() {
         let mut app = App::new().unwrap();
-        bottom_row(&mut app, 80);
-        assert!(app.model_label.contains(Position::new(5, 23)));
-        mouse(&mut app, MouseEventKind::Moved, 5, 23);
+        model_row(&mut app, 80);
+        assert!(app.model_label.contains(Position::new(70, 19)));
+        mouse(&mut app, MouseEventKind::Moved, 70, 19);
         assert_eq!(app.pointer, Pointer::Hand);
         typed(&mut app, "a draft");
-        click(&mut app, 5, 23);
+        click(&mut app, 70, 19);
         assert_eq!(page(&mut app).as_deref(), Some("Model"));
         assert_eq!(app.model.name(), "deepseek/deepseek-flash");
         // Nothing to go back to: Esc closes, and the box is as it was
@@ -3766,7 +3834,7 @@ mod tests {
         // With the command list open it goes back there
         ctrl(&mut app, 'u');
         typed(&mut app, "/");
-        click(&mut app, 5, 23);
+        click(&mut app, 70, 19);
         assert!(note(&mut app).ends_with("Esc back"));
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
@@ -3929,7 +3997,8 @@ mod tests {
         // A short screen: the palette covers the input box, its labels included
         let size = |app: &mut App| screen(app, 80, 14);
         size(&mut app);
-        let label = Position::new(4, 13);
+        // The palette's right side, over the end of the label
+        let label = Position::new(77, 9);
         assert!(app.model_label.contains(label));
         typed(&mut app, "/");
         let rows = size(&mut app);
@@ -4131,11 +4200,14 @@ mod tests {
         let before = app.input.draft().cursor;
         assert_eq!(in_box(&mut app), shown);
         // A page that isn't from the list
-        click(&mut app, 5, 23);
+        click_model_label(&mut app);
         assert_eq!(page(&mut app).as_deref(), Some("Model"));
         assert_eq!(in_box(&mut app), blank);
         let rows = screen(&mut app, 80, 24);
-        assert!(rows[23].contains("deepseek/deepseek-flash"), "{rows:#?}");
+        assert!(
+            rows.iter().any(|row| row.contains("deepseek flash")),
+            "{rows:#?}"
+        );
         typed(&mut app, "claude");
         app.on_paste("nope".into());
         // The wheel over the box moves nothing in it
@@ -4416,8 +4488,13 @@ mod tests {
     #[test]
     fn usage_accumulates_across_requests_turns_cancels_and_models() {
         let mut app = App::new().unwrap();
-        // Empty session shows nothing on the top border
-        assert_eq!(input_top_row(&mut app, 80), format!("╭{}╮", "─".repeat(78)));
+        app.usage_meter.view = UsageView::Tokens;
+        // Empty session shows nothing but the model on the top border
+        let row = input_top_row(&mut app, 80);
+        assert!(
+            row.ends_with("── deepseek flash high ─╮") && !row.contains("tokens"),
+            "{row}"
+        );
 
         // Turn 1 on Opus: two requests (initial + tool loop), updating live before Done
         use_model(&mut app, "anthropic/claude-opus-5-5");
@@ -4433,10 +4510,10 @@ mod tests {
             },
         );
         assert!(pump(&mut app));
-        // Live update while thinking is still shown on the left
+        // Live update while the request is still shown on the left
         let row = input_top_row(&mut app, 80);
-        assert!(row.contains("thinking"), "{row}");
-        assert!(row.ends_with("─ 11.0k tokens ─╮"), "{row}");
+        assert!(row.contains("waiting"), "{row}");
+        assert!(row.ends_with("─ 11.0k tokens ─ opus 5.5 high ─╮"), "{row}");
 
         // Output delta arrives, then a second request in the same turn
         send_usage(
@@ -4468,7 +4545,7 @@ mod tests {
                 cache_write: 10_000,
             }
         );
-        assert!(input_top_row(&mut app, 80).ends_with("─ 48.2k tokens ─╮"));
+        assert!(input_top_row(&mut app, 80).ends_with("─ 48.2k tokens ─ opus 5.5 high ─╮"));
 
         // Turn 2 on DeepSeek Flash, cancelled after usage arrived: still counted
         use_model(&mut app, "deepseek/deepseek-flash");
@@ -4497,7 +4574,7 @@ mod tests {
             }
         );
         // 48,200 + 1,800 = 50,000 -> 50.0k tokens
-        assert!(input_top_row(&mut app, 80).ends_with("─ 50.0k tokens ─╮"));
+        assert!(input_top_row(&mut app, 80).ends_with("─ 50.0k tokens ─ deepseek flash high ─╮"));
     }
 
     #[test]
@@ -4517,10 +4594,14 @@ mod tests {
         tx.send(AgentEvent::Done).unwrap();
         pump(&mut app);
 
-        // Tokens view on top-right of the input box (row 19)
+        // The cost left of the model, on the top-right of the input box (row 19)
         let rows = screen(&mut app, 80, 24);
-        assert!(rows[19].ends_with("─ 93.5k tokens ─╮"), "{}", rows[19]);
-        let meter_col = rows[19][..rows[19].find("93.5k").unwrap()].chars().count() as u16;
+        assert!(
+            rows[19].ends_with("─ $0.42 ─ opus 5.5 high ─╮"),
+            "{}",
+            rows[19]
+        );
+        let meter_col = rows[19][..rows[19].find("$0.42").unwrap()].chars().count() as u16;
 
         // Hover over the meter shows the hand pointer (not vertical resize) and the tooltip
         mouse(&mut app, MouseEventKind::Moved, meter_col, 19);
@@ -4541,22 +4622,23 @@ mod tests {
         let unhovered = screen(&mut app, 80, 24).join("\n");
         assert!(!unhovered.contains("Session usage"), "{unhovered}");
 
-        // Click on the meter toggles to cost view and does not start resizing
+        // Click on the meter toggles to tokens and does not start resizing
         click(&mut app, meter_col, 19);
         assert!(!app.input.is_resizing());
-        let cost_rows = screen(&mut app, 80, 24);
-        assert!(cost_rows[19].ends_with("─ $0.42 ─╮"), "{}", cost_rows[19]);
+        let token_rows = screen(&mut app, 80, 24);
+        let tokens = "─ 93.5k tokens ─ opus 5.5 high ─╮";
+        assert!(token_rows[19].ends_with(tokens), "{}", token_rows[19]);
 
-        // Approval hides the meter (and clears mouse hit area); ending approval keeps cost view
+        // Approval hides the meter (and clears mouse hit area); ending approval keeps the tokens view
         let tx = start_turn(&mut app);
         let _answer = ask(&mut app, &tx, "bash");
         let approval_screen = screen(&mut app, 80, 24).join("\n");
-        assert!(!approval_screen.contains("$0.42"), "{approval_screen}");
-        assert!(!app.usage_meter.contains(Position::new(74, 19)));
+        assert!(!approval_screen.contains("93.5k"), "{approval_screen}");
+        assert!(!app.usage_meter.contains(Position::new(meter_col, 19)));
         app.answer(Choice::Deny);
         tx.send(AgentEvent::Done).unwrap();
         pump(&mut app);
-        assert!(input_top_row(&mut app, 80).ends_with("─ $0.42 ─╮"));
+        assert!(input_top_row(&mut app, 80).ends_with(tokens));
     }
 
     #[test]
@@ -4574,32 +4656,37 @@ mod tests {
         );
         pump(&mut app);
 
-        // Wide enough for both "thinking" and the meter with at least one border cell between them
+        // Wide enough for the status, the cost and the model with at least one border cell between them
         let wide = input_top_row(&mut app, 80);
-        assert!(wide.contains("thinking"), "{wide}");
-        assert!(wide.ends_with("─ 48.2k tokens ─╮"), "{wide}");
+        assert!(wide.contains("waiting"), "{wide}");
+        assert!(wide.ends_with("─ $0.19 ─ opus 5.5 high ─╮"), "{wide}");
 
-        // Narrower than thinking + gap + meter: thinking stays, meter hides cleanly
+        // Narrower than all of them: the status stays, the cost hides cleanly, then the model
         let narrow = input_top_row(&mut app, 45);
-        assert!(narrow.contains("thinking"), "{narrow}");
-        assert!(!narrow.contains("48.2k"), "{narrow}");
+        assert!(narrow.contains("waiting"), "{narrow}");
+        assert!(
+            !narrow.contains("$0.19") && narrow.contains(" opus 5.5 "),
+            "{narrow}"
+        );
         assert!(narrow.starts_with('╭') && narrow.ends_with('╮'), "{narrow}");
 
-        // Sweep all narrow widths with and without thinking: corners never break and labels never touch
+        // Sweep all narrow widths with and without the status: corners never break and labels never touch
         for width in 4..=80 {
             let row = input_top_row(&mut app, width);
             let chars: Vec<char> = row.chars().collect();
             assert_eq!(chars[0], '╭', "{width}: {row}");
             assert_eq!(chars[chars.len() - 1], '╮', "{width}: {row}");
-            if let (Some(cancel), Some(meter)) = (row.find("cancel "), row.find(" 48.2k")) {
-                assert!(cancel + "cancel ".len() < meter, "{width}: {row}");
+            for label in [" $0.19", " opus"] {
+                if let (Some(cancel), Some(at)) = (row.find("cancel "), row.find(label)) {
+                    assert!(cancel + "cancel ".len() < at, "{width}: {row}");
+                }
             }
         }
         tx.send(AgentEvent::Done).unwrap();
         pump(&mut app);
-        // Without thinking, " 48.2k tokens " (14 cells) needs 18 columns (2 corners + 2 dashes + 14)
-        assert!(!input_top_row(&mut app, 17).contains("48.2k"));
-        assert_eq!(input_top_row(&mut app, 18), "╭─ 48.2k tokens ─╮");
+        // Without the status, " $0.19 " and " opus 5.5 high " (7 + 15 cells and one between) need 27 columns
+        assert!(!input_top_row(&mut app, 26).contains("$0.19"));
+        assert_eq!(input_top_row(&mut app, 27), "╭─ $0.19 ─ opus 5.5 high ─╮");
     }
 
     #[test]
@@ -4619,21 +4706,21 @@ mod tests {
         tx.send(AgentEvent::Done).unwrap();
         pump(&mut app);
 
-        let tokens_screen = screen(&mut app, 80, 24);
-        assert!(tokens_screen[19].ends_with("─ 93.5k tokens ─╮"));
+        let cost_screen = screen(&mut app, 80, 24);
+        assert!(cost_screen[19].ends_with("─ $0.42 ─ opus 5.5 high ─╮"));
 
-        let meter_col = tokens_screen[19][..tokens_screen[19].find("93.5k").unwrap()]
+        let meter_col = cost_screen[19][..cost_screen[19].find("$0.42").unwrap()]
             .chars()
             .count() as u16;
         mouse(&mut app, MouseEventKind::Moved, meter_col, 19);
         let tooltip_screen = screen(&mut app, 80, 24);
         assert!(tooltip_screen.iter().any(|r| r.contains("Session usage")));
 
-        // Move off, click to switch to cost view
+        // Move off, click to switch to tokens
         click(&mut app, meter_col, 19);
         mouse(&mut app, MouseEventKind::Moved, 5, 5);
-        let cost_screen = screen(&mut app, 80, 24);
-        assert!(cost_screen[19].ends_with("─ $0.42 ─╮"));
+        let tokens_screen = screen(&mut app, 80, 24);
+        assert!(tokens_screen[19].ends_with("─ 93.5k tokens ─ opus 5.5 high ─╮"));
 
         if std::env::var_os("CAPY_PRINT_CAPTURES").is_some() {
             println!("=== TOKENS VIEW (80x24) ===");
@@ -4654,6 +4741,7 @@ mod tests {
     #[test]
     fn command_popup_wins_over_usage_tooltip() {
         let mut app = App::new().unwrap();
+        app.usage_meter.view = UsageView::Tokens;
         use_model(&mut app, "anthropic/claude-opus-5-5");
         let tx = start_turn(&mut app);
         send_usage(
@@ -4683,7 +4771,7 @@ mod tests {
         let text = with_popup.join("\n");
         assert!(text.contains("Command Palette"), "{text}");
         assert!(!text.contains("Session usage"), "{text}");
-        assert!(with_popup[19].ends_with("─ 12.0k tokens ─╮"), "{text}");
+        assert!(with_popup[19].contains("─ 12.0k tokens ─"), "{text}");
 
         // Dismissing the popup lets the hovered tooltip show again
         key(&mut app, KeyCode::Esc);

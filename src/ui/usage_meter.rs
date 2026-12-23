@@ -1,20 +1,20 @@
-//! Session token usage and estimated cost, shown on the right of the input box's top border.
+//! Session token usage and estimated cost, shown on the input box's top border, left of the model.
 //!
-//! In front of it is how full the model's context window is (`41% · 1.2M tokens`), if its size is known.
-//! Click to toggle between compact tokens (`48.2k tokens`) and estimated USD cost (`$0.42`).
-//! Hover shows a breakdown card above the input box (input, cache write, cache read, output, and per model
-//! when more than one model was used). It only takes plain counts and list prices, not the model table's Model type
+//! Click to toggle between estimated USD cost (`$0.42`) and compact tokens (`48.2k tokens`).
+//! Hover shows a breakdown card above the input box (how full the context window is, input, cache write, cache
+//! read, output, and per model when more than one model was used). It only takes plain counts and list prices, not
+//! the model table's Model type
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget};
 use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthStr;
 
-use super::theme::{ACCENT, ERROR, MUTED, USAGE_COST, USAGE_DIM, USAGE_METER, WARNING};
+use super::theme::{ACCENT, MUTED, USAGE_COST, USAGE_DIM, USAGE_METER};
 use crate::llm::{Price, Usage};
 use crate::session::ContextInfo;
 
@@ -37,8 +37,8 @@ pub struct ModelUsage<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageView {
-    #[default]
     Tokens,
+    #[default]
     Cost,
 }
 
@@ -128,53 +128,40 @@ impl UsageMeter {
         self.pressed = false;
     }
 
-    /// What it says, the longest form first, with one blank cell on each side so it reads clearly against the border
-    /// and is easier to click. Empty when there is nothing to show
-    fn labels(&self, models: &[ModelUsage<'_>]) -> Vec<Line<'static>> {
+    /// What it says, with one blank cell on each side so it reads clearly against the border and is easier to click.
+    /// None when there is nothing to show
+    fn label(&self, models: &[ModelUsage<'_>]) -> Option<Line<'static>> {
         let total_tokens = sum_usage(models).total();
         if total_tokens == 0 && self.web_requests == 0 {
-            return Vec::new();
+            return None;
         }
+        let tokens = (format_tokens(total_tokens), USAGE_METER);
         let (label, color) = match self.view {
-            UsageView::Tokens => (format_tokens(total_tokens), USAGE_METER),
-            UsageView::Cost => {
-                let cost = total_cost(models, self.web_requests);
-                (format_cost(cost), USAGE_COST)
-            }
+            UsageView::Tokens => tokens,
+            // Without any price there is no cost to show: the tokens stand in
+            UsageView::Cost => match total_cost(models, self.web_requests) {
+                Cost::Unknown => tokens,
+                cost => (format_cost(cost), USAGE_COST),
+            },
         };
-        let style = |style: Style| match self.hovered {
+        let style = match self.hovered {
             true => Style::new().fg(ACCENT).bold(),
-            false => style,
+            false => Style::new().fg(color),
         };
-        let quiet = style(Style::new().fg(color));
-        let Some((full, color)) = self.context.as_ref().and_then(fullness) else {
-            return vec![Line::styled(format!(" {label} "), quiet)];
-        };
-        let full = Span::styled(full, style(Style::new().fg(color).bold()));
-        let edge = || Span::styled(" ", quiet);
-        vec![
-            Line::from(vec![
-                edge(),
-                full.clone(),
-                Span::styled(format!(" · {label}"), quiet),
-                edge(),
-            ]),
-            Line::from(vec![edge(), full, edge()]),
-        ]
+        Some(Line::styled(format!(" {label} "), style))
     }
 
-    /// The cells it takes in each of its forms, the longest first; empty when there is nothing to show
-    pub fn widths(&self, models: &[ModelUsage<'_>]) -> Vec<u16> {
-        let labels = self.labels(models);
-        labels.iter().map(|label| label.width() as u16).collect()
+    /// The cells it takes; None when there is nothing to show
+    pub fn width(&self, models: &[ModelUsage<'_>]) -> Option<u16> {
+        self.label(models).map(|label| label.width() as u16)
     }
 
     /// Draw on the input box's top border row, right-aligned.
-    /// border is the available slice (already clear of the corners and any "thinking" text on the left).
+    /// border is the available slice (already clear of the model and any status on the left).
     /// Before the first usage arrives, or when there isn't enough room, nothing is drawn
     pub fn render(&mut self, models: &[ModelUsage<'_>], border: Rect, buf: &mut Buffer) {
-        let mut labels = self.labels(models).into_iter();
-        let Some(label) = labels.find(|label| label.width() <= border.width.into()) else {
+        let label = self.label(models);
+        let Some(label) = label.filter(|label| label.width() <= border.width.into()) else {
             self.area = Rect::default();
             return;
         };
@@ -397,24 +384,6 @@ impl UsageMeter {
             buf[target] = cell;
         }
     }
-}
-
-/// Without a trigger of its own the meter is red from here, and yellow this many points before
-const FULL: u8 = 80;
-const NEARLY: u8 = 20;
-
-/// How full the window is, and in which colour. None when its size isn't known
-fn fullness(context: &ContextInfo) -> Option<(String, Color)> {
-    let window = context.window.filter(|&window| window > 0)?;
-    let percent = context.used.saturating_mul(100) / window;
-    let full = u64::from(context.at.unwrap_or(FULL));
-    let color = match percent {
-        p if p >= full => ERROR,
-        p if p + u64::from(NEARLY) >= full => WARNING,
-        _ => USAGE_METER,
-    };
-    let about = if context.estimated { "~" } else { "" };
-    Some((format!("{about}{percent}%"), color))
 }
 
 /// The card's first line: `context 412,000 of 1,000,000 · compacts at 80%`
@@ -750,7 +719,10 @@ mod tests {
 
     #[test]
     fn empty_session_draws_nothing_and_narrow_border_hides() {
-        let mut meter = UsageMeter::default();
+        let mut meter = UsageMeter {
+            view: UsageView::Tokens,
+            ..UsageMeter::default()
+        };
         let screen = Rect::new(0, 0, 80, 24);
         let border = Rect::new(2, 19, 76, 1);
         let mut buf = Buffer::empty(screen);
@@ -782,34 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn the_percentage_changes_colour_towards_the_trigger() {
-        let of = |used, at| fullness(&context(used, Some(1_000), at)).unwrap();
-        for (used, at, text, color) in [
-            (0, Some(80), "0%", USAGE_METER),
-            (599, Some(80), "59%", USAGE_METER),
-            (600, Some(80), "60%", WARNING),
-            (799, Some(80), "79%", WARNING),
-            (800, Some(80), "80%", ERROR),
-            (1_200, Some(80), "120%", ERROR),
-            (300, Some(50), "30%", WARNING),
-            (500, Some(50), "50%", ERROR),
-            // Small triggers have no room for a quiet part
-            (0, Some(10), "0%", WARNING),
-            (590, None, "59%", USAGE_METER),
-            (800, None, "80%", ERROR),
-        ] {
-            assert_eq!(of(used, at), (text.to_string(), color), "{used} at {at:?}");
-        }
-        assert_eq!(fullness(&context(5, None, Some(80))), None);
-        let estimated = ContextInfo {
-            estimated: true,
-            ..context(41, Some(1_000), None)
-        };
-        assert_eq!(fullness(&estimated).unwrap().0, "~4%");
-    }
-
-    #[test]
-    fn the_percentage_stands_before_the_count_and_outlasts_it() {
+    fn the_card_says_how_full_the_window_is() {
         let mut meter = UsageMeter {
             context: Some(context(680_000, Some(1_000_000), Some(80))),
             ..UsageMeter::default()
@@ -825,14 +770,10 @@ mod tests {
         let screen = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(screen);
         meter.render(&models, Rect::new(2, 19, 76, 1), &mut buf);
+        // The border has the cost only
         let row = rows(&buf, screen)[19].clone();
-        assert!(row.contains(" 68% · 2.4M tokens "), "{row}");
-        let at = meter.area.x + 1;
-        assert_eq!(buf[(at, 19)].fg, WARNING);
-        assert!(buf[(at, 19)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(at + 4, 19)].fg, USAGE_METER);
+        assert_eq!(row.trim(), "$9.60");
 
-        // The card says it in tokens
         for (window, at, line) in [
             (
                 Some(1_000_000),
@@ -851,20 +792,6 @@ mod tests {
             let text = rows(&buf, screen).join("\n");
             assert!(text.contains(line), "{text}");
         }
-
-        // A click still changes the other part only
-        meter.context = Some(context(680_000, Some(1_000_000), None));
-        meter.view = UsageView::Cost;
-        let mut buf = Buffer::empty(screen);
-        meter.render(&models, Rect::new(2, 19, 76, 1), &mut buf);
-        assert!(rows(&buf, screen)[19].contains(" 68% · $9.60 "));
-
-        let mut buf = Buffer::empty(screen);
-        meter.render(&models, Rect::new(2, 19, 10, 1), &mut buf);
-        assert_eq!(rows(&buf, screen)[19].trim(), "68%");
-        assert_eq!(meter.area.width, 5);
-        meter.render(&models, Rect::new(2, 19, 4, 1), &mut buf);
-        assert!(meter.area.is_empty());
     }
 
     #[test]
@@ -883,22 +810,22 @@ mod tests {
         }];
         let mut buf = Buffer::empty(screen);
         meter.render(&models, border, &mut buf);
-        assert!(rows(&buf, screen)[19].contains(" 101.0k tokens "));
+        assert!(rows(&buf, screen)[19].contains(" $0.42 "));
         let hit_x = meter.area.x + 2;
 
-        // Press and release on the meter toggles to cost view
+        // Press and release on the meter toggles to tokens
         assert!(!meter.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit_x, 19)));
         assert!(meter.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), hit_x, 19)));
-        assert_eq!(meter.view, UsageView::Cost);
+        assert_eq!(meter.view, UsageView::Tokens);
 
         // Hiding clears area/hover but preserves the chosen view for the session
         meter.hide();
         assert!(meter.area.is_empty());
-        assert_eq!(meter.view, UsageView::Cost);
+        assert_eq!(meter.view, UsageView::Tokens);
 
         let mut buf = Buffer::empty(screen);
         meter.render(&models, border, &mut buf);
-        assert!(rows(&buf, screen)[19].contains(" $0.42 "));
+        assert!(rows(&buf, screen)[19].contains(" 101.0k tokens "));
     }
 
     #[test]

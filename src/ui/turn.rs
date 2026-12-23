@@ -1,8 +1,9 @@
 //! Turns the session's events into what the message area shows.
 //!
 //! A model request grows on screen like this:
-//! the input box shows elapsed time until the first text or tool call. Thinking stays out of the message area
-//! -> reply text (shown as it arrives) -> one entry per tool call (the result is filled in when it comes back)
+//! the input box says what the request is doing (waiting, thinking, writing) and for how long. Thinking stays out of
+//! the message area -> reply text (shown as it arrives) -> one entry per tool call (the result is filled in when it
+//! comes back)
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -14,11 +15,26 @@ use crate::compact::Trigger;
 use crate::llm::StopReason;
 use crate::session::{CallInfo, EndReason, InProgress, Outcome};
 
+/// What the turn does now, for the input box's top border
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// The request is sent and nothing came back yet: connecting to the server, or it hasn't started
+    Waiting,
+    /// The model thinks; the thinking isn't shown
+    Thinking,
+    /// Reply text streams in
+    Writing,
+    /// The model writes a call of this tool: its arguments stream in
+    Calling(String),
+    /// This tool runs
+    Running(String),
+}
+
 #[derive(Default)]
 pub struct TurnView {
-    /// The request was sent and nothing visible has come out yet (waiting, or thinking): since when.
-    /// The input border shows "waiting" when thinking is disabled and "thinking" otherwise.
-    thinking_since: Option<Instant>,
+    /// What the turn does now, and since when: the request's start, or the tool's.
+    /// None between those, and while nothing runs
+    phase: Option<(Phase, Instant)>,
     /// The conversation is being summarized: since when
     compacting_since: Option<Instant>,
     /// Reply text being streamed: (message index, text received)
@@ -35,10 +51,22 @@ pub struct TurnView {
 impl TurnView {
     /// A model request starts
     pub fn request_start(&mut self) {
-        self.thinking_since = Some(Instant::now());
+        self.phase = Some((Phase::Waiting, Instant::now()));
         self.compacting_since = None;
         self.text = None;
         self.started_tools.clear();
+    }
+
+    /// The model thinks in this request
+    pub fn thinking(&mut self) {
+        self.set_phase(Phase::Thinking);
+    }
+
+    /// What the request does now. It keeps its start time; outside a request nothing changes
+    fn set_phase(&mut self, phase: Phase) {
+        if let Some((now, _)) = &mut self.phase {
+            *now = phase;
+        }
     }
 
     /// This client attached in the middle of a turn: show the request being streamed as far as it is. After a
@@ -55,8 +83,11 @@ impl TurnView {
         if progress.request.is_none() {
             return;
         }
-        self.thinking_since =
-            Instant::now().checked_sub(Duration::from_millis(progress.elapsed_ms));
+        let since = Instant::now().checked_sub(Duration::from_millis(progress.elapsed_ms));
+        self.phase = since.map(|since| (Phase::Waiting, since));
+        if progress.thinking {
+            self.thinking();
+        }
         if !progress.partial_text.is_empty() {
             if let Some((_, shown)) = &mut self.text {
                 shown.clear();
@@ -66,19 +97,20 @@ impl TurnView {
         for name in progress.started_tools.iter().skip(self.started_tools.len()) {
             self.tool_call_start(messages, name.clone());
         }
-        if self.text.is_some() || !self.started_tools.is_empty() {
-            self.thinking_since = None;
+        if let Some(name) = progress.started_tools.last() {
+            self.set_phase(Phase::Calling(name.clone()));
         }
     }
 
-    /// Elapsed seconds before the first visible output. None hides the status.
-    pub fn thinking_seconds(&self) -> Option<u64> {
-        Some(self.thinking_since?.elapsed().as_secs())
+    /// What the turn does now, and for how many seconds. None hides the status
+    pub fn phase(&self) -> Option<(&Phase, u64)> {
+        let (phase, since) = self.phase.as_ref()?;
+        Some((phase, since.elapsed().as_secs()))
     }
 
     /// The model starts to summarize the conversation
     pub fn compaction_started(&mut self) {
-        self.thinking_since = None;
+        self.phase = None;
         self.compacting_since = Some(Instant::now());
     }
 
@@ -124,7 +156,8 @@ impl TurnView {
     /// How long until a time that is shown changes
     pub fn next_second(&self) -> Option<Duration> {
         let command = self.command.as_ref().map(|(_, since, _)| *since);
-        let waiting = self.compacting_since.or(self.thinking_since);
+        let phase = self.phase.as_ref().map(|(_, since)| *since);
+        let waiting = self.compacting_since.or(phase);
         let elapsed = waiting.or(command)?.elapsed();
         Some(Duration::from_secs(elapsed.as_secs() + 1) - elapsed)
     }
@@ -132,7 +165,7 @@ impl TurnView {
     /// A piece of reply text. The thinking isn't shown (it's too long, and the session doesn't send it); the
     /// "thinking" above the input is the only sign
     pub fn text_delta(&mut self, messages: &mut MessageList, delta: String) {
-        self.thinking_since = None;
+        self.set_phase(Phase::Writing);
         match &mut self.text {
             Some((index, text)) => {
                 text.push_str(&delta);
@@ -147,7 +180,7 @@ impl TurnView {
 
     /// A tool call has started; its arguments are still on the way
     pub fn tool_call_start(&mut self, messages: &mut MessageList, name: String) {
-        self.thinking_since = None;
+        self.set_phase(Phase::Calling(name.clone()));
         let index = messages.push(Role::Tool, format!("{name} …"));
         self.started_tools.push((index, name));
     }
@@ -160,7 +193,8 @@ impl TurnView {
         stop: &StopReason,
         tool_calls: &[CallInfo],
     ) {
-        self.thinking_since = None;
+        // The calls run next, or the turn ends
+        self.phase = None;
 
         let mut text = reply_text.to_string();
         if let Some(notice) = stop_notice(stop) {
@@ -245,8 +279,12 @@ impl TurnView {
     /// A call runs, since `ago`. A shell command can take long: it shows for how long it has
     pub fn tool_started(&mut self, call_id: String, ago: Duration) {
         let call = self.running_tools.get(&call_id);
-        let is_command = call.is_some_and(|(_, title)| title.split(' ').next() == Some("bash"));
+        // The title starts with the tool's name (tools::describe)
+        let name = call.and_then(|(_, title)| title.split_whitespace().next());
+        let is_command = name == Some("bash");
         let since = Instant::now().checked_sub(ago);
+        let running = Phase::Running(name.unwrap_or("tool").to_string());
+        self.phase = since.map(|since| (running, since));
         self.command = since.filter(|_| is_command).map(|at| (call_id, at, 0));
     }
 
@@ -277,6 +315,9 @@ impl TurnView {
         detail: Option<String>,
     ) {
         if let Some((index, title)) = self.running_tools.remove(call_id) {
+            if matches!(self.phase, Some((Phase::Running(_), _))) {
+                self.phase = None;
+            }
             let summary = summary.unwrap_or_default();
             messages.set_text(index, format!("{title}\n{summary}"));
             messages.finish(index);
@@ -287,7 +328,7 @@ impl TurnView {
     }
 
     pub fn error(&mut self, messages: &mut MessageList, error: &str, reason: Option<EndReason>) {
-        self.thinking_since = None;
+        self.phase = None;
         self.compacting_since = None;
         if reason == Some(EndReason::ContextFull) {
             // It says what to do, in whole sentences

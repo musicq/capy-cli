@@ -294,6 +294,41 @@ fn cancel_mid_stream_stops_the_request() {
 }
 
 #[test]
+fn thinking_is_told_once_per_request_and_to_a_client_that_attaches() {
+    let (mut h, _) = Harness::scripted(&script(&[
+        json!({"events": [{"thinking": "a"}, {"thinking": "b"}, {"text": "Looking."},
+            {"tool_call": {"id": "c1", "name": "ls", "arguments": {}}}]}),
+        json!({"events": [{"text": "no thinking "}, {"thinking": "c"}, {"pause_ms": 60_000}]}),
+    ]));
+    h.send("look").unwrap();
+    let events = h.until(|event| matches!(event, Event::RequestStarted { request: 2, .. }));
+    let thinking = |events: &[Event]| {
+        let started = |event: &&Event| matches!(event, Event::ThinkingStarted);
+        events.iter().filter(started).count()
+    };
+    assert_eq!(thinking(&events), 1, "{events:?}");
+    let at = |name: &str| names(&events).iter().position(|n| n == name).unwrap();
+    assert!(at("thinking_started") < at("text_delta"));
+    let events = h.until(|event| matches!(event, Event::ThinkingStarted));
+    assert_eq!(thinking(&events), 1);
+    let attach = Attach {
+        resume_after: None,
+        replay: true,
+        approvals: true,
+        queue: 1_000,
+    };
+    let engine = h.client.engine().clone();
+    let attached = h.runtime.block_on(engine.attach(attach)).unwrap();
+    let Event::Synced { turn: Some(turn) } = &attached.synced else {
+        panic!("{:?}", attached.synced);
+    };
+    assert_eq!(turn.request, Some(2));
+    assert!(turn.thinking);
+    h.client.blocking(Command::TurnCancel).unwrap();
+    assert_eq!(ended(&h.turn()).0, Outcome::Cancelled);
+}
+
+#[test]
 fn cancel_gives_unfinished_calls_a_result() {
     let dir = tempfile::tempdir().unwrap();
     let (mut h, _) = Harness::scripted(&script(&[

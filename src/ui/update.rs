@@ -122,12 +122,12 @@ impl Updates {
         self.ready.as_ref().map(|version| format!(" ↑ {version} "))
     }
 
-    /// The cells the label takes from the model label, the piece of border between them included. 0 = no label
+    /// The cells the label takes, a piece of border next to it included. 0 = no label
     pub fn width(&self) -> u16 {
         self.text().map_or(0, |text| text.width() as u16 + 1)
     }
 
-    /// Draw the label at the left of `border`, what the model label left free. Not drawn if it doesn't fit
+    /// Draw the label at the left of `border`, after its first cell. Not drawn if it doesn't fit
     pub fn render(&mut self, border: Rect, buf: &mut Buffer) {
         self.area = Rect::default();
         let Some(text) = self.text().filter(|_| self.width() <= border.width) else {

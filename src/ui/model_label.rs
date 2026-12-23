@@ -1,8 +1,7 @@
-//! The current model, shown as a quiet label on the left of the input box's bottom border.
+//! The current model, shown as a quiet label in the right corner of the input box's top border: `opus 5.5 high`.
 //!
-//! It has the whole border row to itself. Hover shows the hand pointer, press and release both on it is a click,
-//! and clicking it opens the model page like `/model` does.
-//! It only gets plain strings, so it doesn't depend on the model table's types
+//! Hover shows the hand pointer, press and release both on it is a click, and clicking it opens the model page like
+//! `/model` does. It only gets plain strings, so it doesn't depend on the model table's types
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -16,18 +15,13 @@ use super::theme::{ACCENT, MODEL_LABEL};
 
 /// What the label shows, as plain strings. App fills it in from the current model at render time
 pub struct ModelName<'a> {
-    /// The vendor, e.g. "anthropic"; dropped first when there's no room
-    pub provider: &'a str,
-    /// The model name, e.g. "claude-opus-5-5"; the part that stays longest
+    /// The model's id, e.g. "claude-opus-5-5"; shown short (`opus 5.5`)
     pub id: &'a str,
     /// Thinking effort, e.g. "high". None = not shown
     pub effort: Option<&'a str>,
 }
 
-/// Fewest characters of the id kept when cutting it (the "…" comes on top); with less room the label hides
-const MIN_ID_CHARS: usize = 4;
-
-/// The model label on the left of the input box's bottom border. It remembers where it was drawn
+/// The model label in the right corner of the input box's top border. It remembers where it was drawn
 /// and whether it's hovered or pressed, so App keeps one around
 #[derive(Default)]
 pub struct ModelLabel {
@@ -43,6 +37,11 @@ impl ModelLabel {
     /// Whether the mouse is over the label. Used to switch to the hand pointer
     pub fn contains(&self, pos: Position) -> bool {
         self.area.contains(pos)
+    }
+
+    /// Whether a click started on the label and hasn't been released yet
+    pub fn is_pressed(&self) -> bool {
+        self.pressed
     }
 
     /// Handle a mouse event. Returns true when the user clicked, meaning the models should be listed
@@ -69,38 +68,23 @@ impl ModelLabel {
         *self = Self::default();
     }
 
-    /// Draw on the input box's bottom border row, left-aligned. border is the drawable range without the rounded corners
-    pub fn render(&mut self, name: &ModelName, border: Rect, buf: &mut Buffer) {
+    /// Draw on the input box's top border row, right-aligned. border is the drawable range without the rounded
+    /// corners. Returns the cells used: 0 when there's no room
+    pub fn render(&mut self, name: &ModelName, border: Rect, buf: &mut Buffer) -> u16 {
         let Some(line) = self.line(name, border.width) else {
             self.area = Rect::default();
-            return;
+            return 0;
         };
-        self.area = Rect::new(border.x, border.y, line.width() as u16, 1);
+        let width = line.width() as u16;
+        self.area = Rect::new(border.right() - width, border.y, width, 1);
         line.render(self.area, buf);
+        width
     }
 
-    /// The same, leaving `reserved` cells to its right free if the label still fits then: another label goes there.
-    /// Returns the cells used; more than border.width - reserved means there is no room for the other one
-    pub fn render_beside(
-        &mut self,
-        name: &ModelName,
-        border: Rect,
-        reserved: u16,
-        buf: &mut Buffer,
-    ) -> u16 {
-        let mut room = border;
-        room.width = border.width.saturating_sub(reserved);
-        if self.line(name, room.width).is_none() {
-            room = border;
-        }
-        self.render(name, room, buf);
-        self.area.width
-    }
-
-    /// The longest form that fits in room cells, padded with one blank cell on each side.
-    /// In order: provider/id · effort, id · effort, id, then the id cut with "…"; None if not even that fits
+    /// The longest form that fits in room cells, padded with one blank cell on each side:
+    /// `opus 5.5 high`, then `opus 5.5`; None if not even that fits
     fn line(&self, name: &ModelName, room: u16) -> Option<Line<'static>> {
-        // The id carries the label; the provider and effort are quieter still
+        // The name carries the label; the effort is quieter still
         let (main, quiet) = if self.hovered {
             let accent = Style::new().fg(ACCENT).bold();
             (accent, accent)
@@ -108,48 +92,55 @@ impl ModelLabel {
             let main = Style::new().fg(MODEL_LABEL);
             (main, main.add_modifier(Modifier::DIM))
         };
-        let provider = (!name.provider.is_empty()).then(|| format!("{}/", name.provider));
-        let effort = name.effort.map(|effort| format!(" · {effort}"));
-        let candidates = [
-            (provider.as_deref(), effort.as_deref()),
-            (None, effort.as_deref()),
-            (None, None),
-        ];
-        let room = usize::from(room);
-        for (provider, effort) in candidates {
-            let parts = [provider, Some(name.id), effort];
-            let width: usize = parts.iter().flatten().map(|p| p.width()).sum();
-            if width + 2 <= room {
-                let styles = [quiet, main, quiet];
-                let mut spans = vec![Span::styled(" ", main)];
-                for (part, style) in parts.into_iter().zip(styles) {
-                    if let Some(part) = part {
-                        spans.push(Span::styled(part.to_string(), style));
-                    }
-                }
-                spans.push(Span::styled(" ", main));
-                return Some(Line::from(spans));
+        let short = short_name(name.id);
+        let effort = name.effort.map(|effort| format!(" {effort}"));
+        for effort in [effort.as_deref(), None] {
+            let width = short.width() + effort.map_or(0, str::width);
+            if width + 2 > usize::from(room) {
+                continue;
             }
-        }
-        // Cut the id: blank, as many characters as fit, "…", blank
-        let mut cut = String::new();
-        let mut chars = 0;
-        for ch in name.id.chars() {
-            // 3 = the two blanks and the "…"
-            if cut.width() + ch.to_string().width() + 3 > room {
-                break;
+            let mut spans = vec![Span::styled(format!(" {short}"), main)];
+            if let Some(effort) = effort {
+                spans.push(Span::styled(effort.to_string(), quiet));
             }
-            cut.push(ch);
-            chars += 1;
+            spans.push(Span::styled(" ", main));
+            return Some(Line::from(spans));
         }
-        if chars < MIN_ID_CHARS {
-            return None;
+        None
+    }
+}
+
+/// A model's id the way people say it: `claude-opus-5-5` is `opus 5.5`, `deepseek-v4-pro` is `deepseek v4 pro`.
+/// Words are split at "-", numbers next to each other become one version, and a release date at the end goes
+pub fn short_name(id: &str) -> String {
+    let rest = id.strip_prefix("claude-").unwrap_or(id);
+    let mut parts: Vec<&str> = rest.split('-').filter(|part| !part.is_empty()).collect();
+    // `claude-sonnet-4-5-20250929`
+    if parts.len() > 1
+        && parts
+            .last()
+            .is_some_and(|last| last.len() == 8 && last.bytes().all(|b| b.is_ascii_digit()))
+    {
+        parts.pop();
+    }
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let mut short = String::new();
+    let mut previous: Option<&str> = None;
+    for part in parts {
+        if let Some(previous) = previous {
+            short.push(if number(previous) && number(part) {
+                '.'
+            } else {
+                ' '
+            });
         }
-        Some(Line::from(vec![
-            Span::styled(" ", main),
-            Span::styled(format!("{cut}…"), main),
-            Span::styled(" ", main),
-        ]))
+        short.push_str(part);
+        previous = Some(part);
+    }
+    if short.is_empty() {
+        id.to_string()
+    } else {
+        short
     }
 }
 
@@ -159,7 +150,6 @@ mod tests {
     use ratatui::crossterm::event::KeyModifiers;
 
     const OPUS: ModelName = ModelName {
-        provider: "anthropic",
         id: "claude-opus-5-5",
         effort: Some("high"),
     };
@@ -169,54 +159,55 @@ mod tests {
     }
 
     #[test]
-    fn shortens_provider_then_effort_then_cuts_then_hides() {
+    fn short_names() {
+        for (id, short) in [
+            ("claude-opus-5-5", "opus 5.5"),
+            ("claude-haiku-5-5", "haiku 5.5"),
+            ("claude-sonnet-4-5-20250929", "sonnet 4.5"),
+            ("deepseek-flash", "deepseek flash"),
+            ("deepseek-v4-pro", "deepseek v4 pro"),
+            ("gpt-5.1-codex", "gpt 5.1 codex"),
+            ("team/model", "team/model"),
+            ("claude-", "claude-"),
+        ] {
+            assert_eq!(short_name(id), short, "{id}");
+        }
+    }
+
+    #[test]
+    fn drops_the_effort_then_hides() {
         let label = ModelLabel::default();
-        let full = " anthropic/claude-opus-5-5 · high ";
+        let full = " opus 5.5 high ";
         assert_eq!(text(&label, &OPUS, 80).as_deref(), Some(full));
         assert_eq!(
             text(&label, &OPUS, full.width() as u16).as_deref(),
             Some(full)
         );
-        let short = " claude-opus-5-5 · high ";
         assert_eq!(
             text(&label, &OPUS, full.width() as u16 - 1).as_deref(),
-            Some(short)
+            Some(" opus 5.5 ")
         );
-        assert_eq!(
-            text(&label, &OPUS, short.width() as u16 - 1).as_deref(),
-            Some(" claude-opus-5-5 ")
-        );
-        assert_eq!(text(&label, &OPUS, 16).as_deref(), Some(" claude-opus-5… "));
-        // 4 characters of the id and the "…" are the least it shows
-        assert_eq!(text(&label, &OPUS, 7).as_deref(), Some(" clau… "));
-        assert_eq!(text(&label, &OPUS, 6), None);
+        assert_eq!(text(&label, &OPUS, 10).as_deref(), Some(" opus 5.5 "));
+        assert_eq!(text(&label, &OPUS, 9), None);
         assert_eq!(text(&label, &OPUS, 0), None);
-    }
-
-    #[test]
-    fn no_effort_no_dot() {
         let name = ModelName {
             effort: None,
             ..OPUS
         };
-        assert_eq!(
-            text(&ModelLabel::default(), &name, 80).as_deref(),
-            Some(" anthropic/claude-opus-5-5 ")
-        );
+        assert_eq!(text(&label, &name, 80).as_deref(), Some(" opus 5.5 "));
     }
 
     #[test]
-    fn fits_the_border() {
+    fn sits_in_the_right_corner() {
         let mut label = ModelLabel::default();
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
-        // 21 cells: provider and effort don't fit, the id does
-        label.render(&OPUS, Rect::new(2, 9, 21, 1), &mut buf);
-        assert_eq!(label.area, Rect::new(2, 9, 17, 1));
-        let row: String = (0..40).map(|x| buf[(x, 9)].symbol()).collect();
-        assert_eq!(row.trim_end(), "   claude-opus-5-5");
+        assert_eq!(label.render(&OPUS, Rect::new(2, 0, 36, 1), &mut buf), 15);
+        assert_eq!(label.area, Rect::new(23, 0, 15, 1));
+        let row: String = (0..40).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(row.trim_start(), "opus 5.5 high   ");
         // No room: nothing drawn, no mouse area
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
-        label.render(&OPUS, Rect::new(2, 9, 6, 1), &mut buf);
+        assert_eq!(label.render(&OPUS, Rect::new(2, 0, 6, 1), &mut buf), 0);
         assert!(label.area.is_empty());
         assert!(buf.content.iter().all(|cell| cell.symbol() == " "));
     }
@@ -232,12 +223,13 @@ mod tests {
             row: 9,
             modifiers: KeyModifiers::NONE,
         };
-        assert!(!label.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5)));
-        assert!(label.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5)));
-        assert!(!label.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5)));
-        assert!(!label.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 39)));
-        label.hide();
-        assert!(!label.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5)));
+        assert!(!label.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30)));
+        assert!(label.is_pressed());
+        assert!(label.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 30)));
+        assert!(!label.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30)));
         assert!(!label.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5)));
+        label.hide();
+        assert!(!label.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30)));
+        assert!(!label.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 30)));
     }
 }

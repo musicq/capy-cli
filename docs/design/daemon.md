@@ -592,6 +592,7 @@ it in the snapshot.
 | `user_message` | yes | `turn`, `shown`, `client_msg_id` | local echo in `App::send` |
 | `turn_started` | yes | `turn`, `model`, `effort` | |
 | `request_started` | no | `turn`, `request` | `AgentEvent::RequestStart` |
+| `thinking_started` | no | | the first `StreamEvent::ThinkingDelta` of a request |
 | `text_delta` | no | `text` | `StreamEvent::TextDelta` |
 | `tool_call_started` | no | `name` | `StreamEvent::ToolCallStart` |
 | `reply` | yes | `text`, `stop`, `tool_calls: [{id, name, arguments, title}]` | `AgentEvent::Reply` |
@@ -608,9 +609,10 @@ it in the snapshot.
 Notes:
 
 - `reply` carries what a client displays. Thinking text, signatures and opaque
-  blocks stay in the daemon. Thinking deltas are not sent (the UI only shows a
-  timer, which runs from `request_started`). A `thinking_text` capability can
-  add them later.
+  blocks stay in the daemon. Thinking deltas are not sent, only
+  `thinking_started` once per request: the UI shows what the request is doing
+  (waiting, thinking, writing) and a timer, which runs from `request_started`.
+  A `thinking_text` capability can add them later.
 - `title`, `summary`, `detail` and `preview` are computed by the daemon with
   `tools::describe` and friends. The client treats them as text. A client
   therefore renders tools it has never heard of (a newer daemon, MCP tools),
@@ -639,7 +641,8 @@ After `welcome` the daemon sends:
    that projects live records.
 2. `synced`, with the in-progress turn if there is one: `turn`, `request`,
    milliseconds since the request started, `partial_text` (the reply text
-   streamed so far), `started_tools` (names), and `pending_approval`.
+   streamed so far), `started_tools` (names), `thinking` (whether the model has
+   thought in it), and `pending_approval`.
 3. Live events.
 
 The client draws once after `synced`. A fresh client builds its message list

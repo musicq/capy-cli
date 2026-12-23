@@ -130,7 +130,7 @@ fn a_click_on_the_label_restarts_and_the_new_client_looks_the_same() {
         }],
         lines: Some(8),
     });
-    app.usage_meter.view = UsageView::Cost;
+    app.usage_meter.view = UsageView::Tokens;
     // Open the run of calls, then its first call, and leave both in view
     app.messages.scroll_up_by(42);
     let rows = screen(&mut app, 100, 40);
@@ -145,10 +145,7 @@ fn a_click_on_the_label_restarts_and_the_new_client_looks_the_same() {
     );
     app.toast = Toast::default();
     let row = bottom_row_of(&mut app);
-    assert!(
-        row.contains("scripted-") && row.contains(" ─ ↑ 0.4.0 ─"),
-        "{row}"
-    );
+    assert!(row.starts_with("╰─ ↑ 0.4.0 ─"), "{row}");
     let before = screen(&mut app, 100, 40);
     assert!(before.iter().any(|row| row.contains("echo one")));
     let top = app.messages.view().scroll;
@@ -195,7 +192,7 @@ fn a_click_on_the_label_restarts_and_the_new_client_looks_the_same() {
     assert_eq!(draft.cursor, (0, 4));
     assert_eq!(draft.images[0].data, "aW1n");
     assert_eq!(draft.lines, Some(8));
-    assert!(after.iter().any(|row| row.contains("─ $0.")));
+    assert!(after.iter().any(|row| row.contains(" tokens ─")));
     assert_eq!(app.toast.text(), None);
 }
 
@@ -241,7 +238,9 @@ fn slash_update_keeps_the_draft_below_it() {
     assert_eq!(app.input.draft().cursor, (0, 0));
     assert!(app.messages.dump().is_empty());
     assert_eq!(app.thread, None);
-    assert!(bottom_row(&mut app, 100).contains("scripted-"));
+    let rows = screen(&mut app, 100, 40);
+    let top = rows.iter().rfind(|row| row.starts_with('╭')).unwrap();
+    assert!(top.contains(" scripted "), "{top}");
 }
 
 #[test]
@@ -557,16 +556,10 @@ fn the_label_gives_way_on_a_narrow_screen() {
     };
     app.request(set).unwrap();
     with_staged(&mut app, &store);
-    assert!(
-        bottom_row(&mut app, 80).starts_with("╰─ anthropic/claude-opus-5-5 · high ─ ↑ 0.4.0 ─")
-    );
-    // The model gets shorter first; then the label goes, and the model has the border to itself again
-    assert!(bottom_row(&mut app, 47).starts_with("╰─ claude-opus-5-5 · high ─ ↑ 0.4.0 ─"));
-    assert_eq!(bottom_row(&mut app, 21), "╰─ clau… ─ ↑ 0.4.0 ─╯");
-    assert_eq!(
-        bottom_row(&mut app, 20),
-        "╰─ claude-opus-… ──╯".replace("-… ──", "-5… ─")
-    );
+    assert!(bottom_row(&mut app, 80).starts_with("╰─ ↑ 0.4.0 ─"));
+    // The label has the bottom border's left end, and goes when it doesn't fit whole
+    assert_eq!(bottom_row(&mut app, 13), "╰─ ↑ 0.4.0 ─╯");
+    assert!(!bottom_row(&mut app, 12).contains('↑'));
     for width in 4..=80 {
         let row = bottom_row(&mut app, width);
         assert_eq!(row.chars().count(), usize::from(width), "{row}");

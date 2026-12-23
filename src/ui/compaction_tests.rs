@@ -72,18 +72,12 @@ fn colour_of(app: &mut App, text: &str) -> Color {
 }
 
 #[test]
-fn it_shows_that_it_runs_and_what_the_keys_do() {
+fn it_shows_that_it_runs() {
     let mut app = App::new().unwrap();
     compacting(&mut app);
     let rows = screen(&mut app, 80, 24);
     let top = &rows[19];
     assert!(top.contains("─ ✻ compacting 0s · esc to cancel ─"), "{top}");
-    assert!(
-        rows[23].contains("Enter steer · Tab queue · Esc cancel ─"),
-        "{rows:#?}"
-    );
-    // Without room only the first hints are left
-    assert!(!screen(&mut app, 40, 24)[23].contains("Esc cancel"));
     assert_eq!(app.status(), Some(Status::Compacting(0)));
     assert!(app.next_wakeup().unwrap() <= Duration::from_secs(1));
 
@@ -91,11 +85,11 @@ fn it_shows_that_it_runs_and_what_the_keys_do() {
     ended(&mut app, Outcome::Completed, None);
     assert_eq!(app.status(), None);
     assert!(app.running.is_none());
-    assert!(screen(&mut app, 80, 24)[23].contains("Enter send"));
+    assert!(!screen(&mut app, 80, 24)[19].contains("compacting"));
 }
 
 #[test]
-fn an_automatic_one_goes_back_to_thinking() {
+fn an_automatic_one_goes_back_to_waiting() {
     let mut app = App::new().unwrap();
     turn(&mut app, None);
     let started = SessionEvent::CompactionStarted {
@@ -105,15 +99,13 @@ fn an_automatic_one_goes_back_to_thinking() {
     event(&mut app, started);
     let rows = screen(&mut app, 80, 24);
     assert!(rows[19].contains("✻ compacting 0s"));
-    // Esc stops the whole turn
-    assert!(rows[23].contains("Esc stop reply"));
     event(&mut app, compacted(Trigger::Auto, None));
     let request = SessionEvent::RequestStarted {
         turn: 2,
         request: 4,
     };
     event(&mut app, request);
-    assert_eq!(app.status(), Some(Status::Thinking(0)));
+    assert_eq!(app.status(), Some(Status::Phase(Phase::Waiting, 0)));
     let text = screen(&mut app, 80, 24).join("\n");
     assert!(
         text.contains("▸ Compacted automatically · 680k → ~38k tokens"),
@@ -207,6 +199,7 @@ fn a_client_that_attaches_shows_the_time_so_far() {
         elapsed_ms: 0,
         partial_text: String::new(),
         started_tools: Vec::new(),
+        thinking: false,
         pending_approval: None,
         tool: None,
         compacting: Some(CompactingInfo {
@@ -217,6 +210,38 @@ fn a_client_that_attaches_shows_the_time_so_far() {
     let turn = Some(Box::new(progress));
     event(&mut app, SessionEvent::Synced { turn });
     assert_eq!(app.status(), Some(Status::Compacting(8)));
+}
+
+#[test]
+fn a_client_that_attaches_sees_what_the_request_does() {
+    for (thinking, text, tools, phase) in [
+        (false, "", vec![], Phase::Waiting),
+        (true, "", vec![], Phase::Thinking),
+        (true, "Let me", vec![], Phase::Writing),
+        (
+            true,
+            "Let me",
+            vec!["ls".to_string()],
+            Phase::Calling("ls".into()),
+        ),
+    ] {
+        let mut app = App::new().unwrap();
+        turn(&mut app, None);
+        let progress = InProgress {
+            turn: 2,
+            request: Some(1),
+            elapsed_ms: 3_200,
+            partial_text: text.into(),
+            started_tools: tools,
+            thinking,
+            pending_approval: None,
+            tool: None,
+            compacting: None,
+        };
+        let turn = Some(Box::new(progress));
+        event(&mut app, SessionEvent::Synced { turn });
+        assert_eq!(app.status(), Some(Status::Phase(phase, 3)));
+    }
 }
 
 #[test]
@@ -286,7 +311,7 @@ fn a_notice_about_it_is_a_warning_and_the_turn_goes_on() {
 }
 
 #[test]
-fn the_border_shows_how_full_the_window_is() {
+fn the_border_leaves_how_full_the_window_is_to_the_card() {
     let mut app = App::new().unwrap();
     let usage = SessionEvent::Usage {
         model: "a/b".into(),
@@ -299,32 +324,18 @@ fn the_border_shows_how_full_the_window_is() {
         price: Price::default(),
     };
     event(&mut app, usage);
-    let context = |used, estimated| {
-        SessionEvent::Context(session::ContextInfo {
-            used,
-            estimated,
-            window: Some(1_000_000),
-            at: Some(80),
-        })
-    };
-    event(&mut app, context(680_000, false));
-    assert!(screen(&mut app, 80, 24)[19].contains("─ 68% · 2.4M tokens ─"));
-    assert_eq!(colour_of(&mut app, "68%"), WARNING);
-    // The status and the percentage matter more than the count
-    turn(&mut app, Some(TurnKind::Compact));
-    let started = SessionEvent::CompactionStarted {
-        trigger: Trigger::Manual,
-        tokens_before: 680_000,
-    };
-    event(&mut app, started);
-    let narrow = screen(&mut app, 46, 24)[19].clone();
-    assert!(
-        narrow.contains("esc to cancel ─") && narrow.contains("─ 68% ─"),
-        "{narrow}"
-    );
-    event(&mut app, context(38_000, true));
-    ended(&mut app, Outcome::Completed, None);
-    assert!(screen(&mut app, 80, 24)[19].contains("─ ~3% · 2.4M tokens ─"));
+    let context = SessionEvent::Context(session::ContextInfo {
+        used: 680_000,
+        estimated: false,
+        window: Some(1_000_000),
+        at: Some(80),
+    });
+    event(&mut app, context);
+    // No price: the tokens stand in for the cost
+    let top = screen(&mut app, 80, 24)[19].clone();
+    assert!(top.contains("─ 2.4M tokens ─ deepseek flash"), "{top}");
+    assert!(!top.contains("68%"), "{top}");
+    assert_eq!(app.usage_meter.context.unwrap().used, 680_000);
 }
 
 #[test]

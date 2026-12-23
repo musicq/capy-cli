@@ -562,7 +562,7 @@ fn a_compacted_thread_goes_on_from_its_summary() {
     tui.shows("a long answer");
     let id = sandbox.thread();
     sandbox.logged("turn 1 ended", 1);
-    tui.shows("Enter send");
+    tui.shows("Ask anything, or type / for commands");
     tui.send("/compact the stars");
     tui.shows("✻ compacting");
     // Written meanwhile: it waits

@@ -101,7 +101,7 @@ fn enter_steers_tab_queues_and_up_takes_the_last_one_back() {
         true,
     );
     let mut app = shared.app();
-    assert!(bottom_row(&mut app, 80).ends_with("─ Enter send ─╯"));
+    assert!(!bottom_row(&mut app, 80).contains("Enter"));
     assert!(text(&mut app).contains("Ask anything, or type / for commands"));
     // Idle, Tab is a key for the text
     key(&mut app, KeyCode::Tab);
@@ -111,11 +111,6 @@ fn enter_steers_tab_queues_and_up_takes_the_last_one_back() {
     send(&mut app, "tell me");
     shows(&mut app, "Half of it");
     assert!(text(&mut app).contains("Type a message while it works"));
-    assert!(
-        bottom_row(&mut app, 80).contains(" Enter steer · Tab queue · Esc stop reply "),
-        "{}",
-        bottom_row(&mut app, 80)
-    );
     // Nothing typed: neither key does anything
     key(&mut app, KeyCode::Tab);
     key(&mut app, KeyCode::Enter);
@@ -269,7 +264,6 @@ fn with_an_older_process_a_message_still_has_to_wait() {
     let mut app = shared.app_without(&["waiting", "tasks"]);
     send(&mut app, "tell me");
     shows(&mut app, "Half of it");
-    assert!(bottom_row(&mut app, 80).ends_with("─ Esc stop reply ─╯"));
     typed(&mut app, "more");
     for code in [KeyCode::Enter, KeyCode::Tab] {
         key(&mut app, code);
@@ -314,17 +308,25 @@ fn a_steer_moves_the_command_and_its_end_is_a_line_not_a_message() {
     };
     let border = top(&mut app, 80);
     assert!(
-        border.contains("─ 1 task running · 0:0") && border.ends_with(" ─ 93.5k tokens ─╮"),
+        border.contains("─ 1 task running · 0:0") && border.contains(" ─ $0.09 ─ scripted "),
         "{border}"
     );
     let label = app.next_wakeup().unwrap();
     assert!(label <= Duration::from_secs(1));
-    // Less room: a shorter label beside the token count, then the task alone, then nothing
-    assert!(top(&mut app, 40).contains("─ 1 task running ─ 93.5k tokens ─╮"));
-    assert!(top(&mut app, 30).contains("─ 1 task ─ 93.5k tokens ─╮"));
-    let narrow = top(&mut app, 24);
+    // Less room: a shorter label beside the cost, then the task alone, then nothing. The model's name is as long
+    // as the test's number, so the widths count from it
+    let name = super::model_label::short_name(&app.model.id)
+        .chars()
+        .count() as u16;
+    // Corners 4, model name 2 + 1, cost 7 + 1
+    let room = |tasks: u16| 4 + name + 3 + 8 + tasks;
+    let border = top(&mut app, room(16));
+    assert!(border.contains("─ 1 task running ─ $0.09 ─"), "{border}");
+    let border = top(&mut app, room(8));
+    assert!(border.contains("─ 1 task ─ $0.09 ─"), "{border}");
+    let narrow = top(&mut app, room(2));
     assert!(
-        narrow.contains(" 1 task running ") && !narrow.contains("tokens"),
+        narrow.contains(" 1 task ") && !narrow.contains('$'),
         "{narrow}"
     );
     for width in 1..24 {
@@ -641,10 +643,12 @@ fn small_screens_and_wide_characters() {
             on_screen(&mut app, width, height);
         }
     }
-    // The hint gets shorter, and goes before the model's name does
-    let hint = |app: &mut App, width| on_screen(app, width, 24)[23].clone();
-    assert!(hint(&mut app, 80).contains("Esc stop reply"));
-    assert!(hint(&mut app, 66).ends_with(" Enter steer · Tab queue ─╯"));
-    let narrow = hint(&mut app, 45);
-    assert!(narrow.contains("deepseek-flash") && !narrow.contains("Enter"));
+    // The model's name in the corner drops its effort, then goes
+    let top = |app: &mut App, width| {
+        let rows = on_screen(app, width, 24);
+        rows.into_iter().rfind(|row| row.starts_with('╭')).unwrap()
+    };
+    assert!(top(&mut app, 80).ends_with("─ deepseek flash high ─╮"));
+    assert_eq!(top(&mut app, 20), "╭─ deepseek flash ─╮");
+    assert!(!top(&mut app, 19).contains("deepseek"));
 }
