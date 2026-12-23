@@ -190,6 +190,26 @@ that binary, including the ones `cargo test` ignores. Run it after changes to
 `src/daemon`, `src/session/handover.rs`, `src/proto.rs` or the updater. CI
 runs it after `cargo test`.
 
+### Updates by hand
+
+`scripts/mock-update.sh` goes through an update the way a user does: it builds
+two versions with a signing key of its own, serves them on 127.0.0.1 the way
+GitHub Releases does, installs the older one with `install.sh` and opens it.
+Click its update label or type `/update`, also while a reply is still running.
+
+```sh
+scripts/mock-update.sh                      # 0.1.0 → 0.2.0, a scripted model that counts slowly
+scripts/mock-update.sh 0.1.0 0.3.0          # other versions
+MOCK_REAL_MODEL=1 scripts/mock-update.sh    # your model: its key must be in the environment
+MOCK_PREPARE_ONLY=1 scripts/mock-update.sh  # only serve, and print how to start capy
+```
+
+Everything is in `target/mock-update`, with a `HOME` of its own: `~/.capy` and
+`~/.local/bin/capy` aren't touched. The first run takes a few minutes (two
+release builds). CI doesn't run it: try it after changes to `src/update`,
+`install.sh` or the update label. GitHub's release workflow and its key are not
+covered ([release.md](release.md)).
+
 ## Linux and macOS
 
 GitHub (`.github/workflows/ci.yml`) checks every push to `main` and every pull
