@@ -1,6 +1,7 @@
-//! The slash-command popup: while the input box's first line starts with "/", a small list above the input box offers
-//! the matching commands. Choosing one runs it, so /model and /effort open their own pickers. Typing stays in the
-//! input box; App sends the popup only the keys it takes (↑↓, Ctrl+P / Ctrl+N, Tab, Enter, Esc) and the mouse.
+//! The slash-command palette: while the input box's first line starts with "/", a box in the middle of the message area
+//! offers the matching commands. Choosing one runs it, so /model and /effort open their own pickers. The text stays in
+//! the input box, and the palette's first line mirrors it; App sends the palette only the keys it takes (↑↓,
+//! Ctrl+P / Ctrl+N, Tab, Enter, Esc) and the mouse.
 //!
 //! The rows themselves come from commands.rs each time (they follow the text); this keeps what has to last between
 //! frames: the selection, the scroll position, whether Esc closed it, and where it was drawn
@@ -11,19 +12,95 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Widget};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::commands::Item;
-use super::theme::{ACCENT, MODEL_LABEL, MUTED, PICKER};
+use super::theme::{ACCENT, MODEL_LABEL, ON_ACCENT};
+use crate::skills::truncate_description;
 
-/// Show at most this many rows; longer lists scroll inside the popup
-const MAX_ROWS: usize = 8;
+/// Show at most this many rows; longer lists scroll inside the palette
+const MAX_ROWS: u16 = 12;
 /// Rows the wheel scrolls per notch
 const WHEEL_ROWS: isize = 3;
-/// Blank cells between the name and its description
-const GAP: &str = "  ";
-/// The keys, on the bottom border
-const KEYS: &str = " ↑↓ choose · Enter select · Esc close ";
+const TITLE: &str = " Command Palette ";
+/// In front of the filter text
+const PROMPT: &str = "> ";
+/// The widest the palette gets, borders included
+const MAX_WIDTH: u16 = 76;
+/// Below this width it takes the whole screen's width instead of leaving 2 cells free on each side
+const COMFORTABLE_WIDTH: u16 = 32;
+/// Nothing is drawn on a screen narrower or shorter than this
+const MIN_WIDTH: u16 = 10;
+const MIN_HEIGHT: u16 = 5;
+/// Rows that are always there: the borders, the filter line and the blank line below it
+const FRAME_ROWS: u16 = 4;
+/// The description and the blank line above it
+const DESCRIPTION_ROWS: u16 = 2;
+/// The description goes when it would leave the list fewer rows than this, or have fewer cells than this
+const MIN_ROWS_WITH_DESCRIPTION: u16 = 3;
+const MIN_DESCRIPTION_WIDTH: u16 = 32;
+/// Cells for the right-aligned category, and the gap between it and the name
+const CATEGORY_WIDTH: usize = 9;
+const CATEGORY_GAP: usize = 2;
+/// The category goes when a row has fewer cells than this
+const MIN_CATEGORY_WIDTH: u16 = 24;
+
+/// What the open palette shows
+pub struct PopupView<'a> {
+    pub items: &'a [Item],
+    /// How many items there are without a filter. The height goes by it, so the palette doesn't shrink while typing
+    pub total: usize,
+    /// The input box's cursor: a column in the line given to sync, in characters
+    pub cursor: usize,
+}
+
+/// Where the palette goes and which parts of it fit
+struct Shape {
+    area: Rect,
+    rows: u16,
+    description: bool,
+    category: bool,
+}
+
+impl Shape {
+    /// In the middle of the message area, or of the whole screen when that is too short for all of it. None = no room
+    fn new(total: usize, messages: Rect, screen: Rect) -> Option<Self> {
+        if screen.width < MIN_WIDTH || screen.height < MIN_HEIGHT {
+            return None;
+        }
+        let width = screen
+            .width
+            .saturating_sub(4)
+            .max(COMFORTABLE_WIDTH)
+            .min(screen.width)
+            .min(MAX_WIDTH);
+        // Without the borders and the padding
+        let inner = width - 4;
+        let wanted = total.clamp(1, usize::from(MAX_ROWS)) as u16;
+        let bounds = if messages.height >= wanted + FRAME_ROWS + DESCRIPTION_ROWS {
+            messages
+        } else {
+            screen
+        };
+        let room = bounds.height - FRAME_ROWS;
+        let description = inner >= MIN_DESCRIPTION_WIDTH
+            && room >= DESCRIPTION_ROWS + wanted.min(MIN_ROWS_WITH_DESCRIPTION);
+        let below = if description { DESCRIPTION_ROWS } else { 0 };
+        let rows = wanted.min(room - below);
+        let height = FRAME_ROWS + rows + below;
+        Some(Self {
+            area: Rect::new(
+                screen.x + (screen.width - width) / 2,
+                bounds.y + (bounds.height - height) / 2,
+                width,
+                height,
+            ),
+            rows,
+            description,
+            category: inner >= MIN_CATEGORY_WIDTH,
+        })
+    }
+}
 
 #[derive(Default)]
 pub struct CommandPopup {
@@ -142,19 +219,24 @@ impl CommandPopup {
         }
     }
 
-    /// Draw the open popup just above the input box (`input`), over the bottom of the message area, starting at
-    /// the input box's left edge. Call sync first; with no items, or no room for a row, nothing is drawn
-    pub fn render(&mut self, items: &[Item], input: Rect, screen: Rect, buf: &mut Buffer) {
+    /// Draw the open palette in the middle of the message area (`messages`), over everything already in `buf`, which
+    /// is dimmed. Call sync first. Returns where the cursor goes; with no items or no room, nothing is drawn
+    pub fn render(
+        &mut self,
+        view: &PopupView,
+        messages: Rect,
+        screen: Rect,
+        buf: &mut Buffer,
+    ) -> Option<Position> {
         self.area = Rect::default();
         self.list = Rect::default();
-        // Room above the input box: the border rows and at least one item, or nothing
-        let room = input.y.saturating_sub(screen.y);
-        let available = screen.right().saturating_sub(input.x);
-        if items.is_empty() || room < 3 || available < 6 {
-            return;
+        let items = view.items;
+        if items.is_empty() {
+            return None;
         }
-        let height = (items.len().min(MAX_ROWS) as u16 + 2).min(room);
-        self.visible = usize::from(height - 2);
+        let shape = Shape::new(view.total.max(items.len()), messages, screen)?;
+        let area = shape.area;
+        self.visible = usize::from(shape.rows);
 
         // Keep the selection in view
         if self.selected < self.scroll {
@@ -164,76 +246,120 @@ impl CommandPopup {
         }
         self.scroll = self.scroll.min(items.len().saturating_sub(self.visible));
 
-        // The name column fits the longest name of all items, so it doesn't jump while scrolling
-        let label_width = items
-            .iter()
-            .map(|item| item.label.width())
-            .max()
-            .unwrap_or(0);
-        let rows: Vec<Line> = (self.scroll..items.len().min(self.scroll + self.visible))
-            .map(|entry| row_line(&items[entry], entry == self.selected, label_width))
-            .collect();
-        // More than fits: where the selection is, at the right of the bottom border
-        let position = (items.len() > self.visible)
-            .then(|| format!(" {}/{} ", self.selected + 1, items.len()));
-
-        // As wide as the widest row or the bottom border's text, plus border and padding; never off screen
-        let content = rows.iter().map(Line::width).max().unwrap_or(0);
-        let bottom = KEYS.width() + position.as_ref().map_or(0, |p| p.width());
-        let width = ((content + 4).max(bottom + 2) as u16).min(available);
-        let area = Rect::new(input.x, input.y - height, width, height);
-
+        let quiet = Style::new().fg(MODEL_LABEL);
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(PICKER))
-            .title_bottom(Span::styled(KEYS, Style::new().fg(MUTED)))
+            .border_style(quiet)
+            .title(Line::from(vec![
+                Span::styled("─", quiet),
+                Span::styled(TITLE, Style::new().fg(ACCENT).bold()),
+            ]))
             .padding(Padding::horizontal(1));
-        if let Some(position) = position {
-            block = block.title_bottom(
-                Line::from(Span::styled(position, Style::new().fg(MUTED))).right_aligned(),
-            );
+        // More than fits: where the selection is, at the right of the bottom border
+        if items.len() > self.visible {
+            let position = format!(" {}/{} ─", self.selected + 1, items.len());
+            block = block.title_bottom(Line::styled(position, quiet).right_aligned());
         }
-        self.area = area;
-        self.list = block.inner(area);
-        // It sits over the message area: wipe what's under it first so no message text shows through
+        let inner = block.inner(area);
+
+        buf.set_style(screen, Style::new().add_modifier(Modifier::DIM));
+        // A wide character that starts just left of the palette would cover its border
+        if area.x > screen.x {
+            for y in area.top()..area.bottom() {
+                let cell = &mut buf[(area.x - 1, y)];
+                if cell.symbol().width() > 1 {
+                    cell.set_symbol(" ");
+                }
+            }
+        }
+        // Wipe what's under it, so no message text shows through
         Clear.render(area, buf);
-        // No wrapping: long rows are cut, so every row stays one line and the mouse math holds
-        Paragraph::new(rows).block(block).render(area, buf);
+        block.render(area, buf);
+
+        let row = |y: u16| Rect::new(inner.x, y, inner.width, 1);
+        let filter = self.line.strip_prefix('/').unwrap_or(&self.line);
+        let room = usize::from(inner.width).saturating_sub(PROMPT.width());
+        let (shown, column) = scrolled(filter, view.cursor.saturating_sub(1), room);
+        Line::styled(format!("{PROMPT}{shown}"), Style::new().bold()).render(row(inner.y), buf);
+
+        self.area = area;
+        self.list = Rect::new(inner.x, inner.y + 2, inner.width, shape.rows);
+        // One line per item, cut rather than wrapped, so the mouse math holds
+        let shown_items = items.iter().enumerate().skip(self.scroll);
+        for (y, (entry, item)) in (self.list.top()..self.list.bottom()).zip(shown_items) {
+            let selected = entry == self.selected;
+            if selected {
+                buf.set_style(row(y), Style::new().bg(ACCENT));
+            }
+            row_line(item, selected, shape.category, inner.width).render(row(y), buf);
+        }
+        if shape.description {
+            let text = &items[self.selected].description;
+            // Lined up with the title, one cell in
+            let text = truncate_description(text, usize::from(inner.width) - 2);
+            Paragraph::new(format!(" {text}"))
+                .style(quiet)
+                .render(row(inner.bottom() - 1), buf);
+        }
+        Some(Position::new(
+            inner.x + (PROMPT.width() + column) as u16,
+            inner.y,
+        ))
     }
 }
 
-/// One row: "› /model   Switch model". The part that matches what was typed is in the accent colour; the selected
-/// row is bold
-fn row_line(item: &Item, selected: bool, label_width: usize) -> Line<'static> {
-    let mut spans = Vec::new();
-    let mut label = Style::new();
-    if selected {
-        spans.push(Span::styled("› ", Style::new().fg(ACCENT).bold()));
-        label = label.add_modifier(Modifier::BOLD);
-    } else {
-        spans.push(Span::raw("  "));
+/// The part of text to show in `room` cells so that the cursor, before character `cursor`, stays in view, and the
+/// cursor's column in it. The cursor needs a cell of its own after the text
+fn scrolled(text: &str, cursor: usize, room: usize) -> (String, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let width = |part: &[char]| -> usize { part.iter().map(|c| c.width().unwrap_or(0)).sum() };
+    let mut start = 0;
+    while start < cursor && width(&chars[start..cursor]) >= room {
+        start += 1;
     }
-    // Split the label at the matched char range
-    let chars: Vec<char> = item.label.chars().collect();
-    let end = item.matched.end.min(chars.len());
+    (
+        chars[start..].iter().collect(),
+        width(&chars[start..cursor]),
+    )
+}
+
+/// One row: "   agent  model". What matches the filter is underlined and in the accent colour; on the selected row's
+/// accent bar everything is in the text colour made for it
+fn row_line(item: &Item, selected: bool, category: bool, width: u16) -> Line<'static> {
+    let on_bar = |style: Style| if selected { style.fg(ON_ACCENT) } else { style };
+    let matched = |style: Style| on_bar(style.fg(ACCENT)).underlined();
+    let quiet = on_bar(Style::new().fg(MODEL_LABEL));
+    let bold = on_bar(Style::new().bold());
+
+    let mut spans = Vec::new();
+    let mut used = 1;
+    if category {
+        let (hit, rest) = item.category.split_at(item.category_matched);
+        let pad = CATEGORY_WIDTH.saturating_sub(item.category.width());
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(hit, matched(quiet)));
+        spans.push(Span::styled(rest, quiet));
+        spans.push(Span::raw(" ".repeat(CATEGORY_GAP)));
+        used += CATEGORY_WIDTH + CATEGORY_GAP;
+    } else {
+        spans.push(Span::raw(" "));
+        used += 1;
+    }
+    // A cell stays free at the end of the bar
+    let name = truncate_description(item.name(), usize::from(width).saturating_sub(used));
+    // Names are ASCII, so bytes are cells: a cut name keeps what's left of the match, without the "…"
+    let kept = name.strip_suffix('…').unwrap_or(&name).len();
+    let end = item.matched.end.min(kept);
     let start = item.matched.start.min(end);
-    let part = |range: std::ops::Range<usize>| chars[range].iter().collect::<String>();
     for (text, style) in [
-        (part(0..start), label),
-        (part(start..end), label.fg(ACCENT)),
-        (part(end..chars.len()), label),
+        (&name[..start], bold),
+        (&name[start..end], matched(bold)),
+        (&name[end..], bold),
     ] {
         if !text.is_empty() {
-            spans.push(Span::styled(text, style));
+            spans.push(Span::styled(text.to_string(), style));
         }
-    }
-    if !item.description.is_empty() {
-        let pad = label_width.saturating_sub(item.label.width());
-        spans.push(Span::raw(format!("{}{GAP}", " ".repeat(pad))));
-        spans.push(Span::styled(
-            item.description.clone(),
-            Style::new().fg(MODEL_LABEL),
-        ));
     }
     Line::from(spans)
 }
@@ -242,35 +368,60 @@ fn row_line(item: &Item, selected: bool, label_width: usize) -> Line<'static> {
 mod tests {
     use super::*;
 
-    fn item(label: &str, matched: std::ops::Range<usize>) -> Item {
+    const SCREEN: Rect = Rect::new(0, 0, 80, 24);
+    /// The message area above a 5-row input box
+    const MESSAGES: Rect = Rect::new(0, 0, 80, 19);
+
+    fn item(name: &str) -> Item {
         Item {
-            label: label.into(),
-            description: String::new(),
-            matched,
+            label: format!("/{name}"),
+            category: "skill",
+            description: format!("About {name}"),
+            matched: 0..0,
+            category_matched: 0,
         }
     }
 
     fn many(n: usize) -> Vec<Item> {
-        (0..n)
-            .map(|i| item(&format!("value-{i:02}"), 0..0))
+        (0..n).map(|i| item(&format!("value-{i:02}"))).collect()
+    }
+
+    fn view(items: &[Item]) -> PopupView<'_> {
+        PopupView {
+            items,
+            total: items.len(),
+            cursor: 1,
+        }
+    }
+
+    fn text(buf: &Buffer) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
             .collect()
     }
 
-    /// Draw above an input box at row 20 of an 80×24 screen, one string per row
     fn draw(popup: &mut CommandPopup, items: &[Item]) -> Vec<String> {
-        let screen = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(SCREEN);
+        popup.render(&view(items), MESSAGES, SCREEN, &mut buf);
+        text(&buf)
+    }
+
+    /// Draw on a screen of this size, with the message area above a 5-row input box
+    fn draw_sized(items: &[Item], width: u16, height: u16) -> (CommandPopup, Vec<String>) {
+        let mut popup = CommandPopup::default();
+        popup.sync("/", items);
+        let screen = Rect::new(0, 0, width, height);
+        let messages = Rect::new(0, 0, width, height.saturating_sub(5));
         let mut buf = Buffer::empty(screen);
-        popup.render(items, Rect::new(0, 20, 80, 4), screen, &mut buf);
-        (0..24)
-            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
-            .collect()
+        popup.render(&view(items), messages, screen, &mut buf);
+        (popup, text(&buf))
     }
 
     #[test]
     fn a_new_line_starts_on_the_first_row_and_esc_holds_until_it_changes() {
         let mut popup = CommandPopup::default();
-        let items = vec![item("a", 0..0), item("b", 0..0)];
-        assert!(popup.sync("/x ", &items));
+        let items = many(2);
+        assert!(popup.sync("/x", &items));
         assert_eq!(popup.selected(), 0);
         popup.step(1);
         assert_eq!(popup.selected(), 1);
@@ -279,81 +430,210 @@ mod tests {
         popup.step(-1);
         assert_eq!(popup.selected(), 1);
         popup.dismiss();
-        assert!(!popup.sync("/x ", &items));
+        assert!(!popup.sync("/x", &items));
         // Typing reopens it
-        assert!(popup.sync("/x b", &items[1..]));
-        assert!(!popup.sync("/x bz", &[]));
+        assert!(popup.sync("/xb", &items[1..]));
+        assert!(!popup.sync("/xbz", &[]));
     }
 
     #[test]
-    fn at_most_eight_rows_and_the_selection_stays_in_view() {
+    fn at_most_twelve_rows_and_the_selection_stays_in_view() {
         let mut popup = CommandPopup::default();
-        let items = many(12);
-        popup.sync("/x ", &items);
+        let items = many(26);
+        popup.sync("/", &items);
         let rows = draw(&mut popup, &items);
-        // 8 rows + 2 borders, ending right above the input box
-        assert!(rows[10].starts_with("╭─"), "{rows:#?}");
-        assert!(rows[11].starts_with("│ › value-00"), "{rows:#?}");
-        assert!(rows[18].contains("value-07"));
-        assert!(rows[19].starts_with(&format!("╰{KEYS}")));
-        assert!(rows[19].contains(" 1/12 "), "{rows:#?}");
+        // 18 rows in the middle of the 19-row message area, 76 cells in the middle of 80
+        assert!(rows[0].starts_with("  ╭─ Command Palette ─"), "{rows:#?}");
+        assert_eq!(rows[1].trim_end(), format!("  │ > {}│", " ".repeat(71)));
+        assert!(rows[3].starts_with("  │     skill  value-00 "), "{rows:#?}");
+        assert!(rows[14].contains("value-11"));
+        assert!(rows[16].starts_with("  │  About value-00 "), "{rows:#?}");
+        assert!(rows[17].trim_end().ends_with("─ 1/26 ─╯"), "{rows:#?}");
         // Up wraps to the last one and the list scrolls to it
         popup.step(-1);
         let rows = draw(&mut popup, &items);
-        assert!(rows[18].contains("› value-11"), "{rows:#?}");
-        assert!(rows[11].contains("value-04"));
+        assert!(rows[14].contains("value-25") && rows[3].contains("value-14"));
+        assert!(rows[16].contains("About value-25"));
         // The wheel scrolls and pulls the selection along
-        let wheel = |kind| MouseEvent {
-            kind,
+        popup.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
             column: 5,
             row: 12,
             modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
-        };
-        popup.handle_mouse(wheel(MouseEventKind::ScrollUp));
-        assert_eq!(popup.selected(), 8);
+        });
+        assert_eq!(popup.selected(), 22);
     }
 
     #[test]
-    fn the_width_fits_the_content_and_the_screen() {
+    fn it_keeps_its_size_while_the_list_shrinks() {
         let mut popup = CommandPopup::default();
-        let items = vec![item(&"x".repeat(100), 0..0)];
-        popup.sync("/x ", &items);
-        let rows = draw(&mut popup, &items);
+        let items = many(26);
+        popup.sync("/", &items);
+        draw(&mut popup, &items);
+        let area = popup.area;
+        popup.sync("/v", &items[..2]);
+        let mut buf = Buffer::empty(SCREEN);
+        let filtered = PopupView {
+            total: 26,
+            cursor: 2,
+            ..view(&items[..2])
+        };
+        popup.render(&filtered, MESSAGES, SCREEN, &mut buf);
+        assert_eq!(popup.area, area);
+        // All of them fit: no position. Below them there's nothing to click
+        let rows = text(&buf);
+        assert!(!rows[17].contains('/'), "{rows:#?}");
+        assert!(popup.on_row(Position::new(10, 4)) && !popup.on_row(Position::new(10, 5)));
+    }
+
+    #[test]
+    fn it_is_centred_over_the_messages_or_the_screen_when_they_are_short() {
+        let items = many(26);
+        let (popup, _) = draw_sized(&items, 120, 45);
+        assert_eq!(popup.area, Rect::new(22, 11, 76, 18));
+        // The message area has 15 rows here, too few for all of it
+        let (popup, _) = draw_sized(&items, 60, 20);
+        assert_eq!(popup.area, Rect::new(2, 1, 56, 18));
+    }
+
+    #[test]
+    fn small_screens_lose_the_description_then_the_category_then_the_end_of_names() {
+        let mut items = many(26);
+        items[0] = item("a-rather-long-name");
+        let (_, rows) = draw_sized(&items, 40, 20);
+        assert!(rows.iter().any(|row| row.contains("About a-rather")));
+        let (_, rows) = draw_sized(&items, 34, 20);
+        assert!(!rows.iter().any(|row| row.contains("About")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("skill  a-rather")));
+        let (_, rows) = draw_sized(&items, 26, 20);
+        assert!(!rows.iter().any(|row| row.contains("skill")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("a-rather-long-name")));
+        let (_, rows) = draw_sized(&items, 16, 20);
         assert!(
-            rows[17].starts_with("╭") && rows[17].ends_with("╮"),
+            rows.iter().any(|row| row.contains(" a-rather-…")),
             "{rows:#?}"
         );
-        let items = vec![item("short", 0..0)];
-        popup.sync("/x s", &items);
-        let rows = draw(&mut popup, &items);
-        // The keys on the bottom border set the width here
-        assert_eq!(rows[19].trim_end(), format!("╰{KEYS}╯"), "{rows:#?}");
+        // Short: the list shrinks, then the description goes, down to one row
+        let (popup, rows) = draw_sized(&items, 80, 9);
+        assert_eq!(popup.visible, 3);
+        assert!(rows.iter().any(|row| row.contains("About")));
+        let (popup, rows) = draw_sized(&items, 80, 8);
+        assert_eq!(popup.visible, 4);
+        assert!(!rows.iter().any(|row| row.contains("About")));
+        assert_eq!(draw_sized(&items, 80, 5).0.visible, 1);
+        // Every size draws without panicking, inside the screen
+        for width in 1..90 {
+            for height in 1..30 {
+                let (popup, _) = draw_sized(&items, width, height);
+                let screen = Rect::new(0, 0, width, height);
+                assert_eq!(popup.area.intersection(screen), popup.area);
+                let drawn = width >= MIN_WIDTH && height >= MIN_HEIGHT;
+                assert_eq!(!popup.area.is_empty(), drawn, "{width}x{height}");
+            }
+        }
     }
 
     #[test]
-    fn the_match_is_highlighted() {
+    fn a_wide_character_cut_by_the_left_edge_is_blanked() {
         let mut popup = CommandPopup::default();
-        let items = vec![item("anthropic/claude", 10..13)];
-        popup.sync("/x cla", &items);
-        draw(&mut popup, &items);
-        let screen = Rect::new(0, 0, 80, 24);
-        let mut buf = Buffer::empty(screen);
-        popup.render(&items, Rect::new(0, 20, 80, 4), screen, &mut buf);
-        // "│ › " then the label from column 4: "cla" at 14..17
-        assert_ne!(buf[(13, 18)].fg, ACCENT);
-        assert_eq!(buf[(14, 18)].fg, ACCENT);
-        assert_eq!(buf[(16, 18)].fg, ACCENT);
-        assert_ne!(buf[(17, 18)].fg, ACCENT);
+        let items = many(3);
+        popup.sync("/", &items);
+        // In column 1 the second half of 中 is where the palette's border goes
+        let mut buf = Buffer::empty(SCREEN);
+        for y in 0..SCREEN.height {
+            buf.set_string(1, y, "中文".repeat(19), Style::new());
+        }
+        popup.render(&view(&items), MESSAGES, SCREEN, &mut buf);
+        let area = popup.area;
+        assert_eq!(area.x, 2);
+        for y in area.top()..area.bottom() {
+            assert_eq!(buf[(1, y)].symbol(), " ", "row {y}");
+        }
+        assert_eq!(buf[(1, area.bottom())].symbol(), "中");
+        // What reaches the terminal has the whole border
+        let mut backend = ratatui::backend::TestBackend::new(80, 24);
+        let blank = Buffer::empty(SCREEN);
+        ratatui::backend::Backend::draw(&mut backend, blank.diff_iter(&buf)).unwrap();
+        assert_eq!(backend.buffer()[(2, area.y + 1)].symbol(), "│");
+    }
+
+    #[test]
+    fn wide_descriptions_are_cut_by_width() {
+        let mut popup = CommandPopup::default();
+        let mut items = many(1);
+        items[0].description = "读取群聊和单聊里的反馈\n任务".repeat(10);
+        popup.sync("/", &items);
+        let mut buf = Buffer::empty(SCREEN);
+        popup.render(&view(&items), MESSAGES, SCREEN, &mut buf);
+        let y = popup.area.bottom() - 2;
+        assert_eq!(buf[(5, y)].symbol(), "读");
+        let end = (0..80).rfind(|&x| buf[(x, y)].symbol() == "…").unwrap();
+        assert!((71..=74).contains(&end), "{end}");
+        assert_eq!(buf[(77, y)].symbol(), "│");
+    }
+
+    #[test]
+    fn the_match_is_underlined_and_the_selected_row_is_a_bar() {
+        let mut popup = CommandPopup::default();
+        let mut items = vec![item("cloud"), item("a-cloud"), item("other")];
+        items[0].matched = 0..3;
+        items[1].matched = 2..5;
+        items[2].category_matched = 2;
+        popup.sync("/clo", &items);
+        let mut buf = Buffer::empty(SCREEN);
+        buf.set_string(0, 23, "behind", Style::new());
+        popup.render(&view(&items), MESSAGES, SCREEN, &mut buf);
+        let (left, top) = (popup.list.x, popup.list.y);
+        // The bar is as wide as the list, on the first row only
+        for x in popup.list.left()..popup.list.right() {
+            assert_eq!(buf[(x, top)].bg, ACCENT);
+            assert_ne!(buf[(x, top + 1)].bg, ACCENT);
+        }
+        let name = left + 11;
+        let underlined = |x, y| buf[(x, y)].modifier.contains(Modifier::UNDERLINED);
+        assert_eq!(buf[(name, top)].fg, ON_ACCENT);
+        assert!(underlined(name, top) && !underlined(name + 3, top));
+        assert_eq!(buf[(name + 2, top + 1)].fg, ACCENT);
+        assert!(underlined(name + 2, top + 1) && !underlined(name + 1, top + 1));
+        // "sk" of "skill"
+        assert!(underlined(left + 4, top + 2) && !underlined(left + 6, top + 2));
+        // What's behind is dimmed, the palette isn't
+        assert!(buf[(0, 23)].modifier.contains(Modifier::DIM));
+        assert!(!buf[(name, top)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn the_filter_line_mirrors_the_text_and_keeps_the_cursor_in_view() {
+        let items = many(1);
+        let cursor = |line: &str, cursor, width| {
+            let mut popup = CommandPopup::default();
+            popup.sync(line, &items);
+            let screen = Rect::new(0, 0, width, 24);
+            let mut buf = Buffer::empty(screen);
+            let view = PopupView {
+                cursor,
+                ..view(&items)
+            };
+            let pos = popup.render(&view, screen, screen, &mut buf).unwrap();
+            let left = popup.area.x + 2;
+            (text(&buf)[usize::from(pos.y)].clone(), pos.x - left)
+        };
+        // "> " takes two cells
+        let (row, x) = cursor("/clo", 4, 80);
+        assert!(row.contains("│ > clo "), "{row}");
+        assert_eq!(x, 5);
+        assert_eq!(cursor("/clo", 2, 80).1, 3);
+        // Before the slash there's nothing to mirror
+        assert_eq!(cursor("/clo", 0, 80).1, 2);
+        // Longer than the line: its end, with a cell for the cursor
+        let (row, x) = cursor("/abcdefghijklmnop", 17, 16);
+        assert!(row.contains("> hijklmnop "), "{row}");
+        assert_eq!(x, 11);
     }
 
     #[test]
     fn no_room_draws_nothing() {
-        let mut popup = CommandPopup::default();
-        let items = many(3);
-        popup.sync("/x ", &items);
-        let screen = Rect::new(0, 0, 80, 4);
-        let mut buf = Buffer::empty(screen);
-        popup.render(&items, Rect::new(0, 2, 80, 2), screen, &mut buf);
-        assert!(!popup.contains(Position::new(1, 1)));
+        let (popup, _) = draw_sized(&many(3), 80, 4);
+        assert!(!popup.contains(Position::new(3, 1)));
     }
 }

@@ -315,6 +315,11 @@ impl InputBox {
         (row == 0 && !browsing).then(|| lines[0].as_str())
     }
 
+    /// The cursor's column in its line, in characters
+    pub fn cursor_column(&self) -> usize {
+        self.textarea.cursor().1
+    }
+
     /// Replace the first line (a completion from the command popup) and put the cursor at its end. The rest of the
     /// text stays, and it's one edit that Ctrl+Z can undo
     pub fn replace_first_line(&mut self, text: &str) {

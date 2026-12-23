@@ -588,6 +588,11 @@ impl MessageList {
         self.scrollbar.is_dragging()
     }
 
+    /// Whether text is being selected with the mouse button down
+    pub fn is_selecting(&self) -> bool {
+        self.selecting
+    }
+
     /// How far it can scroll up = total lines - visible lines
     fn max_scroll(&self) -> u16 {
         self.total_lines.saturating_sub(self.page_height)

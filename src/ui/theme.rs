@@ -4,6 +4,9 @@ use ratatui::style::Color;
 
 /// Accent (tint) colour: used for hover, drag and other highlights
 pub const ACCENT: Color = Color::Rgb(78, 189, 98);
+/// Text on an ACCENT background (the command palette's selected row): near black, readable on it whatever the
+/// terminal's own background
+pub const ON_ACCENT: Color = Color::Rgb(20, 22, 26);
 
 /// User message text: a grey a bit darker than the body text
 pub const USER_TEXT: Color = Color::Rgb(150, 156, 168);

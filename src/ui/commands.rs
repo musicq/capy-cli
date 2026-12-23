@@ -8,10 +8,9 @@ use super::model_picker::ModelPicker;
 use super::toast::ToastKind;
 use super::{App, MARKDOWN_DEMO};
 use crate::session::{SkillInfo, Topic};
-use crate::skills;
 
-/// Maximum terminal columns for a skill description in the slash popup.
-const SKILL_DESCRIPTION_WIDTH: usize = 56;
+/// The category of every skill in the command palette
+const SKILL_CATEGORY: &str = "skill";
 
 /// `/update`. App handles it before a message is sent, so that a draft below it stays (see restart.rs)
 pub const UPDATE: &str = "/update";
@@ -19,6 +18,8 @@ pub const UPDATE: &str = "/update";
 pub struct Command {
     /// With the slash, e.g. "/model"
     pub name: &'static str,
+    /// What it's about, shown in front of the name. The table keeps each category's commands together
+    category: &'static str,
     /// One line for the popup
     pub description: &'static str,
     /// Whether the popup lists it. /md is a development demo: it runs when typed, but isn't offered
@@ -33,7 +34,27 @@ pub struct Command {
 
 pub const COMMANDS: &[Command] = &[
     Command {
+        name: "/new",
+        category: "thread",
+        description: "Start a new thread",
+        listed: true,
+        takes_args: false,
+        run: |app, _, _| app.new_thread(),
+    },
+    Command {
+        name: "/resume",
+        category: "thread",
+        description: "Resume an earlier thread",
+        listed: true,
+        takes_args: true,
+        run: |app, args, _| match args {
+            None => app.open_thread_picker(),
+            Some(prefix) => app.resume_by_prefix(prefix),
+        },
+    },
+    Command {
         name: "/model",
+        category: "agent",
         description: "Switch model",
         listed: true,
         takes_args: true,
@@ -41,24 +62,15 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/effort",
+        category: "agent",
         description: "Change thinking effort",
         listed: true,
         takes_args: true,
         run: run_effort,
     },
     Command {
-        name: "/config",
-        description: "Show config and key sources",
-        listed: true,
-        takes_args: false,
-        run: |app, _, text| {
-            app.messages.push_local(Role::User, text);
-            let markdown = app.info(Topic::Config);
-            app.messages.push_local(Role::Assistant, markdown);
-        },
-    },
-    Command {
         name: "/skills",
+        category: "agent",
         description: "List loaded skills",
         listed: true,
         takes_args: false,
@@ -70,6 +82,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/mcp",
+        category: "agent",
         description: "Show MCP servers and tools",
         listed: true,
         takes_args: false,
@@ -80,24 +93,20 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
-        name: "/new",
-        description: "Start a new thread",
+        name: "/config",
+        category: "capy",
+        description: "Show config and key sources",
         listed: true,
         takes_args: false,
-        run: |app, _, _| app.new_thread(),
-    },
-    Command {
-        name: "/resume",
-        description: "Resume an earlier thread",
-        listed: true,
-        takes_args: true,
-        run: |app, args, _| match args {
-            None => app.open_thread_picker(),
-            Some(prefix) => app.resume_by_prefix(prefix),
+        run: |app, _, text| {
+            app.messages.push_local(Role::User, text);
+            let markdown = app.info(Topic::Config);
+            app.messages.push_local(Role::Assistant, markdown);
         },
     },
     Command {
         name: UPDATE,
+        category: "capy",
         description: "Restart into a new version",
         listed: true,
         takes_args: false,
@@ -105,6 +114,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/md",
+        category: "capy",
         description: "Markdown rendering demo",
         listed: false,
         takes_args: false,
@@ -178,13 +188,25 @@ fn run_effort(app: &mut App, args: Option<&str>, _text: String) {
 pub struct Item {
     /// The command's name, "/model": also what choosing it sends
     pub label: String,
+    pub category: &'static str,
     pub description: String,
-    /// The part of label that matches what was typed (a char range), highlighted
+    /// The part of the name (label without its slash) that matches what was typed, as bytes. Empty when only the
+    /// category matches
     pub matched: Range<usize>,
+    /// How many bytes at the start of category match
+    pub category_matched: usize,
 }
 
-/// The popup's rows for the input box's first line: the listed built-in commands whose name starts with what's typed,
-/// followed by matching loaded skills (skipping any skill whose name collides with a built-in command).
+impl Item {
+    /// The name without its slash, as the palette shows it
+    pub fn name(&self) -> &str {
+        &self.label[1..]
+    }
+}
+
+/// The popup's rows for the input box's first line: the listed built-in commands and then the loaded skills (skipping
+/// any whose name collides with a built-in command) that have what's typed in their name or at the start of their
+/// category. Names that start with it come first.
 /// Empty means the popup is closed, including once a space follows the name (arguments are typed by hand)
 pub fn completions(line: &str, skills: &[SkillInfo]) -> Vec<Item> {
     let Some(typed) = line.strip_prefix('/') else {
@@ -194,28 +216,52 @@ pub fn completions(line: &str, skills: &[SkillInfo]) -> Vec<Item> {
         return Vec::new();
     }
     let typed = typed.to_lowercase();
-    let matched = 0..1 + typed.chars().count();
-    let mut items: Vec<Item> = COMMANDS
+    // An unlisted command typed in full: Enter runs it, not a skill that happens to match
+    if COMMANDS.iter().any(|c| !c.listed && c.name[1..] == typed) {
+        return Vec::new();
+    }
+    let builtins = COMMANDS
         .iter()
-        .filter(|command| command.listed && command.name[1..].starts_with(&typed))
-        .map(|command| Item {
-            label: command.name.to_string(),
-            description: command.description.to_string(),
-            matched: matched.clone(),
+        .filter(|command| command.listed)
+        .map(|command| {
+            (
+                command.name.to_string(),
+                command.category,
+                command.description,
+            )
+        });
+    let skills = skills
+        .iter()
+        .map(|skill| {
+            (
+                format!("/{}", skill.name),
+                SKILL_CATEGORY,
+                skill.description.as_str(),
+            )
         })
-        .collect();
-    for skill in skills {
-        let label = format!("/{}", skill.name);
-        if is_builtin(&label) || !skill.name.starts_with(&typed) {
+        .filter(|(label, ..)| !is_builtin(label));
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for (label, category, description) in builtins.chain(skills) {
+        let found = label[1..].find(&typed);
+        let in_category = category.starts_with(&typed);
+        if found.is_none() && !in_category {
             continue;
         }
-        items.push(Item {
+        let item = Item {
+            category,
+            description: description.to_string(),
+            matched: found.map_or(0..0, |at| at..at + typed.len()),
+            category_matched: if in_category { typed.len() } else { 0 },
             label,
-            description: skills::truncate_description(&skill.description, SKILL_DESCRIPTION_WIDTH),
-            matched: matched.clone(),
-        });
+        };
+        if found == Some(0) {
+            first.push(item);
+        } else {
+            rest.push(item);
+        }
     }
-    items
+    first.append(&mut rest);
+    first
 }
 
 #[cfg(test)]
@@ -289,15 +335,11 @@ mod tests {
         assert_eq!(
             names("/"),
             [
-                "/model", "/effort", "/config", "/skills", "/mcp", "/new", "/resume", "/update"
+                "/new", "/resume", "/model", "/effort", "/skills", "/mcp", "/config", "/update"
             ]
         );
-        assert_eq!(names("/u"), ["/update"]);
-        assert_eq!(names("/m"), ["/model", "/mcp"]);
-        assert_eq!(names("/n"), ["/new"]);
-        assert_eq!(names("/r"), ["/resume"]);
-        assert_eq!(names("/E"), ["/effort"]);
-        assert_eq!(names("/s"), ["/skills"]);
+        assert_eq!(names("/ef"), ["/effort"]);
+        assert_eq!(names("/E")[0], "/effort");
         assert!(names("/model ").is_empty());
         assert!(names("/effort m").is_empty());
         assert_eq!(names("/md"), Vec::<String>::new());
@@ -305,12 +347,63 @@ mod tests {
     }
 
     #[test]
-    fn the_popup_lists_skills_after_builtins_with_truncation_and_collision_skip() {
-        let long_desc = "A very long skill description that definitely exceeds fifty-six display columns in the popup";
+    fn matching_is_on_any_part_of_the_name_or_the_start_of_the_category() {
+        let catalog = infos(&SkillCatalog::from_skills(
+            vec![skill("cmd-tool", "x"), skill("new-model", "x")],
+            None,
+        ));
+        let names = |line| {
+            completions(line, &catalog)
+                .into_iter()
+                .map(|item| item.label)
+                .collect::<Vec<_>>()
+        };
+        // Names that start with it first, then the rest, each in the list's order
+        assert_eq!(
+            names("/M"),
+            ["/model", "/mcp", "/resume", "/cmd-tool", "/new-model"]
+        );
+        // Categories match from their start only
+        assert_eq!(names("/thr"), ["/new", "/resume"]);
+        assert!(names("/hread").is_empty());
+        assert_eq!(names("/skill"), ["/skills", "/cmd-tool", "/new-model"]);
+        // What matched, for the highlight
+        let items = completions("/mod", &catalog);
+        assert_eq!(
+            (items[0].matched.clone(), items[0].category_matched),
+            (0..3, 0)
+        );
+        assert_eq!(items[1].matched, 4..7);
+        let items = completions("/thr", &catalog);
+        assert_eq!(
+            (items[0].matched.clone(), items[0].category_matched),
+            (0..0, 3)
+        );
+        // A hidden command typed in full isn't taken over by a skill with it in its name
+        assert!(names("/md").is_empty());
+    }
+
+    #[test]
+    fn every_command_has_its_category_and_skills_have_theirs() {
+        let catalog = infos(&SkillCatalog::from_skills(vec![skill("alpha", "x")], None));
+        let categories: Vec<_> = completions("/", &catalog)
+            .into_iter()
+            .map(|item| item.category)
+            .collect();
+        assert_eq!(
+            categories,
+            [
+                "thread", "thread", "agent", "agent", "agent", "agent", "capy", "capy", "skill"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_popup_lists_skills_after_builtins_and_skips_collisions() {
         let catalog = infos(&SkillCatalog::from_skills(
             vec![
-                skill("review", long_desc),
-                skill("alpha", "Short\n  description"),
+                skill("review", "Review code"),
+                skill("alpha", "Short"),
                 // Collides with built-in commands (both listed and unlisted)
                 skill("config", "Should be hidden"),
                 skill("md", "Should also be hidden"),
@@ -318,24 +411,11 @@ mod tests {
             None,
         ));
         let items = completions("/", &catalog);
-        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "/model", "/effort", "/config", "/skills", "/mcp", "/new", "/resume", "/update",
-                "/alpha", "/review"
-            ]
-        );
-        assert_eq!(items[8].description, "Short description");
-        assert!(items[9].description.ends_with('…'));
-        assert!(items[9].description.len() <= SKILL_DESCRIPTION_WIDTH + '…'.len_utf8());
-        assert_eq!(
-            completions("/Rev", &catalog)
-                .into_iter()
-                .map(|i| i.label)
-                .collect::<Vec<_>>(),
-            ["/review"]
-        );
-        assert!(completions("/md", &catalog).is_empty());
+        let labels: Vec<&str> = items[8..].iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["/alpha", "/review"]);
+        assert_eq!(items[9].description, "Review code");
+        let found = completions("/Rev", &catalog);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "/review");
     }
 }

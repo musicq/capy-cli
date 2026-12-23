@@ -225,7 +225,8 @@ Frontmatter rules (per the Agent Skills specification):
   the bodies. When a task matches a skill, the model reads its `SKILL.md` with
   `read_file` and resolves relative paths from that skill's folder.
 - **Explicit slash command**: Type `/<skill-name> [args]` (or pick a skill from
-  the `/` popup, where skills appear after built-in commands). Capy sends the
+  the command palette that `/` opens, where skills appear after built-in
+  commands). Capy sends the
   skill's `SKILL.md` body, its folder path, and your arguments to the model
   while keeping the short `/<skill-name> [args]` line on screen. Built-in
   command names (`/model`, `/effort`, `/config`, `/skills`, `/md`) always win

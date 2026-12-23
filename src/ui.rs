@@ -56,7 +56,7 @@ use crate::thread::command::Live;
 use crate::thread::{ThreadId, ThreadStore};
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
-use command_popup::CommandPopup;
+use command_popup::{CommandPopup, PopupView};
 use commands::Item;
 pub(crate) use header::tilde;
 use header::{Header, Splash};
@@ -468,7 +468,7 @@ struct App {
     thread_picker: Option<ThreadPicker>,
     /// The threads it lists, in its row order
     picker_threads: Vec<ThreadId>,
-    /// The slash-command popup above the input box. Its rows follow the input box's text; this keeps the selection
+    /// The slash-command palette over the message area. Its rows follow the input box's text; this keeps the selection
     command_popup: CommandPopup,
     /// Token totals accumulated this session from its usage events, one entry per model in order of first use
     usage: Vec<(UsageModel, Usage)>,
@@ -1189,6 +1189,27 @@ impl App {
     fn on_mouse(&mut self, mouse: MouseEvent) -> io::Result<()> {
         // Like a key, any mouse event ends the splash before it's handled
         self.splash.skip();
+        // The command palette lies over everything else: over it, the mouse is the palette's, unless a drag that began
+        // in the message area or on the input box's border is going on. A click on a row runs it, like Enter
+        let items = self.sync_popup();
+        let pos = Position::new(mouse.column, mouse.row);
+        let over_popup = self.command_popup.contains(pos)
+            && !self.messages.is_dragging()
+            && !self.messages.is_selecting()
+            && !self.input.is_resizing();
+        if let Some(entry) = self.command_popup.handle_mouse(mouse) {
+            self.run_item(&items[entry]);
+        }
+        // What's under the palette sees the mouse off screen, so nothing there reacts and old hovers end
+        let mouse = if over_popup {
+            MouseEvent {
+                column: u16::MAX,
+                row: u16::MAX,
+                ..mouse
+            }
+        } else {
+            mouse
+        };
         // The model label sits on the input box's bottom border: a click opens the model picker, like typing /model.
         // While a panel is up the label isn't shown, its area is empty and it gets no clicks
         if self.model_label.handle_mouse(mouse) {
@@ -1198,17 +1219,10 @@ impl App {
         if self.updates.handle_mouse(mouse) {
             self.update_and_restart();
         }
-        // The command popup lies over the message area: over it, the mouse is the popup's, unless a selection drag
-        // in the message area is going on. A click on a row runs it, like Enter
-        let items = self.sync_popup();
-        let pos = Position::new(mouse.column, mouse.row);
-        let over_popup = self.command_popup.contains(pos) && !self.messages.is_dragging();
-        if let Some(entry) = self.command_popup.handle_mouse(mouse) {
-            self.run_item(&items[entry]);
-        }
         // The usage meter sits on the input box's top border. Keep it out of the way while dragging to resize;
         // otherwise it handles its own hover/click before the input box's top-border resize sees the event
-        let over_meter = !self.input.is_resizing()
+        let over_meter = !over_popup
+            && !self.input.is_resizing()
             && (self.usage_meter.contains(pos) || self.usage_meter.is_pressed());
         if !self.input.is_resizing() {
             self.usage_meter.handle_mouse(mouse);
@@ -1247,17 +1261,16 @@ impl App {
         } else {
             self.input.handle_mouse(mouse)
         };
-        let used_by_messages = over_popup
-            || match self.messages.handle_mouse(mouse) {
-                MouseResult::Ignored => false,
-                MouseResult::Handled => true,
-                MouseResult::Copy(text) => {
-                    self.copy(&text);
-                    true
-                }
-            };
+        let used_by_messages = match self.messages.handle_mouse(mouse) {
+            MouseResult::Ignored => false,
+            MouseResult::Handled => true,
+            MouseResult::Copy(text) => {
+                self.copy(&text);
+                true
+            }
+        };
 
-        if !used_by_input && !used_by_messages {
+        if !over_popup && !used_by_input && !used_by_messages {
             // Wheel scrolls 3 lines per notch. The wheel over the input box was already used by the input box;
             // over expanded tool content, scroll the content first, and the whole message area once it reaches the end
             let pos = Position::new(mouse.column, mouse.row);
@@ -1272,7 +1285,7 @@ impl App {
             }
         }
 
-        self.update_pointer(Position::new(mouse.column, mouse.row))
+        self.update_pointer(pos)
     }
 
     /// Pick the pointer shape from the mouse position and drag state. Dragging wins, and holds even when the mouse leaves the area
@@ -1304,16 +1317,18 @@ impl App {
             }
         } else if self.input.is_resizing() {
             Pointer::ResizeVertical
+        } else if self.messages.is_dragging() {
+            Pointer::Arrow
+        } else if self.command_popup.on_row(pos) {
+            // The palette's rows can be clicked; the rest of it is a panel like the picker's
+            Pointer::Hand
+        } else if self.command_popup.contains(pos) {
+            Pointer::Arrow
         } else if self.usage_meter.contains(pos) {
             Pointer::Hand
         } else if self.input.on_top_border(pos) {
             Pointer::ResizeVertical
-        } else if self.messages.is_dragging() {
-            Pointer::Arrow
-        } else if self.command_popup.on_row(pos) {
-            // The popup's rows can be clicked; the rest of it is a panel like the picker's
-            Pointer::Hand
-        } else if self.command_popup.contains(pos) || self.messages.on_scrollbar(pos) {
+        } else if self.messages.on_scrollbar(pos) {
             Pointer::Arrow
         } else if self.messages.on_toggle(pos)
             || self.model_label.contains(pos)
@@ -2025,10 +2040,20 @@ impl App {
                 .collect();
             self.usage_meter
                 .render(&usage_rows, meter_border, frame.buffer_mut());
-            // The command popup goes above the input box, over the message area
+            // The command palette goes over everything drawn so far
             let items = self.sync_popup();
-            self.command_popup
-                .render(&items, bottom_area, screen, frame.buffer_mut());
+            let palette_cursor = if items.is_empty() {
+                None
+            } else {
+                let view = PopupView {
+                    items: &items,
+                    // As many as "/" alone lists: the palette keeps its size while typing narrows the list
+                    total: commands::completions("/", &self.skills).len(),
+                    cursor: self.input.cursor_column(),
+                };
+                self.command_popup
+                    .render(&view, messages_area, screen, frame.buffer_mut())
+            };
             // While hovering the usage meter, show its breakdown card above the input box unless the command popup is open (popup wins)
             if items.is_empty() {
                 self.usage_meter.render_tooltip(
@@ -2038,8 +2063,9 @@ impl App {
                     frame.buffer_mut(),
                 );
             }
-            // The real cursor can only be set through Frame: the input box computes the position, and it's placed here
-            if let Some(pos) = self.input.cursor_position(bottom_area) {
+            // The real cursor can only be set through Frame: the palette or the input box computes the position, and
+            // it's placed here
+            if let Some(pos) = palette_cursor.or_else(|| self.input.cursor_position(bottom_area)) {
                 frame.set_cursor_position(pos);
             }
         }
@@ -2162,6 +2188,7 @@ mod tests {
     use crate::llm::{Message, StreamEvent, UserContent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::MouseButton;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::oneshot;
 
@@ -3115,24 +3142,34 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
     }
 
-    /// The popup's rows on an 80×24 screen: everything between its top border and the input box (row 19)
+    /// The palette's rows on an 80×24 screen, "agent  model" each. Empty while it's closed
     fn popup_rows(app: &mut App) -> Vec<String> {
         let rows = screen(app, 80, 24);
-        let Some(top) = rows[..19].iter().rposition(|row| row.starts_with("╭")) else {
+        let Some(top) = rows
+            .iter()
+            .position(|row| row.contains(" Command Palette "))
+        else {
             return Vec::new();
         };
-        rows[top + 1..18]
+        // Below the border, the filter line and a blank line, up to the next blank line
+        rows[top + 3..]
             .iter()
-            .map(|row| row.trim_end().to_string())
+            .map(|row| row.split('│').nth(1).unwrap_or("").trim().to_string())
+            .take_while(|row| !row.is_empty())
             .collect()
     }
 
-    /// The row of the screen with text, searching up from the input box: the popup's row rather than a message's
-    fn popup_row_of(rows: &[String], text: &str) -> u16 {
-        rows[..19]
-            .iter()
-            .rposition(|row| row.contains(text))
-            .unwrap() as u16
+    /// The highlighted one of popup_rows
+    fn popup_selected(app: &mut App) -> String {
+        popup_rows(app)[app.command_popup.selected()].clone()
+    }
+
+    /// The screen row of the palette's row for a command
+    fn popup_row_of(app: &mut App, name: &str) -> u16 {
+        let rows = popup_rows(app);
+        let index = rows.iter().position(|row| row.ends_with(name)).unwrap();
+        let top = row_of(&screen(app, 80, 24), " Command Palette ");
+        top + 3 + index as u16
     }
 
     #[test]
@@ -3140,53 +3177,122 @@ mod tests {
         let mut app = App::new().unwrap();
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
-        // Right above the input box, from its left edge; the input box stays where it was
-        assert!(rows[9].starts_with("╭──"), "{rows:#?}");
-        assert_eq!(
-            rows[10].trim_end(),
-            "│ › /model   Switch model                │"
+        // In the middle of the message area; the input box stays where it was
+        assert!(rows[2].starts_with("  ╭─ Command Palette ──"), "{rows:#?}");
+        assert!(rows[3].starts_with("  │ >  "), "{rows:#?}");
+        assert!(
+            rows[14].starts_with("  │  Start a new thread  "),
+            "{rows:#?}"
         );
-        assert_eq!(
-            rows[11].trim_end(),
-            "│   /effort  Change thinking effort      │"
-        );
-        assert_eq!(
-            rows[12].trim_end(),
-            "│   /config  Show config and key sources │"
-        );
-        assert_eq!(
-            rows[13].trim_end(),
-            "│   /skills  List loaded skills          │"
-        );
-        assert_eq!(
-            rows[14].trim_end(),
-            "│   /mcp     Show MCP servers and tools  │"
-        );
-        assert_eq!(
-            rows[15].trim_end(),
-            "│   /new     Start a new thread          │"
-        );
-        assert_eq!(
-            rows[16].trim_end(),
-            "│   /resume  Resume an earlier thread    │"
-        );
-        assert_eq!(
-            rows[17].trim_end(),
-            "│   /update  Restart into a new version  │"
-        );
-        assert!(rows[18].starts_with("╰ ↑↓ choose · Enter select · Esc close ──╯"));
+        assert!(rows[15].starts_with("  ╰──") && rows[15].trim_end().ends_with("──╯"));
         assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
         // /md still runs, but isn't offered
-        assert!(!rows.iter().any(|row| row.contains("/md")));
-        typed(&mut app, "C");
         assert_eq!(
             popup_rows(&mut app),
-            ["│ › /config  Show config and key sources │"]
+            [
+                "thread  new",
+                "thread  resume",
+                "agent  model",
+                "agent  effort",
+                "agent  skills",
+                "agent  mcp",
+                "capy  config",
+                "capy  update",
+            ]
         );
-        key(&mut app, KeyCode::Backspace);
+        typed(&mut app, "C");
+        // The name that starts with it, then the one with it inside, then the rest of the category
+        assert_eq!(
+            popup_rows(&mut app),
+            ["capy  config", "agent  mcp", "capy  update"]
+        );
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[2].contains("Command Palette") && rows[15].starts_with("  ╰──"));
+        assert!(rows[3].starts_with("  │ > C "), "{rows:#?}");
+        assert!(rows[14].contains("Show config and key sources"));
         typed(&mut app, "x");
         assert!(popup_rows(&mut app).is_empty());
-        assert!(!app.command_popup.contains(Position::new(3, 17)));
+        assert!(!app.command_popup.contains(Position::new(3, 10)));
+        assert_eq!(app.input.command_line(), Some("/Cx"));
+    }
+
+    #[test]
+    fn the_cursor_is_on_the_palettes_filter_line_while_it_is_open() {
+        let cursor = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| app.render(frame)).unwrap();
+            terminal.get_cursor_position().unwrap()
+        };
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/ef");
+        assert_eq!(cursor(&mut app), Position::new(8, 3));
+        // It follows the input box's cursor, and typing goes in there
+        key(&mut app, KeyCode::Left);
+        assert_eq!(cursor(&mut app), Position::new(7, 3));
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input.command_line(), Some("/f"));
+        assert_eq!(cursor(&mut app), Position::new(6, 3));
+        // Closed, it goes back to the input box
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(cursor(&mut app), Position::new(3, 20));
+    }
+
+    #[test]
+    fn nothing_under_the_palette_reacts_to_the_mouse() {
+        let mut app = App::new().unwrap();
+        // A short screen: the palette covers the input box, its labels included
+        let size = |app: &mut App| screen(app, 80, 14);
+        size(&mut app);
+        let label = Position::new(4, 13);
+        assert!(app.model_label.contains(label));
+        typed(&mut app, "/");
+        let rows = size(&mut app);
+        assert!(rows[13].starts_with("╰─╰"), "{rows:#?}");
+        assert!(app.model_label.contains(label) && app.command_popup.contains(label));
+        mouse(&mut app, MouseEventKind::Moved, label.x, label.y);
+        assert_eq!(app.pointer, Pointer::Arrow);
+        click(&mut app, label.x, label.y);
+        assert!(app.picker.is_none());
+        // The input box's top border can't be dragged through it
+        let border = Position::new(6, 9);
+        assert!(app.input.on_top_border(border) && app.command_popup.contains(border));
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 6, 9);
+        assert!(!app.input.is_resizing());
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 3, 13);
+        // Beside the palette the border works as before, and a drag goes on over the palette
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 9);
+        assert!(app.input.is_resizing());
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 10, 7);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 10, 7);
+        assert!(!app.input.is_resizing());
+        assert_eq!(app.input.height(80, 20), 7);
+        assert!(app.picker.is_none() && app.input.command_line() == Some("/"));
+    }
+
+    #[test]
+    fn a_selection_that_reaches_the_palette_still_ends() {
+        let mut app = App::new().unwrap();
+        for i in 0..30 {
+            app.messages
+                .push_local(Role::Assistant, format!("line {i} of the text"));
+        }
+        typed(&mut app, "/");
+        screen(&mut app, 80, 24);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1, 0);
+        assert!(app.messages.is_selecting());
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 10, 6);
+        // Inside the text area: no auto-scroll
+        assert!(app.messages.next_tick().is_none());
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 10, 6);
+        assert!(!app.messages.is_selecting());
+        // It wasn't a click on the palette's row
+        assert_eq!(app.input.command_line(), Some("/"));
+        // The wheel over the palette doesn't scroll the messages behind it, beside it it does
+        let first = screen(&mut app, 80, 24)[0].clone();
+        mouse(&mut app, MouseEventKind::ScrollUp, 10, 6);
+        assert_eq!(screen(&mut app, 80, 24)[0], first);
+        mouse(&mut app, MouseEventKind::ScrollUp, 0, 0);
+        assert_ne!(screen(&mut app, 80, 24)[0], first);
     }
 
     #[test]
@@ -3196,14 +3302,14 @@ mod tests {
         typed(&mut app, "/");
         // Up from the first wraps to the last; the input box keeps its text
         key(&mut app, KeyCode::Up);
-        assert!(popup_rows(&mut app)[7].contains("› /update"));
+        assert_eq!(popup_selected(&mut app), "capy  update");
         key(&mut app, KeyCode::Down);
-        assert!(popup_rows(&mut app)[0].contains("› /model"));
+        assert_eq!(popup_selected(&mut app), "thread  new");
         ctrl(&mut app, 'n');
-        assert!(popup_rows(&mut app)[1].contains("› /effort"));
+        assert_eq!(popup_selected(&mut app), "thread  resume");
         ctrl(&mut app, 'p');
         ctrl(&mut app, 'p');
-        assert!(popup_rows(&mut app)[7].contains("› /update"));
+        assert_eq!(popup_selected(&mut app), "capy  update");
         assert_eq!(app.input.command_line(), Some("/"));
         // A recalled command isn't offered: Up and Down keep going through the history
         let mut app = App::new().unwrap();
@@ -3325,7 +3431,7 @@ mod tests {
         assert_eq!(app.input.command_line(), Some("/m"));
         // Typing reopens it
         typed(&mut app, "o");
-        assert_eq!(popup_rows(&mut app).len(), 1);
+        assert_eq!(popup_rows(&mut app), ["agent  model"]);
         // During a reply, the first Esc closes the popup, the second cancels as before
         let _tx = start_turn(&mut app);
         key(&mut app, KeyCode::Esc);
@@ -3348,8 +3454,10 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert!(popup_rows(&mut app).is_empty());
         key(&mut app, KeyCode::Up);
-        // /model and /mcp
-        assert_eq!(popup_rows(&mut app).len(), 2);
+        assert_eq!(
+            popup_rows(&mut app),
+            ["agent  model", "agent  mcp", "thread  resume"]
+        );
 
         // With the picker open (/model typed, then the picker filled from the label)
         let mut app = App::new().unwrap();
@@ -3357,10 +3465,10 @@ mod tests {
         app.open_picker();
         let rows = screen(&mut app, 80, 24);
         assert!(
-            !rows.iter().any(|row| row.contains("Enter select")),
+            !rows.iter().any(|row| row.contains("Command Palette")),
             "{rows:#?}"
         );
-        assert!(!app.command_popup.contains(Position::new(3, 15)));
+        assert!(!app.command_popup.contains(Position::new(3, 10)));
 
         // During approval: keys go to the panel and the popup isn't drawn
         let mut app = App::new().unwrap();
@@ -3369,7 +3477,7 @@ mod tests {
         let _answer = ask(&mut app, &tx, "bash");
         let rows = screen(&mut app, 80, 24);
         assert!(
-            !rows.iter().any(|row| row.contains("Enter select")),
+            !rows.iter().any(|row| row.contains("Command Palette")),
             "{rows:#?}"
         );
         assert!(rows.iter().any(|row| row.contains("Approval needed")));
@@ -3379,15 +3487,14 @@ mod tests {
     fn clicking_a_row_runs_it() {
         let mut app = App::new().unwrap();
         typed(&mut app, "/");
-        let rows = screen(&mut app, 80, 24);
-        let config = popup_row_of(&rows, "/config");
-        let skills_row = popup_row_of(&rows, "/skills");
+        let config = popup_row_of(&mut app, "config");
+        let skills_row = popup_row_of(&mut app, "skills");
         mouse(&mut app, MouseEventKind::Moved, 6, config);
         assert_eq!(app.pointer, Pointer::Hand);
-        assert!(popup_rows(&mut app)[2].contains("› /config"));
+        assert_eq!(popup_selected(&mut app), "capy  config");
         // The border is the popup's too: an arrow, and it doesn't start a selection in the message area
         mouse(&mut app, MouseEventKind::Moved, 6, skills_row + 1);
-        let border = popup_row_of(&rows, "/update") + 1;
+        let border = row_of(&screen(&mut app, 80, 24), " Command Palette ");
         mouse(&mut app, MouseEventKind::Moved, 6, border);
         assert_eq!(app.pointer, Pointer::Arrow);
         // A command runs
@@ -3401,8 +3508,8 @@ mod tests {
         assert_ne!(app.pointer, Pointer::Hand);
         // /model opens its picker, as Enter and Tab do
         typed(&mut app, "/");
-        let rows = screen(&mut app, 80, 24);
-        click(&mut app, 6, popup_row_of(&rows, "/model "));
+        let model = popup_row_of(&mut app, "model");
+        click(&mut app, 6, model);
         assert!(app.picker.is_some());
         assert_eq!(app.input.command_line(), Some(""));
     }
@@ -3685,7 +3792,7 @@ mod tests {
         typed(&mut app, "/");
         let with_popup = screen(&mut app, 80, 24);
         let text = with_popup.join("\n");
-        assert!(text.contains("Enter select"), "{text}");
+        assert!(text.contains("Command Palette"), "{text}");
         assert!(!text.contains("Session usage"), "{text}");
         assert!(with_popup[19].ends_with("─ 12.0k tokens ─╮"), "{text}");
 
@@ -3758,16 +3865,13 @@ mod tests {
         // Slash popup lists /review after the built-in commands
         typed(&mut app, "/");
         let rows = popup_rows(&mut app);
-        assert_eq!(rows.len(), 8, "{rows:#?}");
-        assert!(rows[3].contains("/skills"));
-        assert!(rows[4].contains("/mcp"));
-        assert!(rows[6].contains("/resume"));
-        assert!(rows[7].contains("/update"));
-        // Up wraps to the last row, past the eight that fit
+        assert_eq!(rows.len(), 9, "{rows:#?}");
+        assert_eq!(rows[7..], ["capy  update", "skill  review"]);
+        // Up wraps to the last row; its description is below the list
         key(&mut app, KeyCode::Up);
-        let rows = popup_rows(&mut app);
-        assert!(rows[7].contains("/review"));
-        assert!(rows[7].contains("Review code for bugs"));
+        assert_eq!(popup_selected(&mut app), "skill  review");
+        let text = screen(&mut app, 80, 24).join("\n");
+        assert!(text.contains("Review code for bugs"), "{text}");
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Backspace);
 
