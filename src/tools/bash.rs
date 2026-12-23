@@ -1,15 +1,17 @@
 //! bash: run a shell command in the workspace root and return its output. Asks the user first only when
 //! risk.rs finds the command hard to undo.
 
-use std::process::Stdio;
+use std::path::Path;
+use std::pin::pin;
 use std::time::Duration;
 
-use anyhow::{Context as _, bail};
+use anyhow::anyhow;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::parse_args;
 use crate::llm::ToolSpec;
+use crate::shell::{Exit, Shell};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
@@ -24,10 +26,11 @@ pub fn spec() -> ToolSpec {
              and exit code (as [exit code N] when non-zero). Each call is a new shell: cd and \
              variables don't carry over. stdin is closed, so interactive programs fail. Commands \
              that don't exit (servers, watchers, also when started with &) block until the \
-             timeout, and a command that times out returns no output. Output longer than \
+             timeout. Output longer than \
              {MAX_OUTPUT_CHARS} characters keeps only the end. Times out after \
              {DEFAULT_TIMEOUT_SECS} seconds unless timeout_secs is set (at most \
-             {MAX_TIMEOUT_SECS})."
+             {MAX_TIMEOUT_SECS}): then the command and everything it started is stopped, and you get \
+             its output so far."
         ),
         parameters: json!({
             "type": "object",
@@ -48,55 +51,44 @@ struct Args {
 
 pub async fn run(arguments: &Value) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
-    let timeout = args
+    let limit = args
         .timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .min(MAX_TIMEOUT_SECS);
-
-    let mut command = tokio::process::Command::new("bash");
-    command
-        .current_dir(super::WORKSPACE_DIR)
-        .arg("-c")
-        .arg(&args.command)
-        .stdin(Stdio::null())
-        // If this call is cancelled (the future is dropped), kill the process too instead of leaving it running
-        .kill_on_drop(true);
-
-    let output = match tokio::time::timeout(Duration::from_secs(timeout), command.output()).await {
-        Ok(output) => output.context("could not start bash")?,
-        Err(_) => bail!("command timed out after {timeout}s and was stopped"),
-    };
-
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+    let (shell, pipe) = Shell::spawn(&args.command, Path::new(super::WORKSPACE_DIR))?;
+    // If this call is cancelled (the future is dropped), so is the last handle on the shell, which stops it
+    let mut run = pin!(shell.run(pipe));
+    match tokio::time::timeout(Duration::from_secs(limit), &mut run).await {
+        Ok(exit) => Ok(finished(exit, &shell.output().text(MAX_OUTPUT_CHARS))),
+        Err(_) => {
+            shell.stop();
+            run.await;
+            Err(timed_out(limit, &shell.output().text(MAX_OUTPUT_CHARS)))
         }
-        text.push_str(&stderr);
     }
-    let mut text = keep_tail(&text, MAX_OUTPUT_CHARS);
-    match output.status.code() {
-        Some(0) => {}
-        Some(code) => text.push_str(&format!("\n[exit code {code}]")),
-        None => text.push_str("\n[killed by a signal]"),
-    }
-    Ok(text)
 }
 
-/// Keep only the last max characters
-fn keep_tail(text: &str, max: usize) -> String {
-    let total = text.chars().count();
-    if total <= max {
-        return text.to_string();
+fn finished(exit: Exit, output: &str) -> String {
+    match exit {
+        Exit::Code(0) => output.to_string(),
+        Exit::Code(code) => format!("{output}\n[exit code {code}]"),
+        Exit::Signal => format!("{output}\n[killed by a signal]"),
     }
-    let tail: String = text.chars().skip(total - max).collect();
-    format!("... ({} characters cut)\n{tail}", total - max)
+}
+
+fn timed_out(limit: u64, output: &str) -> anyhow::Error {
+    let problem = format!("command timed out after {limit}s and was stopped");
+    if output.trim().is_empty() {
+        anyhow!("{problem}. It printed nothing")
+    } else {
+        anyhow!("{problem}. Its output so far:\n{output}")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::tests::{eventually, is_running, long_sleep};
 
     #[tokio::test]
     async fn runs_commands() {
@@ -106,15 +98,33 @@ mod tests {
         assert_eq!(out, "hi\noops\n");
         let out = run(&json!({"command": "exit 3"})).await.unwrap();
         assert_eq!(out, "\n[exit code 3]");
-        let err = run(&json!({"command": "sleep 5", "timeout_secs": 1}))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("after 1s"));
     }
 
-    #[test]
-    fn keeps_the_end() {
-        assert_eq!(keep_tail("abcdef", 3), "... (3 characters cut)\ndef");
-        assert_eq!(keep_tail("abc", 3), "abc");
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timeout_stops_everything_and_keeps_the_output() {
+        let sleep = long_sleep();
+        let command = format!("echo so far; {sleep} | cat; echo never");
+        let err = run(&json!({"command": command, "timeout_secs": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "command timed out after 1s and was stopped. Its output so far:\nso far\n"
+        );
+        eventually("all of it is gone", || !is_running(&sleep));
+        let err = run(&json!({"command": "sleep 5", "timeout_secs": 1})).await;
+        assert!(err.unwrap_err().to_string().ends_with("printed nothing"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_call_stops_everything() {
+        let sleep = long_sleep();
+        let arguments = json!({"command": format!("{sleep}; echo ok")});
+        let call = tokio::spawn(async move { run(&arguments).await });
+        eventually("it runs", || is_running(&sleep));
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        eventually("all of it is gone", || !is_running(&sleep));
     }
 }

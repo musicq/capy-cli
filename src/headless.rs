@@ -756,7 +756,7 @@ async fn follow<O: Write, E: Write>(
             },
             () = &mut interrupt => {
                 // Like Esc in the TUI. The session stops the agent and waits until it has dropped what it held,
-                // killing a running bash command (kill_on_drop), before it replies
+                // killing a running shell command and all it started, before it replies
                 let _ = client.request(Command::TurnCancel).await;
                 return run.interrupted();
             }

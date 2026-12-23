@@ -2106,8 +2106,8 @@ impl Session {
             return;
         };
         // abort makes the agent task stop at its next await. Everything it holds gets dropped: the network reply
-        // being read, a running bash process (kill_on_drop). Wait for that, so a caller about to exit doesn't
-        // leave a child behind
+        // being read, a running shell command (shell.rs kills its process group). Wait for that, so a caller about
+        // to exit doesn't leave a child behind
         if let Some(handle) = running.handle.take() {
             handle.abort();
             let _ = handle.await;

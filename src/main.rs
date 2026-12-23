@@ -12,6 +12,8 @@ mod paths;
 mod prompt;
 mod proto;
 mod session;
+#[allow(dead_code, reason = "the log is for background tasks, which come next")]
+mod shell;
 mod skills;
 mod thread;
 mod tools;
