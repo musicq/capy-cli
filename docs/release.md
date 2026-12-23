@@ -111,6 +111,12 @@ CAPY_VERSION=0.1.1-rc.1 CAPY_HOME=/tmp/rc-home HOME=/tmp/rc-home sh /tmp/rc/inst
 /tmp/rc-home/.local/bin/capy --version
 ```
 
+### Trying an update without a release
+
+`scripts/mock-update.sh` installs one version and updates it to the next from a local server, with a key made for
+the trial ([testing.md](testing.md), "Updates by hand"). It covers `install.sh`, the download, the checks and the
+switch, but not the workflow, the real key or the builds for other platforms: those need the dry run above.
+
 ## Key rotation
 
 1. Make a new key pair (step 1) and add its line to `src/update/release.pub` next to the old one.

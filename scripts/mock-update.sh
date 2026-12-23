@@ -136,7 +136,8 @@ fi
 cd "$mock/workspace"
 if [ -n "${MOCK_PREPARE_ONLY:-}" ]; then
     echo "== Ready. In another terminal:"
-    echo "cd '$mock/workspace' && HOME='$home' CAPY_UPDATE_URL='$url' ${CAPY_TEST_LLM_SCRIPT:+CAPY_TEST_LLM_SCRIPT='$CAPY_TEST_LLM_SCRIPT' }'$capy'"
+    # That terminal may have a CAPY_HOME of its own, which would win over HOME
+    echo "cd '$mock/workspace' && env -u CAPY_HOME -u CAPY_NO_UPDATE -u CI HOME='$home' CAPY_UPDATE_URL='$url' ${CAPY_TEST_LLM_SCRIPT:+CAPY_TEST_LLM_SCRIPT='$CAPY_TEST_LLM_SCRIPT' }'$capy'"
     wait "$server"
 else
     "$capy" || true
