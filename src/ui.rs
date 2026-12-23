@@ -868,6 +868,7 @@ impl App {
             })
             .collect();
         self.usage_meter.web_requests = snapshot.web_requests;
+        self.usage_meter.context = snapshot.context;
         self.running = (snapshot.state != State::Idle).then(RunningTurn::default);
         self.quitting = None;
         self.show_waiting(snapshot.queue, snapshot.tasks);
@@ -1925,6 +1926,7 @@ impl App {
         self.capabilities = capabilities;
         if !reset {
             self.show_waiting(snapshot.queue.clone(), snapshot.tasks.clone());
+            self.usage_meter.context = snapshot.context;
         }
         let wanted = matches!(self.link, LinkState::Reconnecting { wanted: true, .. });
         self.link = LinkState::Up;
@@ -2097,6 +2099,7 @@ impl App {
                 self.running = None;
             }
             Event::ModelChanged { model } => self.model = CurrentModel::new(&model),
+            Event::Context(context) => self.usage_meter.context = Some(context),
             Event::Synced { turn: None } => {
                 if self.running.take().is_some() {
                     self.turn.done(messages);
@@ -2359,11 +2362,26 @@ impl App {
             // The background tasks go left of it: as long as that leaves them any room, both are there
             self.drawn_task_time = self.task_time();
             let labels = tasks::labels(&self.tasks);
-            let meter = self.usage_meter.width(&usage_rows);
-            let beside = meter_border.width.saturating_sub(meter + 1);
             let fits = |room: u16| labels.iter().find(|l| l.width() <= room.into());
-            let (label, meter_border) = match (fits(beside), fits(meter_border.width)) {
-                (Some(label), _) if meter > 0 => (Some((label, meter + 1)), meter_border),
+            // The longest form of the meter that leaves room
+            let both = self
+                .usage_meter
+                .widths(&usage_rows)
+                .into_iter()
+                .find_map(|meter| {
+                    let beside = meter_border.width.checked_sub(meter + 1)?;
+                    fits(beside).map(|label| (label, meter))
+                });
+            let (label, meter_border) = match (both, fits(meter_border.width)) {
+                (Some((label, meter)), _) => {
+                    let x = meter_border.right() - meter;
+                    let meter_border = Rect {
+                        x,
+                        width: meter,
+                        ..meter_border
+                    };
+                    (Some((label, meter + 1)), meter_border)
+                }
                 // The tasks matter more
                 (_, Some(label)) => (Some((label, 0)), Rect::ZERO),
                 _ => (None, meter_border),

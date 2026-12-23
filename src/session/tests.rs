@@ -12,6 +12,7 @@ use crate::proto::Hello;
 
 mod background;
 mod compaction;
+mod context;
 mod refusals;
 mod waiting;
 
@@ -30,7 +31,11 @@ impl Harness {
 
     /// A session on a scripted model, with the TUI's defaults otherwise
     fn scripted(script: &str) -> (Self, &'static Model) {
-        let model = leak(scripted::model(script).unwrap());
+        Self::scripted_with(scripted::model(script).unwrap())
+    }
+
+    fn scripted_with(model: Model) -> (Self, &'static Model) {
+        let model = leak(model);
         (Self::new(config(model)), model)
     }
 
@@ -87,9 +92,11 @@ fn config(model: &'static Model) -> Config {
 }
 
 /// The event names, for checking the order
+/// Without `context`, which comes with every reply and result (tests/context.rs)
 fn names(events: &[Event]) -> Vec<String> {
     events
         .iter()
+        .filter(|event| !matches!(event, Event::Context(_)))
         .map(|event| {
             serde_json::to_value(event).unwrap()["event"]
                 .as_str()
@@ -198,9 +205,9 @@ fn a_turn_runs_tools_and_keeps_the_history() {
         is_error,
         summary,
         ..
-    } = &events[9]
+    } = &events[10]
     else {
-        panic!("{:?}", events[9]);
+        panic!("{:?}", events[10]);
     };
     assert_eq!((call_id.as_str(), *is_error), ("c1", false));
     assert!(summary.is_some());
@@ -1420,10 +1427,16 @@ fn a_reopened_thread_keeps_its_model_and_effort_or_says_why_not() {
     // Journalled, with the next seq
     assert!(matches!(
         h.client.drain_envelopes().as_slice(),
-        [Envelope {
-            seq: Some(_),
-            event: Event::ModelChanged { .. }
-        }]
+        [
+            Envelope {
+                seq: Some(_),
+                event: Event::ModelChanged { .. }
+            },
+            Envelope {
+                seq: None,
+                event: Event::Context(_)
+            }
+        ]
     ));
     h.close();
 

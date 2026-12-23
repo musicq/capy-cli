@@ -31,6 +31,8 @@ use super::types::{
 
 /// The variable that turns the provider on for the real binary.
 pub const ENV: &str = "CAPY_TEST_LLM_SCRIPT";
+/// The size of its context window in tokens. Without it the size is unknown
+const ENV_WINDOW: &str = "CAPY_TEST_LLM_WINDOW";
 /// Provider part of every scripted model's name. The env model is `test/scripted`.
 const PROVIDER_NAME: &str = "test";
 const ENV_ID: &str = "scripted";
@@ -147,6 +149,7 @@ pub fn from_env() -> Option<Model> {
     register(ENV_ID.into(), source, steps);
     let mut model = new_model(ENV_ID);
     model.base_url = path.display().to_string();
+    model.context_window = std::env::var(ENV_WINDOW).ok().and_then(|v| v.parse().ok());
     Some(model)
 }
 

@@ -192,7 +192,7 @@ fn a_full_turn_round_trips_through_the_journal() {
         ],
         StopReason::ToolUse,
     );
-    journal.assistant_message(1, 0, &first).unwrap();
+    journal.assistant_message(1, 0, &first, None).unwrap();
     journal
         .usage(
             1,
@@ -233,7 +233,9 @@ fn a_full_turn_round_trips_through_the_journal() {
         vec![AssistantContent::Text("A pixel.".into())],
         StopReason::EndTurn,
     );
-    journal.assistant_message(1, 1, &second).unwrap();
+    journal
+        .assistant_message(1, 1, &second, Some(41_200))
+        .unwrap();
     journal
         .usage(
             1,
@@ -436,6 +438,7 @@ fn an_unfinished_turn_gets_interrupted_results_and_an_end() {
                 vec![call("a", "edit_file"), call("b", "bash"), call("c", "ls")],
                 StopReason::ToolUse,
             ),
+            None,
         )
         .unwrap();
     journal.tool_result(2, &result("a", "ok"), None).unwrap();
@@ -500,7 +503,12 @@ fn a_torn_line_inside_an_unfinished_turn_is_cut_then_the_turn_is_closed() {
     let (lock, mut journal) = fx.create();
     start_turn(&mut journal, 1, "go");
     journal
-        .assistant_message(1, 0, &reply(vec![call("x", "bash")], StopReason::ToolUse))
+        .assistant_message(
+            1,
+            0,
+            &reply(vec![call("x", "bash")], StopReason::ToolUse),
+            None,
+        )
         .unwrap();
     drop(journal);
     let path = fx.home().journal_file(lock.id());
@@ -528,6 +536,7 @@ fn history_stays_valid_when_an_ended_turn_left_a_call_open() {
             1,
             0,
             &reply(vec![call("lost", "bash")], StopReason::ToolUse),
+            None,
         )
         .unwrap();
     journal
@@ -996,7 +1005,12 @@ fn child_writes_a_thread_with_keys_in_the_environment() {
         .unwrap();
     start_turn(&mut journal, 1, "run env");
     journal
-        .assistant_message(1, 0, &reply(vec![call("e", "bash")], StopReason::ToolUse))
+        .assistant_message(
+            1,
+            0,
+            &reply(vec![call("e", "bash")], StopReason::ToolUse),
+            None,
+        )
         .unwrap();
     journal
         .usage(1, "anthropic/claude-opus-5-5", llm::Usage::default(), 0)
@@ -1111,6 +1125,7 @@ fn the_record_shapes_match_the_design() {
     );
     assert_eq!(
         record(RecordBody::AssistantMessage {
+            context_tokens: None,
             turn: 1,
             request: 0,
             message: StoredAssistant {

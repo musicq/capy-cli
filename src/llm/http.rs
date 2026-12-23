@@ -227,9 +227,10 @@ mod tests {
                 "prompt is too long: 1000209 tokens > 1000000 maximum",
                 true,
             ),
+            // DeepSeek, 2026-12-23
             (
                 400,
-                "This model's maximum context length is 131072 tokens. However, you requested 140000 tokens",
+                r#"{"error":{"message":"This model's maximum context length is 1048576 tokens. However, you requested 1150413 tokens (1150008 in the messages, 405 in the completion). Please reduce the length of the messages or completion.","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}"#,
                 true,
             ),
             (422, r#"{"error":{"code":"context_length_exceeded"}}"#, true),

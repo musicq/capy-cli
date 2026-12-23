@@ -64,8 +64,11 @@ pub enum AgentEvent {
 
 /// What the agent does next, as the session decides
 pub enum Next {
-    /// Send this conversation
-    Go(Vec<Arc<Message>>),
+    /// Send this conversation. `max_tokens`: what is left for the reply, if that is known
+    Go {
+        messages: Vec<Arc<Message>>,
+        max_tokens: Option<u32>,
+    },
     /// Have it summarized first
     Compact(Box<Plan>),
     /// The turn has nothing more to do
@@ -137,8 +140,12 @@ async fn next_step(
         let (reply, next) = oneshot::channel();
         emit(events, AgentEvent::Step(reply))?;
         match next.await.map_err(|_| anyhow!("the session is closed"))? {
-            Next::Go(messages) => {
+            Next::Go {
+                messages,
+                max_tokens,
+            } => {
                 ctx.messages = messages;
+                ctx.max_tokens = max_tokens;
                 return Ok(true);
             }
             Next::Compact(plan) => {
@@ -751,7 +758,14 @@ mod tests {
         while let Some(event) = rx.recv().await {
             match event {
                 AgentEvent::Step(messages) => {
-                    assert!(messages.send(Next::Go(history.clone())).is_ok());
+                    assert!(
+                        messages
+                            .send(Next::Go {
+                                messages: history.clone(),
+                                max_tokens: None
+                            })
+                            .is_ok()
+                    );
                 }
                 AgentEvent::RequestStart => println!("-> request the model"),
                 AgentEvent::Stream(_)

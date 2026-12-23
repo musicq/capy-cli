@@ -508,6 +508,8 @@ pub enum Event {
     ModelChanged {
         model: ModelInfo,
     },
+    /// How full the model's context window is. After each reply, tool result, compaction and model switch
+    Context(ContextInfo),
     Notice {
         level: Level,
         show: Show,
@@ -565,6 +567,20 @@ pub struct ApprovalInfo {
     pub title: String,
     pub reason: String,
     pub preview: String,
+}
+
+/// What the next request takes of the model's context window
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextInfo {
+    pub used: u64,
+    /// The provider hasn't counted it yet, or the last count is another model's
+    pub estimated: bool,
+    /// None: nobody said how large it is
+    #[serde(default)]
+    pub window: Option<u64>,
+    /// The percentage at which capy compacts by itself. None: it doesn't
+    #[serde(default)]
+    pub at: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -717,6 +733,9 @@ pub struct Snapshot {
     /// As `task.list`
     #[serde(default)]
     pub tasks: Vec<TaskInfo>,
+    /// None while there is no message, and from an older capy
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1402,6 +1421,7 @@ impl Session {
                     }
                 }
                 session.tasks_lost();
+                session.restore_gauge(&records);
                 session
             }
         };
@@ -1467,6 +1487,7 @@ impl Session {
             warnings: self.warnings.clone(),
             queue: self.waiting.list(),
             tasks: self.background.tasks.list(),
+            context: (!self.history.is_empty()).then(|| self.context()),
         }
     }
 
@@ -2185,7 +2206,10 @@ impl Session {
             // Thinking isn't sent: clients show a timer. Done never reaches here: the agent sends Reply
             AgentEvent::Stream(StreamEvent::ThinkingDelta(_) | StreamEvent::Done(_)) => {}
             // The journal keeps it. If the thread is opened again it is refused, and left out, again
-            AgentEvent::ForgetThinking => crate::llm::forget_thinking(&mut self.history),
+            AgentEvent::ForgetThinking => {
+                crate::llm::forget_thinking(&mut self.history);
+                self.gauge = Gauge::default();
+            }
             AgentEvent::Reply(reply) => {
                 running.request = None;
                 let tokens = running.tokens;
@@ -2195,17 +2219,21 @@ impl Session {
                 // The journal counts a turn's requests from 0
                 let request = running.requests.saturating_sub(1);
                 let stored: thread::journal::StoredAssistant = (&reply).into();
+                // Some servers don't report usage
+                let context_tokens = (tokens.total() > tokens.output).then(|| tokens.total());
                 self.durable(
-                    |journal| journal.assistant_message(turn, request, &reply),
+                    |journal| journal.assistant_message(turn, request, &reply, context_tokens),
                     || RecordBody::AssistantMessage {
                         turn,
                         request,
                         message: stored.clone(),
+                        context_tokens,
                     },
                 );
                 // The history keeps the full reply (including thinking); the next request must send it back unchanged
                 self.history.push(Arc::new(Message::Assistant(reply)));
-                self.measured(tokens);
+                self.measured(context_tokens);
+                self.tell_context();
             }
             AgentEvent::Approve {
                 call,
@@ -2233,6 +2261,7 @@ impl Session {
                 };
                 self.tool_result(turn, &result, synthetic);
                 self.history.push(Arc::new(Message::ToolResult(result)));
+                self.tell_context();
             }
             AgentEvent::Error(error) => {
                 running.request = None;
@@ -2516,6 +2545,9 @@ impl Session {
             model: model.name(),
             effort: self.effort_for(model).map(str::to_string),
         });
+        if !self.history.is_empty() {
+            self.tell_context();
+        }
         Ok(Response::ModelSet(ModelSet {
             model: self.model_info(model),
             key: key_status(model),

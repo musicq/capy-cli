@@ -6,16 +6,19 @@
 //! works as it is: cancelling, messages that wait, clients that attach, and a process that stays while it runs.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
-use super::{ApprovalPolicy, CommandError, CommandResult, ErrorCode, Event, Response, Session};
+use super::{
+    ApprovalPolicy, CommandError, CommandResult, ContextInfo, ErrorCode, Event, Response, Session,
+};
 use crate::agent::Next;
 use crate::compact::{self, Parts, Plan, Trigger, TurnKind};
-use crate::llm::{Message, Usage, UserContent};
+use crate::llm::{Message, UserContent};
 use crate::skills;
 use crate::tasks::TaskState;
-use crate::thread::RecordBody;
 use crate::thread::journal::CompactionRecord;
+use crate::thread::{Record, RecordBody};
 use crate::tools;
 
 /// The compaction the agent works on
@@ -27,13 +30,19 @@ pub(super) struct Compacting {
     tokens_before: u64,
 }
 
-/// How much of the context window the conversation takes
+/// How much of the context window the conversation takes, by the provider's own count. Without one it is estimated
 #[derive(Default)]
 pub(super) struct Gauge {
-    /// What the provider counted for the last complete request with its reply, and how many messages that covers
-    measured: Option<(u64, usize)>,
-    /// The number isn't from the model in use
-    rough: bool,
+    measured: Option<Measured>,
+}
+
+struct Measured {
+    /// The last complete request with its reply
+    tokens: u64,
+    /// So many messages are in that number
+    messages: usize,
+    /// Which model counted, `provider/id`. Another one counts differently
+    model: String,
 }
 
 impl Session {
@@ -72,7 +81,10 @@ impl Session {
         }
         self.tell_about_tasks();
         self.deliver_steers();
-        Next::Go(self.history.clone())
+        Next::Go {
+            messages: self.history.clone(),
+            max_tokens: self.reply_limit(),
+        }
     }
 
     fn start_compaction(&mut self, trigger: Trigger) -> Next {
@@ -200,6 +212,7 @@ impl Session {
             // The turn's messages are in the checkpoint now, or right after it
             running.first_message = usize::from(first == end);
         }
+        self.tell_context();
     }
 
     /// What the user typed, oldest first, without the last `keep` messages (some of those may be capy's)
@@ -244,16 +257,42 @@ impl Session {
 
     /// Tokens in the context window with the next request, and whether that is a rough estimate
     pub(super) fn used(&self) -> (u64, bool) {
-        match self.gauge.measured {
-            Some((tokens, messages)) => {
-                let later = self.history.get(messages..).unwrap_or_default();
-                (tokens + compact::estimate_all(later), self.gauge.rough)
+        match &self.gauge.measured {
+            Some(measured) => {
+                let later = self.history.get(measured.messages..).unwrap_or_default();
+                let tokens = measured.tokens + compact::estimate_all(later);
+                (tokens, measured.model != self.running_model().name())
             }
             None => (
                 self.fixed_tokens() + compact::estimate_all(&self.history),
                 true,
             ),
         }
+    }
+
+    pub(super) fn context(&self) -> ContextInfo {
+        let (used, estimated) = self.used();
+        ContextInfo {
+            used,
+            estimated,
+            window: self.running_model().context_window,
+            at: None,
+        }
+    }
+
+    pub(super) fn tell_context(&mut self) {
+        let context = self.context();
+        self.emit(Event::Context(context));
+    }
+
+    /// The most a reply may take. DeepSeek refuses a request that asks for more than is left
+    fn reply_limit(&self) -> Option<u32> {
+        let model = self.running_model();
+        let limit = model.max_tokens?;
+        let room = compact::room(model.context_window?, self.used().0);
+        // With less than that it is better to hear that there is no room
+        let room = room.max(compact::LEAST_ROOM);
+        Some(limit.min(room.try_into().unwrap_or(u32::MAX)))
     }
 
     /// The system prompt and the tools
@@ -265,13 +304,39 @@ impl Session {
     }
 
     /// A reply is complete and in the history: the provider said how much there is now
-    pub(super) fn measured(&mut self, usage: Usage) {
-        // Some servers don't report usage
-        if usage.total() > usage.output {
-            self.gauge = Gauge {
-                measured: Some((usage.total(), self.history.len())),
-                rough: false,
-            };
+    pub(super) fn measured(&mut self, tokens: Option<u64>) {
+        if let Some(tokens) = tokens {
+            self.gauge.measured = Some(Measured {
+                tokens,
+                messages: self.history.len(),
+                model: self.running_model().name(),
+            });
+        }
+    }
+
+    /// The last count of a resumed thread, if the conversation is still the one that was counted
+    pub(super) fn restore_gauge(&mut self, records: &[Record]) {
+        let mut turn_model = None;
+        let mut last = None;
+        for record in records {
+            match &record.body {
+                RecordBody::TurnStarted { model, .. } => turn_model = Some(model),
+                RecordBody::AssistantMessage { context_tokens, .. } => {
+                    last = context_tokens.zip(turn_model);
+                }
+                RecordBody::Compaction(_) => last = None,
+                _ => {}
+            }
+        }
+        let reply = |message: &Arc<Message>| matches!(**message, Message::Assistant(_));
+        if let Some((tokens, model)) = last
+            && let Some(at) = self.history.iter().rposition(reply)
+        {
+            self.gauge.measured = Some(Measured {
+                tokens,
+                messages: at + 1,
+                model: model.clone(),
+            });
         }
     }
 }

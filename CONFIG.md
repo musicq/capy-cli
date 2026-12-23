@@ -348,6 +348,11 @@ persist = true    # false: new threads are not written to disk and can't be resu
 
 ### Long threads
 
+The border of the input box shows how full the model's context window is, in
+front of what the thread has used in total: `41% · 1.2M tokens`. `~` marks an
+estimate, for example after `/model`, until the next reply. Point at it for the
+numbers. For custom models it needs `context_window`.
+
 `/compact` replaces the conversation so far with a summary that the thread's
 model writes, together with your own messages and an excerpt of the last steps.
 Nothing is deleted: the messages stay on screen and on disk, and a click on the

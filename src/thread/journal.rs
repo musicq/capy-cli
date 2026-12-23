@@ -84,6 +84,9 @@ pub enum RecordBody {
         turn: u64,
         request: u32,
         message: StoredAssistant,
+        /// What the provider counted for this request with its reply: so much of the context window is taken
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<u64>,
     },
     /// A model request ended, by success, error or cancel. `usage` is this request's delta.
     Usage {
@@ -927,11 +930,13 @@ impl Journal {
         turn: u64,
         request: u32,
         message: &AssistantMessage,
+        context_tokens: Option<u64>,
     ) -> Result<Record, Error> {
         self.append(RecordBody::AssistantMessage {
             turn,
             request,
             message: message.into(),
+            context_tokens,
         })
     }
 

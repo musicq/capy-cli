@@ -145,9 +145,10 @@ and only for Claude.
 
 **A problem that is there already.** The system prompt names the model, and MCP tools can appear or change during a
 thread. Both change what earlier Claude thinking is tied to, so by the documentation a thread that switches between
-Claude models can get a 400 (`bound to a different conversation`). This wasn't tried, as it needs a real key. It isn't
-part of compaction, but it can hit any request. Such a request, also the one for the summary, is sent once more without
-the thinking of earlier replies, which Claude allows (step 0).
+Claude models can get a 400 (`bound to a different conversation`). It does: from Haiku 5.5 over Sonnet 5.5 to Fable
+5.2, the request to Fable was refused, and the ones to Sonnet and back to Haiku were not (tried on 2026-12-23). It
+isn't part of compaction, but it can hit any request. Such a request, also the one for the summary, is sent once more
+without the thinking of earlier replies, which Claude allows (step 0).
 
 ## 5. The journal
 
@@ -218,11 +219,12 @@ number:
 A switch to a smaller window can put the thread over 80% at once. The next message then compacts first.
 
 **Room for the reply.** Claude accepts a request whose input and `max_tokens` together exceed the window, and
-[stops when it is full](https://platform.claude.com/docs/en/build-with-claude/context-windows). DeepSeek says that
-[input and output together](https://api-docs.deepseek.com/api/create-chat-completion/) are limited by the window, but not whether
-it refuses a request that asks for more. capy asks for 393,216 output tokens, so above about 600,000 tokens of input
-this matters. When the window is known, capy sends the smaller of the model's `max_tokens` and `window − used − 2%`. At
-80% that is still 180,000 tokens, so nothing needs to be reserved. This doesn't touch the cache.
+[stops when it is full](https://platform.claude.com/docs/en/build-with-claude/context-windows). DeepSeek limits
+[input and output together](https://api-docs.deepseek.com/api/create-chat-completion/), and refuses a request that asks for more
+than is left (tried on 2026-12-23). capy asks for 393,216 output tokens, so above about 600,000 tokens of input this
+matters. When the window is known, capy sends the smaller of the model's `max_tokens` and `window − used − 2%`, but at
+least 8,000: with less room it is better to be told that the conversation is too long. At 80% it is still 180,000
+tokens, so nothing needs to be reserved. This doesn't touch the cache.
 
 ## 7. In the running turn
 
@@ -269,7 +271,9 @@ Otherwise the turn ends with an error.
 
 **Recognising "too long".** `http.rs` gives errors a type instead of only text. Status 413, or 400 and 422 with a known
 phrase: "prompt is too long" (Anthropic), "maximum context length" and `context_length_exceeded` (OpenAI-compatible
-services). DeepSeek doesn't document its message. An unknown phrase is shown as an error, as today.
+services). DeepSeek doesn't document its message; it answers 400 with "This model's maximum context length is 1048576
+tokens. However, you requested 1150413 tokens (1150008 in the messages, 405 in the completion)" (tried on 2026-12-23).
+An unknown phrase is shown as an error, as today.
 
 **When it doesn't help**, the turn ends with one of these instead of raw JSON (which goes to the log):
 

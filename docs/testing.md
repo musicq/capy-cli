@@ -98,6 +98,10 @@ in `capy -p`):
 - the script has run out: `CAPY_TEST_LLM_SCRIPT /path/script.jsonl: no step left for request 3 (the script has 2)`.
 - an expectation failed: `scripted request 2 (line 4): expected tool results ["call_1"], got []`.
 
+`CAPY_TEST_LLM_WINDOW=20000` gives the model a context window of that many
+tokens. Without it the size is unknown, as for a custom model without
+`context_window`.
+
 The position in the script is kept in memory, per process. A second process
 (another `capy -p`, a restarted daemon) starts again at the first line, so
 give each process its own script.
@@ -114,7 +118,7 @@ let model: &'static Model = Box::leak(Box::new(model));
 ```
 
 Each call gets a fresh id (`test/scripted-N`), so tests never share a script.
-`vision`, `efforts`, `effort` and `price` can be changed before leaking; `id`
+`vision`, `efforts`, `effort`, `price`, `max_tokens` and `context_window` can be changed before leaking; `id`
 cannot (it finds the script). `scripted::consumed(model)` says how many
 requests have taken a step.
 
