@@ -720,6 +720,7 @@ pub fn stop_name(stop: &StopReason) -> &str {
         StopReason::ToolUse => "tool_use",
         StopReason::MaxTokens => "max_tokens",
         StopReason::Refusal => "refusal",
+        StopReason::ContextFull => crate::llm::CONTEXT_FULL,
         StopReason::Other(reason) => reason,
     }
 }
@@ -731,6 +732,7 @@ pub fn parse_stop(name: &str) -> StopReason {
         "tool_use" => StopReason::ToolUse,
         "max_tokens" => StopReason::MaxTokens,
         "refusal" => StopReason::Refusal,
+        crate::llm::CONTEXT_FULL => StopReason::ContextFull,
         other => StopReason::Other(other.to_string()),
     }
 }
@@ -2104,6 +2106,8 @@ impl Session {
             }
             // Thinking isn't sent: clients show a timer. Done never reaches here: the agent sends Reply
             AgentEvent::Stream(StreamEvent::ThinkingDelta(_) | StreamEvent::Done(_)) => {}
+            // The journal keeps it. If the thread is opened again it is refused, and left out, again
+            AgentEvent::ForgetThinking => crate::llm::forget_thinking(&mut self.history),
             AgentEvent::Reply(reply) => {
                 running.request = None;
                 for call in reply.tool_calls() {

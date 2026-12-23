@@ -386,6 +386,7 @@ fn stop_name(stop: &StopReason) -> String {
         StopReason::ToolUse => "tool_use".into(),
         StopReason::MaxTokens => "max_tokens".into(),
         StopReason::Refusal => "refusal".into(),
+        StopReason::ContextFull => llm::CONTEXT_FULL.into(),
         StopReason::Other(raw) => raw.clone(),
     }
 }
@@ -396,6 +397,7 @@ fn stop_from_name(name: &str) -> StopReason {
         "tool_use" => StopReason::ToolUse,
         "max_tokens" => StopReason::MaxTokens,
         "refusal" => StopReason::Refusal,
+        llm::CONTEXT_FULL => StopReason::ContextFull,
         other => StopReason::Other(other.to_string()),
     }
 }
@@ -1178,6 +1180,7 @@ mod tests {
             StopReason::EndTurn,
             StopReason::MaxTokens,
             StopReason::Refusal,
+            StopReason::ContextFull,
             StopReason::Other("pause_turn".into()),
         ] {
             assert_eq!(stop_from_name(&stop_name(&stop)), stop);

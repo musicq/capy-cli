@@ -85,6 +85,52 @@ pub fn api_key(model: &Model) -> anyhow::Result<String> {
     )
 }
 
+/// A refusal capy can do something about. Everything else stays a text for the user
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Claude's signed thinking belongs to the system prompt, the tools and the messages before it, and one of them is
+    /// different now. The rest of the conversation is fine
+    /// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+    OldThinking,
+}
+
+/// An error that is a [`Refusal`], with what the server said
+#[derive(Debug)]
+pub struct Refused {
+    pub why: Refusal,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Why the request was refused, if it was for one of the known reasons
+pub fn refusal(error: &anyhow::Error) -> Option<Refusal> {
+    error.downcast_ref::<Refused>().map(|refused| refused.why)
+}
+
+/// A server's error answer. `body` says what is wrong, mostly in JSON
+pub(super) fn refused(provider: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let message = format!("{provider} returned {status}: {body}");
+    match known(status.as_u16(), body) {
+        Some(why) => Refused { why, message }.into(),
+        None => anyhow::Error::msg(message),
+    }
+}
+
+fn known(status: u16, body: &str) -> Option<Refusal> {
+    let body = body.to_lowercase();
+    let says = |phrase: &str| body.contains(phrase);
+    let thinking = says("bound to a different conversation")
+        || (says("signature") && says("thinking") && says("invalid"));
+    (status == 400 && thinking).then_some(Refusal::OldThinking)
+}
+
 /// Send a request. On failure (wrong key, no balance, bad parameters...) the server explains why in the body, so read it and include it in the error
 pub async fn send(
     request: reqwest::RequestBuilder,
@@ -98,7 +144,7 @@ pub async fn send(
         if let Some(key) = key(model) {
             body = body.replace(&key.value, "[redacted]");
         }
-        bail!("{} returned {status}: {body}", model.provider);
+        return Err(refused(&model.provider, status, &body));
     }
     Ok(response)
 }
@@ -107,6 +153,22 @@ pub async fn send(
 mod tests {
     use super::*;
     use crate::llm::Api;
+
+    #[test]
+    fn a_refusal_for_old_thinking_is_told_apart() {
+        let why = |status, body: &str| {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let error = refused("anthropic", status, body);
+            assert!(error.to_string().starts_with("anthropic returned"));
+            refusal(&error)
+        };
+        let bound = "messages.1.content.0: `thinking` block is bound to a different conversation";
+        assert_eq!(why(400, bound), Some(Refusal::OldThinking));
+        let signature = "messages.1.content.0: Invalid `signature` in `thinking` block";
+        assert_eq!(why(400, signature), Some(Refusal::OldThinking));
+        assert_eq!(why(400, "max_tokens: too large"), None);
+        assert_eq!(why(500, bound), None);
+    }
 
     #[test]
     fn missing_key_error_names_the_configured_source() {

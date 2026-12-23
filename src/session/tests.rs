@@ -11,6 +11,7 @@ use crate::llm::{self, scripted};
 use crate::proto::Hello;
 
 mod background;
+mod refusals;
 mod waiting;
 
 /// A session on its own runtime, and helpers to wait for what it emits

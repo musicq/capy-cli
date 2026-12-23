@@ -18,8 +18,8 @@ use super::model::{Api, Model};
 use super::sse::SseParser;
 use super::stream::{EventSender, EventStream, StreamEvent};
 use super::types::{
-    AssistantContent, AssistantMessage, Context, Message, StopReason, ToolCall, ToolSpec, Usage,
-    UserContent,
+    AssistantContent, AssistantMessage, CONTEXT_FULL, Context, Message, StopReason, ToolCall,
+    ToolSpec, Usage, UserContent,
 };
 
 /// API version, sent in a request header
@@ -457,6 +457,7 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
         Some("tool_use") => StopReason::ToolUse,
         Some("max_tokens") => StopReason::MaxTokens,
         Some("refusal") => StopReason::Refusal,
+        Some(CONTEXT_FULL) => StopReason::ContextFull,
         Some(other) => StopReason::Other(other.to_string()),
         None => StopReason::Other("(no stop_reason)".to_string()),
     }

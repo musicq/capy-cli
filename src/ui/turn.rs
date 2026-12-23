@@ -249,6 +249,8 @@ impl TurnView {
 fn stop_notice(stop: &StopReason) -> Option<String> {
     match stop {
         StopReason::EndTurn | StopReason::ToolUse => None,
+        // The turn fails, and that says it
+        StopReason::ContextFull => None,
         StopReason::MaxTokens => Some("the reply was too long and got cut off".to_string()),
         StopReason::Refusal => Some("the model refused to answer".to_string()),
         StopReason::Other(reason) => Some(format!("the reply ended abnormally: {reason}")),

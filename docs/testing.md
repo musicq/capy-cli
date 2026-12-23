@@ -57,7 +57,7 @@ A line has these fields, all optional:
 | Field | Meaning |
 | --- | --- |
 | `events` | What the request streams, in order (below). |
-| `stop` | The reply's stop reason: `end_turn`, `tool_use`, `max_tokens`, `refusal`, or any other string (kept as is). Default: `tool_use` if the reply has tool calls, else `end_turn`. |
+| `stop` | The reply's stop reason: `end_turn`, `tool_use`, `max_tokens`, `model_context_window_exceeded`, `refusal`, or any other string (kept as is). Default: `tool_use` if the reply has tool calls, else `end_turn`. |
 | `error` | End the request with an error instead of a reply, after the events: `{"status": 529, "message": "overloaded"}`. With `status` the error reads like a server's (`test returned 529 <unknown status code>: overloaded`). Without it, `message` is the error as is, like a connection that fails mid-stream. Not together with `stop`. |
 | `expect` | Checks on the request capy sends (below). A failed check ends the request with an error that says what differed. |
 

@@ -21,10 +21,12 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::Provider;
+use super::http;
 use super::model::{Api, Model, Price};
 use super::stream::{EventSender, EventStream, StreamEvent};
 use super::types::{
-    AssistantContent, AssistantMessage, Context, Message, StopReason, ToolCall, Usage, UserContent,
+    AssistantContent, AssistantMessage, CONTEXT_FULL, Context, Message, StopReason, ToolCall,
+    Usage, UserContent,
 };
 
 /// The variable that turns the provider on for the real binary.
@@ -369,7 +371,7 @@ async fn play(step: Step, tx: &EventSender) -> anyhow::Result<()> {
             .status
             .and_then(|s| reqwest::StatusCode::from_u16(s).ok())
         {
-            Some(status) => bail!("{PROVIDER_NAME} returned {status}: {}", error.message),
+            Some(status) => return Err(http::refused(PROVIDER_NAME, status, &error.message)),
             None => bail!("{}", error.message),
         }
     }
@@ -391,6 +393,7 @@ async fn play(step: Step, tx: &EventSender) -> anyhow::Result<()> {
         Some("tool_use") => StopReason::ToolUse,
         Some("max_tokens") => StopReason::MaxTokens,
         Some("refusal") => StopReason::Refusal,
+        Some(CONTEXT_FULL) => StopReason::ContextFull,
         Some(other) => StopReason::Other(other.into()),
         None if has_calls => StopReason::ToolUse,
         None => StopReason::EndTurn,

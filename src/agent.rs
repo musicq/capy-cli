@@ -12,13 +12,17 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::llm::{
-    self, AssistantMessage, Context, Message, Model, StopReason, StreamEvent, ToolCall, ToolResult,
+    self, AssistantMessage, Context, Message, Model, Provider, Refusal, StopReason, StreamEvent,
+    ToolCall, ToolResult,
 };
 use crate::tools::{self, Host};
 
 /// Where the agent's events go: the session folds them into the history and tells its clients.
 /// Unbounded, so the agent never waits for anyone
 pub type Events = UnboundedSender<AgentEvent>;
+
+/// The error of a turn whose reply ended in the middle for lack of room
+const CUT_OFF_FULL: &str = "the reply was cut off: the context window is full";
 
 /// What the agent tells the session
 pub enum AgentEvent {
@@ -29,6 +33,8 @@ pub enum AgentEvent {
     RequestStart,
     /// A delta of the model's reply: some text, some thinking, a tool call starting. Only for live display in the UI
     Stream(StreamEvent),
+    /// The provider doesn't take the thinking of earlier replies any more: leave it out from here on
+    ForgetThinking,
     /// The model replied with a message. The UI stores it in its history for the next turn
     Reply(AssistantMessage),
     /// About to run a call that is hard to undo (tools::risk); ask the user to approve. reason says why it asks.
@@ -81,24 +87,44 @@ async fn turn(
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
     let mut recoveries = 0;
+    let mut forgot = false;
     loop {
         let (reply, news) = oneshot::channel();
         emit(events, AgentEvent::Step(reply))?;
         let news = news.await.map_err(|_| anyhow!("the session is closed"))?;
         ctx.messages.extend(news);
         emit(events, AgentEvent::RequestStart)?;
-        // Forward the deltas to the UI as they arrive; Done is the complete reply
-        let mut stream = provider.stream(model, &ctx);
-        let reply = loop {
-            match stream.next().await {
-                Some(Ok(StreamEvent::Done(reply))) => break reply,
-                Some(Ok(event)) => emit(events, AgentEvent::Stream(event))?,
-                Some(Err(e)) => return Err(e),
-                None => bail!("the connection closed before the reply was complete"),
+        let reply = match request(provider, model, &ctx, events).await {
+            // Once: without thinking there is nothing left to refuse
+            Err(e) if llm::refusal(&e) == Some(Refusal::OldThinking) && !forgot => {
+                tracing::warn!("asking again without earlier thinking: {e:#}");
+                forgot = true;
+                emit(events, AgentEvent::ForgetThinking)?;
+                llm::forget_thinking(&mut ctx.messages);
+                request(provider, model, &ctx, events).await?
             }
+            reply => reply?,
         };
         if !handle_reply(reply, &mut ctx.messages, host, events, &mut recoveries).await? {
             return Ok(());
+        }
+    }
+}
+
+/// One model request. Its deltas go to the UI as they arrive; what it returns is the complete reply
+async fn request(
+    provider: &dyn Provider,
+    model: &'static Model,
+    ctx: &Context,
+    events: &Events,
+) -> anyhow::Result<AssistantMessage> {
+    let mut stream = provider.stream(model, ctx);
+    loop {
+        match stream.next().await {
+            Some(Ok(StreamEvent::Done(reply))) => return Ok(reply),
+            Some(Ok(event)) => emit(events, AgentEvent::Stream(event))?,
+            Some(Err(e)) => return Err(e),
+            None => bail!("the connection closed before the reply was complete"),
         }
     }
 }
@@ -117,6 +143,9 @@ async fn handle_reply(
     // The UI uses the stop reason in Reply to show a cutoff notice even for text alone.
     emit(events, AgentEvent::Reply(reply))?;
     if calls.is_empty() {
+        if stop == StopReason::ContextFull {
+            bail!(CUT_OFF_FULL);
+        }
         return Ok(false);
     }
 
@@ -127,6 +156,9 @@ async fn handle_reply(
             "Not run: the reply hit the output limit, so none of its tool calls ran.\n\
              Retry with fewer calls per reply. For a large file, use write_file for the first part \
              and edit_file to append the rest in smaller steps."
+        }
+        StopReason::ContextFull => {
+            "Not run: the context window was full and the reply was cut off, so none of its tool calls ran"
         }
         StopReason::Refusal => {
             "Not run: the reply was cut off or refused, so the tool call may be incomplete"
@@ -147,8 +179,10 @@ async fn handle_reply(
         messages.push(Message::ToolResult(result.clone()));
         emit(events, AgentEvent::ToolResult(result))?;
     }
-    if stop == StopReason::Refusal {
-        return Ok(false);
+    match stop {
+        StopReason::Refusal => return Ok(false),
+        StopReason::ContextFull => bail!(CUT_OFF_FULL),
+        _ => {}
     }
     if *recoveries >= 2 {
         bail!("the model kept hitting the output limit after two retries");
@@ -381,6 +415,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_cut_off_by_a_full_window_runs_nothing_and_fails() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let reply = tool_reply(StopReason::ContextFull);
+        let host = Host::test(".").0;
+        let error = handle_reply(reply, &mut Vec::new(), &host, &tx, &mut 0)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), CUT_OFF_FULL);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Reply(_))));
+        for id in ["read", "write"] {
+            assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolResult(r))
+                if r.call_id == id && r.is_error && r.content.contains("window was full")));
+        }
+        assert!(rx.try_recv().is_err());
+
+        let reply = AssistantMessage {
+            stop: StopReason::ContextFull,
+            content: vec![AssistantContent::Text("half writ".into())],
+        };
+        let error = handle_reply(reply, &mut Vec::new(), &host, &tx, &mut 0).await;
+        assert_eq!(error.unwrap_err().to_string(), CUT_OFF_FULL);
+    }
+
+    #[tokio::test]
     async fn refusal_skips_calls_and_stops_without_retrying() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = tool_reply(StopReason::Refusal);
@@ -600,7 +658,10 @@ mod tests {
             match event {
                 AgentEvent::Step(reply) => reply.send(Vec::new()).unwrap(),
                 AgentEvent::RequestStart => println!("-> request the model"),
-                AgentEvent::Stream(_) | AgentEvent::ToolStart(_) | AgentEvent::WebRequest => {}
+                AgentEvent::Stream(_)
+                | AgentEvent::ToolStart(_)
+                | AgentEvent::WebRequest
+                | AgentEvent::ForgetThinking => {}
                 AgentEvent::Reply(reply) => {
                     for call in reply.tool_calls() {
                         println!("  call {}", tools::describe(call));

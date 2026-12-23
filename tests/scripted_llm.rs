@@ -102,6 +102,29 @@ fn a_turn_with_a_tool_call() {
 }
 
 #[test]
+fn a_reply_cut_off_by_a_full_window_fails_the_run() {
+    let sandbox = Sandbox::new(concat!(
+        r#"{"events":[{"text":"The first half"}],"stop":"model_context_window_exceeded"}"#,
+        "\n",
+        r#"{"events":[{"text":"Writing."},{"tool_call":{"id":"c1","name":"write_file","arguments":{"path":"new.txt","content":"half"}}}],"stop":"model_context_window_exceeded"}"#,
+    ));
+    let (output, result) = sandbox.run_json("go");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["result"], "The first half");
+    assert_eq!(
+        result["error"],
+        "the reply was cut off: the context window is full"
+    );
+    // An incomplete call never runs.
+    let script = std::fs::read_to_string(&sandbox.script).unwrap();
+    std::fs::write(&sandbox.script, script.lines().nth(1).unwrap()).unwrap();
+    let (output, _) = sandbox.run_json("go");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!sandbox.work.join("new.txt").exists());
+}
+
+#[test]
 fn a_failed_expectation_or_an_exhausted_script_fails_the_run() {
     // The model asks for a tool, but the script has no step for the request that carries its result
     let sandbox =

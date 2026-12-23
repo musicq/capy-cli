@@ -113,7 +113,29 @@ pub struct ToolSpec {
     pub parameters: Value,
 }
 
+/// Leave the thinking out of every reply so far, for a provider that doesn't take it back any more
+pub fn forget_thinking(messages: &mut [Message]) {
+    for message in messages {
+        if let Message::Assistant(reply) = message {
+            *reply = reply.without_thinking();
+        }
+    }
+}
+
 impl AssistantMessage {
+    /// Leave the thinking out. What the model said and called stays
+    pub fn without_thinking(&self) -> Self {
+        let keep = |block: &&AssistantContent| match block {
+            AssistantContent::Thinking { .. } => false,
+            AssistantContent::Opaque { block, .. } => block["type"] != "redacted_thinking",
+            AssistantContent::Text(_) | AssistantContent::ToolCall(_) => true,
+        };
+        Self {
+            content: self.content.iter().filter(keep).cloned().collect(),
+            stop: self.stop.clone(),
+        }
+    }
+
     /// All text of the reply joined together (without thinking), for the UI to show
     pub fn text(&self) -> String {
         self.content
@@ -134,6 +156,9 @@ impl AssistantMessage {
     }
 }
 
+/// What Claude calls [`StopReason::ContextFull`]; the journal and the protocol use the same name
+pub const CONTEXT_FULL: &str = "model_context_window_exceeded";
+
 /// Why the model stopped
 #[derive(Debug, Clone, PartialEq)]
 pub enum StopReason {
@@ -143,6 +168,8 @@ pub enum StopReason {
     ToolUse,
     /// Output too long, cut off
     MaxTokens,
+    /// The context window is full: the reply was cut off, like one that hit its output limit
+    ContextFull,
     /// Refused by a safety policy
     Refusal,
     /// Some other reason; the raw value is kept for debugging

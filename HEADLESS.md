@@ -104,7 +104,7 @@ you need to run yourself. After 8 denials the run stops with an error.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Model, API or runtime error, including a missing API key and `--max-turns` being reached |
+| 1 | Model, API or runtime error, including a missing API key, `--max-turns` being reached, and a reply that was cut off because the context window is full |
 | 2 | Usage error: bad flags, unknown model or effort, empty prompt, `-C` not a directory |
 | 130 | Interrupted with Ctrl+C. The running turn is cancelled and a running bash command is killed, as with Esc in the TUI. |
 
@@ -168,7 +168,7 @@ result object above.
 | --- | --- | --- |
 | `start` | `model`, `effort`, `cwd`, `allow_risky` | Once, first |
 | `request` | `turn` (1-based) | A model request starts |
-| `assistant` | `text`, `stop` (`end_turn`, `tool_use`, `max_tokens`, `refusal`, or the raw reason) | A reply with text arrives. Replies with only tool calls have none. |
+| `assistant` | `text`, `stop` (`end_turn`, `tool_use`, `max_tokens`, `model_context_window_exceeded`, `refusal`, or the raw reason) | A reply with text arrives. Replies with only tool calls have none. |
 | `tool_call` | `id`, `name`, `arguments` (the tool's JSON arguments) | For each call in a reply |
 | `approval` | `id`, `name`, `reason`, `decision` (`allowed` or `denied`) | A call needed approval |
 | `tool_result` | `id`, `name`, `is_error`, `summary` (the TUI's one-line summary, e.g. `12 lines`, `✗ <first error line>`) | A call finished, failed or was skipped |
