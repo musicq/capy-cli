@@ -125,6 +125,88 @@ fn a_reply_cut_off_by_a_full_window_fails_the_run() {
 }
 
 #[test]
+fn a_run_compacts_by_itself_and_says_so() {
+    let long = "and so on ".repeat(3_000);
+    let call = serde_json::json!({"events": [
+        {"text": long},
+        {"tool_call": {"id": "c1", "name": "ls", "arguments": {}}},
+        {"usage": {"input": 80_000, "output": 1_000}}]});
+    let summary = serde_json::json!({
+        "expect": {"last_user_contains": "## Facts to keep", "tools": ["ls"]},
+        "events": [{"text": "## Goal\nList it"}, {"usage": {"input": 1_000, "output": 10}}]});
+    let last = serde_json::json!({
+        "expect": {"messages": 1, "last_user_contains": "in the middle of the work"},
+        "events": [{"text": "It has notes.txt."}]});
+    let sandbox = Sandbox::new(&format!("{call}\n{summary}\n{last}\n"));
+    let run = |args: &[&str]| {
+        let mut command = sandbox.capy(args);
+        let output = command.env("CAPY_TEST_LLM_WINDOW", "100000").output();
+        let output = output.unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        let (stdout, stderr) = (text(output.stdout), text(output.stderr));
+        assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+        (stdout, stderr)
+    };
+    // It isn't a step of the task: two turns are enough
+    let args = ["go", "--output-format", "stream-json", "--max-turns", "2"];
+    let (stdout, _) = run(&args);
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+    let expected = [
+        "start",
+        "request",
+        "assistant",
+        "tool_call",
+        "tool_result",
+        "compaction",
+        "request",
+        "assistant",
+        "result",
+    ];
+    assert_eq!(kinds, expected);
+    let compaction = &events[5];
+    assert_eq!(compaction["trigger"], "auto");
+    assert!(compaction["tokens_before"].as_u64().unwrap() >= 81_000);
+    assert!(compaction["tokens_after"].as_u64().unwrap() < 40_000);
+    let result = &events[8];
+    assert_eq!(result["turns"], 2);
+    // It costs something, though
+    assert_eq!(result["usage"]["input"], 81_000);
+
+    let (stdout, stderr) = run(&["go", "--verbose"]);
+    assert_eq!(stdout, "It has notes.txt.\n");
+    assert!(
+        stderr.contains("capy: compacted the conversation: 81k → ~"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_request_that_is_made_again_counts_once() {
+    let refused =
+        r#"{"error":{"status":400,"message":"prompt is too long: 9 tokens > 8 maximum"}}"#;
+    let long = "and so on ".repeat(3_000);
+    let call = serde_json::json!({"events": [
+        {"text": long}, {"tool_call": {"id": "c1", "name": "ls", "arguments": {}}}]});
+    let sandbox = Sandbox::new(&format!(
+        "{call}\n{refused}\n{}\n{}\n",
+        r#"{"expect":{"messages":1},"events":[{"text":"no summary"}]}"#,
+        r#"{"expect":{"messages":1},"error":{"status":529,"message":"overloaded"}}"#,
+    ));
+    let (output, result) = sandbox.run_json("go");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(result["turns"], 2);
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("This conversation is too long for scripted's context window, and compacting it failed: test returned 529"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_failed_expectation_or_an_exhausted_script_fails_the_run() {
     // The model asks for a tool, but the script has no step for the request that carries its result
     let sandbox =

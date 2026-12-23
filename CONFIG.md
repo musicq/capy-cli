@@ -361,8 +361,24 @@ command says what to take special care of: `/compact keep the API decisions`.
 Esc cancels it, and the thread is as before. Messages you send meanwhile wait
 until it is done.
 
-A capy from before this doesn't know about compaction. If you go back to one, it
-sends the whole conversation again.
+Capy also does it by itself when the window is nearly full, before the next
+request, also in the middle of a long task. The work then goes on.
+
+```toml
+[compaction]
+auto = true    # false: only /compact
+at = 80        # how full the window may get, in percent (10 to 95)
+```
+
+The percentage turns yellow 20 points before that, and red at it. For a custom
+model without `context_window`, capy compacts when the service says that the
+conversation is too long. If the summary fails, capy says so, goes on without
+it, and tries again a little later. When compacting doesn't free enough any
+more, it stops doing it by itself and says that too.
+
+Leave `[compaction]` and `context_window` out of the file if you also use a capy
+from before this: it doesn't know them and starts with the built-in settings.
+Such a capy also sends the whole conversation of a compacted thread again.
 
 ## Background processes
 

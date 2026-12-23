@@ -83,6 +83,13 @@ The process ends with the task. Approvals are decided as in any other headless
 run. If background processes are turned off or threads aren't saved, `--detach`
 is a usage error.
 
+## Long runs
+
+A run compacts by itself when the model's context window is nearly full, like
+the TUI ("Long threads" in [CONFIG.md](CONFIG.md)). `--verbose` prints a line
+for it, `stream-json` has an event. `-p "/compact"` doesn't do it: no built-in
+command works with `-p`.
+
 ## Approvals
 
 No one can answer an approval question in a headless run. So every call that
@@ -104,7 +111,7 @@ you need to run yourself. After 8 denials the run stops with an error.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Model, API or runtime error, including a missing API key, `--max-turns` being reached, and a reply that was cut off because the context window is full |
+| 1 | Model, API or runtime error, including a missing API key, `--max-turns` being reached, a reply that was cut off because the context window is full, and a conversation that is too long even after it was compacted |
 | 2 | Usage error: bad flags, unknown model or effort, empty prompt, `-C` not a directory |
 | 130 | Interrupted with Ctrl+C. The running turn is cancelled and a running bash command is killed, as with Esc in the TUI. |
 
@@ -138,7 +145,7 @@ One object at the end, on a single line:
 }
 ```
 
-- `turns` counts model requests. `tool_calls` counts the tool calls the model made, including denied ones.
+- `turns` counts model requests, without those that summarize the conversation (see `compaction` below). `tool_calls` counts the tool calls the model made, including denied ones.
 - `usage` is in tokens, summed over the run.
 - `cost_usd` is an estimate from list prices. It is left out when the model's prices don't cover every token type used.
 - `effort` is `null` for models without effort levels.
@@ -172,6 +179,7 @@ result object above.
 | `tool_call` | `id`, `name`, `arguments` (the tool's JSON arguments) | For each call in a reply |
 | `approval` | `id`, `name`, `reason`, `decision` (`allowed` or `denied`) | A call needed approval |
 | `tool_result` | `id`, `name`, `is_error`, `summary` (the TUI's one-line summary, e.g. `12 lines`, `✗ <first error line>`) | A call finished, failed or was skipped |
+| `compaction` | `trigger` (`auto`, or `overflow` when the service said that the conversation is too long), `tokens_before`, `tokens_after` (an estimate) | The conversation was replaced by a summary to make room. `--max-turns` doesn't count it, `usage` and `cost_usd` do |
 | `result` | as in `json` | Once, last |
 
 The full tool output goes to the model but not to the stream. New event types

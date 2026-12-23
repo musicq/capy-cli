@@ -80,8 +80,9 @@ again. In the TUI, type `/` to see the commands and your skills.
 You can go on typing while capy works: Enter sends the message into the running
 reply (a command that is running moves to the background), Tab keeps it for
 afterwards, and Esc stops the reply. `/tasks` lists the commands that run in the
-background, with their output. When a thread gets long, `/compact` replaces what
-the model has of it with a summary; everything stays on screen.
+background, with their output. When a thread gets long, capy
+replaces what the model has of it with a summary, by itself when the model's
+context window is nearly full or on `/compact`. Everything stays on screen.
 
 `capy -p` denies
 anything that would ask for approval unless you pass `--allow-risky`.

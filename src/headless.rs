@@ -32,16 +32,17 @@ use serde_json::Value;
 
 use crate::cli::OutputFormat;
 use crate::client::{self, Client, Down, Update};
+use crate::compact::Trigger;
 use crate::daemon::host;
 use crate::daemon::spawn::{self, Outdated};
 use crate::llm::{Model, Usage};
 use crate::prompt::SessionPrompt;
 use crate::proto::Hello;
 use crate::session::{
-    self, ApprovalPolicy, Command, ModelInfo, Outcome, Response, Resume, TurnSend,
+    self, ApprovalPolicy, Command, Level, ModelInfo, Outcome, Response, Resume, Show, TurnSend,
 };
 use crate::thread::{ThreadId, ThreadStore};
-use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, model_cost};
+use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, format_short, model_cost};
 
 /// How the process ends. 130 is the shell convention for "killed by SIGINT" (128 + 2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,8 +134,10 @@ pub struct Run<'a, O: Write, E: Write> {
     started: Instant,
     /// The text of the last reply: the result
     result: String,
-    /// Model requests made
+    /// Model requests made. A compaction's don't count: it isn't a step of the task
     turns: u32,
+    /// The session's number for the last one. One that is made again in another way keeps it
+    request: u32,
     tool_calls: u32,
     /// Billed DeepSeek web searches and fetches, priced on top of the model's tokens
     web_requests: u64,
@@ -157,6 +160,7 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             started: Instant::now(),
             result: String::new(),
             turns: 0,
+            request: 0,
             tool_calls: 0,
             web_requests: 0,
             usage: Usage::default(),
@@ -183,7 +187,37 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             session::Event::ThreadStarted { id, saved } => {
                 self.thread = saved.then_some(*id);
             }
-            session::Event::RequestStarted { .. } => {
+            session::Event::RequestStarted { request, .. } if *request == self.request => {}
+            session::Event::Compacted {
+                trigger,
+                tokens_before,
+                tokens_after,
+                ..
+            } => {
+                self.stream(&Event::Compaction {
+                    trigger: *trigger,
+                    tokens_before: *tokens_before,
+                    tokens_after: *tokens_after,
+                });
+                if self.verbose() {
+                    let _ = writeln!(
+                        self.err,
+                        "capy: compacted the conversation: {} → ~{} tokens",
+                        format_short(*tokens_before),
+                        format_short(*tokens_after)
+                    );
+                }
+            }
+            session::Event::Notice {
+                level: Level::Warn | Level::Error,
+                show: Show::Message,
+                text,
+            } => {
+                let text = text.trim_start_matches('⚠').trim();
+                let _ = writeln!(self.err, "capy: warning: {text}");
+            }
+            session::Event::RequestStarted { request, .. } => {
+                self.request = *request;
                 self.turns += 1;
                 self.stream(&Event::Request { turn: self.turns });
             }
@@ -413,6 +447,11 @@ enum Event<'a> {
         name: Option<&'a str>,
         is_error: bool,
         summary: Option<&'a str>,
+    },
+    Compaction {
+        trigger: Trigger,
+        tokens_before: u64,
+        tokens_after: u64,
     },
     Result {
         result: &'a str,
