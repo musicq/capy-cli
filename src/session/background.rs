@@ -11,7 +11,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{
-    ApprovalPolicy, Change, CommandError, CommandResult, ErrorCode, Response, Session, TaskInfo,
+    ApprovalPolicy, Change, CommandError, CommandResult, ErrorCode, Event, Level, Response,
+    Session, Show, TaskInfo,
 };
 use crate::llm::{Message, UserContent};
 use crate::tasks::{News, StoppedBy, TaskState, Tasks};
@@ -36,6 +37,8 @@ pub(super) struct Background {
     pub wake: Option<Instant>,
     /// Turns that tasks have started since the user said something
     pub alone: u32,
+    /// The user was told that tasks start no more turns
+    pub told_limit: bool,
 }
 
 impl Background {
@@ -47,6 +50,7 @@ impl Background {
             untold: Vec::new(),
             wake: None,
             alone: 0,
+            told_limit: false,
         }
     }
 
@@ -96,10 +100,7 @@ impl Session {
                 let by_itself = matches!(task.stopped_by, None | Some(StoppedBy::Limit));
                 self.record(RecordBody::TaskEnded(task));
                 // Not in `capy -p`, which has no tasks. And not on a policy nobody is there to answer for
-                if by_itself
-                    && self.approval == ApprovalPolicy::Ask
-                    && self.background.alone < MAX_ALONE
-                {
+                if by_itself && self.approval == ApprovalPolicy::Ask {
                     let at = Instant::now() + TOGETHER;
                     self.background.wake.get_or_insert(at);
                 }
@@ -125,6 +126,19 @@ impl Session {
     pub(super) fn wake(&mut self) {
         self.background.wake = None;
         if self.background.untold.is_empty() || self.running.is_some() {
+            return;
+        }
+        if self.background.alone >= MAX_ALONE {
+            if !std::mem::replace(&mut self.background.told_limit, true) {
+                self.emit(Event::Notice {
+                    level: Level::Warn,
+                    show: Show::Message,
+                    text: format!(
+                        "⚠ The last {MAX_ALONE} replies were all started by finished background tasks. To keep \
+                         this from going on for ever, capy waits for you now: send a message to go on"
+                    ),
+                });
+            }
             return;
         }
         self.background.alone += 1;

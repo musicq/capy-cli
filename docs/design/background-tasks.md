@@ -2,8 +2,7 @@
 
 Goal: the user never has to wait for a command to finish before they can talk to the agent.
 
-This describes the engine: session, protocol, tools. The TUI doesn't offer any of it yet; it only has to cope with the
-new events, and refuses `/update` while a task runs in its own process.
+The session does the work (sections 1 to 5), and clients only show it. Section 6 is what the TUI makes of it.
 
 ## 1. Messages during a turn
 
@@ -53,21 +52,32 @@ that tasks that end together share it.
 | ended before its turn was cancelled or failed | no | with the next request |
 
 After 20 such turns in a row without a word from the user, the end of a task starts no more: a model that keeps starting
-tasks would otherwise go on, and cost money, for ever.
+tasks would otherwise go on, and cost money, for ever. The user is told once, with a `notice`.
 
 ## 3. Stopping
 
-Every command is the leader of its own process group. Esc, a timeout, `task.stop` and `capy threads stop` kill the group
-(SIGKILL). A process that starts a session of its own (`setsid`, a daemon) escapes. The group is only killed while its
-leader hasn't been waited for, so the id can't belong to a stranger.
+Every command is the leader of its own process group, and stopping it means the group. A process that starts a session of
+its own (`setsid`, a daemon) escapes. The group only gets signals while its leader hasn't been waited for, so the id can't
+belong to a stranger.
 
-Esc stops the turn and the command it waits for. Background tasks go on.
+| What | How |
+| --- | --- |
+| Esc, the time limit of a command the model waits for | SIGKILL at once |
+| `task.stop`, a task's time limit, quitting, `capy threads stop` | SIGTERM, and SIGKILL after 2 seconds if any of it is left |
+
+ffmpeg, for example, finishes its file on SIGTERM. Esc stops the turn and the command it waits for. Background tasks go on.
+
+**A command that asks on the terminal** (`sudo`, `ssh`, `git push` for a password). A background process has no terminal, so
+such a command fails by itself. Without one (`capy -p`, `[daemon] enabled = false`) capy's terminal is there, but isn't the
+command's: the kernel suspends whatever reads from it, for ever. capy gets a SIGCHLD then, sees that the command was
+suspended by SIGTTIN or SIGTTOU, and stops it at once. The model is told that nobody can answer there.
 
 ## 4. Lifetime
 
 - A task belongs to its thread and lives in the thread's process. The background process stays while a task runs, with or
   without a client (unless the thread isn't saved: nobody could come back to it).
-- Without a background process, quitting capy stops the tasks. So does ending the background process.
+- Without a background process, quitting capy stops the tasks. So does ending the background process. The TUI asks before
+  it does that, and refuses `/new`, `/resume` and `/update`, which would do the same.
 - After a crash the state is `unknown`: the command may have finished, died, or still run. capy tells the model to check
   before it repeats anything, and never signals a pid from before.
 - The process never switches to another version while a task runs. It does afterwards.
@@ -95,8 +105,33 @@ was killed by a signal from elsewhere.
 | `queue_changed` | no | `messages`, all of them |
 | `task_started`, `task_ended` | yes | `task` |
 | `user_message` | yes | gains `waiting` (the id it waited under) and `tasks` (it isn't the user's: it tells the model how these ended) |
+| `tool_started` | no | `call_id`. The call runs from here on, after an approval if it needed one |
+
+The turn in progress in `synced` gains `tool` (`call_id`, `elapsed_ms`), so that a client that attaches later shows the same
+time.
 
 The snapshot gains `queue` and `tasks`, `daemon.status` and `capy threads --json` gain the number of `tasks` that run.
 Output isn't pushed: a client that shows it asks `task.output` again.
 
 New journal records: `message_waiting`, `message_taken`, `task_started`, `task_ended`. Older versions skip them.
+
+## 6. The TUI
+
+Code: `ui/waiting.rs` and `ui/tasks.rs`.
+
+- While a reply runs, Enter steers and Tab queues; the input box's bottom border says so. In the command palette its own keys
+  win. The TUI also sends `turn.steer` when it thinks that nothing runs: a finished task may have started a turn just then.
+- What waits is listed above the input box, at most five messages, and never so many that the messages above get less than
+  three rows. Up in an empty box takes the last one back, before it goes through the history.
+- `held` messages come back into the input box by themselves, in their order, above a draft that is there. With them come
+  their images.
+- A shell command that runs shows its time, from `tool_started`.
+- The top border says how many tasks run, with the time if it is one. It is left of the token count and gets shorter when
+  there isn't room for both; when even that doesn't fit, the token count goes.
+- A task that ended is a line of its own, from `task_ended`. The `user_message` that tells the model isn't shown.
+- `/tasks` (also while a reply runs) lists them, and Enter shows the output of one. An open page asks again every second.
+  Only the page of a task has a key to stop it.
+- Ctrl+C asks when it would stop a task: in a TUI that hosts the thread itself, or when the thread isn't on disk. Ctrl+C
+  again quits.
+- With a background process without `waiting`, a message has to wait for the reply as before, and capy says why. Without
+  `tasks`, `/tasks` says so.

@@ -159,6 +159,7 @@ fn a_turn_runs_tools_and_keeps_the_history() {
             "tool_call_started",
             "usage",
             "reply",
+            "tool_started",
             "tool_result",
             "request_started",
             "text_delta",
@@ -195,9 +196,9 @@ fn a_turn_runs_tools_and_keeps_the_history() {
         is_error,
         summary,
         ..
-    } = &events[8]
+    } = &events[9]
     else {
-        panic!("{:?}", events[8]);
+        panic!("{:?}", events[9]);
     };
     assert_eq!((call_id.as_str(), *is_error), ("c1", false));
     assert!(summary.is_some());

@@ -260,7 +260,10 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
         // Command output only says how many lines; expand to see the content.
         // Kept short: the status sits after the title on the same row
         "bash" if let Some(id) = bash::task_number(&result.content) => {
-            format!("background task {id}")
+            match bash::was_moved(&result.content) {
+                true => format!("moved to background · task {id}"),
+                false => format!("background task {id}"),
+            }
         }
         "bash" => match result.content.trim_end().lines().count() {
             0 => "no output".to_string(),

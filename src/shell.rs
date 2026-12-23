@@ -7,8 +7,15 @@
 //! It is over when bash has exited and nothing holds the pipe any more: `server &` counts as running for as long as
 //! the server does, but `nohup server > log &` leaves it to itself.
 //!
-//! The group is only ever killed while bash hasn't been waited for. Until then the kernel gives its pid, which is the
-//! group's id, to nobody else, so a kill can't hit a stranger.
+//! A background task is asked to stop first ([`Shell::stop_gently`]), so that a conversion can finish its file, and
+//! killed when it doesn't.
+//!
+//! The group only ever gets a signal while bash hasn't been waited for. Until then the kernel gives its pid, which is
+//! the group's id, to nobody else, so a signal can't hit a stranger.
+//!
+//! A command that wants to ask something on the terminal (`sudo`, `ssh`) would wait for ever: the terminal is capy's, so
+//! the kernel suspends whoever else reads from it. That is noticed, and ends the command. In a background process there
+//! is no terminal, and such commands fail by themselves.
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -21,16 +28,23 @@ use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
+};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 /// How much of the output is kept in memory: enough for the 30,000 characters a tool result may have
 const TAIL_BYTES: usize = 128 * 1024;
 /// After the group was killed, how long a process that left the group may still hold the pipe
 const LAST_OUTPUT: Duration = Duration::from_millis(500);
+/// How long a command that was asked to stop may take
+pub const GENTLE: Duration = Duration::from_secs(2);
+/// How often to look whether it is gone
+const LOOK: Duration = Duration::from_millis(20);
 /// The log of a background task gets no longer than this. Then its older half goes
 const MAX_LOG: u64 = 10 * 1024 * 1024;
 
@@ -39,6 +53,8 @@ const MAX_LOG: u64 = 10 * 1024 * 1024;
 pub enum Exit {
     Code(i32),
     Signal,
+    /// It wanted to use the terminal, and was stopped
+    Terminal,
 }
 
 /// A running (or finished) command. Dropping the last handle stops it
@@ -46,7 +62,15 @@ pub struct Shell {
     /// Until it has been waited for
     child: Mutex<Option<Child>>,
     output: Mutex<Output>,
-    stopped: watch::Sender<bool>,
+    stop: watch::Sender<Stop>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+enum Stop {
+    No,
+    /// It got SIGTERM
+    Asked,
+    Killed,
 }
 
 /// The reading end of the command's output, for [`Shell::run`]
@@ -79,7 +103,7 @@ impl Shell {
         let shell = Arc::new(Self {
             child: Mutex::new(Some(child)),
             output: Mutex::new(Output::default()),
-            stopped: watch::Sender::new(false),
+            stop: watch::Sender::new(Stop::No),
         });
         let reader = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))
             .context("could not read what bash prints")?;
@@ -88,9 +112,21 @@ impl Shell {
 
     /// Take in the output until the command is over
     pub async fn run(&self, pipe: Pipe) -> Exit {
-        let mut stopped = self.stopped.subscribe();
+        let mut over = pin!(self.over(pipe));
+        tokio::select! {
+            biased;
+            exit = &mut over => return exit,
+            () = self.wants_terminal() => {}
+        }
+        self.stop();
+        over.await;
+        Exit::Terminal
+    }
+
+    async fn over(&self, pipe: Pipe) -> Exit {
+        let mut stop = self.stop.subscribe();
         let given_up = async {
-            let _ = stopped.wait_for(|stopped| *stopped).await;
+            let _ = stop.wait_for(|stop| *stop == Stop::Killed).await;
             tokio::time::sleep(LAST_OUTPUT).await;
         };
         tokio::select! {
@@ -100,6 +136,38 @@ impl Shell {
         self.wait().await
     }
 
+    /// Resolves when the kernel has suspended the command because it used the terminal. All of its group gets that
+    /// signal, so looking at bash is enough
+    async fn wants_terminal(&self) {
+        // Also comes when a child is suspended
+        let Ok(mut children) = signal(SignalKind::child()) else {
+            return std::future::pending().await;
+        };
+        loop {
+            if self.is_kept_from_terminal() {
+                return;
+            }
+            if children.recv().await.is_none() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    fn is_kept_from_terminal(&self) -> bool {
+        let child = lock(&self.child);
+        let Some(pid) = child.as_ref().and_then(group) else {
+            return false;
+        };
+        let look = WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let status = waitid(WaitId::Pid(pid), look).ok().flatten();
+        let by = status.and_then(|status| status.stopping_signal());
+        by.is_some_and(|by| {
+            [Signal::TTIN, Signal::TTOU]
+                .map(Signal::as_raw)
+                .contains(&by)
+        })
+    }
+
     async fn read(&self, Pipe(mut pipe): Pipe) {
         let mut buffer = vec![0; 16 * 1024];
         while let Ok(n @ 1..) = pipe.read(&mut buffer).await {
@@ -107,20 +175,40 @@ impl Shell {
         }
     }
 
-    /// Wait for bash. Polled under the lock, so that nobody kills the group once its id is free
+    /// Wait for bash, and for all the others too when they were asked to stop: some may still be finishing a file
     async fn wait(&self) -> Exit {
+        let mut stop = self.stop.subscribe();
+        loop {
+            stop.mark_unchanged();
+            tokio::select! {
+                biased;
+                exit = self.reap() => match exit {
+                    Some(exit) => return exit,
+                    None => tokio::time::sleep(LOOK).await,
+                },
+                _ = stop.changed() => {}
+            }
+        }
+    }
+
+    /// Polled under the lock, so that nobody sends the group a signal once its id is free. None: not yet, some of it
+    /// is still stopping
+    async fn reap(&self) -> Option<Exit> {
         poll_fn(|cx| {
             let mut child = lock(&self.child);
             let Some(running) = child.as_mut() else {
-                return Poll::Ready(Exit::Signal);
+                return Poll::Ready(Some(Exit::Signal));
             };
+            if *self.stop.borrow() == Stop::Asked && group(running).is_some_and(is_alive) {
+                return Poll::Ready(None);
+            }
             // The child itself remembers who waits for it, so a new future for every poll is fine
             let Poll::Ready(status) = pin!(running.wait()).as_mut().poll(cx) else {
                 return Poll::Pending;
             };
             *child = None;
             let code = status.ok().and_then(|status| status.code());
-            Poll::Ready(code.map_or(Exit::Signal, Exit::Code))
+            Poll::Ready(Some(code.map_or(Exit::Signal, Exit::Code)))
         })
         .await
     }
@@ -128,10 +216,26 @@ impl Shell {
     /// Kill the whole group. False, and nothing happens, when the command is over
     pub fn stop(&self) -> bool {
         let child = lock(&self.child);
-        if let Some(child) = &*child {
-            kill_group(child);
+        send(child.as_ref(), Signal::KILL);
+        self.stop.send_replace(Stop::Killed);
+        child.is_some()
+    }
+
+    /// Ask the whole group to stop, and kill it if it doesn't. False, and nothing happens, when the command is over.
+    /// Inside a runtime only
+    pub fn stop_gently(self: &Arc<Self>) -> bool {
+        let child = lock(&self.child);
+        if *self.stop.borrow() == Stop::No && child.is_some() {
+            send(child.as_ref(), Signal::TERM);
+            self.stop.send_replace(Stop::Asked);
+            let shell = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(GENTLE).await;
+                if let Some(shell) = shell.upgrade() {
+                    shell.stop();
+                }
+            });
         }
-        self.stopped.send_replace(true);
         child.is_some()
     }
 
@@ -147,12 +251,46 @@ impl Drop for Shell {
     }
 }
 
-fn kill_group(child: &Child) {
-    let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
-    if let Some(pid) = pid.and_then(Pid::from_raw) {
+/// The command's process group
+fn group(child: &Child) -> Option<Pid> {
+    child
+        .id()
+        .and_then(|pid| Pid::from_raw(pid.try_into().ok()?))
+}
+
+fn send(child: Option<&Child>, signal: Signal) {
+    if let Some(group) = child.and_then(group) {
         // Fails when all of it has exited already
-        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = kill_process_group(group, signal);
     }
+}
+
+/// Whether anything in the group still runs. Its bash counts for nothing once it has exited, although it hasn't been
+/// waited for
+fn is_alive(group: Pid) -> bool {
+    if !cfg!(target_os = "linux") {
+        return test_kill_process_group(group).is_ok();
+    }
+    // Linux accepts signals for exited processes too
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        let stat = std::fs::read_to_string(process.path().join("stat"));
+        stat.is_ok_and(|stat| runs_in(&stat, group))
+    })
+}
+
+/// Whether /proc/PID/stat is of a process in this group that hasn't exited: `PID (NAME) STATE PARENT GROUP …`
+fn runs_in(stat: &str, group: Pid) -> bool {
+    // The name may have spaces and parentheses
+    let Some((_, rest)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    let mut fields = rest.split(' ');
+    let state = fields.next();
+    let its_group = fields.nth(1).and_then(|id| id.parse().ok());
+    its_group == Some(group.as_raw_nonzero().get()) && !matches!(state, Some("Z" | "X"))
 }
 
 /// What a command has printed: the end in memory, and more of it in a file once it is a background task
@@ -176,6 +314,12 @@ impl Output {
             tracing::warn!("couldn't write a task's log: {e}");
             self.log = None;
         }
+    }
+
+    /// Add a line of capy's own
+    pub fn note(&mut self, text: &str) {
+        let broken = self.tail.back().is_some_and(|&last| last != b'\n');
+        self.push(format!("{}{text}\n", if broken { "\n" } else { "" }).as_bytes());
     }
 
     /// The last `max` characters, with a note about what is missing before them
@@ -359,6 +503,63 @@ pub mod tests {
         let _ = std::process::Command::new("pkill")
             .args(["-f", &sleep])
             .status();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gentle_stop_lets_a_command_finish_and_kills_one_that_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        // The one that cleans up isn't bash, and doesn't hold the pipe
+        let cleans = format!(
+            "bash -c 'trap \"sleep 0.3; echo ok > {}; exit\" TERM; echo go; exec >/dev/null 2>&1; \
+             while :; do sleep 0.02; done'; echo never",
+            done.display()
+        );
+        let (shell, run) = start(&cleans);
+        eventually("it runs", || shell.output().text(10).contains("go"));
+        let begin = std::time::Instant::now();
+        assert!(shell.stop_gently() && shell.stop_gently());
+        assert_eq!(run.await.unwrap(), Exit::Signal);
+        assert!(begin.elapsed() < GENTLE);
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), "ok\n");
+        assert_eq!(shell.output().text(10), "go\n");
+        assert!(!shell.stop_gently());
+
+        // Neither bash nor its child listens, and nothing holds the pipe
+        let sleep = long_sleep();
+        let deaf = format!("trap '' TERM; exec >/dev/null 2>&1; {sleep} & wait; {sleep}");
+        let (shell, run) = start(&deaf);
+        eventually("it runs", || is_running(&sleep));
+        let begin = std::time::Instant::now();
+        assert!(shell.stop_gently());
+        run.await.unwrap();
+        assert!(begin.elapsed() >= GENTLE);
+        eventually("it is gone", || !is_running(&sleep));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_asks_on_the_terminal_is_stopped() {
+        // What the kernel sends to all of a group that reads from a terminal it may not use
+        for signal in ["TTIN", "TTOU"] {
+            let sleep = long_sleep();
+            let (shell, run) = start(&format!(
+                "{sleep} & echo Password:; kill -{signal} 0; echo no"
+            ));
+            let begin = std::time::Instant::now();
+            assert_eq!(run.await.unwrap(), Exit::Terminal);
+            assert!(begin.elapsed() < Duration::from_secs(10));
+            assert_eq!(shell.output().text(20), "Password:\n");
+            eventually("all of it is gone", || !is_running(&sleep));
+        }
+    }
+
+    #[test]
+    fn linux_says_what_runs_in_a_group() {
+        let group = Pid::from_raw(42).unwrap();
+        assert!(runs_in("43 (a) b (c) S 1 42 42 0 -1", group));
+        assert!(!runs_in("42 (bash) Z 1 42 42 0 -1", group));
+        assert!(!runs_in("43 (bash) S 42 41 42 0 -1", group));
+        assert!(!runs_in("", group));
     }
 
     #[test]

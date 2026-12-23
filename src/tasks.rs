@@ -33,8 +33,12 @@ const TAIL_CHARS: usize = 2000;
 const LISTED: usize = 20;
 /// The longest command text in lists
 const COMMAND_CHARS: usize = 2000;
-/// How long to wait for a stopped command: shell.rs gives the last output half a second
-const STOPPING: Duration = Duration::from_secs(2);
+/// How long to wait for a stopped command: it may take its time to stop, and then half a second for its last output
+const STOPPING: Duration = shell::GENTLE.saturating_add(Duration::from_secs(1));
+
+/// Why a command ended with [`Exit::Terminal`]
+pub const ASKED: &str = "it asked for something on the terminal (a password or a confirmation?), where nobody can \
+                         answer it";
 
 /// A background task, for clients and in the journal
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +377,11 @@ impl Tasks {
         let Some(row) = state.rows.iter_mut().find(|row| row.info.id == id) else {
             return;
         };
+        if exit == Exit::Terminal
+            && let Some(shell) = &row.shell
+        {
+            shell.output().note(&format!("[capy stopped it: {ASKED}]"));
+        }
         let mut info = row.info();
         info.state = match row.stopped_by {
             Some(_) => TaskState::Stopped,
@@ -392,23 +401,21 @@ impl Tasks {
         self.0.load.send_modify(|load| load.running -= 1);
     }
 
-    /// Stop a task. `ended` follows once it is gone. False when there is none, or it is over
+    /// Ask a task to stop; it is killed if it doesn't. `ended` follows once it is gone. False when there is none, or it
+    /// is over
     pub fn stop(&self, id: u64, by: StoppedBy) -> bool {
         let mut state = self.state();
         let row = state.rows.iter_mut().find(|row| row.info.id == id);
-        match row {
-            Some(row) => Self::stop_row(row, by),
-            None => false,
-        }
+        row.is_some_and(|row| Self::stop_row(row, by, Shell::stop_gently))
     }
 
-    fn stop_row(row: &mut Row, by: StoppedBy) -> bool {
+    fn stop_row(row: &mut Row, by: StoppedBy, stop: fn(&Arc<Shell>) -> bool) -> bool {
         let running = row.info.state == TaskState::Running;
         let Some(shell) = row.shell.as_ref().filter(|_| running) else {
             return false;
         };
         // Not when it is over already and only its end isn't known here yet
-        let stopped = shell.stop();
+        let stopped = stop(shell);
         if stopped {
             row.stopped_by.get_or_insert(by);
         }
@@ -432,21 +439,19 @@ impl Tasks {
         .await;
     }
 
-    pub fn stop_all(&self, by: StoppedBy) {
-        self.stop_after(0, by);
-    }
-
-    /// Stop the tasks that started after this one
-    pub fn stop_after(&self, id: u64, by: StoppedBy) {
+    /// Kill the tasks that started after this one
+    pub fn kill_after(&self, id: u64, by: StoppedBy) {
         let mut state = self.state();
         for row in state.rows.iter_mut().filter(|row| row.info.id > id) {
-            Self::stop_row(row, by);
+            Self::stop_row(row, by, |shell| shell.stop());
         }
     }
 
     /// Stop every task and wait until they are gone
     pub async fn finish(&self, by: StoppedBy) {
-        self.stop_all(by);
+        for row in &mut self.state().rows {
+            Self::stop_row(row, by, Shell::stop_gently);
+        }
         let mut load = self.0.load.subscribe();
         let gone = load.wait_for(|load| load.running == 0);
         if tokio::time::timeout(STOPPING, gone).await.is_err() {
@@ -566,7 +571,7 @@ impl News {
 
 impl Drop for News {
     fn drop(&mut self) {
-        self.tasks.stop_all(StoppedBy::Quit);
+        self.tasks.kill_after(0, StoppedBy::Quit);
     }
 }
 

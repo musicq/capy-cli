@@ -442,6 +442,10 @@ pub enum Event {
         stop: String,
         tool_calls: Vec<CallInfo>,
     },
+    /// A tool runs from here on, until its `tool_result`
+    ToolStarted {
+        call_id: String,
+    },
     ApprovalRequested(ApprovalInfo),
     ApprovalResolved {
         approval_id: u64,
@@ -502,6 +506,15 @@ pub struct InProgress {
     /// The names of the tool calls it has started
     pub started_tools: Vec<String>,
     pub pending_approval: Option<ApprovalInfo>,
+    /// The tool that runs now
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<RunningTool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningTool {
+    pub call_id: String,
+    pub elapsed_ms: u64,
 }
 
 /// A pending approval: the data of its `approval_requested`
@@ -1127,6 +1140,8 @@ struct Running {
     error: Option<String>,
     /// Calls without a result yet, in reply order: they get one if the turn is cancelled
     unfinished: Vec<String>,
+    /// The call that runs, and since when
+    tool: Option<(String, Instant)>,
     /// The last background task there was before the current request
     last_task: u64,
     /// Calls capy itself denied, with what the model is told instead of "The user denied this action"
@@ -1440,6 +1455,10 @@ impl Session {
             partial_text: request.map(|r| r.text.clone()).unwrap_or_default(),
             started_tools: request.map(|r| r.tools.clone()).unwrap_or_default(),
             pending_approval: running.approval.as_ref().map(|a| a.info.clone()),
+            tool: running.tool.as_ref().map(|(call_id, since)| RunningTool {
+                call_id: call_id.clone(),
+                elapsed_ms: since.elapsed().as_millis() as u64,
+            }),
         })
     }
 
@@ -1779,6 +1798,7 @@ impl Session {
         // Every caller has just started a turn or is in one
         let turn = self.turns;
         self.background.alone = 0;
+        self.background.told_limit = false;
         if let Some(id) = &client_msg_id {
             self.sent.insert(id.clone(), turn);
         }
@@ -1962,6 +1982,7 @@ impl Session {
             handle: None,
             error: None,
             unfinished: Vec::new(),
+            tool: None,
             last_task: self.background.tasks.last_id(),
             denied: HashMap::new(),
             denied_this_run: false,
@@ -2107,6 +2128,10 @@ impl Session {
                 reason,
                 reply,
             } => self.approve(call, reason, reply),
+            AgentEvent::ToolStart(call_id) => {
+                running.tool = Some((call_id.clone(), Instant::now()));
+                self.emit(Event::ToolStarted { call_id });
+            }
             AgentEvent::WebRequest => {
                 let model = running.model;
                 self.add_usage(model, Usage::default(), 1);
@@ -2116,6 +2141,7 @@ impl Session {
                     result.content = message.clone();
                 }
                 running.unfinished.retain(|id| *id != result.call_id);
+                running.tool = None;
                 let synthetic = match &running.refused {
                     Some(id) if *id == result.call_id => Some(Synthetic::Denied),
                     Some(_) => Some(Synthetic::Skipped),
@@ -2310,7 +2336,7 @@ impl Session {
         let last_task = running.last_task;
         if running.request.is_some() {
             // The agent got a reply and started on it while it was being stopped. Nothing here knows of that reply
-            self.background.tasks.stop_after(last_task, StoppedBy::User);
+            self.background.tasks.kill_after(last_task, StoppedBy::User);
         }
         for call_id in std::mem::take(&mut running.unfinished) {
             // Its command may have gone to the background just before the agent was stopped. Then it wasn't stopped

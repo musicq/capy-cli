@@ -38,6 +38,8 @@ pub enum AgentEvent {
         reason: &'static str,
         reply: oneshot::Sender<bool>,
     },
+    /// This call runs now: it needs no approval, or has it
+    ToolStart(String),
     /// A successful, billable DeepSeek search or fetch, independent of the chat model.
     WebRequest,
     /// A tool finished running. Also goes into the history
@@ -193,6 +195,7 @@ async fn run_calls(
             return Ok(false);
         }
         let last_task = host.tasks.last_id();
+        emit(events, AgentEvent::ToolStart(call.id.clone()))?;
         let result = tools::run(call, host).await;
         if tools::billed_web_call(call, &result) {
             emit(events, AgentEvent::WebRequest)?;
@@ -469,7 +472,8 @@ mod tests {
             .await
             .unwrap();
         assert!(keep_going);
-        let events: Vec<_> = drain(&mut rx);
+        let mut events: Vec<_> = drain(&mut rx);
+        events.retain(|event| !matches!(event, AgentEvent::ToolStart(_)));
         assert_eq!(events.len(), 3);
         for (event, id) in events.iter().zip(["echo", "edit", "write"]) {
             match event {
@@ -596,7 +600,7 @@ mod tests {
             match event {
                 AgentEvent::Step(reply) => reply.send(Vec::new()).unwrap(),
                 AgentEvent::RequestStart => println!("-> request the model"),
-                AgentEvent::Stream(_) | AgentEvent::WebRequest => {}
+                AgentEvent::Stream(_) | AgentEvent::ToolStart(_) | AgentEvent::WebRequest => {}
                 AgentEvent::Reply(reply) => {
                     for call in reply.tool_calls() {
                         println!("  call {}", tools::describe(call));

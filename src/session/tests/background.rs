@@ -333,16 +333,32 @@ fn a_cancel_races_with_the_start() {
 fn a_model_that_keeps_starting_tasks_is_stopped_at_some_point() {
     let mut lines = Vec::new();
     for _ in 0..10 {
-        lines.push(calls(&[background("c", "true")]));
+        // Not before the turn that starts it is over
+        lines.push(calls(&[background("c", "sleep 0.5")]));
         lines.push(says("Another one."));
     }
     let (mut h, _) = Harness::scripted(&script(&lines));
     h.send("start").unwrap();
     // The user's turn and MAX_ALONE more
     h.end_of_turn(4);
+    let told = |event: &Event| {
+        matches!(
+            event,
+            Event::Notice {
+                show: Show::Message,
+                ..
+            }
+        )
+    };
+    let seen = h.until(told);
+    let Some(Event::Notice { text, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    assert!(text.contains("The last 3 replies") && text.contains("send a message to go on"));
     h.stays_idle();
     h.send("go on").unwrap();
     h.end_of_turn(8);
+    h.until(told);
     h.stays_idle();
 }
 

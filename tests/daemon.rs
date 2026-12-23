@@ -719,11 +719,14 @@ fn a_daemon_stays_for_a_background_task_and_deals_with_its_end() {
     );
     drop(raw);
     std::thread::sleep(Duration::from_millis(1000));
-    let info = sandbox.info(&id).unwrap();
-    assert_eq!(
-        (&info["state"], &info["tasks"]),
-        (&json!("idle"), &json!(1))
-    );
+    // Still there. Its file follows a little later on a busy machine
+    wait_for("the state", || {
+        let info = sandbox.info(&id).unwrap();
+        (info["state"] == "idle" && info["tasks"] == 1).then_some(())
+    });
+    let threads = sandbox.capy(&["threads"]).output().unwrap();
+    let threads = String::from_utf8_lossy(&threads.stdout).into_owned();
+    assert!(threads.contains("idle · 1 task running"), "{threads}");
     // Another client finds the task
     let (raw, welcome, _) = sandbox.attach(&id, json!({}));
     assert_eq!(welcome["thread"]["tasks"][0]["state"], "running");

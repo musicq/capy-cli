@@ -148,14 +148,21 @@ impl Live {
         }
     }
 
-    /// The same, and which version it is if that isn't this one: it switches when it is next idle
+    /// The same, how many background tasks run in it, and which version it is if that isn't this one: it switches when
+    /// it is next idle
     fn long_label(&self) -> String {
-        match self {
-            Live::Open(info) if info.version != VERSION => {
-                format!("{} (capy {})", self.label(), info.version)
+        let mut label = self.label().to_string();
+        if let Live::Open(info) = self {
+            label += &match info.tasks {
+                0 => String::new(),
+                1 => " · 1 task running".to_string(),
+                n => format!(" · {n} tasks running"),
+            };
+            if info.version != VERSION {
+                label += &format!(" (capy {})", info.version);
             }
-            _ => self.label().to_string(),
         }
+        label
     }
 }
 
@@ -222,7 +229,8 @@ fn list(
     Ok(())
 }
 
-/// The text listing, newest first: short id, when, title, model, and for threads a process holds what it is doing.
+/// The text listing, newest first: short id, when, title, model, and for threads a process holds what it is doing and
+/// how many background tasks it has.
 /// With `all`, each row also says which project it belongs to
 fn lines(rows: &[ThreadSummary], live: &[Option<Live>], all: bool, now: u64) -> Vec<String> {
     let when: Vec<String> = rows.iter().map(|r| ago(r.meta.updated_ms, now)).collect();

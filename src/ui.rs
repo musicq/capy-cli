@@ -1813,6 +1813,8 @@ impl App {
             .is_some_and(|(seq, until)| seq <= until);
         let messages = &mut self.messages;
         match envelope.event {
+            // The TUI shows it with the next commit
+            Event::ToolStarted { .. } => {}
             Event::ThreadStarted { id, saved } => self.thread = Some((id, saved)),
             Event::Usage { .. } | Event::ModelChanged { .. } if replayed => {}
             Event::TurnStarted { .. } => self.running = Some(RunningTurn::default()),

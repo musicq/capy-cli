@@ -306,6 +306,7 @@ async fn a_turn_sends_every_kind_of_event_in_order() {
             "reply",
             "approval_requested",
             "approval_resolved",
+            "tool_started",
             "tool_result",
             "request_started",
             "text_delta",

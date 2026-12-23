@@ -10,7 +10,7 @@ use serde_json::json;
 use super::{Host, parse_args};
 use crate::llm::{ToolCall, ToolSpec};
 use crate::shell::Exit;
-use crate::tasks::{MAX_RUNNING, Waited};
+use crate::tasks::{ASKED, MAX_RUNNING, Waited};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
@@ -93,7 +93,7 @@ pub async fn run(call: &ToolCall, host: &Host) -> anyhow::Result<String> {
         MAX_OUTPUT_CHARS,
     );
     match waited.await? {
-        Waited::Finished { exit, output } => Ok(finished(exit, &output)),
+        Waited::Finished { exit, output } => finished(exit, &output),
         Waited::TimedOut { output } => Err(timed_out(limit, &output)),
         Waited::Moved { id, output } => {
             let output = match output.is_empty() {
@@ -125,12 +125,27 @@ pub fn task_number(result: &str) -> Option<&str> {
     (end > 0).then_some(&rest[..end])
 }
 
-fn finished(exit: Exit, output: &str) -> String {
-    match exit {
+/// Whether the result says that the command was moved there
+pub fn was_moved(result: &str) -> bool {
+    result.starts_with(MOVED)
+}
+
+fn finished(exit: Exit, output: &str) -> anyhow::Result<String> {
+    Ok(match exit {
         Exit::Code(0) => output.to_string(),
         Exit::Code(code) => format!("{output}\n[exit code {code}]"),
         Exit::Signal => format!("{output}\n[killed by a signal]"),
-    }
+        Exit::Terminal => {
+            let printed = match output.trim().is_empty() {
+                true => String::new(),
+                false => format!(". Its output:\n{output}"),
+            };
+            bail!(
+                "the command was stopped: {ASKED}. Use an option or a command that doesn't ask, or tell the \
+                 user what to run themselves{printed}"
+            )
+        }
+    })
 }
 
 fn timed_out(limit: u64, output: &str) -> anyhow::Error {
