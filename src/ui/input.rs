@@ -41,6 +41,18 @@ pub struct InputBox {
     /// Up/Down is going through earlier inputs; see recall
     browsing: Option<Browsing>,
     placeholder: &'static str,
+    /// The box as it was before its first line started with "/", to go back to when the command list closes
+    before: Option<TextArea<'static>>,
+    /// The command palette is open: nothing of the text is shown. Set by cover
+    covered: bool,
+    /// The first line is the command list's filter. Set by cover
+    filtering: bool,
+}
+
+/// What take_command took, for put_back
+pub struct TakenCommand {
+    textarea: TextArea<'static>,
+    before: Option<TextArea<'static>>,
 }
 
 /// The earlier input shown in the box while going through the history with Up/Down
@@ -81,6 +93,9 @@ impl Default for InputBox {
             images: Vec::new(),
             browsing: None,
             placeholder: "",
+            before: None,
+            covered: false,
+            filtering: false,
         }
     }
 }
@@ -105,12 +120,48 @@ fn new_textarea() -> TextArea<'static> {
     textarea
 }
 
+/// Whether the first line may be the command list's
+fn is_command(textarea: &TextArea) -> bool {
+    textarea.lines()[0].starts_with('/')
+}
+
 impl InputBox {
+    /// Make an edit, and remember the box from before it if that made the first line a command's
+    fn edit<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
+        let was = (!is_command(&self.textarea)).then(|| self.textarea.clone());
+        let result = edit(self);
+        if !is_command(&self.textarea) {
+            self.before = None;
+        } else if was.is_some() {
+            self.before = was;
+        }
+        result
+    }
+
+    /// The box from before the first line was a command's. None if the lines below it changed since: they would be lost
+    fn before(&self) -> Option<&TextArea<'static>> {
+        let below = &self.textarea.lines()[1..];
+        self.before.as_ref().filter(|b| &b.lines()[1..] == below)
+    }
+
+    /// For the next frame and the mouse. `covered`: the command palette is open, so the box looks empty. `filtering`:
+    /// its command list is, or is what Esc goes back to, so the first line is only a filter
+    pub fn cover(&mut self, covered: bool, filtering: bool) {
+        self.covered = covered;
+        self.filtering = filtering;
+    }
+
     /// Paste: insert the whole text at the cursor as is; newlines in it are just newlines and never send.
     /// Some terminals paste newlines as \r, so convert them all to \n
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.textarea.insert_str(text);
+        self.edit(|input| input.textarea.insert_str(text));
+    }
+
+    /// The same into the command list's filter, which begins after the "/"
+    pub fn paste_into_filter(&mut self, text: &str) {
+        self.stay_in_filter();
+        self.paste(text);
     }
 
     /// Attach an image to the input box: insert a [image N] placeholder at the cursor,
@@ -142,6 +193,29 @@ impl InputBox {
         self.paste(&text);
     }
 
+    /// The same while the command list is open: it goes into the box that comes back when the list closes, and the
+    /// filter stays
+    pub fn restore_behind_filter(&mut self, submission: Submission) {
+        let Some(before) = self.before().cloned() else {
+            return self.restore(submission);
+        };
+        let DataCursor(_, col) = self.textarea.cursor();
+        let filter = self.textarea.lines()[0].clone();
+        self.textarea = before;
+        self.restore(submission);
+        let before = self.textarea.clone();
+        let below = before.lines()[1..].iter();
+        let lines: Vec<&str> = [filter.as_str()]
+            .into_iter()
+            .chain(below.map(String::as_str))
+            .collect();
+        self.textarea = new_textarea();
+        self.textarea.insert_str(lines.join("\n"));
+        self.textarea
+            .move_cursor(CursorMove::Jump(0, u16::try_from(col).unwrap_or(u16::MAX)));
+        self.before = Some(before);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.textarea.lines().iter().all(String::is_empty)
     }
@@ -152,9 +226,18 @@ impl InputBox {
     }
 
     pub fn draft(&self) -> Draft {
-        let DataCursor(row, col) = self.textarea.cursor();
+        self.draft_of(&self.textarea)
+    }
+
+    /// The draft that is there again when the command list closes
+    pub fn draft_behind_filter(&self) -> Draft {
+        self.draft_of(self.before().unwrap_or(&self.textarea))
+    }
+
+    fn draft_of(&self, textarea: &TextArea) -> Draft {
+        let DataCursor(row, col) = textarea.cursor();
         Draft {
-            text: self.textarea.lines().join("\n"),
+            text: textarea.lines().join("\n"),
             cursor: (row, col),
             images: self.images.clone(),
             lines: self.manual_lines,
@@ -164,6 +247,7 @@ impl InputBox {
     /// Replace what's in the box with a draft
     pub fn set_draft(&mut self, draft: Draft) {
         self.browsing = None;
+        self.before = None;
         self.textarea = new_textarea();
         self.textarea.insert_str(draft.text);
         let (row, col) = draft.cursor;
@@ -182,8 +266,28 @@ impl InputBox {
         placeholder_ranges(line).is_empty().then_some(line)
     }
 
-    /// Take the first line out. The rest stays as it is, placeholders and images included, with the cursor at its end
-    pub fn remove_first_line(&mut self) {
+    /// The command list closes without a command: back to the box from before the "/". Returns false, and leaves the
+    /// text, if that isn't known, as when the "/" was pasted with more lines
+    pub fn cancel_command(&mut self) -> bool {
+        let Some(before) = self.before().cloned() else {
+            return false;
+        };
+        self.textarea = before;
+        self.before = None;
+        true
+    }
+
+    /// Take the command on the first line out: the box is as it was before the "/". If that isn't known, only the line
+    /// goes, and the rest stays as it is, placeholders and images included, with the cursor at its end
+    pub fn take_command(&mut self) -> TakenCommand {
+        let taken = TakenCommand {
+            textarea: self.textarea.clone(),
+            before: self.before.clone(),
+        };
+        if self.cancel_command() {
+            return taken;
+        }
+        self.before = None;
         let lines = self.textarea.lines();
         // The newline goes too, if there is one
         let chars = lines[0].chars().count() + usize::from(lines.len() > 1);
@@ -191,6 +295,13 @@ impl InputBox {
         self.textarea.delete_str(chars);
         self.textarea.move_cursor(CursorMove::Bottom);
         self.textarea.move_cursor(CursorMove::End);
+        taken
+    }
+
+    /// The command didn't run: it is back
+    pub fn put_back(&mut self, taken: TakenCommand) {
+        self.textarea = taken.textarea;
+        self.before = taken.before;
     }
 
     /// Plain Up/Down with the input history (oldest first). Returns true when the key was used for the history;
@@ -230,8 +341,11 @@ impl InputBox {
         // Recalled text never brings images back; whatever was attached belonged to the (empty or recalled) box
         self.images.clear();
         self.textarea = new_textarea();
+        self.before = None;
         match next {
             Some(index) => {
+                // Edited until the command list opens, it closes to the empty box this started from
+                self.before = Some(new_textarea());
                 // insert_str leaves the cursor at the end of the text
                 self.textarea.insert_str(&history[index]);
                 self.browsing = Some(Browsing {
@@ -246,6 +360,43 @@ impl InputBox {
 
     /// Handle a key. Returns what to send when Enter sends, otherwise None
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Submission> {
+        self.edit(|input| input.edit_key(key))
+    }
+
+    /// The same while the first line is the command list's filter. The keys only reach the filter: not the "/" in front
+    /// of it, and not the draft below. Deleting the "/" closes the list
+    pub fn handle_filter_key(&mut self, key: KeyEvent) -> Option<Submission> {
+        self.stay_in_filter();
+        let was = self.textarea.clone();
+        let before = self.before().cloned();
+        if let Some(submission) = self.handle_key(key) {
+            return Some(submission);
+        }
+        let lines = self.textarea.lines();
+        if !is_command(&self.textarea) {
+            if let Some(before) = before {
+                self.textarea = before;
+            }
+        } else if lines.len() < was.lines().len() {
+            // The draft was pulled up into the filter
+            self.textarea = was;
+        } else if lines == was.lines() {
+            self.stay_in_filter();
+        }
+        None
+    }
+
+    /// Keep the cursor in the filter: on the first line, after the "/"
+    fn stay_in_filter(&mut self) {
+        let DataCursor(row, col) = self.textarea.cursor();
+        if row > 0 {
+            self.textarea.move_cursor(CursorMove::Jump(0, u16::MAX));
+        } else if col == 0 {
+            self.textarea.move_cursor(CursorMove::Jump(0, 1));
+        }
+    }
+
+    fn edit_key(&mut self, key: KeyEvent) -> Option<Submission> {
         match key.code {
             // Shift+Enter inserts a newline. Alt+Enter is the fallback for terminals that can't tell Shift+Enter apart
             KeyCode::Enter
@@ -352,6 +503,7 @@ impl InputBox {
         {
             return None;
         }
+        self.before = None;
         // mem::replace: put in a new empty TextArea and take out the old one whole (taking ownership)
         self.browsing = None;
         let old = std::mem::replace(&mut self.textarea, new_textarea());
@@ -360,9 +512,12 @@ impl InputBox {
     }
 
     /// Total height the input box needs (including borders), at most max_height.
-    /// Grows with the content (3 to 6 rows); if the user dragged it taller, the larger of the two
+    /// Grows with the content (3 to 6 rows); if the user dragged it taller, the larger of the two.
+    /// The command list's filter doesn't count: the box keeps the height it had
     pub fn height(&self, width: u16, max_height: u16) -> u16 {
-        let auto = self.visual_lines(width).clamp(MIN_LINES, AUTO_MAX_LINES);
+        let before = self.before().filter(|_| self.covered && self.filtering);
+        let auto =
+            visual_lines(before.unwrap_or(&self.textarea), width).clamp(MIN_LINES, AUTO_MAX_LINES);
         let lines = auto.max(self.manual_lines.unwrap_or(0));
         (lines + BORDER_ROWS).min(max_height)
     }
@@ -388,6 +543,12 @@ impl InputBox {
         self.top_hover = self.on_top_border(pos);
 
         match mouse.kind {
+            // Nothing to see there, and scrolling can move the cursor
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.covered && self.area.contains(pos) =>
+            {
+                true
+            }
             MouseEventKind::Down(MouseButton::Left) if self.top_hover => {
                 self.resizing = true;
                 true
@@ -417,18 +578,6 @@ impl InputBox {
         }
     }
 
-    /// Total rows after wrapping the text at this width.
-    /// TextArea doesn't expose this number, so use a copy: move its cursor to the end,
-    /// draw it once into a scratch Buffer (so it wraps at this width); the cursor row + 1 is the total
-    fn visual_lines(&self, width: u16) -> u16 {
-        let mut probe = self.textarea.clone();
-        probe.move_cursor(CursorMove::Bottom);
-        probe.move_cursor(CursorMove::End);
-        let area = Rect::new(0, 0, width, BORDER_ROWS + 1);
-        (&probe).render(area, &mut Buffer::empty(area));
-        probe.screen_cursor().row as u16 + 1
-    }
-
     /// The real cursor's position on screen. Call it after render, because render computes the scroll position
     pub fn cursor_position(&self, area: Rect) -> Option<Position> {
         // The text is drawn inside the border (and padding)
@@ -449,6 +598,18 @@ impl InputBox {
         let col = col.min(usize::from(inner.width) - 1);
         Some(Position::new(inner.x + col as u16, inner.y + row as u16))
     }
+}
+
+/// Total rows after wrapping the text at this width.
+/// TextArea doesn't expose this number, so use a copy: move its cursor to the end,
+/// draw it once into a scratch Buffer (so it wraps at this width); the cursor row + 1 is the total
+fn visual_lines(textarea: &TextArea<'static>, width: u16) -> u16 {
+    let mut probe = textarea.clone();
+    probe.move_cursor(CursorMove::Bottom);
+    probe.move_cursor(CursorMove::End);
+    let area = Rect::new(0, 0, width, BORDER_ROWS + 1);
+    (&probe).render(area, &mut Buffer::empty(area));
+    probe.screen_cursor().row as u16 + 1
 }
 
 /// An image placeholder in the text, e.g. [image 1]
@@ -508,8 +669,13 @@ fn parse_submission(raw: String, images: Vec<Attachment>) -> Submission {
 impl Widget for &mut InputBox {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.area = area;
-        // &TextArea already implements Widget, so hand it over
-        self.textarea.render(area, buf);
+        // &TextArea already implements Widget, so hand it over. Covered, an empty one is drawn, so the real one keeps
+        // its scroll position
+        if self.covered {
+            new_textarea().render(area, buf);
+        } else {
+            self.textarea.render(area, buf);
+        }
         // Placeholders get their own colour. TextArea can only colour whole lines, so after drawing find [image N] in the cells and recolour it
         let inner = self
             .textarea
@@ -517,7 +683,7 @@ impl Widget for &mut InputBox {
             .map_or(area, |block| block.inner(area));
         color_placeholders(inner, buf);
         // TextArea's own placeholder starts a cell to the right of the text
-        if self.is_empty() && !inner.is_empty() {
+        if self.is_empty() && !self.covered && !inner.is_empty() {
             let width = usize::from(inner.width);
             let style = Style::new().fg(MODEL_LABEL);
             let text = truncate_description(self.placeholder, width);
@@ -598,7 +764,7 @@ mod tests {
         input.paste("\nthänks");
         input.manual_lines = Some(9);
         assert_eq!(input.first_line(), Some("/update"));
-        input.remove_first_line();
+        input.take_command();
         assert_eq!(text(&input), "see [image 1] and [image 2]\nthänks");
         assert_eq!(cursor(&input), (1, 6));
         // An image makes the line part of a message
@@ -620,7 +786,7 @@ mod tests {
             text: "/update".into(),
             ..Draft::default()
         });
-        input.remove_first_line();
+        input.take_command();
         assert_eq!(text(&input), "");
         // A cursor that isn't in the text stops at its end
         input.set_draft(Draft {

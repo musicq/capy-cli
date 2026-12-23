@@ -124,13 +124,14 @@ Code: `ui/waiting.rs` and `ui/tasks.rs`.
 - What waits is listed above the input box, at most five messages, and never so many that the messages above get less than
   three rows. Up in an empty box takes the last one back, before it goes through the history.
 - `held` messages come back into the input box by themselves, in their order, above a draft that is there. With them come
-  their images.
+  their images. While the command palette is open the box shows nothing, and they are there when it closes.
 - A shell command that runs shows its time, from `tool_started`.
 - The top border says how many tasks run, with the time if it is one. It is left of the token count and gets shorter when
   there isn't room for both; when even that doesn't fit, the token count goes.
 - A task that ended is a line of its own, from `task_ended`. The `user_message` that tells the model isn't shown.
 - `/tasks` (also while a reply runs) lists them, and Enter shows the output of one. An open page asks again every second.
-  Only the page of a task has a key to stop it.
+  Only the page of a task has a key to stop it. While output comes in, that page's top border stays where it is and the
+  bottom one moves down until it is above the input box. It doesn't move up again when there is less output.
 - Ctrl+C asks when it would stop a task: in a TUI that hosts the thread itself, or when the thread isn't on disk. Ctrl+C
   again quits.
 - With a background process without `waiting`, a message has to wait for the reply as before, and capy says why. Without

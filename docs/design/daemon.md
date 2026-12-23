@@ -1571,8 +1571,9 @@ background process; phase 3 changes the restart target to `capy attach`:
 - **Label:** on a narrow border the model label shortens first, then the
   update label disappears.
 - **`/update` with a draft:** `/update` alone on the first line is the command;
-  the lines below it are the draft and are kept, images included. During a
-  turn the line stays in the box.
+  the lines below it are the draft and are kept, images included. Typed into
+  the command palette, it leaves the box as it was before the `/`. During a
+  turn a line that was typed out stays in the box, and the palette stays open.
 - **Restart.** First, with the TUI still up: run `current/capy --version` and
   write the state file, so most failures are only a toast. Then restore the
   terminal, stop the MCP servers and `exec`. The session is not closed first:

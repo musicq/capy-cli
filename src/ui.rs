@@ -1192,9 +1192,13 @@ impl App {
                     self.submit(submission, WaitMode::Queue);
                 }
             }
-            // All other keys go to the input box
+            // All other keys go to the input box. Its first line is the open command list's filter
             _ => {
-                if let Some(submission) = self.input.handle_key(key) {
+                let submission = match self.filtering() {
+                    true => self.input.handle_filter_key(key),
+                    false => self.input.handle_key(key),
+                };
+                if let Some(submission) = submission {
                     self.submit(submission, WaitMode::Steer);
                 }
             }
@@ -1221,6 +1225,26 @@ impl App {
         if open { items } else { Vec::new() }
     }
 
+    /// Whether the input box's first line is only the command list's filter: the list is open, or a page that goes back
+    /// to it. Also while an approval hides them
+    fn filtering(&self) -> bool {
+        match &self.page {
+            Some(open) => open.line.is_some(),
+            None => self.input.command_line().is_some_and(|line| {
+                !self.command_popup.is_dismissed(line)
+                    && !commands::completions(line, &self.skills).is_empty()
+            }),
+        }
+    }
+
+    /// A message comes back into the input box
+    fn restore_message(&mut self, submission: Submission) {
+        match self.filtering() {
+            true => self.input.restore_behind_filter(submission),
+            false => self.input.restore(submission),
+        }
+    }
+
     /// A key for the open command popup. Returns false when it's closed or the key isn't one of its keys
     fn popup_key(&mut self, key: KeyEvent) -> bool {
         let items = self.sync_popup();
@@ -1231,7 +1255,12 @@ impl App {
         match key.code {
             // Tab and Enter both choose the row; Shift+Enter still inserts a newline
             KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => self.run_item(item),
-            KeyCode::Esc => self.command_popup.dismiss(),
+            // The box is as it was before the "/". Text that came there another way stays
+            KeyCode::Esc => {
+                if !self.input.cancel_command() {
+                    self.command_popup.dismiss();
+                }
+            }
             _ => return self.command_popup.handle_key(key),
         }
         true
@@ -1249,7 +1278,7 @@ impl App {
         }
         self.inputs.record(&item.label);
         let Some(command) = command else {
-            self.input.remove_first_line();
+            self.input.take_command();
             let submission = Submission {
                 text: item.label.clone(),
                 images: Vec::new(),
@@ -1269,10 +1298,9 @@ impl App {
             return;
         }
         // The line goes first: /update takes the input box along as it is
-        let before = self.input.draft();
-        self.input.remove_first_line();
+        let taken = self.input.take_command();
         if let Err(e) = commands::run(self, command, None, item.label.clone()) {
-            self.input.set_draft(before);
+            self.input.put_back(taken);
             self.command_popup.fail(e);
         }
     }
@@ -1291,7 +1319,7 @@ impl App {
             self.toast.show(ToastKind::Error, why);
             return true;
         }
-        self.input.remove_first_line();
+        self.input.take_command();
         let submission = Submission {
             text: line,
             images: Vec::new(),
@@ -1373,7 +1401,7 @@ impl App {
             (Ok(()), _) => {
                 self.page = None;
                 if line.is_some() && self.input.first_line() == line.as_deref() {
-                    self.input.remove_first_line();
+                    self.input.take_command();
                 }
             }
             (Err(e), Some(open)) => open.page.fail(e),
@@ -1554,7 +1582,10 @@ impl App {
         }
         let paths = attachment::image_paths(&text);
         if paths.is_empty() {
-            self.input.paste(&text);
+            match self.filtering() {
+                true => self.input.paste_into_filter(&text),
+                false => self.input.paste(&text),
+            }
             return;
         }
         for path in paths {
@@ -1639,7 +1670,7 @@ impl App {
     fn settle(&mut self, sent: Sent, result: CommandResult) {
         match (sent, result) {
             (Sent::Message(submission), Err(e)) => {
-                self.input.restore(submission);
+                self.restore_message(submission);
                 self.toast.show(ToastKind::Error, e.message);
             }
             (Sent::Take, Ok(Response::Taken { text, images })) => self.taken(text, images),
@@ -2157,6 +2188,10 @@ impl App {
     fn render(&mut self, frame: &mut Frame) {
         // At the bottom is the input box, or the approval panel while waiting for approval. The height follows the content, but the message area keeps at least 3 rows
         let screen = frame.area();
+        // While the command palette is open, the input box shows nothing: a draft is back when it closes
+        let filtering = self.filtering();
+        let open = filtering || self.page.is_some() || self.quitting.is_some();
+        self.input.cover(open && palette::fits(screen), filtering);
         let max_height = screen.height.saturating_sub(3);
         let bottom_height = match self.running.as_ref().and_then(|r| r.approval.as_ref()) {
             Some(approval) => approval.prompt.height().min(max_height),
@@ -2303,6 +2338,7 @@ impl App {
                 // As many as "/" alone lists: the palette keeps its size while typing narrows the list
                 total: commands::completions("/", &self.skills).len(),
                 messages: messages_area,
+                above_input: bottom_area.y - screen.y,
                 screen,
             };
             let buf = frame.buffer_mut();
@@ -2334,6 +2370,7 @@ impl App {
             let place = Place {
                 total: 2,
                 messages: messages_area,
+                above_input: bottom_area.y - screen.y,
                 screen,
             };
             if let Some(pos) = question.render(place, "stay", frame.buffer_mut()) {
@@ -2636,8 +2673,8 @@ mod tests {
         assert!(!app.splash.is_playing());
         let rows = screen(&mut app, 80, 24);
         assert!(rows[1].contains("capy  v0.1.0"));
-        // The key that skipped it is in the input box
-        assert!(rows.iter().any(|row| row.starts_with("│ / ")), "{rows:#?}");
+        // The key that skipped it opened the command list
+        assert!(rows[2].contains(" Command Palette "), "{rows:#?}");
 
         // The rest of the typing works as usual, and Enter sends
         for c in "model".chars() {
@@ -3463,10 +3500,10 @@ mod tests {
         }
         key(&mut app, KeyCode::Esc);
         assert!(modal(&mut app).is_empty());
-        assert_eq!(draft(&app), "/c");
+        assert_eq!(draft(&app), "");
         assert!(app.messages.dump().is_empty());
         // Ctrl+C quits from a page too
-        typed(&mut app, "o");
+        typed(&mut app, "/co");
         key(&mut app, KeyCode::Enter);
         assert_eq!(page(&mut app).as_deref(), Some("Config"));
         ctrl(&mut app, 'c');
@@ -3494,37 +3531,43 @@ mod tests {
             assert_eq!(draft(&app), format!("{line}\nmy draft"));
             assert!(app.running.is_none() && app.messages.dump().is_empty());
         }
+        // As it was before the "/", the empty line for the command included
+        let unchanged = |app: &App| {
+            let draft = app.input.draft();
+            draft.text == "\nmy draft" && draft.cursor == (0, 0)
+        };
         for line in ["/mod", "/eff"] {
             let mut app = above(line);
             key(&mut app, KeyCode::Enter);
             key(&mut app, KeyCode::Down);
             key(&mut app, KeyCode::Enter);
             assert_eq!(page(&mut app), None);
-            assert_eq!(draft(&app), "my draft");
+            assert!(unchanged(&app), "{}", draft(&app));
             assert!(app.toast.text().is_some() && app.messages.dump().is_empty());
         }
         let mut app = above("/ne");
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.text(), Some("New thread"));
-        assert_eq!(draft(&app), "my draft");
+        assert!(unchanged(&app), "{}", draft(&app));
         // Typed out, with the list closed: the same, and with arguments
-        let mut app = above("/config");
-        key(&mut app, KeyCode::Esc);
-        key(&mut app, KeyCode::Enter);
-        assert_eq!(page(&mut app).as_deref(), Some("Config"));
-        assert_eq!(draft(&app), "my draft");
-        key(&mut app, KeyCode::Esc);
-        assert!(modal(&mut app).is_empty());
         let mut app = above("/model anthropic/claude-opus-5-5");
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
-        assert_eq!(draft(&app), "my draft");
+        assert!(unchanged(&app), "{}", draft(&app));
         // Also with the cursor in the draft
         let mut app = above("/effort max");
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.text(), Some("Effort: max"));
+        assert!(unchanged(&app), "{}", draft(&app));
+        // Pasted in one piece with the draft, only its line goes
+        let mut app = App::new().unwrap();
+        app.on_paste("/config\nmy draft".into());
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(page(&mut app).as_deref(), Some("Config"));
         assert_eq!(draft(&app), "my draft");
+        key(&mut app, KeyCode::Esc);
+        assert!(modal(&mut app).is_empty());
         // A message that only looks like one is still a message
         let mut app = above("/config please");
         key(&mut app, KeyCode::Enter);
@@ -3577,7 +3620,14 @@ mod tests {
         }
         typed(&mut app, "/config");
         key(&mut app, KeyCode::Enter);
-        let behind = screen(&mut app, 80, 24)[0].clone();
+        // Beside the page and below it
+        let around = |app: &mut App| {
+            let mut rows = screen(app, 80, 24);
+            let below = rows.split_off(18);
+            let beside = rows.iter().map(|row| row.chars().take(2).collect());
+            beside.chain(below).collect::<Vec<String>>()
+        };
+        let behind = around(&mut app);
         let top = modal(&mut app)[1].clone();
         assert!(top.starts_with("Config file"), "{top}");
         key(&mut app, KeyCode::PageDown);
@@ -3586,11 +3636,11 @@ mod tests {
         assert_eq!(modal(&mut app)[1], top);
         mouse(&mut app, MouseEventKind::ScrollDown, 10, 6);
         assert_ne!(modal(&mut app)[1], top);
-        assert_eq!(screen(&mut app, 80, 24)[0], behind);
+        assert_eq!(around(&mut app), behind);
         // Over text the pointer is the text one, on the border the arrow
         mouse(&mut app, MouseEventKind::Moved, 10, 6);
         assert_eq!(app.pointer, Pointer::Text);
-        mouse(&mut app, MouseEventKind::Moved, 10, 2);
+        mouse(&mut app, MouseEventKind::Moved, 10, 0);
         assert_eq!(app.pointer, Pointer::Arrow);
         // A drag past the bottom scrolls on, on time
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 10, 6);
@@ -3733,7 +3783,9 @@ mod tests {
             "{rows:#?}"
         );
         assert!(rows[16].starts_with("  ╰──") && rows[16].trim_end().ends_with("──╯"));
-        assert!(rows[19].starts_with("╭──") && rows[20].starts_with("│ / "));
+        assert!(rows[19].starts_with("╭──"));
+        // Which shows nothing, not even what an empty one says
+        assert_eq!(rows[20], format!("│{}│", " ".repeat(78)));
         // /md still runs, but isn't offered
         assert_eq!(
             popup_rows(&mut app),
@@ -3783,7 +3835,7 @@ mod tests {
         assert_eq!(cursor(&mut app), Position::new(6, 3));
         // Closed, it goes back to the input box
         key(&mut app, KeyCode::Esc);
-        assert_eq!(cursor(&mut app), Position::new(3, 20));
+        assert_eq!(cursor(&mut app), Position::new(2, 20));
     }
 
     #[test]
@@ -3957,14 +4009,14 @@ mod tests {
     }
 
     #[test]
-    fn esc_closes_the_popup_and_keeps_the_text() {
+    fn esc_closes_the_popup_and_empties_the_box() {
         let mut app = App::new().unwrap();
         typed(&mut app, "/m");
         key(&mut app, KeyCode::Esc);
         assert!(popup_rows(&mut app).is_empty());
-        assert_eq!(app.input.command_line(), Some("/m"));
-        // Typing reopens it
-        typed(&mut app, "o");
+        assert_eq!(draft(&app), "");
+        // "/" opens it anew
+        typed(&mut app, "/mo");
         assert_eq!(popup_rows(&mut app), ["agent  model"]);
         // During a reply, the first Esc closes the popup, the second cancels as before
         let _tx = start_turn(&mut app);
@@ -3972,6 +4024,209 @@ mod tests {
         assert!(app.running.is_some());
         key(&mut app, KeyCode::Esc);
         assert!(app.running.is_none());
+    }
+
+    /// The input box's text rows on an 80×24 screen, without its borders
+    fn in_box(app: &mut App) -> Vec<String> {
+        let rows = screen(app, 80, 24);
+        let top = rows.iter().rposition(|row| row.starts_with('╭')).unwrap();
+        let inside = |row: &String| row.trim_matches('│').trim().to_string();
+        rows[top + 1..23].iter().map(inside).collect()
+    }
+
+    #[test]
+    fn a_draft_is_hidden_while_the_palette_is_open_and_comes_back_unchanged() {
+        let long = "one\ntwo\nthree\nfour\nfive";
+        let shown = ["one", "two", "three", "four", "five"];
+        let blank = [""; 5];
+        let mut app = App::new().unwrap();
+        app.on_paste(long.into());
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Left);
+        let before = app.input.draft().cursor;
+        assert_eq!(in_box(&mut app), shown);
+        // A page that isn't from the list
+        click(&mut app, 5, 23);
+        assert_eq!(page(&mut app).as_deref(), Some("Model"));
+        assert_eq!(in_box(&mut app), blank);
+        let rows = screen(&mut app, 80, 24);
+        assert!(rows[23].contains("deepseek/deepseek-flash"), "{rows:#?}");
+        typed(&mut app, "claude");
+        app.on_paste("nope".into());
+        // The wheel over the box moves nothing in it
+        mouse(&mut app, MouseEventKind::ScrollUp, 0, 20);
+        assert_eq!(in_box(&mut app), blank);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(in_box(&mut app), shown);
+        assert_eq!(
+            (draft(&app).as_str(), app.input.draft().cursor),
+            (long, before)
+        );
+        // The question before quitting
+        app.quitting = Some(Picker::quit(1));
+        assert_eq!(in_box(&mut app), blank);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(in_box(&mut app), shown);
+
+        // In front of a word it's a filter, and the word is still a draft
+        for close in [KeyCode::Esc, KeyCode::Backspace] {
+            let mut app = App::new().unwrap();
+            typed(&mut app, "mode");
+            key(&mut app, KeyCode::Home);
+            typed(&mut app, "/");
+            assert_eq!(popup_rows(&mut app), ["agent  model"]);
+            assert_eq!(in_box(&mut app), [""; 3]);
+            key(&mut app, close);
+            assert!(modal(&mut app).is_empty());
+            assert_eq!(
+                (draft(&app).as_str(), app.input.draft().cursor),
+                ("mode", (0, 0))
+            );
+        }
+        let mut app = App::new().unwrap();
+        typed(&mut app, "mode");
+        key(&mut app, KeyCode::Home);
+        typed(&mut app, "/");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(page(&mut app).as_deref(), Some("Model"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(draft(&app), "mode");
+    }
+
+    #[test]
+    fn nothing_typed_in_the_palette_is_left_in_the_box() {
+        // Every way to delete the "/", and keys that would leave the filter
+        let ctrl_key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let open = |below: &str| {
+            let mut app = App::new().unwrap();
+            app.on_paste(format!("\n{below}"));
+            key(&mut app, KeyCode::Up);
+            typed(&mut app, "/mo");
+            app
+        };
+        for keys in [
+            vec![plain(KeyCode::Esc)],
+            vec![plain(KeyCode::Backspace); 3],
+            vec![ctrl_key('u')],
+            vec![plain(KeyCode::Left), ctrl_key('u')],
+            vec![plain(KeyCode::Home), plain(KeyCode::Backspace)],
+        ] {
+            let mut app = open("draft");
+            assert!(!modal(&mut app).is_empty());
+            for key in &keys {
+                app.on_key(*key);
+            }
+            assert!(modal(&mut app).is_empty(), "{keys:?}");
+            let left = app.input.draft();
+            assert_eq!(
+                (left.text.as_str(), left.cursor),
+                ("\ndraft", (0, 0)),
+                "{keys:?}"
+            );
+        }
+        for key in [
+            plain(KeyCode::Right),
+            plain(KeyCode::Delete),
+            plain(KeyCode::End),
+            ctrl_key('k'),
+        ] {
+            let mut app = open("draft");
+            app.on_key(key);
+            assert_eq!(draft(&app), "/mo\ndraft", "{key:?}");
+            assert_eq!(popup_rows(&mut app), ["agent  model"], "{key:?}");
+        }
+        // Home goes to the start of the filter, not in front of its "/"
+        let mut app = open("draft");
+        key(&mut app, KeyCode::Home);
+        typed(&mut app, "x");
+        app.on_paste("y".into());
+        assert_eq!(draft(&app), "/xymo\ndraft");
+    }
+
+    #[test]
+    fn text_that_is_no_command_moves_to_the_box() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/e");
+        assert_eq!(in_box(&mut app), [""; 3]);
+        typed(&mut app, "tc/hosts is wrong");
+        assert!(modal(&mut app).is_empty());
+        assert_eq!(in_box(&mut app)[0], "/etc/hosts is wrong");
+        // Pasted, over several lines
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/");
+        app.on_paste("etc/hosts\nis wrong".into());
+        assert!(modal(&mut app).is_empty());
+        assert_eq!(in_box(&mut app)[..2], ["/etc/hosts", "is wrong"]);
+        // Shortened until it could be a command, it's a filter again; Esc still leaves nothing
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/modx");
+        assert_eq!(in_box(&mut app)[0], "/modx");
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(in_box(&mut app)[0], "");
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(draft(&app), "");
+        // Lines that came with the "/" are no draft from before it: Esc keeps all of it
+        let mut app = App::new().unwrap();
+        app.on_paste("/mod\nand more".into());
+        key(&mut app, KeyCode::Up);
+        assert!(!modal(&mut app).is_empty());
+        key(&mut app, KeyCode::Esc);
+        assert!(modal(&mut app).is_empty());
+        assert_eq!(in_box(&mut app)[..2], ["/mod", "and more"]);
+        // Too small for the palette: the text is all there is to see
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/mo");
+        let rows = screen(&mut app, 9, 12);
+        assert!(rows.iter().any(|row| row.contains("/mo")), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_message_that_comes_back_behind_the_palette_leaves_the_filter() {
+        let mut app = App::new().unwrap();
+        app.on_paste("\ndraft".into());
+        key(&mut app, KeyCode::Up);
+        typed(&mut app, "/mo");
+        app.taken("not sent".into(), Vec::new());
+        assert_eq!(popup_rows(&mut app), ["agent  model"]);
+        assert!(in_box(&mut app).iter().all(String::is_empty));
+        // Also behind a page
+        key(&mut app, KeyCode::Enter);
+        app.taken("nor this".into(), Vec::new());
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(popup_rows(&mut app), ["agent  model"]);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(draft(&app), "nor this\nnot sent\n\ndraft");
+    }
+
+    #[test]
+    fn a_text_page_is_larger_than_the_command_list() {
+        let mut app = App::new().unwrap();
+        let box_of = |app: &mut App, width, height| {
+            let rows = screen(app, width, height);
+            let top = row_of(&rows, " Command Palette");
+            let row: Vec<char> = rows[usize::from(top)].chars().collect();
+            let left = row.iter().position(|&c| c == '╭').unwrap();
+            let right = row.iter().rposition(|&c| c == '╮').unwrap();
+            let end = |row: &String| row.chars().nth(left) == Some('╰');
+            (left, right, top, rows.iter().position(end).unwrap())
+        };
+        typed(&mut app, "/con");
+        let list = box_of(&mut app, 120, 40);
+        key(&mut app, KeyCode::Enter);
+        let (left, right, top, bottom) = box_of(&mut app, 120, 40);
+        assert_eq!((left, right, top), (3, 116, 1));
+        assert!(bottom < 34, "{bottom}");
+        // The list is where it was
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(box_of(&mut app, 120, 40), list);
+        // And a page to choose from is as large as it
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Backspace);
+        }
+        typed(&mut app, "mod");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(box_of(&mut app, 120, 40), list);
     }
 
     #[test]

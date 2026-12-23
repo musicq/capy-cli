@@ -236,8 +236,9 @@ fn slash_update_keeps_the_draft_below_it() {
     // No message yet, so no thread to resume
     assert_eq!(execed.args[0], "--restore-ui");
     let mut app = new_client(model, &store, None, &execed.state);
-    assert_eq!(app.input.draft().text, "fix the parser");
-    assert_eq!(app.input.draft().cursor, (0, 14));
+    // As it was before the "/"
+    assert_eq!(app.input.draft().text, "\nfix the parser");
+    assert_eq!(app.input.draft().cursor, (0, 0));
     assert!(app.messages.dump().is_empty());
     assert_eq!(app.thread, None);
     assert!(bottom_row(&mut app, 100).contains("scripted-"));
@@ -334,11 +335,15 @@ fn refused_while_a_turn_runs() {
     assert!(!app.exit && !app.is_restarting() && app.running.is_some());
     assert!(!store.home().ui_state_file(std::process::id()).exists());
 
-    // The line is still there for when the turn is over (Esc closes the popup, then cancels)
+    // Esc closes the popup, then cancels
     key(&mut app, KeyCode::Esc);
     key(&mut app, KeyCode::Esc);
     finish_turn(&mut app);
-    key(&mut app, KeyCode::Enter);
+    // From the label with the command list open: its filter doesn't go along
+    typed(&mut app, "/mo");
+    let column = label_column(&mut app);
+    assert_eq!(app.ui_state().draft, "");
+    click(&mut app, column, 23);
     assert!(app.exit && app.is_restarting(), "{:?}", app.toast.text());
 }
 

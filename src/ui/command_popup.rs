@@ -1,6 +1,6 @@
 //! The command list of the command palette: while the input box's first line starts with "/", it offers the matching
-//! commands. Choosing one runs it; those with a page of their own open it in the same box (palette.rs). The text stays
-//! in the input box, and the list's filter line mirrors it; App sends the list only the keys it takes (↑↓,
+//! commands. Choosing one runs it; those with a page of their own open it over the list (palette.rs). The text stays
+//! in the input box, which shows nothing meanwhile, and the list's filter line mirrors it; App sends the list only the keys it takes (↑↓,
 //! Ctrl+P / Ctrl+N, Tab, Enter, Esc) and the mouse.
 //!
 //! The rows themselves come from commands.rs each time (they follow the text); this keeps what has to last between
@@ -68,7 +68,12 @@ impl CommandPopup {
         self.list.selected()
     }
 
-    /// Esc: close it, leaving the text as it is
+    /// Whether Esc closed it for this line
+    pub fn is_dismissed(&self, line: &str) -> bool {
+        self.dismissed && self.line == line
+    }
+
+    /// Esc: close it, for text that stays in the input box
     pub fn dismiss(&mut self) {
         self.dismissed = true;
         self.error = None;
@@ -136,7 +141,7 @@ impl CommandPopup {
             text: self.line.strip_prefix('/').unwrap_or(&self.line),
             cursor: cursor.saturating_sub(1),
         };
-        let modal = Modal::open(place, None, Some(filter), self.error.as_deref(), buf)?;
+        let modal = Modal::open(place, None, filter, self.error.as_deref(), buf)?;
         self.area = modal.area;
         let category = modal.body.width >= MIN_CATEGORY_WIDTH;
         for entry in self.list.show(modal.body) {
@@ -423,6 +428,7 @@ mod tests {
             let place = Place {
                 total: 1,
                 messages: screen,
+                above_input: 24,
                 screen,
             };
             let pos = popup.render(&items, cursor, place, &mut buf).unwrap();

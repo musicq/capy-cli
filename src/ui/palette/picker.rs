@@ -420,7 +420,7 @@ impl Picker {
             cursor: usize::MAX,
         };
         let error = self.error.as_deref();
-        let Some(modal) = Modal::open(place, Some(self.title()), Some(filter), error, buf) else {
+        let Some(modal) = Modal::open(place, Some(self.title()), filter, error, buf) else {
             self.hide();
             return None;
         };

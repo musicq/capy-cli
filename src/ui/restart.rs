@@ -181,7 +181,11 @@ impl App {
     }
 
     fn ui_state(&self) -> UiState {
-        let draft = self.input.draft();
+        // The command list isn't open after the restart: only what was in the box before its "/" goes along
+        let draft = match self.filtering() {
+            true => self.input.draft_behind_filter(),
+            false => self.input.draft(),
+        };
         let thread = self.thread.filter(|(_, saved)| *saved).map(|(id, _)| id);
         UiState {
             format: FORMAT,

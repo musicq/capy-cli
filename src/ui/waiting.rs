@@ -104,7 +104,7 @@ impl App {
     }
 
     pub(super) fn taken(&mut self, text: String, images: Vec<ImageIn>) {
-        self.input.restore(Submission {
+        self.restore_message(Submission {
             text,
             images: images
                 .into_iter()

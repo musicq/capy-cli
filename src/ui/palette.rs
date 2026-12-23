@@ -1,7 +1,7 @@
 //! The box in the middle of the screen that the command palette and its pages share: where it goes, its frame and
 //! title, the filter line, the bottom line, and how a row is coloured. The command list is command_popup.rs; the
-//! pages it opens are here: lists to choose from (picker.rs) and text to read (text_page.rs), drawn in a box of the
-//! same size and in the same place, so going from one to the other changes only what's inside
+//! pages it opens are here: lists to choose from (picker.rs), drawn in a box of the same size and in the same place, so
+//! going from one to the other changes only what's inside, and text to read (text_page.rs), in a larger box
 
 mod list;
 mod picker;
@@ -33,6 +33,8 @@ const TITLE: &str = "Command Palette";
 const PROMPT: &str = "> ";
 /// The widest the palette gets, borders included
 const MAX_WIDTH: u16 = 76;
+/// The widest a page of text gets
+const MAX_TEXT_WIDTH: u16 = 120;
 /// Below this width it takes the whole screen's width instead of leaving 2 cells free on each side
 const COMFORTABLE_WIDTH: u16 = 32;
 /// Nothing is drawn on a screen narrower or shorter than this
@@ -47,6 +49,13 @@ const NOTE_ROWS: u16 = 2;
 /// The bottom line goes when it would leave the list fewer rows than this, or have fewer cells than this
 const MIN_ROWS_WITH_NOTE: u16 = 3;
 const MIN_NOTE_WIDTH: u16 = 32;
+/// The command list's box at its tallest. A page of text can always get as tall, over the input box if need be
+const FULL_HEIGHT: u16 = FRAME_ROWS + MAX_ROWS + NOTE_ROWS;
+
+/// Whether the palette is drawn at all on a screen of this size
+pub fn fits(screen: Rect) -> bool {
+    screen.width >= MIN_WIDTH && screen.height >= MIN_HEIGHT
+}
 
 /// What decides the size and position of the box: the same for the command list and every page
 #[derive(Clone, Copy)]
@@ -56,6 +65,8 @@ pub struct Place {
     pub total: usize,
     /// The message area: the box goes in the middle of it
     pub messages: Rect,
+    /// How many rows of the screen are above the input box
+    pub above_input: u16,
     pub screen: Rect,
 }
 
@@ -64,15 +75,10 @@ impl Place {
     /// is too short for all of it. None = no room
     fn shape(&self) -> Option<(Rect, bool)> {
         let screen = self.screen;
-        if screen.width < MIN_WIDTH || screen.height < MIN_HEIGHT {
+        if !fits(screen) {
             return None;
         }
-        let width = screen
-            .width
-            .saturating_sub(4)
-            .max(COMFORTABLE_WIDTH)
-            .min(screen.width)
-            .min(MAX_WIDTH);
+        let width = self.width();
         // Without the borders and the padding
         let inner = width - 4;
         let wanted = self.total.clamp(1, usize::from(MAX_ROWS)) as u16;
@@ -90,6 +96,52 @@ impl Place {
             bounds.y + (bounds.height - height) / 2,
             width,
             height,
+        );
+        Some((area, note))
+    }
+
+    fn width(&self) -> u16 {
+        let screen = self.screen.width;
+        let width = screen.saturating_sub(4).max(COMFORTABLE_WIDTH);
+        width.min(screen).min(MAX_WIDTH)
+    }
+
+    /// How wide the box of a page of text is: 3 cells stay free on each side, but it's never narrower than the others
+    fn text_width(&self) -> u16 {
+        let screen = self.screen.width;
+        screen
+            .saturating_sub(6)
+            .min(MAX_TEXT_WIDTH)
+            .max(self.width())
+    }
+
+    /// The cells between the borders and their padding, on a page of text
+    pub fn text_columns(&self) -> u16 {
+        self.text_width().saturating_sub(4)
+    }
+
+    /// The same as shape for a page of text of so many rows. Its top is near the top of the screen and doesn't depend on
+    /// the text, so text that grows only moves the bottom border. It ends above the input box, with a row between them.
+    /// Where that leaves less than FULL_HEIGHT, it can go on over the input box up to that
+    fn text_shape(&self, rows: u16) -> Option<(Rect, bool)> {
+        let screen = self.screen;
+        if !fits(screen) {
+            return None;
+        }
+        let width = self.text_width();
+        let (top, bottom) = match self.above_input.min(screen.height) {
+            above if above >= FULL_HEIGHT + 2 => (1, above - 1),
+            _ => (0, FULL_HEIGHT.min(screen.height)),
+        };
+        // Without the borders
+        let room = bottom - top - 2;
+        let note = width - 4 >= MIN_NOTE_WIDTH && room >= NOTE_ROWS + MIN_ROWS_WITH_NOTE;
+        let below = if note { NOTE_ROWS } else { 0 };
+        let area = Rect::new(
+            screen.x + (screen.width - width) / 2,
+            screen.y + top,
+            width,
+            2 + rows.clamp(1, room - below) + below,
         );
         Some((area, note))
     }
@@ -115,17 +167,46 @@ pub struct Modal {
 
 impl Modal {
     /// Draw the empty box over everything already in `buf`, which is dimmed. `page` is the page's name, None for the
-    /// command list. Without a filter line the body gets its rows. An error goes to the bottom, over as many rows as
-    /// it needs: the body gives them up, the box stays as it is. None if there's no room, and then nothing is drawn
+    /// command list. An error goes to the bottom, over as many rows as it needs: the body gives them up, the box stays
+    /// as it is. None if there's no room, and then nothing is drawn
     pub fn open(
         place: Place,
         page: Option<&str>,
-        filter: Option<Filter>,
+        filter: Filter,
         error: Option<&str>,
         buf: &mut Buffer,
     ) -> Option<Self> {
         let (area, has_note) = place.shape()?;
-        let screen = place.screen;
+        let mut modal = Self::frame(area, place.screen, page, buf);
+        let inner = modal.body;
+        let room = usize::from(inner.width).saturating_sub(PROMPT.width());
+        let (shown, column) = scrolled(filter.text, filter.cursor, room);
+        Line::styled(format!("{PROMPT}{shown}"), Style::new().bold())
+            .render(Rect { height: 1, ..inner }, buf);
+        let x = inner.x + (PROMPT.width() + column) as u16;
+        modal.cursor = Some(Position::new(x, inner.y));
+        modal.body.y += FILTER_ROWS;
+        modal.body.height -= FILTER_ROWS;
+        match error {
+            Some(error) => modal.error(error, has_note, buf),
+            None if has_note => modal.keep_note(),
+            None => {}
+        }
+        Some(modal)
+    }
+
+    /// The same for a page of text with so many rows: larger if they need it, and without a filter line
+    pub fn open_text(place: Place, page: &str, rows: u16, buf: &mut Buffer) -> Option<Self> {
+        let (area, has_note) = place.text_shape(rows)?;
+        let mut modal = Self::frame(area, place.screen, Some(page), buf);
+        if has_note {
+            modal.keep_note();
+        }
+        Some(modal)
+    }
+
+    /// The frame and title, over the dimmed screen
+    fn frame(area: Rect, screen: Rect, page: Option<&str>, buf: &mut Buffer) -> Self {
         let quiet = Style::new().fg(MODEL_LABEL);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -148,36 +229,19 @@ impl Modal {
         Clear.render(area, buf);
         block.render(area, buf);
 
-        let mut modal = Self {
+        Self {
             area,
             body: inner,
             cursor: None,
             note: None,
-        };
-        if let Some(filter) = filter {
-            let room = usize::from(inner.width).saturating_sub(PROMPT.width());
-            let (shown, column) = scrolled(filter.text, filter.cursor, room);
-            Line::styled(format!("{PROMPT}{shown}"), Style::new().bold())
-                .render(Rect { height: 1, ..inner }, buf);
-            let x = inner.x + (PROMPT.width() + column) as u16;
-            modal.cursor = Some(Position::new(x, inner.y));
-            modal.body.y += FILTER_ROWS;
-            modal.body.height -= FILTER_ROWS;
         }
-        match error {
-            Some(error) => modal.error(error, has_note, buf),
-            None if has_note => {
-                modal.note = Some(modal.last_row());
-                modal.body.height -= NOTE_ROWS;
-            }
-            None => {}
-        }
-        Some(modal)
     }
 
-    fn last_row(&self) -> Rect {
+    /// The body gives up the rows for the bottom line
+    fn keep_note(&mut self) {
         let body = self.body;
-        Rect::new(body.x, body.bottom() - 1, body.width, 1)
+        self.note = Some(Rect::new(body.x, body.bottom() - 1, body.width, 1));
+        self.body.height -= NOTE_ROWS;
     }
 
     /// Lined up with the title, one cell in. A body of one row keeps it: the error then goes to the blank line above
@@ -460,6 +524,7 @@ pub mod tests {
     pub const PLACE: Place = Place {
         total: 26,
         messages: Rect::new(0, 0, 80, 19),
+        above_input: 19,
         screen: SCREEN,
     };
 
@@ -468,6 +533,7 @@ pub mod tests {
         Place {
             total: 26,
             messages: Rect::new(0, 0, width, height.saturating_sub(5)),
+            above_input: height.saturating_sub(5),
             screen: Rect::new(0, 0, width, height),
         }
     }
@@ -484,7 +550,7 @@ pub mod tests {
             text: "",
             cursor: 0,
         };
-        let modal = Modal::open(place, page, Some(filter), error, &mut buf).unwrap();
+        let modal = Modal::open(place, page, filter, error, &mut buf).unwrap();
         modal.note("the note", &mut buf);
         (modal, text(&buf))
     }

@@ -21,6 +21,8 @@ pub struct TextPage {
     task: Option<Task>,
     /// Where the box was drawn last time
     area: Rect,
+    /// The width of the text and its rows, as drawn last time: at the same width the box doesn't get smaller again
+    rows: (u16, u16),
 }
 
 /// The background task it is about
@@ -38,6 +40,7 @@ impl TextPage {
             text: MessageList::page(markdown),
             task: None,
             area: Rect::default(),
+            rows: (0, 0),
         }
     }
 
@@ -51,6 +54,7 @@ impl TextPage {
             }),
             text: MessageList::task_page(text),
             area: Rect::default(),
+            rows: (0, 0),
         }
     }
 
@@ -140,7 +144,15 @@ impl TextPage {
     }
 
     pub fn render(&mut self, place: Place, esc: &str, buf: &mut Buffer) {
-        let Some(modal) = Modal::open(place, Some(&self.title), None, None, buf) else {
+        // Output that grows moves the bottom border down. Output that shrinks (its beginning is cut, a progress line is
+        // gone) doesn't move it up, so it isn't there and back every second
+        let width = place.text_columns();
+        let rows = self.text.rows(width);
+        self.rows = match self.rows {
+            (same, tallest) if same == width => (width, rows.max(tallest)),
+            _ => (width, rows),
+        };
+        let Some(modal) = Modal::open_text(place, &self.title, self.rows.1, buf) else {
             return self.hide();
         };
         self.area = modal.area;
@@ -246,7 +258,7 @@ mod tests {
         let words = "words of a long line that wraps ".repeat(20);
         let mut page = TextPage::new(
             "MCP",
-            format!("`{words}`\n\n`HERE`\n\n`{words}`\n\n`{words}`"),
+            format!("`{words}`\n\n`HERE`{}", format!("\n\n`{words}`").repeat(9)),
         );
         draw(&mut page, PLACE);
         // At the top it stays at the top, whatever the size
@@ -286,6 +298,64 @@ mod tests {
         assert!(draw(&mut page, PLACE)[14].contains("about 19"));
         page.hide();
         assert!(!page.is_dragging() && !page.contains(Position::new(10, 5)));
+    }
+
+    /// The box, for so many rows of text
+    fn area(rows: usize, place: Place) -> Rect {
+        let mut page = TextPage::new("Skills", format!("```\n{}```", "x\n".repeat(rows)));
+        draw(&mut page, place);
+        page.area
+    }
+
+    #[test]
+    fn it_is_as_tall_as_its_text_down_to_the_input_box() {
+        // 3 cells on each side, up to 120
+        assert_eq!(area(5, place(100, 40)), Rect::new(3, 1, 94, 9));
+        assert_eq!(area(5, place(200, 60)), Rect::new(40, 1, 120, 9));
+        // The input box begins in row 35
+        assert_eq!(area(29, place(100, 40)).bottom(), 34);
+        assert_eq!(area(30, place(100, 40)).bottom(), 34);
+        assert_eq!(area(99, place(100, 40)).bottom(), 34);
+        // No smaller than the command list
+        assert_eq!(area(99, PLACE), Rect::new(2, 0, 76, 18));
+        assert_eq!(area(5, PLACE), Rect::new(2, 0, 76, 9));
+        // A tall input box: over it, but only when the text needs the room
+        let tall = Place {
+            above_input: 10,
+            ..place(100, 40)
+        };
+        assert_eq!(area(5, tall), Rect::new(3, 0, 94, 9));
+        assert_eq!(area(99, tall), Rect::new(3, 0, 94, 18));
+    }
+
+    #[test]
+    fn output_that_changes_only_moves_the_bottom_border_down() {
+        let text = |lines: usize| TaskText {
+            command: "make".into(),
+            state: ("running".into(), String::new()),
+            running: true,
+            saved: false,
+            output: vec!["行 line"; lines].join("\n"),
+        };
+        let mut page = TextPage::task(1, text(2));
+        let mut area = |lines, place| {
+            page.update_task(1, text(lines));
+            draw(&mut page, place);
+            page.area
+        };
+        let large = place(100, 40);
+        let first = area(2, large);
+        let more = area(8, large);
+        assert_eq!(more.height, first.height + 6);
+        assert_eq!(
+            (more.x, more.y, more.width),
+            (first.x, first.y, first.width)
+        );
+        // Less of it: no change
+        assert_eq!(area(3, large), more);
+        assert_eq!(area(500, large).bottom(), 34);
+        // Another width lays it out anew
+        assert_eq!(area(2, place(90, 40)).height, first.height);
     }
 
     #[test]

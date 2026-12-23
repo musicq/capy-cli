@@ -664,6 +664,17 @@ impl MessageList {
         self.next_autoscroll = None;
     }
 
+    /// How many rows all of it takes in an area of this width
+    pub fn rows(&self, width: u16) -> u16 {
+        // What render leaves for the text: without the scrollbar and a cell on each side
+        let width = width.saturating_sub(3);
+        let rows = match &self.layout {
+            Some((same, doc)) if *same == width => doc.lines.len(),
+            _ => Document::build(&self.messages, width).lines.len(),
+        };
+        u16::try_from(rows).unwrap_or(u16::MAX)
+    }
+
     /// How far down it is scrolled. None when all of it fits
     pub fn percent(&self) -> Option<u32> {
         let max = u32::from(self.max_scroll());
