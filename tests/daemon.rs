@@ -678,6 +678,117 @@ fn an_idle_daemon_lingers_and_exits() {
     );
 }
 
+/// A bash call that returns at once
+fn in_background(command: &str) -> Value {
+    json!({"tool_call": {"id": "c1", "name": "bash",
+        "arguments": {"command": command, "background": true}}})
+}
+
+/// A process whose command line has this in it
+fn running(marker: &str) -> bool {
+    let output = Command::new("ps")
+        .args(["-axo", "stat=,command="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.contains(marker) && !line.trim_start().starts_with('Z'))
+}
+
+#[test]
+fn a_daemon_stays_for_a_background_task_and_deals_with_its_end() {
+    let sandbox = Sandbox::new(&[]);
+    let gate = sandbox.path("gate");
+    let wait = format!(
+        "until [ -e {} ]; do sleep 0.02; done; echo done",
+        gate.display()
+    );
+    sandbox.script(&[
+        json!({"events": [in_background(&wait)]}),
+        says("It runs."),
+        json!({"expect": {"last_user_contains": "Background task 1 finished with exit code 0"},
+               "events": [{"text": "It's done."}]}),
+    ]);
+    let (id, mut daemon) = sandbox.new_daemon(&[("CAPY_DAEMON_LINGER_MS", "300")]);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    raw.turn("start it");
+    let status = raw.call("daemon.status", json!({}));
+    assert_eq!(
+        (&status["state"], &status["tasks"]),
+        (&json!("idle"), &json!(1))
+    );
+    drop(raw);
+    std::thread::sleep(Duration::from_millis(1000));
+    let info = sandbox.info(&id).unwrap();
+    assert_eq!(
+        (&info["state"], &info["tasks"]),
+        (&json!("idle"), &json!(1))
+    );
+    // Another client finds the task
+    let (raw, welcome, _) = sandbox.attach(&id, json!({}));
+    assert_eq!(welcome["thread"]["tasks"][0]["state"], "running");
+    drop(raw);
+    fs::write(&gate, "").unwrap();
+    // Nobody is there: the reply is made all the same, and then the daemon goes
+    assert_eq!(daemon.ended(), Some(0));
+    let mut daemon = sandbox.daemon(&id, &[], &[]);
+    daemon.ready();
+    let (_raw, welcome, replay) = sandbox.attach(&id, json!({}));
+    assert_eq!(welcome["thread"]["tasks"][0]["state"], "finished");
+    let end = data(&replay, "task_ended");
+    assert_eq!(
+        (&end["task"]["exit_code"], &end["task"]["tail"]),
+        (&json!(0), &json!("done"))
+    );
+    let last = replay.iter().rfind(|line| line["event"] == "turn_ended");
+    assert_eq!(
+        last.unwrap()["data"],
+        json!({"turn": 2, "outcome": "completed", "error": null})
+    );
+}
+
+#[test]
+fn stopping_a_thread_stops_its_tasks_and_a_killed_daemon_leaves_them_alone() {
+    let sleep = format!("sleep 8{:07}.5", std::process::id());
+    let sandbox = Sandbox::new(&[
+        json!({"events": [in_background(&format!("{sleep} | cat"))]}),
+        says("It runs."),
+    ]);
+    let (id, mut daemon) = sandbox.new_daemon(&[]);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    raw.turn("start it");
+    wait_for("the command", || running(&sleep).then_some(()));
+    let output = sandbox.capy(&["threads", "stop", &id]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        data(&raw.event("closing"), "task_ended")["task"]["stopped_by"],
+        "quit"
+    );
+    assert_eq!(daemon.ended(), Some(0));
+    assert!(!running(&sleep));
+
+    let (id, mut daemon) = sandbox.new_daemon(&[]);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    raw.turn("start it");
+    wait_for("the command", || running(&sleep).then_some(()));
+    daemon.signal(rustix::process::Signal::KILL);
+    daemon.ended();
+    let mut daemon = sandbox.daemon(&id, &[], &[]);
+    daemon.ready();
+    let (raw, welcome, _) = sandbox.attach(&id, json!({}));
+    let task = &welcome["thread"]["tasks"][0];
+    assert_eq!(
+        (&task["state"], &task["id"]),
+        (&json!("unknown"), &json!(1))
+    );
+    drop(raw);
+    daemon.signal(rustix::process::Signal::TERM);
+    daemon.ended();
+    // It may be the user's by now for all capy knows
+    assert!(running(&sleep));
+    let _ = Command::new("pkill").args(["-f", &sleep]).status();
+}
+
 #[test]
 fn a_daemon_with_nothing_to_keep_does_not_linger() {
     let sandbox = Sandbox::new(&[]);

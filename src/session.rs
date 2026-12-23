@@ -23,6 +23,9 @@
 //! Messages while a turn runs (waiting.rs, docs/design/background-tasks.md): `turn.steer` puts one into the turn before
 //! its next model request, `turn.queue` keeps one for after the turn.
 //!
+//! Commands in the background (tasks.rs, background.rs): the session records when a task starts and ends, tells the
+//! model with the next request, and starts a turn for it when nothing else is going on.
+//!
 //! Threads (design section 3): the session journals before it emits. Every durable event is first appended to the
 //! thread's journal as a record, and what goes to clients is the projection of the written record (`project.rs`),
 //! with the record's `seq`. The thread's directory, journal and lock are created at the first user message, so a
@@ -45,16 +48,19 @@ use crate::llm::{
 };
 use crate::prompt::SessionPrompt;
 use crate::skills::{self, SkillCatalog};
+use crate::tasks::{Change, StoppedBy, TaskInfo};
 use crate::thread::{
     self, ApprovalBy, Journal, Opened, Record, RecordBody, Synthetic, ThreadId, ThreadLock,
     ThreadMeta, ThreadStarted, ThreadStore, TurnOutcome, journal::StoredToolResult,
 };
 use crate::tools;
+use background::Background;
 pub use handover::{Announce, Carry, Freeze};
 use project::Projector;
 use waiting::Waiting;
 pub use waiting::{WaitMode, WaitingMessage};
 
+mod background;
 mod handover;
 mod project;
 mod waiting;
@@ -90,7 +96,17 @@ pub enum Command {
     /// gives the same answer, so nothing is lost when the reply doesn't arrive
     #[serde(rename = "queue.take")]
     QueueTake { id: u64 },
-    /// Stop the running turn. A no-op when idle. Messages that wait are held then: they are only sent when a client
+    /// The background tasks: those that run and the last ones that ended
+    #[serde(rename = "task.list")]
+    TaskList,
+    /// A task and the end of what it printed. Error `stale` when there is no such task
+    #[serde(rename = "task.output")]
+    TaskOutput { id: u64 },
+    /// Stop a task and everything it started. It is answered at once with the task as it is; `task_ended` follows when
+    /// it is gone. A no-op when it is over. Error `stale` when there is no such task
+    #[serde(rename = "task.stop")]
+    TaskStop { id: u64 },
+    /// Stop the running turn, with the command it waits for. Background tasks go on. A no-op when idle. Messages that wait are held then: they are only sent when a client
     /// takes them back and sends them again
     #[serde(rename = "turn.cancel")]
     TurnCancel,
@@ -124,8 +140,8 @@ pub enum Command {
         #[serde(default)]
         allow_downgrade: bool,
     },
-    /// End the process that hosts the thread. Error `busy` while a turn runs, unless `force`: then the turn is
-    /// cancelled first
+    /// End the process that hosts the thread. Error `busy` while a turn or a background task runs, unless `force`: then
+    /// they are stopped first
     #[serde(rename = "daemon.shutdown")]
     DaemonShutdown {
         #[serde(default)]
@@ -142,6 +158,9 @@ pub const METHODS: &[&str] = &[
     "turn.queue",
     "queue.list",
     "queue.take",
+    "task.list",
+    "task.output",
+    "task.stop",
     "turn.cancel",
     "approval.answer",
     "thread.set_model",
@@ -252,6 +271,17 @@ pub enum Response {
         text: String,
         images: Vec<ImageIn>,
     },
+    Tasks {
+        tasks: Vec<TaskInfo>,
+    },
+    /// Before `Task`, which matches this too
+    TaskOutput {
+        task: TaskInfo,
+        output: String,
+    },
+    Task {
+        task: TaskInfo,
+    },
     ModelSet(ModelSet),
     Models {
         models: Vec<ModelRow>,
@@ -277,6 +307,9 @@ pub struct HostStatus {
     pub state: State,
     /// Attached clients, the asking one included
     pub clients: usize,
+    /// Background tasks that run
+    #[serde(default)]
+    pub tasks: usize,
     pub mcp: Vec<McpServer>,
     /// The version (or the executable) the daemon switches to once the thread is idle
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,6 +409,17 @@ pub enum Event {
         /// It waited under this id (`turn.steer`, `turn.queue`)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waiting: Option<u64>,
+        /// Not from the user: capy tells the model how these background tasks ended
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tasks: Vec<u64>,
+    },
+    /// A command runs in the background from here on
+    TaskStarted {
+        task: TaskInfo,
+    },
+    /// It finished, was stopped, or was lost in a crash
+    TaskEnded {
+        task: TaskInfo,
     },
     /// The messages that wait changed: all of them, in the order they will be sent
     QueueChanged {
@@ -493,6 +537,8 @@ impl Event {
             self,
             Event::ThreadStarted { .. }
                 | Event::TurnStarted { .. }
+                | Event::TaskStarted { .. }
+                | Event::TaskEnded { .. }
                 | Event::UserMessage { .. }
                 | Event::Reply { .. }
                 | Event::ApprovalResolved { .. }
@@ -614,6 +660,9 @@ pub struct Snapshot {
     /// Messages that weren't sent yet; `queue_changed` replaces them
     #[serde(default)]
     pub queue: Vec<WaitingMessage>,
+    /// As `task.list`
+    #[serde(default)]
+    pub tasks: Vec<TaskInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -761,6 +810,8 @@ pub struct Status {
     pub approval: Option<u64>,
     /// The thread is on disk, so it can be resumed after this process ends
     pub saved: bool,
+    /// Background tasks that run, or whose end the model is about to be told
+    pub tasks: usize,
     /// Counts attaches, detaches and finished turns, so two of them in a row are seen even when nothing else differs
     pub activity: u64,
     /// The session ended in order. Its channel closing without this is a crash
@@ -1010,6 +1061,7 @@ pub struct Session {
     /// The turn each client_msg_id started
     sent: HashMap<String, u64>,
     waiting: Waiting,
+    background: Background,
     /// Startup warnings, part of every snapshot
     warnings: Vec<String>,
     /// A clone for each Attached, to detach with. Weak: the session ends when the last handle is gone
@@ -1075,6 +1127,8 @@ struct Running {
     error: Option<String>,
     /// Calls without a result yet, in reply order: they get one if the turn is cancelled
     unfinished: Vec<String>,
+    /// The last background task there was before the current request
+    last_task: u64,
     /// Calls capy itself denied, with what the model is told instead of "The user denied this action"
     denied: HashMap<String, String>,
     /// The policy denied a call in the current agent run
@@ -1101,6 +1155,7 @@ impl Session {
             approvers: 0,
             approval: None,
             saved: false,
+            tasks: 0,
             activity: 0,
             ended: false,
         });
@@ -1148,6 +1203,7 @@ impl Session {
                     log: Vec::new(),
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
+                    background: Background::new(),
                     warnings: Vec::new(),
                     inbox: inbox.downgrade(),
                     status,
@@ -1205,6 +1261,7 @@ impl Session {
                     log: Vec::new(),
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
+                    background: Background::new(),
                     warnings: Vec::new(),
                     inbox: inbox.downgrade(),
                     status,
@@ -1224,6 +1281,7 @@ impl Session {
                     manual,
                 };
                 session.projector.saved = true;
+                session.keep_logs();
                 if thread_model && let Some(warning) = session.restore_model(&totals) {
                     warnings.push(warning);
                     host_effort = true;
@@ -1256,6 +1314,7 @@ impl Session {
                     session
                         .waiting
                         .restore(record, journal_blobs(&session.thread));
+                    session.background.restore(record);
                     if let Some(event) = session.projector.project(record) {
                         session.fold(&event);
                         session.log.push(Arc::new(Envelope {
@@ -1264,6 +1323,7 @@ impl Session {
                         }));
                     }
                 }
+                session.tasks_lost();
                 session
             }
         };
@@ -1328,6 +1388,7 @@ impl Session {
                 .collect(),
             warnings: self.warnings.clone(),
             queue: self.waiting.list(),
+            tasks: self.background.tasks.list(),
         }
     }
 
@@ -1398,6 +1459,7 @@ impl Session {
                 .and_then(|running| running.approval.as_ref())
                 .map(|approval| approval.info.approval_id),
             saved: self.projector.saved,
+            tasks: self.background.open(),
             activity: self.activity,
             ended: false,
         };
@@ -1420,17 +1482,25 @@ impl Session {
 
     async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Inbox>) {
         enum Next {
+            Task(Change),
+            Wake,
             Agent(Option<AgentEvent>),
             Inbox(Option<Inbox>),
         }
         loop {
             let next = tokio::select! {
-                // The agent's events first, so a burst is folded in before the next command
+                // The agent's events first, so a burst is folded in before the next command. Tasks before them: a
+                // task has started before the result of the call that says so
                 biased;
+                change = self.background.news.next() => Next::Task(change),
                 event = next_agent_event(&mut self.running) => Next::Agent(event),
                 message = inbox.recv() => Next::Inbox(message),
+                () = background::wake_time(self.background.wake), if self.running.is_none() && !self.frozen
+                    => Next::Wake,
             };
             match next {
+                Next::Task(change) => self.on_task(change),
+                Next::Wake => self.wake(),
                 Next::Agent(event) => self.on_agent(event).await,
                 // Every handle is gone: nobody will see the rest of the turn
                 Next::Inbox(None) => break,
@@ -1445,7 +1515,10 @@ impl Session {
                             return;
                         }
                         Inbox::CloseIfUnattended(reply) => {
-                            let unattended = self.subscribers.is_empty() && self.running.is_none();
+                            // Nobody could come back to the tasks of a thread that isn't saved
+                            let unattended = self.subscribers.is_empty()
+                                && self.running.is_none()
+                                && !(self.projector.saved && self.has_tasks());
                             if unattended {
                                 self.close(End::Cancelled, ClosingReason::Idle).await;
                             }
@@ -1481,6 +1554,7 @@ impl Session {
                 .await
             }
         }
+        self.finish_tasks().await;
         if let Some(journal) = &mut self.thread.journal
             && let Err(e) = journal.sync()
         {
@@ -1508,6 +1582,7 @@ impl Session {
     }
 
     async fn drain_agent(&mut self) {
+        self.drain_tasks();
         while let Some(running) = &mut self.running {
             match running.events.try_recv() {
                 Ok(event) => self.on_agent(Some(event)).await,
@@ -1563,6 +1638,11 @@ impl Session {
                 messages: self.waiting.list(),
             }),
             Command::QueueTake { id } => self.take_back(id),
+            Command::TaskList => Ok(Response::Tasks {
+                tasks: self.background.tasks.list(),
+            }),
+            Command::TaskOutput { id } => self.task_output(id),
+            Command::TaskStop { id } => self.stop_task(id),
             Command::TurnCancel => {
                 self.cancel_turn().await;
                 Ok(Response::Empty {})
@@ -1597,6 +1677,7 @@ impl Session {
                 uptime_ms: self.started.elapsed().as_millis() as u64,
                 state: self.state(),
                 clients: self.subscribers.len(),
+                tasks: self.background.tasks.running(),
                 mcp: crate::mcp::servers(),
                 upgrade: None,
             })),
@@ -1605,7 +1686,7 @@ impl Session {
                 "this thread has no background process to upgrade",
             )),
             Command::DaemonShutdown { force } => {
-                if self.running.is_some() && !force {
+                if (self.running.is_some() || self.has_tasks()) && !force {
                     return Err(CommandError::busy());
                 }
                 self.cancel_turn().await;
@@ -1632,6 +1713,7 @@ impl Session {
             send.approval.unwrap_or(self.approval),
             send.max_requests.or(self.max_requests),
         );
+        self.tell_about_tasks();
         self.user_message(send.client_msg_id, None, &shown, content);
         self.start_run();
         Ok(Response::Turn { turn })
@@ -1696,19 +1778,32 @@ impl Session {
     ) -> Message {
         // Every caller has just started a turn or is in one
         let turn = self.turns;
+        self.background.alone = 0;
         if let Some(id) = &client_msg_id {
             self.sent.insert(id.clone(), turn);
         }
-        let message = |content| thread::journal::UserMessage {
-            turn,
-            client_msg_id: client_msg_id.clone(),
-            shown: shown.to_string(),
+        self.add_message(
+            thread::journal::UserMessage {
+                turn,
+                client_msg_id,
+                shown: shown.to_string(),
+                content: Vec::new(),
+                waiting,
+                tasks: Vec::new(),
+            },
             content,
-            waiting,
-        };
+        )
+    }
+
+    /// Record a user message, tell the clients, and add it to the history
+    fn add_message(
+        &mut self,
+        message: thread::journal::UserMessage,
+        content: Vec<UserContent>,
+    ) -> Message {
         self.durable(
-            |journal| journal.user_message(message(Vec::new()), &content),
-            || RecordBody::UserMessage(message(Vec::new())),
+            |journal| journal.user_message(message.clone(), &content),
+            || RecordBody::UserMessage(message.clone()),
         );
         let message = Message::User(content);
         self.history.push(message.clone());
@@ -1851,6 +1946,7 @@ impl Session {
     fn begin_turn(&mut self, policy: ApprovalPolicy, max_requests: Option<u32>) -> u64 {
         self.turns += 1;
         let turn = self.turns;
+        self.keep_logs();
         let effort = self.effort_for(self.model);
         // A placeholder receiver until start_run gives the turn its first agent run
         let (_, events) = mpsc::unbounded_channel();
@@ -1866,6 +1962,7 @@ impl Session {
             handle: None,
             error: None,
             unfinished: Vec::new(),
+            last_task: self.background.tasks.last_id(),
             denied: HashMap::new(),
             denied_this_run: false,
             refused: None,
@@ -1885,10 +1982,16 @@ impl Session {
         let system = self.prompt.render(self.running_model());
         let history = self.history.clone();
         let root = self.prompt.workspace_root().to_path_buf();
+        let tasks = self.background.tasks.clone();
         #[cfg(test)]
         let manual = self.manual.clone();
         let Some(running) = &mut self.running else {
             return;
+        };
+        let host = tools::Host {
+            root,
+            tasks,
+            background: running.policy == ApprovalPolicy::Ask,
         };
         let (tx, events) = mpsc::unbounded_channel();
         running.events = events;
@@ -1905,7 +2008,7 @@ impl Session {
             running.effort,
             system,
             history,
-            root,
+            host,
             tx,
         )));
     }
@@ -1931,7 +2034,10 @@ impl Session {
         };
         match event {
             AgentEvent::Step(reply) => {
-                let messages = self.deliver_steers();
+                // The agent waits here. Once it goes on, it may start a task before its reply is seen here
+                running.last_task = self.background.tasks.last_id();
+                let mut messages: Vec<Message> = self.tell_about_tasks().into_iter().collect();
+                messages.extend(self.deliver_steers());
                 // If the agent is already gone, they are in the history for the next turn
                 let _ = reply.send(messages);
             }
@@ -2201,16 +2307,26 @@ impl Session {
             return;
         };
         let turn = running.turn;
+        let last_task = running.last_task;
+        if running.request.is_some() {
+            // The agent got a reply and started on it while it was being stopped. Nothing here knows of that reply
+            self.background.tasks.stop_after(last_task, StoppedBy::User);
+        }
         for call_id in std::mem::take(&mut running.unfinished) {
+            // Its command may have gone to the background just before the agent was stopped. Then it wasn't stopped
+            let task = self.background.tasks.of_call(&call_id, last_task);
             let result = ToolResult {
                 call_id,
-                content: unfinished.to_string(),
-                is_error: true,
+                content: match task {
+                    Some((id, _)) => tools::in_background(id),
+                    None => unfinished.to_string(),
+                },
+                is_error: task.is_none(),
                 images: Vec::new(),
             };
             // Journalled so a resumed history is valid. Cancelled ones get no event: clients mark these calls at
             // turn_ended
-            self.tool_result(turn, &result, Some(synthetic));
+            self.tool_result(turn, &result, task.is_none().then_some(synthetic));
             self.history.push(Message::ToolResult(result));
         }
         self.end(outcome, error);
@@ -2240,6 +2356,8 @@ impl Session {
             self.go_on();
         } else {
             self.hold_messages();
+            // Nor is the model asked again for tasks that ended before this
+            self.background.wake = None;
         }
     }
 

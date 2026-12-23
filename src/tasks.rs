@@ -1,0 +1,791 @@
+//! The shell commands of one thread: the one the model waits for, and those that run in the background
+//! (docs/design/background-tasks.md).
+//!
+//! [`Tasks::run`] runs a command and waits for it. When the user says something meanwhile ([`Tasks::set_steered`]),
+//! it stops waiting and the command becomes a background task. Only who waits changes: the process and the task that
+//! reads its output never notice. The waiting call itself decides that, so a command is over, timed out, cancelled or
+//! moved, and never two of these. [`Tasks::start`] makes a command a background task from the start.
+//!
+//! Background tasks have a number, counted per thread, and at most [`MAX_RUNNING`] run at a time. Their output goes to
+//! `threads/<id>/tasks/<number>.log` too. The session hears of every task that starts and ends through [`News`]; it
+//! keeps the records and tells the model. A task lives as long as the session: dropping `News` stops them all.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::shell::{self, Exit, Shell, lock};
+use crate::thread::now_ms;
+
+/// Background tasks that may run at the same time in one thread
+pub const MAX_RUNNING: usize = 4;
+/// A command the user's message finds running gets this long from its start before it is moved: most are over by then
+const GRACE: Duration = Duration::from_secs(1);
+/// How much of a task's output goes into lists and messages about it
+const TAIL_LINES: usize = 20;
+const TAIL_CHARS: usize = 2000;
+/// Finished tasks in a list, the latest ones
+const LISTED: usize = 20;
+/// The longest command text in lists
+const COMMAND_CHARS: usize = 2000;
+/// How long to wait for a stopped command: shell.rs gives the last output half a second
+const STOPPING: Duration = Duration::from_secs(2);
+
+/// A background task, for clients and in the journal
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskInfo {
+    /// Counts from 1 in each thread
+    pub id: u64,
+    pub command: String,
+    /// The tool call that started it
+    pub call_id: String,
+    pub state: TaskState,
+    /// None while it runs, and when a signal ended it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// With `state: stopped`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<StoppedBy>,
+    /// Unix time
+    pub started_ms: u64,
+    /// So far, or in all. None when nobody knows
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// The last lines it printed
+    #[serde(default)]
+    pub tail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Running,
+    /// By itself
+    Finished,
+    Stopped,
+    /// capy crashed while it ran. It may have finished, died, or still be running
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoppedBy {
+    User,
+    Model,
+    /// The time limit the model set
+    Limit,
+    /// capy stopped (or was quit without a background process)
+    #[serde(other)]
+    Quit,
+}
+
+/// A task started or ended
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    Started(TaskInfo),
+    Ended(TaskInfo),
+}
+
+/// How the wait for a command ended
+#[derive(Debug, PartialEq)]
+pub enum Waited {
+    Finished { exit: Exit, output: String },
+    TimedOut { output: String },
+    Moved { id: u64, output: String },
+}
+
+/// The commands of a thread. A clone is another handle on the same ones
+#[derive(Clone)]
+pub struct Tasks(Arc<Inner>);
+
+/// The session's end: what happens to the tasks. They are stopped when it is dropped
+pub struct News {
+    changes: mpsc::UnboundedReceiver<Change>,
+    tasks: Tasks,
+}
+
+struct Inner {
+    /// Where commands run
+    dir: PathBuf,
+    state: Mutex<State>,
+    load: watch::Sender<Load>,
+    changes: mpsc::UnboundedSender<Change>,
+}
+
+#[derive(Default)]
+struct State {
+    /// By id
+    rows: Vec<Row>,
+    last_id: u64,
+    logs: Option<PathBuf>,
+}
+
+/// What decides whether a command is moved
+#[derive(Default, Clone, Copy, PartialEq)]
+struct Load {
+    /// The user said something that the model hasn't got yet
+    steered: bool,
+    running: usize,
+}
+
+struct Row {
+    /// As it was at the start, and complete once it ended
+    info: TaskInfo,
+    since: Instant,
+    moved: bool,
+    log: Option<PathBuf>,
+    /// While it runs, and afterwards if there is no log to read
+    shell: Option<Arc<Shell>>,
+    stopped_by: Option<StoppedBy>,
+}
+
+impl Row {
+    fn info(&self) -> TaskInfo {
+        let mut info = self.info.clone();
+        if info.state == TaskState::Running
+            && let Some(shell) = &self.shell
+        {
+            info.elapsed_ms = Some(millis(self.since));
+            info.tail = tail(&shell.output().text(TAIL_CHARS));
+        }
+        info
+    }
+
+    fn output(&self, max: usize) -> String {
+        if let Some(shell) = &self.shell {
+            return shell.output().text(max);
+        }
+        let log = self
+            .log
+            .as_ref()
+            .and_then(|path| shell::read_log(path, max).ok());
+        // The log may be gone, and a thread that isn't saved has none
+        log.unwrap_or_else(|| self.info.tail.clone())
+    }
+}
+
+fn millis(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
+fn tail(output: &str) -> String {
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n")
+}
+
+fn cut(command: &str) -> String {
+    match command.char_indices().nth(COMMAND_CHARS) {
+        Some((end, _)) => format!("{}…", &command[..end]),
+        None => command.to_string(),
+    }
+}
+
+/// A command somebody waits for. Dropped before [`Waiting::release`], it stops the command
+struct Waiting(Option<Arc<Shell>>);
+
+impl Waiting {
+    fn release(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(shell) = &self.0 {
+            shell.stop();
+        }
+    }
+}
+
+impl Tasks {
+    pub fn new(dir: impl Into<PathBuf>) -> (Self, News) {
+        let (changes, news) = mpsc::unbounded_channel();
+        let tasks = Self(Arc::new(Inner {
+            dir: dir.into(),
+            state: Mutex::default(),
+            load: watch::Sender::default(),
+            changes,
+        }));
+        let news = News {
+            changes: news,
+            tasks: tasks.clone(),
+        };
+        (tasks, news)
+    }
+
+    /// Run a command and wait for it, up to `limit`. With `can_move` it may become a background task instead.
+    /// Dropping the future stops the command, unless it is a background task by then
+    pub async fn run(
+        &self,
+        call_id: &str,
+        command: &str,
+        limit: Duration,
+        can_move: bool,
+        max_output: usize,
+    ) -> anyhow::Result<Waited> {
+        let since = Instant::now();
+        let (shell, mut over) = self.spawn(command)?;
+        let waiting = Waiting(Some(shell.clone()));
+        let output = |shell: &Shell| shell.output().text(max_output);
+        tokio::select! {
+            biased;
+            exit = &mut over => {
+                let exit = exit.unwrap_or(Exit::Signal);
+                return Ok(Waited::Finished { exit, output: output(&shell) });
+            }
+            () = self.time_to_move(since), if can_move => {}
+            () = tokio::time::sleep_until(since + limit) => {
+                shell.stop();
+                let _ = over.await;
+                return Ok(Waited::TimedOut { output: output(&shell) });
+            }
+        }
+        // Nothing here waits, so the call can't be cancelled between these
+        let id = self.add(call_id, command, since, true, &shell);
+        waiting.release();
+        let output = tail(&shell.output().text(TAIL_CHARS));
+        self.watch(id, over, None);
+        Ok(Waited::Moved { id, output })
+    }
+
+    /// Start a command as a background task. Without a limit it runs until it ends or is stopped
+    pub fn start(
+        &self,
+        call_id: &str,
+        command: &str,
+        limit: Option<Duration>,
+    ) -> anyhow::Result<u64> {
+        if self.running() >= MAX_RUNNING {
+            anyhow::bail!(
+                "{MAX_RUNNING} background tasks are running already, which is the most there can be. \
+                 Stop one with `task`, or wait until one finishes"
+            );
+        }
+        let (shell, over) = self.spawn(command)?;
+        let id = self.add(call_id, command, Instant::now(), false, &shell);
+        self.watch(id, over, limit);
+        Ok(id)
+    }
+
+    /// The command, and who reads what it prints
+    fn spawn(&self, command: &str) -> anyhow::Result<(Arc<Shell>, JoinHandle<Exit>)> {
+        let (shell, pipe) = Shell::spawn(command, &self.0.dir)?;
+        let reader = shell.clone();
+        let over = tokio::spawn(async move { reader.run(pipe).await });
+        Ok((shell, over))
+    }
+
+    /// Resolves when the user said something, the command had its moment, and there is room for another task
+    async fn time_to_move(&self, since: Instant) {
+        let mut load = self.0.load.subscribe();
+        loop {
+            // The sender is in self
+            let _ = load
+                .wait_for(|load| load.steered && load.running < MAX_RUNNING)
+                .await;
+            if since.elapsed() >= GRACE {
+                return;
+            }
+            tokio::time::sleep_until(since + GRACE).await;
+        }
+    }
+
+    /// Make a running command a task
+    fn add(
+        &self,
+        call_id: &str,
+        command: &str,
+        since: Instant,
+        moved: bool,
+        shell: &Arc<Shell>,
+    ) -> u64 {
+        let mut state = self.state();
+        // A log may be there whose record was lost in a crash
+        let (id, log) = loop {
+            state.last_id += 1;
+            let id = state.last_id;
+            let log = state.logs.as_ref().map(|dir| dir.join(format!("{id}.log")));
+            if !log.as_ref().is_some_and(|path| path.exists()) {
+                break (id, log);
+            }
+        };
+        let log = log.filter(|path| {
+            let made = shell.output().log_to(path.clone());
+            if let Err(e) = &made {
+                tracing::warn!("couldn't write {}: {e}", path.display());
+            }
+            made.is_ok()
+        });
+        let row = Row {
+            info: TaskInfo {
+                id,
+                command: cut(command),
+                call_id: call_id.to_string(),
+                state: TaskState::Running,
+                exit_code: None,
+                stopped_by: None,
+                started_ms: now_ms().saturating_sub(millis(since)),
+                elapsed_ms: None,
+                tail: String::new(),
+            },
+            since,
+            moved,
+            log,
+            shell: Some(shell.clone()),
+            stopped_by: None,
+        };
+        let _ = self.0.changes.send(Change::Started(row.info()));
+        state.rows.push(row);
+        self.0.load.send_modify(|load| load.running += 1);
+        id
+    }
+
+    /// Wait for a task in the background
+    fn watch(&self, id: u64, mut over: JoinHandle<Exit>, limit: Option<Duration>) {
+        let tasks = self.clone();
+        tokio::spawn(async move {
+            let too_long = async {
+                match limit {
+                    Some(limit) => tokio::time::sleep(limit).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let exit = tokio::select! {
+                biased;
+                exit = &mut over => exit,
+                () = too_long => {
+                    tasks.stop(id, StoppedBy::Limit);
+                    over.await
+                }
+            };
+            tasks.ended(id, exit.unwrap_or(Exit::Signal));
+        });
+    }
+
+    fn ended(&self, id: u64, exit: Exit) {
+        let mut state = self.state();
+        let Some(row) = state.rows.iter_mut().find(|row| row.info.id == id) else {
+            return;
+        };
+        let mut info = row.info();
+        info.state = match row.stopped_by {
+            Some(_) => TaskState::Stopped,
+            None => TaskState::Finished,
+        };
+        info.stopped_by = row.stopped_by;
+        info.exit_code = match exit {
+            Exit::Code(code) if row.stopped_by.is_none() => Some(code),
+            _ => None,
+        };
+        row.info = info.clone();
+        if row.log.is_some() {
+            row.shell = None;
+        }
+        // Together, so whoever sees that nothing runs finds this change waiting
+        let _ = self.0.changes.send(Change::Ended(info));
+        self.0.load.send_modify(|load| load.running -= 1);
+    }
+
+    /// Stop a task. `ended` follows once it is gone. False when there is none, or it is over
+    pub fn stop(&self, id: u64, by: StoppedBy) -> bool {
+        let mut state = self.state();
+        let row = state.rows.iter_mut().find(|row| row.info.id == id);
+        match row {
+            Some(row) => Self::stop_row(row, by),
+            None => false,
+        }
+    }
+
+    fn stop_row(row: &mut Row, by: StoppedBy) -> bool {
+        let running = row.info.state == TaskState::Running;
+        let Some(shell) = row.shell.as_ref().filter(|_| running) else {
+            return false;
+        };
+        // Not when it is over already and only its end isn't known here yet
+        let stopped = shell.stop();
+        if stopped {
+            row.stopped_by.get_or_insert(by);
+        }
+        stopped
+    }
+
+    /// Stop a task and wait until it is gone
+    pub async fn stop_and_wait(&self, id: u64, by: StoppedBy) {
+        self.stop(id, by);
+        let over = |tasks: &Self| {
+            tasks
+                .get(id)
+                .is_none_or(|info| info.state != TaskState::Running)
+        };
+        let mut load = self.0.load.subscribe();
+        let _ = tokio::time::timeout(STOPPING, async {
+            while !over(self) {
+                let _ = load.changed().await;
+            }
+        })
+        .await;
+    }
+
+    pub fn stop_all(&self, by: StoppedBy) {
+        self.stop_after(0, by);
+    }
+
+    /// Stop the tasks that started after this one
+    pub fn stop_after(&self, id: u64, by: StoppedBy) {
+        let mut state = self.state();
+        for row in state.rows.iter_mut().filter(|row| row.info.id > id) {
+            Self::stop_row(row, by);
+        }
+    }
+
+    /// Stop every task and wait until they are gone
+    pub async fn finish(&self, by: StoppedBy) {
+        self.stop_all(by);
+        let mut load = self.0.load.subscribe();
+        let gone = load.wait_for(|load| load.running == 0);
+        if tokio::time::timeout(STOPPING, gone).await.is_err() {
+            tracing::warn!("background tasks didn't stop in time");
+        }
+    }
+
+    pub fn running(&self) -> usize {
+        self.0.load.borrow().running
+    }
+
+    /// The user said something that the model hasn't got yet: a command it waits for goes to the background
+    pub fn set_steered(&self, steered: bool) {
+        self.0.load.send_if_modified(|load| {
+            let changed = load.steered != steered;
+            load.steered = steered;
+            changed
+        });
+    }
+
+    /// Where the logs go. None: the thread isn't saved
+    pub fn set_logs(&self, dir: Option<PathBuf>) {
+        self.state().logs = dir;
+    }
+
+    /// The running tasks and the last ones that ended, by id
+    pub fn list(&self) -> Vec<TaskInfo> {
+        let state = self.state();
+        let over = |row: &&Row| row.info.state != TaskState::Running;
+        let skip = state.rows.iter().filter(over).count();
+        let mut skip = skip.saturating_sub(LISTED);
+        let shown = state.rows.iter().filter(|row| {
+            let hide = skip > 0 && over(row);
+            skip -= usize::from(hide);
+            !hide
+        });
+        shown.map(Row::info).collect()
+    }
+
+    pub fn get(&self, id: u64) -> Option<TaskInfo> {
+        let state = self.state();
+        let row = state.rows.iter().find(|row| row.info.id == id)?;
+        Some(row.info())
+    }
+
+    /// A task and the last `max` characters it printed
+    pub fn output(&self, id: u64, max: usize) -> Option<(TaskInfo, String)> {
+        let state = self.state();
+        let row = state.rows.iter().find(|row| row.info.id == id)?;
+        Some((row.info(), row.output(max)))
+    }
+
+    pub fn last_id(&self) -> u64 {
+        self.state().last_id
+    }
+
+    /// The task this call has become, and whether it was moved. `after`: the last id before the call, because call ids
+    /// can come again in another reply
+    pub fn of_call(&self, call_id: &str, after: u64) -> Option<(u64, bool)> {
+        let state = self.state();
+        let mut rows = state.rows.iter();
+        let row = rows.find(|row| row.info.id > after && row.info.call_id == call_id)?;
+        Some((row.info.id, row.moved))
+    }
+
+    /// Take in a record of a thread that is opened again
+    pub fn restore(&self, info: &TaskInfo) {
+        let mut state = self.state();
+        state.last_id = state.last_id.max(info.id);
+        state.rows.retain(|row| row.info.id != info.id);
+        let log = state.logs.as_ref();
+        let row = Row {
+            info: info.clone(),
+            since: Instant::now(),
+            moved: false,
+            log: log.map(|dir| dir.join(format!("{}.log", info.id))),
+            shell: None,
+            stopped_by: None,
+        };
+        state.rows.push(row);
+    }
+
+    /// After the last record: what was still running when the thread's process went away. Nothing is known of them, and
+    /// their pids may be somebody else's by now, so nothing is done to them either
+    pub fn lost(&self) -> Vec<TaskInfo> {
+        let mut state = self.state();
+        let mut lost = Vec::new();
+        for row in &mut state.rows {
+            if row.info.state == TaskState::Running {
+                row.info.state = TaskState::Unknown;
+                row.info.elapsed_ms = None;
+                row.info.tail = tail(&row.output(TAIL_CHARS));
+                lost.push(row.info.clone());
+            }
+        }
+        lost
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.0.state)
+    }
+}
+
+impl News {
+    pub async fn next(&mut self) -> Change {
+        match self.changes.recv().await {
+            Some(change) => change,
+            // Not while self.tasks holds a sender
+            None => std::future::pending().await,
+        }
+    }
+
+    pub fn try_next(&mut self) -> Option<Change> {
+        self.changes.try_recv().ok()
+    }
+}
+
+impl Drop for News {
+    fn drop(&mut self) {
+        self.tasks.stop_all(StoppedBy::Quit);
+    }
+}
+
+impl TaskInfo {
+    /// `finished with exit code 0 after 2m 5s`
+    pub fn outcome(&self) -> String {
+        let what = match (self.state, self.stopped_by) {
+            (TaskState::Running, _) => "is running",
+            (TaskState::Finished, _) => match self.exit_code {
+                Some(code) => &format!("finished with exit code {code}"),
+                None => "was killed by a signal",
+            },
+            (TaskState::Stopped, Some(StoppedBy::User)) => "was stopped by the user",
+            (TaskState::Stopped, Some(StoppedBy::Model)) => "was stopped",
+            (TaskState::Stopped, Some(StoppedBy::Limit)) => "was stopped at its time limit",
+            (TaskState::Stopped, _) => "was stopped because capy was closed",
+            (TaskState::Unknown, _) => {
+                return "was running when capy stopped unexpectedly, so its result is unknown. It may \
+                        have finished, failed, or still be running: check before you repeat it"
+                    .to_string();
+            }
+        };
+        match (self.state, self.elapsed_ms) {
+            (_, None) => what.to_string(),
+            (TaskState::Running, Some(ms)) => format!("{what} for {}", duration(ms)),
+            (_, Some(ms)) => format!("{what} after {}", duration(ms)),
+        }
+    }
+}
+
+fn duration(ms: u64) -> String {
+    let s = ms / 1000;
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, _) => format!("{h}h {m}m"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::tests::{eventually, is_running, long_sleep};
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    async fn run(tasks: &Tasks, command: &str) -> Waited {
+        let run = tasks.run("c1", command, MINUTE, true, 1000);
+        run.await.unwrap()
+    }
+
+    async fn ended(news: &mut News) -> TaskInfo {
+        loop {
+            if let Change::Ended(task) = news.next().await {
+                return task;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_moved_command_goes_on_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("tasks");
+        let (tasks, mut news) = Tasks::new(dir.path());
+        tasks.set_logs(Some(logs.clone()));
+        tasks.set_steered(true);
+        let command = "echo one; until [ -e go ]; do sleep 0.02; done; echo two; exit 3";
+        let begin = Instant::now();
+        let waited = run(&tasks, command).await;
+        assert!(begin.elapsed() >= GRACE);
+        let output = "one".to_string();
+        assert_eq!(waited, Waited::Moved { id: 1, output });
+        let Change::Started(started) = news.next().await else {
+            panic!("it didn't start");
+        };
+        assert_eq!((started.id, started.state), (1, TaskState::Running));
+        assert_eq!(tasks.of_call("c1", 0), Some((1, true)));
+        assert_eq!(tasks.of_call("c1", 1), None);
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        let task = ended(&mut news).await;
+        assert_eq!((task.state, task.exit_code), (TaskState::Finished, Some(3)));
+        assert_eq!(task.tail, "one\ntwo");
+        assert!(task.elapsed_ms.unwrap() >= 1000);
+        // From the beginning, and private
+        let log = logs.join("1.log");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(tasks.output(1, 100).unwrap().1, "one\ntwo\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_is_only_moved_when_it_can_be() {
+        let (tasks, mut news) = Tasks::new(".");
+        tasks.set_steered(true);
+        // Over before the grace is
+        let quick = run(&tasks, "echo hi").await;
+        assert!(matches!(quick, Waited::Finished { output, .. } if output == "hi\n"));
+        let fixed = tasks.run("c1", "sleep 1.3", MINUTE, false, 100);
+        assert!(matches!(fixed.await, Ok(Waited::Finished { .. })));
+        // No room: it moves once there is some
+        for _ in 0..MAX_RUNNING {
+            tasks.start("c", &long_sleep(), None).unwrap();
+        }
+        assert!(tasks.start("c", "true", None).is_err());
+        let waiting = tasks.clone();
+        let mut call = tokio::spawn(async move { run(&waiting, "sleep 30").await });
+        let early = tokio::time::timeout(Duration::from_millis(1300), &mut call).await;
+        assert!(early.is_err());
+        tasks.stop(2, StoppedBy::User);
+        assert!(matches!(call.await.unwrap(), Waited::Moved { id: 5, .. }));
+        assert_eq!(ended(&mut news).await.id, 2);
+        tasks.finish(StoppedBy::Quit).await;
+        assert_eq!(tasks.running(), 0);
+    }
+
+    /// The command ends, the wait is cancelled, or the limit comes about when it would be moved. It is always exactly
+    /// one of these, and nothing is left running that nobody knows of
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn moving_races_with_every_other_end() {
+        let marker = long_sleep();
+        let mut calls = Vec::new();
+        for step in 0..30u64 {
+            let marker = marker.clone();
+            calls.push(tokio::spawn(async move {
+                let (tasks, mut news) = Tasks::new(".");
+                tasks.set_steered(true);
+                let edge = Duration::from_millis(970 + step / 3 * 6);
+                let (command, limit) = match step % 3 {
+                    0 => (format!("sleep {}", edge.as_secs_f64()), MINUTE),
+                    _ => (
+                        format!("{marker} & wait"),
+                        if step % 3 == 1 { edge } else { MINUTE },
+                    ),
+                };
+                let call = tasks.run("c1", &command, limit, true, 100);
+                let waited = if step % 3 == 2 {
+                    tokio::time::timeout(edge, call).await.ok()
+                } else {
+                    Some(call.await)
+                };
+                let is_task = tasks.of_call("c1", 0).is_some();
+                match waited.map(Result::unwrap) {
+                    Some(Waited::Moved { .. }) => assert!(is_task),
+                    Some(_) => assert!(!is_task),
+                    // Cancelled: a task or stopped, either is told by of_call
+                    None => {}
+                }
+                assert_eq!(tasks.list().len(), usize::from(is_task));
+                if is_task {
+                    tasks.stop(1, StoppedBy::User);
+                    let task = ended(&mut news).await;
+                    assert_ne!(task.state, TaskState::Running);
+                }
+                assert_eq!(tasks.running(), 0);
+                assert!(news.try_next().is_none());
+            }));
+        }
+        for call in calls {
+            call.await.unwrap();
+        }
+        eventually("nothing is left", || !is_running(&marker));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_says_who_stopped_it() {
+        let (tasks, mut news) = Tasks::new(".");
+        let sleep = long_sleep();
+        // bash itself is over at once here, and would say 0
+        tasks.start("a", &format!("{sleep} & true"), None).unwrap();
+        eventually("it runs", || is_running(&sleep));
+        assert!(tasks.stop(1, StoppedBy::User));
+        tasks.stop(1, StoppedBy::Model);
+        let task = ended(&mut news).await;
+        assert_eq!(task.state, TaskState::Stopped);
+        assert_eq!(
+            (task.stopped_by, task.exit_code),
+            (Some(StoppedBy::User), None)
+        );
+        eventually("all of it is gone", || !is_running(&sleep));
+        assert!(!tasks.stop(1, StoppedBy::User) && !tasks.stop(9, StoppedBy::User));
+
+        let limit = Some(Duration::from_millis(200));
+        tasks.start("b", "echo so far; sleep 50", limit).unwrap();
+        let task = ended(&mut news).await;
+        assert_eq!(task.stopped_by, Some(StoppedBy::Limit));
+        assert_eq!(task.outcome(), "was stopped at its time limit after 0s");
+        assert_eq!(task.tail, "so far");
+
+        tasks.start("c", "kill -9 $$", None).unwrap();
+        let task = ended(&mut news).await;
+        assert_eq!((task.state, task.exit_code), (TaskState::Finished, None));
+
+        // With the session go its tasks
+        let sleep = long_sleep();
+        tasks.start("d", &sleep, None).unwrap();
+        eventually("it runs", || is_running(&sleep));
+        drop(news);
+        eventually("it is gone", || !is_running(&sleep));
+    }
+
+    #[tokio::test]
+    async fn a_log_that_is_there_already_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("1.log"), "from before a crash").unwrap();
+        let (tasks, mut news) = Tasks::new(".");
+        tasks.set_logs(Some(dir.path().into()));
+        assert_eq!(tasks.start("a", "echo new", None).unwrap(), 2);
+        ended(&mut news).await;
+        let old = std::fs::read_to_string(dir.path().join("1.log")).unwrap();
+        assert_eq!(old, "from before a crash");
+    }
+
+    #[test]
+    fn times_and_unknown_values_read_well() {
+        let shown = [0, 59_999, 60_000, 3_725_000].map(duration);
+        assert_eq!(shown, ["0s", "59s", "1m 0s", "1h 2m"]);
+        // From a newer capy
+        let state: TaskState = serde_json::from_str("\"paused\"").unwrap();
+        assert_eq!(state, TaskState::Unknown);
+    }
+}

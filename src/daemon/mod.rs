@@ -381,7 +381,7 @@ async fn supervise(
             return Ok("asked to shut down");
         }
         seen_client |= status.clients > 0;
-        files.set_state(status.state).await;
+        files.set_state(status.state, status.tasks).await;
         if settled.is_some_and(|at| status.clients > 0 || Instant::now() >= at) {
             settled = None;
             files.set_switching(None).await;
@@ -502,7 +502,8 @@ impl Due {
 /// ran, since the wait began
 fn due(status: &Status, seen_client: bool) -> Option<(Due, u64)> {
     match (status.state, status.approval) {
-        (State::Idle, _) if status.clients == 0 => {
+        // Background tasks keep their process, as long as somebody can come back to them
+        (State::Idle, _) if status.clients == 0 && !(status.saved && status.tasks > 0) => {
             let leave = match (seen_client, status.saved) {
                 (false, _) => Leave::NoClientCame,
                 (true, false) => Leave::NothingToKeep,
@@ -542,6 +543,7 @@ mod tests {
             approvers: 0,
             approval: None,
             saved: true,
+            tasks: 0,
             activity: 4,
             ended: false,
         }
@@ -555,6 +557,11 @@ mod tests {
             Some(Due::Leave(Leave::NoClientCame))
         );
         assert_eq!(leave(&status(), true), Some(Due::Leave(Leave::Lingered)));
+        let working = Status {
+            tasks: 1,
+            ..status()
+        };
+        assert_eq!(leave(&working, true), None);
         // Nobody typed anything, or the thread isn't kept
         let unsaved = Status {
             saved: false,

@@ -10,6 +10,7 @@ use crate::client::{Client, Update, embedded};
 use crate::llm::{self, scripted};
 use crate::proto::Hello;
 
+mod background;
 mod waiting;
 
 /// A session on its own runtime, and helpers to wait for what it emits
@@ -173,6 +174,7 @@ fn a_turn_runs_tools_and_keeps_the_history() {
             shown: "what's here?".into(),
             client_msg_id: None,
             waiting: None,
+            tasks: Vec::new(),
         }
     );
     let Event::Reply {
@@ -888,6 +890,32 @@ fn commands_and_events_have_the_protocol_shape() {
         serde_json::to_value(Response::Turn { turn: 1 }).unwrap(),
         json!({"turn": 1})
     );
+    // Untagged: each of these has to be read as itself
+    let task: TaskInfo = serde_json::from_value(json!({
+        "id": 1, "command": "make", "call_id": "c1", "state": "stopped", "stopped_by": "user", "started_ms": 5,
+    }))
+    .unwrap();
+    for response in [
+        Response::Waiting { waiting: 1 },
+        Response::Queue {
+            messages: Vec::new(),
+        },
+        Response::Taken {
+            text: "a".into(),
+            images: Vec::new(),
+        },
+        Response::Tasks {
+            tasks: vec![task.clone()],
+        },
+        Response::TaskOutput {
+            task: task.clone(),
+            output: "o".into(),
+        },
+        Response::Task { task },
+    ] {
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), response);
+    }
     assert_eq!(
         serde_json::to_value(CommandError::busy()).unwrap(),
         json!({"code": "busy", "message": "Wait until this reply finishes"})

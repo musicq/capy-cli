@@ -13,10 +13,13 @@ mod grep;
 mod ls;
 mod read_file;
 mod risk;
+mod task;
 mod web;
 mod web_fetch;
 mod web_search;
 mod write_file;
+
+use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use ignore::WalkBuilder;
@@ -25,14 +28,40 @@ use serde_json::Value;
 
 use crate::llm::{REGISTRY, ToolCall, ToolResult, ToolSpec};
 use crate::mcp;
+use crate::tasks::Tasks;
+pub use bash::in_background;
 pub use risk::risk;
 
+/// What the tools of a turn work with
+#[derive(Clone)]
+pub struct Host {
+    /// The directory capy started in, where file edits may go without asking
+    pub root: PathBuf,
+    pub tasks: Tasks,
+    /// Commands can go on in the background. Not in `capy -p`: nobody would hear of their end
+    pub background: bool,
+}
+
+#[cfg(test)]
+impl Host {
+    /// The tasks are stopped when the second part is dropped
+    pub fn test(root: impl Into<PathBuf>) -> (Self, crate::tasks::News) {
+        let (tasks, news) = Tasks::new(WORKSPACE_DIR);
+        let host = Self {
+            root: root.into(),
+            tasks,
+            background: true,
+        };
+        (host, news)
+    }
+}
+
 /// The process stays in the launch directory. Use "." to keep tool output workspace-relative.
-const WORKSPACE_DIR: &str = ".";
+pub const WORKSPACE_DIR: &str = ".";
 
 /// The tool list sent to the model: the built-in tools, the web tools (with a DeepSeek key), then the tools of
 /// the connected MCP servers
-pub fn specs(web_enabled: bool) -> Vec<ToolSpec> {
+pub fn specs(web_enabled: bool, background: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         read_file::spec(),
         ls::spec(),
@@ -40,8 +69,11 @@ pub fn specs(web_enabled: bool) -> Vec<ToolSpec> {
         grep::spec(),
         edit_file::spec(),
         write_file::spec(),
-        bash::spec(),
+        bash::spec(background),
     ];
+    if background {
+        tools.push(task::spec());
+    }
     if web_enabled {
         tools.extend([web_search::spec(), web_fetch::spec()]);
     }
@@ -89,7 +121,7 @@ pub fn preview(call: &ToolCall) -> String {
 }
 
 /// Run one tool call. Errors aren't returned upwards; they become an is_error result for the model, so it can adjust
-pub async fn run(call: &ToolCall) -> ToolResult {
+pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
     // MCP results can carry images, so they build their own ToolResult
     if mcp::is_mcp(&call.name) {
         return mcp::run(call).await;
@@ -101,7 +133,8 @@ pub async fn run(call: &ToolCall) -> ToolResult {
         "grep" => grep::run(&call.arguments).await,
         "edit_file" => edit_file::run(&call.arguments).await,
         "write_file" => write_file::run(&call.arguments).await,
-        "bash" => bash::run(&call.arguments).await,
+        "bash" => bash::run(call, host).await,
+        "task" => task::run(&call.arguments, host).await,
         "web_search" | "web_fetch" => match &REGISTRY.web {
             Some(api) if call.name == "web_search" => web_search::run(api, &call.arguments).await,
             Some(api) => web_fetch::run(api, &call.arguments).await,
@@ -173,9 +206,18 @@ pub fn describe(call: &ToolCall) -> String {
             });
             let first = value.lines().next().unwrap_or("");
             let short: String = first.chars().take(80).collect();
-            let more = short.len() < value.len();
-            format!("{}  {short}{}", call.name, if more { " …" } else { "" })
+            let more = if short.len() < value.len() {
+                " …"
+            } else {
+                ""
+            };
+            let background = match call.arguments.get("background") {
+                Some(Value::Bool(true)) => " (background)",
+                _ => "",
+            };
+            format!("{}  {short}{more}{background}", call.name)
         }
+        "task" => task::describe(&call.arguments),
         name if mcp::is_mcp(name) => mcp::describe(call),
         other => other.to_string(),
     }
@@ -217,6 +259,9 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
         "web_fetch" => web_fetch::summarize(&result.content),
         // Command output only says how many lines; expand to see the content.
         // Kept short: the status sits after the title on the same row
+        "bash" if let Some(id) = bash::task_number(&result.content) => {
+            format!("background task {id}")
+        }
         "bash" => match result.content.trim_end().lines().count() {
             0 => "no output".to_string(),
             1 => "1 line".to_string(),
@@ -338,7 +383,7 @@ mod tests {
                 name: name.into(),
                 arguments: args,
             };
-            let result = run(&call).await;
+            let result = run(&call, &Host::test(".").0).await;
             assert!(!result.is_error, "{}", result.content);
             result
                 .content
@@ -469,7 +514,7 @@ mod tests {
                 name: name.into(),
                 arguments,
             };
-            results.push((name, run(&call).await));
+            results.push((name, run(&call, &Host::test(".").0).await));
         }
         fs::set_permissions(root, original).unwrap();
         // Some privileged runners can still open the directory.
@@ -495,7 +540,7 @@ mod tests {
                 arguments,
             };
             assert_eq!(risk(&call, std::path::Path::new("/nowhere")), None);
-            let result = run(&call).await;
+            let result = run(&call, &Host::test(".").0).await;
             assert!(!result.is_error, "{}", result.content);
             assert!(result.content.lines().any(|line| line == expected));
             assert!(!result.content.contains("./target/"));
@@ -520,7 +565,7 @@ mod tests {
             }),
         };
         let checked = check(&bad).await.expect("bad edit should fail dry run");
-        let actual = run(&bad).await;
+        let actual = run(&bad, &Host::test(".").0).await;
         assert!(checked.is_error);
         assert_eq!(checked.content, actual.content);
         assert_eq!(checked.call_id, "c1");
@@ -544,7 +589,7 @@ mod tests {
         );
         assert!(describe(&multi).ends_with(" (2 edits)"));
 
-        let res = run(&multi).await;
+        let res = run(&multi, &Host::test(".").0).await;
         assert!(!res.is_error, "{}", res.content);
         assert_eq!(summarize(&multi, &res), "edited (2 replacements)");
         let det = detail(&multi, &res).unwrap();
@@ -553,7 +598,16 @@ mod tests {
 
     #[test]
     fn web_tools_require_a_key_and_only_results_cost_money() {
-        assert!(!specs(false).iter().any(|s| s.name.starts_with("web_")));
+        // In capy -p nobody would hear of a background task's end
+        let print = specs(false, false);
+        assert!(!print.iter().any(|s| s.name == "task"));
+        let bash = print.iter().find(|s| s.name == "bash").unwrap();
+        assert!(!bash.parameters.to_string().contains("background"));
+        assert!(
+            !specs(false, true)
+                .iter()
+                .any(|s| s.name.starts_with("web_"))
+        );
         for (name, args, title) in [
             ("web_search", json!({"query": "rust"}), "web_search  rust"),
             (
@@ -562,7 +616,7 @@ mod tests {
                 "web_fetch  https://example.org",
             ),
         ] {
-            assert!(specs(true).iter().any(|s| s.name == name));
+            assert!(specs(true, true).iter().any(|s| s.name == name));
             let call = ToolCall {
                 id: "c".into(),
                 name: name.into(),

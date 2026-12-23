@@ -125,12 +125,14 @@ impl Shell {
         .await
     }
 
-    /// Kill the whole group. Nothing happens when the command is over
-    pub fn stop(&self) {
-        if let Some(child) = &*lock(&self.child) {
+    /// Kill the whole group. False, and nothing happens, when the command is over
+    pub fn stop(&self) -> bool {
+        let child = lock(&self.child);
+        if let Some(child) = &*child {
             kill_group(child);
         }
         self.stopped.send_replace(true);
+        child.is_some()
     }
 
     pub fn output(&self) -> MutexGuard<'_, Output> {

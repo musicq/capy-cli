@@ -41,7 +41,7 @@ pub enum Freeze {
         /// How many clients with a screen were sent away
         clients: usize,
     },
-    /// A turn started, or the session is ending: another time
+    /// A turn or a background task runs, or the session is ending: another time
     Busy,
     /// The conversation is only in this process's memory (`[threads] persist = false`, or its journal couldn't be
     /// written), so it would be lost
@@ -95,6 +95,7 @@ pub(super) fn changes_something(command: &Command) -> bool {
             | Command::TurnSteer(_)
             | Command::TurnQueue(_)
             | Command::QueueTake { .. }
+            | Command::TaskStop { .. }
             | Command::SetModel { .. }
             | Command::DaemonShutdown { .. }
     )
@@ -109,7 +110,8 @@ pub(super) fn upgrading() -> CommandError {
 
 impl Session {
     pub(super) fn freeze(&mut self) -> Freeze {
-        if self.running.is_some() || self.shutdown {
+        // A background task belongs to this process, and the next version couldn't take it over
+        if self.running.is_some() || self.shutdown || self.has_tasks() {
             return Freeze::Busy;
         }
         if let Some(journal) = &mut self.thread.journal {

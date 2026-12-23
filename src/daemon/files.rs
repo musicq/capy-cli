@@ -26,6 +26,9 @@ pub struct RunInfo {
     pub protocol: Range,
     pub socket: PathBuf,
     pub state: State,
+    /// Background tasks that run
+    #[serde(default)]
+    pub tasks: usize,
     pub started_ms: u64,
     /// The version this process is about to become, until that one has shown that it runs. If it is still here when the
     /// thread's next owner comes, that version died while it started
@@ -81,6 +84,7 @@ impl RunFiles {
                 protocol: PROTOCOL,
                 socket: home.socket_path(id)?,
                 state: State::Idle,
+                tasks: 0,
                 started_ms: now_ms(),
                 switching: None,
             },
@@ -106,6 +110,7 @@ impl RunFiles {
                     None => home.socket_path(id)?,
                 },
                 state: State::Idle,
+                tasks: 0,
                 started_ms: before.as_ref().map_or_else(now_ms, |info| info.started_ms),
                 switching: before.and_then(|info| info.switching),
             },
@@ -144,9 +149,10 @@ impl RunFiles {
     }
 
     /// Record a new state. A failure only makes listings out of date
-    pub async fn set_state(&mut self, state: State) {
-        if self.info.state != state {
+    pub async fn set_state(&mut self, state: State, tasks: usize) {
+        if (self.info.state, self.info.tasks) != (state, tasks) {
             self.info.state = state;
+            self.info.tasks = tasks;
             self.save().await;
         }
     }
@@ -236,7 +242,7 @@ mod tests {
         assert_eq!(mode(files.socket()), 0o600);
         assert_eq!(mode(&home.run_info_file(id)), 0o600);
         assert_eq!(mode(&home.run_dir()), 0o700);
-        files.set_state(State::Running).await;
+        files.set_state(State::Running, 1).await;
         let info = RunInfo::read(&home, id).unwrap();
         assert_eq!((info.pid, info.state), (std::process::id(), State::Running));
         // What the updater's garbage collection reads

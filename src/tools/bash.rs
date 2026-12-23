@@ -1,43 +1,60 @@
 //! bash: run a shell command in the workspace root and return its output. Asks the user first only when
 //! risk.rs finds the command hard to undo.
 
-use std::path::Path;
-use std::pin::pin;
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::parse_args;
-use crate::llm::ToolSpec;
-use crate::shell::{Exit, Shell};
+use super::{Host, parse_args};
+use crate::llm::{ToolCall, ToolSpec};
+use crate::shell::Exit;
+use crate::tasks::{MAX_RUNNING, Waited};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 /// Keep at most this many characters of output. Longer output keeps only the end: errors are usually last
 const MAX_OUTPUT_CHARS: usize = 30_000;
 
-pub fn spec() -> ToolSpec {
+/// How the results of background commands begin. The number comes next
+const STARTED: &str = "Started as background task ";
+const MOVED: &str = "Moved to background as task ";
+
+/// `background`: the model is there when a background task finishes (not in `capy -p`)
+pub fn spec(background: bool) -> ToolSpec {
+    let mut description = format!(
+        "Run a command with `bash -c` in the workspace root and return its stdout, stderr \
+         and exit code (as [exit code N] when non-zero). Each call is a new shell: cd and \
+         variables don't carry over. stdin is closed, so interactive programs fail. Commands \
+         that don't exit (servers, watchers, also when started with &) block until the \
+         timeout. Output longer than \
+         {MAX_OUTPUT_CHARS} characters keeps only the end. Times out after \
+         {DEFAULT_TIMEOUT_SECS} seconds unless timeout_secs is set (at most \
+         {MAX_TIMEOUT_SECS}): then the command and everything it started is stopped, and you get \
+         its output so far."
+    );
+    let mut properties = json!({
+        "command": {"type": "string", "description": "The command to run"},
+        "timeout_secs": {"type": "integer", "description": "Timeout in seconds"},
+    });
+    if background {
+        description.push_str(&format!(
+            " With background: true the call returns a task number at once and the command goes on by \
+             itself, without a time limit unless timeout_secs is set. Use it for servers and watchers, and for \
+             anything likely to take over a minute (builds, long test suites, downloads, media conversion). \
+             You get a message when it finishes: go on with other work or end your reply, and don't sleep, \
+             poll or start it again. Don't add & to the command. At most {MAX_RUNNING} can run at a time."
+        ));
+        properties["background"] =
+            json!({"type": "boolean", "description": "Don't wait for the command"});
+    }
     ToolSpec {
         name: "bash".to_string(),
-        description: format!(
-            "Run a command with `bash -c` in the workspace root and return its stdout, stderr \
-             and exit code (as [exit code N] when non-zero). Each call is a new shell: cd and \
-             variables don't carry over. stdin is closed, so interactive programs fail. Commands \
-             that don't exit (servers, watchers, also when started with &) block until the \
-             timeout. Output longer than \
-             {MAX_OUTPUT_CHARS} characters keeps only the end. Times out after \
-             {DEFAULT_TIMEOUT_SECS} seconds unless timeout_secs is set (at most \
-             {MAX_TIMEOUT_SECS}): then the command and everything it started is stopped, and you get \
-             its output so far."
-        ),
+        description,
         parameters: json!({
             "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "The command to run"},
-                "timeout_secs": {"type": "integer", "description": "Timeout in seconds"},
-            },
+            "properties": properties,
             "required": ["command"],
         }),
     }
@@ -47,25 +64,65 @@ pub fn spec() -> ToolSpec {
 struct Args {
     command: String,
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    background: bool,
 }
 
-pub async fn run(arguments: &Value) -> anyhow::Result<String> {
-    let args: Args = parse_args(arguments)?;
+pub async fn run(call: &ToolCall, host: &Host) -> anyhow::Result<String> {
+    let args: Args = parse_args(&call.arguments)?;
+    if args.background {
+        if !host.background {
+            bail!("background commands aren't available in this run; run it without background");
+        }
+        let limit = args.timeout_secs.map(Duration::from_secs);
+        let id = host.tasks.start(&call.id, &args.command, limit)?;
+        return Ok(format!(
+            "{STARTED}{id}. You get a message when it finishes; don't wait or poll for it. The task tool \
+             shows its output or stops it."
+        ));
+    }
     let limit = args
         .timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .min(MAX_TIMEOUT_SECS);
-    let (shell, pipe) = Shell::spawn(&args.command, Path::new(super::WORKSPACE_DIR))?;
-    // If this call is cancelled (the future is dropped), so is the last handle on the shell, which stops it
-    let mut run = pin!(shell.run(pipe));
-    match tokio::time::timeout(Duration::from_secs(limit), &mut run).await {
-        Ok(exit) => Ok(finished(exit, &shell.output().text(MAX_OUTPUT_CHARS))),
-        Err(_) => {
-            shell.stop();
-            run.await;
-            Err(timed_out(limit, &shell.output().text(MAX_OUTPUT_CHARS)))
+    let waited = host.tasks.run(
+        &call.id,
+        &args.command,
+        Duration::from_secs(limit),
+        host.background,
+        MAX_OUTPUT_CHARS,
+    );
+    match waited.await? {
+        Waited::Finished { exit, output } => Ok(finished(exit, &output)),
+        Waited::TimedOut { output } => Err(timed_out(limit, &output)),
+        Waited::Moved { id, output } => {
+            let output = match output.is_empty() {
+                true => "It has printed nothing so far".to_string(),
+                false => format!("The end of its output so far:\n{output}"),
+            };
+            Ok(format!(
+                "{MOVED}{id}, because the user said something while it ran. It wasn't stopped or restarted: \
+                 don't run it again. It has no time limit now, and you get a message when it finishes. {output}"
+            ))
         }
     }
+}
+
+/// The result of a call that was cancelled just after its command had become a background task
+pub fn in_background(id: u64) -> String {
+    format!(
+        "{STARTED}{id}. The user stopped your reply, but not this command: it still runs, and you get a \
+         message when it finishes."
+    )
+}
+
+/// The task's number, if the result says that the command runs in the background
+pub fn task_number(result: &str) -> Option<&str> {
+    let rest = result
+        .strip_prefix(STARTED)
+        .or(result.strip_prefix(MOVED))?;
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    (end > 0).then_some(&rest[..end])
 }
 
 fn finished(exit: Exit, output: &str) -> String {
@@ -89,6 +146,16 @@ fn timed_out(limit: u64, output: &str) -> anyhow::Error {
 mod tests {
     use super::*;
     use crate::shell::tests::{eventually, is_running, long_sleep};
+    use serde_json::Value;
+
+    async fn run(arguments: &Value) -> anyhow::Result<String> {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: arguments.clone(),
+        };
+        super::run(&call, &Host::test(".").0).await
+    }
 
     #[tokio::test]
     async fn runs_commands() {

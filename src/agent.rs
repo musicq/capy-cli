@@ -7,8 +7,6 @@
 //! it doesn't know who shows the conversation either, and only tells the session (session.rs) what happens
 //! (AgentEvent) through a channel
 
-use std::path::{Path, PathBuf};
-
 use anyhow::{anyhow, bail};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -16,7 +14,7 @@ use tokio::sync::oneshot;
 use crate::llm::{
     self, AssistantMessage, Context, Message, Model, StopReason, StreamEvent, ToolCall, ToolResult,
 };
-use crate::tools;
+use crate::tools::{self, Host};
 
 /// Where the agent's events go: the session folds them into the history and tells its clients.
 /// Unbounded, so the agent never waits for anyone
@@ -51,23 +49,22 @@ pub enum AgentEvent {
 }
 
 /// Run one turn. The last entry of history is the message the user just sent.
-/// workspace_root is the directory capy started in, where file edits may go without asking
 pub async fn run_turn(
     model: &'static Model,
     effort: Option<&'static str>,
     system: String,
     history: Vec<Message>,
-    workspace_root: PathBuf,
+    host: Host,
     events: Events,
 ) {
     let ctx = Context {
         system,
         effort,
         messages: history,
-        tools: tools::specs(llm::REGISTRY.web.is_some()),
+        tools: tools::specs(llm::REGISTRY.web.is_some(), host.background),
     };
 
-    if let Err(e) = turn(model, ctx, &workspace_root, &events).await {
+    if let Err(e) = turn(model, ctx, &host, &events).await {
         // {:#} prints the whole cause chain of an anyhow error
         let _ = events.send(AgentEvent::Error(format!("{e:#}")));
     }
@@ -77,7 +74,7 @@ pub async fn run_turn(
 async fn turn(
     model: &'static Model,
     mut ctx: Context,
-    workspace_root: &Path,
+    host: &Host,
     events: &Events,
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
@@ -98,15 +95,7 @@ async fn turn(
                 None => bail!("the connection closed before the reply was complete"),
             }
         };
-        if !handle_reply(
-            reply,
-            &mut ctx.messages,
-            workspace_root,
-            events,
-            &mut recoveries,
-        )
-        .await?
-        {
+        if !handle_reply(reply, &mut ctx.messages, host, events, &mut recoveries).await? {
             return Ok(());
         }
     }
@@ -116,7 +105,7 @@ async fn turn(
 async fn handle_reply(
     reply: AssistantMessage,
     messages: &mut Vec<Message>,
-    workspace_root: &Path,
+    host: &Host,
     events: &Events,
     recoveries: &mut u8,
 ) -> anyhow::Result<bool> {
@@ -142,7 +131,7 @@ async fn handle_reply(
         }
         _ => {
             *recoveries = 0;
-            return run_calls(&calls, messages, workspace_root, events).await;
+            return run_calls(&calls, messages, host, events).await;
         }
     };
     // Even on the last attempt, every call needs a result for the next user turn.
@@ -171,7 +160,7 @@ async fn handle_reply(
 async fn run_calls(
     calls: &[ToolCall],
     messages: &mut Vec<Message>,
-    workspace_root: &Path,
+    host: &Host,
     events: &Events,
 ) -> anyhow::Result<bool> {
     for (i, call) in calls.iter().enumerate() {
@@ -181,7 +170,7 @@ async fn run_calls(
             emit(events, AgentEvent::ToolResult(result))?;
             continue;
         }
-        let risk = tools::risk(call, workspace_root);
+        let risk = tools::risk(call, &host.root);
         if let Some(risk) = risk
             && !ask(events, call, risk.reason).await?
         {
@@ -203,12 +192,30 @@ async fn run_calls(
             }
             return Ok(false);
         }
-        let result = tools::run(call).await;
+        let last_task = host.tasks.last_id();
+        let result = tools::run(call, host).await;
         if tools::billed_web_call(call, &result) {
             emit(events, AgentEvent::WebRequest)?;
         }
         messages.push(Message::ToolResult(result.clone()));
         emit(events, AgentEvent::ToolResult(result))?;
+        // The user said something and the command went to the background. The rest of the reply was meant for after the
+        // command, and the user's message may change it: let the model decide again
+        if let Some((_, true)) = host.tasks.of_call(&call.id, last_task) {
+            for skipped in &calls[i + 1..] {
+                let result = ToolResult {
+                    call_id: skipped.id.clone(),
+                    content: "Not run: the command before it was moved to the background when the user said \
+                              something. Call it again if it is still right"
+                        .to_string(),
+                    is_error: true,
+                    images: Vec::new(),
+                };
+                messages.push(Message::ToolResult(result.clone()));
+                emit(events, AgentEvent::ToolResult(result))?;
+            }
+            return Ok(true);
+        }
     }
     Ok(true)
 }
@@ -273,7 +280,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut messages = Vec::new();
         let reply = tool_reply(StopReason::MaxTokens);
-        let retry = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut 0)
+        let retry = handle_reply(reply, &mut messages, &Host::test(".").0, &tx, &mut 0)
             .await
             .unwrap();
         assert!(retry);
@@ -301,15 +308,27 @@ mod tests {
         let mut recoveries = 0;
         for _ in 0..2 {
             let reply = tool_reply(StopReason::MaxTokens);
-            let retry = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut recoveries)
-                .await
-                .unwrap();
+            let retry = handle_reply(
+                reply,
+                &mut messages,
+                &Host::test(".").0,
+                &tx,
+                &mut recoveries,
+            )
+            .await
+            .unwrap();
             assert!(retry);
         }
         let reply = tool_reply(StopReason::MaxTokens);
-        let error = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut recoveries)
-            .await
-            .unwrap_err();
+        let error = handle_reply(
+            reply,
+            &mut messages,
+            &Host::test(".").0,
+            &tx,
+            &mut recoveries,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("kept hitting the output limit"));
         // The last reply still needs results in both histories.
         assert_eq!(messages.len(), 9);
@@ -329,9 +348,15 @@ mod tests {
         let mut recoveries = 2;
         let mut reply = tool_reply(StopReason::ToolUse);
         reply.content.pop(); // Just the complete read_file call.
-        let keep_going = handle_reply(reply, &mut messages, Path::new("."), &tx, &mut recoveries)
-            .await
-            .unwrap();
+        let keep_going = handle_reply(
+            reply,
+            &mut messages,
+            &Host::test(".").0,
+            &tx,
+            &mut recoveries,
+        )
+        .await
+        .unwrap();
         assert!(keep_going);
         assert_eq!(recoveries, 0);
     }
@@ -343,7 +368,7 @@ mod tests {
             stop: StopReason::MaxTokens,
             content: vec![AssistantContent::Text("half writ".into())],
         };
-        let retry = handle_reply(reply, &mut Vec::new(), Path::new("."), &tx, &mut 0)
+        let retry = handle_reply(reply, &mut Vec::new(), &Host::test(".").0, &tx, &mut 0)
             .await
             .unwrap();
         assert!(!retry);
@@ -356,7 +381,7 @@ mod tests {
     async fn refusal_skips_calls_and_stops_without_retrying() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = tool_reply(StopReason::Refusal);
-        let retry = handle_reply(reply, &mut Vec::new(), Path::new("."), &tx, &mut 0)
+        let retry = handle_reply(reply, &mut Vec::new(), &Host::test(".").0, &tx, &mut 0)
             .await
             .unwrap();
         assert!(!retry);
@@ -381,7 +406,7 @@ mod tests {
         let mut messages = Vec::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let keep_going = run_calls(&[call], &mut messages, Path::new("."), &tx)
+        let keep_going = run_calls(&[call], &mut messages, &Host::test(".").0, &tx)
             .await
             .unwrap();
         assert!(keep_going);
@@ -440,7 +465,7 @@ mod tests {
         ];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut messages = Vec::new();
-        let keep_going = run_calls(&calls, &mut messages, dir.path(), &tx)
+        let keep_going = run_calls(&calls, &mut messages, &Host::test(dir.path()).0, &tx)
             .await
             .unwrap();
         assert!(keep_going);
@@ -474,7 +499,9 @@ mod tests {
         let root = dir.path().to_path_buf();
         let task = tokio::spawn(async move {
             let mut messages = Vec::new();
-            run_calls(&calls, &mut messages, &root, &tx).await.unwrap()
+            run_calls(&calls, &mut messages, &Host::test(root).0, &tx)
+                .await
+                .unwrap()
         });
         // The agent waits for the answer; the UI side answers from here
         let (asked, reason, reply) = loop {
@@ -528,7 +555,9 @@ mod tests {
         let root = project.path().to_path_buf();
         let task = tokio::spawn(async move {
             let mut messages = Vec::new();
-            run_calls(&calls, &mut messages, &root, &tx).await.unwrap()
+            run_calls(&calls, &mut messages, &Host::test(root).0, &tx)
+                .await
+                .unwrap()
         });
         let reply = loop {
             match rx.try_recv() {
@@ -558,8 +587,8 @@ mod tests {
         let question = "Read Cargo.toml and tell me the package name. Answer with just the name.";
         let history = vec![Message::User(vec![UserContent::Text(question.to_string())])];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let root = std::env::current_dir().unwrap();
-        tokio::spawn(run_turn(model, None, system, history, root, tx));
+        let (host, _news) = Host::test(std::env::current_dir().unwrap());
+        tokio::spawn(run_turn(model, None, system, history, host, tx));
 
         let mut used_tool = false;
         let mut answer = String::new();

@@ -51,6 +51,7 @@ use crate::session::{
     ModelInfo, Outcome, Response, Show, SkillInfo, Snapshot, State, Topic, TurnSend,
 };
 use crate::skills::{self, SkillCatalog};
+use crate::tasks::{TaskInfo, TaskState};
 use crate::thread::command::Live;
 use crate::thread::{ThreadId, ThreadStore};
 use approval::{ApprovalPrompt, Choice};
@@ -479,6 +480,8 @@ struct App {
     runtime: tokio::runtime::Runtime,
     /// A turn is running. None = idle, a new message can be sent
     running: Option<RunningTurn>,
+    /// The background tasks that run
+    tasks: HashSet<u64>,
     /// How the running turn is shown
     turn: TurnView,
     /// The status on the input box's border as drawn last time; only redraw when it changes
@@ -783,6 +786,7 @@ impl App {
             usage_meter: UsageMeter::default(),
             runtime,
             running: None,
+            tasks: HashSet::new(),
             turn: TurnView::default(),
             drawn_status: None,
             splash,
@@ -830,6 +834,9 @@ impl App {
             .collect();
         self.usage_meter.web_requests = snapshot.web_requests;
         self.running = (snapshot.state != State::Idle).then(RunningTurn::default);
+        let running = |task: &TaskInfo| task.state == TaskState::Running;
+        let tasks = snapshot.tasks.iter().filter(|task| running(task));
+        self.tasks = tasks.map(|task| task.id).collect();
         for warning in snapshot.warnings {
             self.messages.push_local(Role::Assistant, warning);
         }
@@ -1896,6 +1903,12 @@ impl App {
             }
             // Not shown yet
             Event::QueueChanged { .. } => {}
+            Event::TaskStarted { task } => {
+                self.tasks.insert(task.id);
+            }
+            Event::TaskEnded { task } => {
+                self.tasks.remove(&task.id);
+            }
             // The client turns it into a change of the connection
             Event::Closing { .. } => {}
             Event::Notice { level, show, text } => match show {

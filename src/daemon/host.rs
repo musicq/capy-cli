@@ -29,8 +29,11 @@ pub fn host(home: &Home, lock: Arc<ThreadLock>, session: Handle) -> io::Result<H
         let mut connections = JoinSet::new();
         let mut changes = session.status();
         loop {
-            let state = changes.borrow_and_update().state;
-            files.set_state(state).await;
+            let (state, tasks) = {
+                let status = changes.borrow_and_update();
+                (status.state, status.tasks)
+            };
+            files.set_state(state, tasks).await;
             tokio::select! {
                 () = session.ended() => break,
                 Ok(()) = changes.changed() => {}

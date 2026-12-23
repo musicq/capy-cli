@@ -246,9 +246,11 @@ impl Session {
         }
         let steer = self.waiting.next(WaitMode::Steer);
         let Some(entry) = steer.or_else(|| self.waiting.next(WaitMode::Queue)) else {
+            // Tasks that ended meanwhile come next (wake)
             return;
         };
         self.begin_turn(self.approval, self.max_requests);
+        self.tell_about_tasks();
         self.put_in(entry);
         self.queue_changed();
         // The other steers go in before its first request
@@ -267,6 +269,10 @@ impl Session {
     }
 
     fn queue_changed(&mut self) {
+        // A command the model waits for goes to the background, so that it gets the message now
+        let steers = |entry: &Entry| !entry.held && entry.mode == WaitMode::Steer;
+        let steered = self.waiting.messages.iter().any(steers);
+        self.background.tasks.set_steered(steered);
         let messages = self.waiting.list();
         self.emit(Event::QueueChanged { messages });
     }

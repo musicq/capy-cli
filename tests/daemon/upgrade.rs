@@ -224,6 +224,40 @@ fn a_running_turn_finishes_before_the_switch() {
 }
 
 #[test]
+fn a_background_task_holds_the_switch_up() {
+    let sandbox = Sandbox::new(&[]);
+    let gate = sandbox.path("gate");
+    let wait = format!("until [ -e {} ]; do sleep 0.02; done", gate.display());
+    sandbox.script(&[
+        json!({"events": [in_background(&wait)]}),
+        says("It runs."),
+        says("It's done."),
+    ]);
+    let (id, daemon) = sandbox.new_daemon(&[PATIENT]);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    raw.turn("start it");
+    ask_upgrade(&mut raw, &sandbox.next());
+    // Long enough for a switch, and this thread is idle
+    std::thread::sleep(Duration::from_millis(1500));
+    let status = raw.call("daemon.status", json!({}));
+    assert_eq!(
+        (&status["tasks"], &status["version"]),
+        (&json!(1), &json!(NOW))
+    );
+    assert_eq!(sandbox.log().matches("now capy ").count(), 0);
+    fs::write(&gate, "").unwrap();
+    // First the reply that the end of the task starts
+    let lines = sent_away(&mut raw);
+    assert_eq!(data(&lines, "task_ended")["task"]["state"], "finished");
+    assert_eq!(data(&lines, "turn_ended")["outcome"], "completed");
+    sandbox.switched(1);
+    let (_raw, welcome, _) = sandbox.attach(&id, json!({}));
+    assert_eq!(welcome["daemon"]["version"], next_version());
+    assert_eq!(welcome["daemon"]["pid"], daemon.pid());
+    assert_eq!(welcome["thread"]["tasks"][0]["state"], "finished");
+}
+
+#[test]
 fn a_pending_approval_holds_the_switch_up_and_survives_a_client_restart() {
     let sandbox = Sandbox::new(&[]);
     let precious = sandbox.path("precious");

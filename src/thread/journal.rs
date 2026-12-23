@@ -26,6 +26,7 @@ use crate::llm::{
 };
 use crate::prompt::SessionPrompt;
 use crate::skills::{Skill, SkillSource};
+use crate::tasks::TaskInfo;
 
 /// The journal format this capy writes and the highest it reads
 pub const FORMAT: u32 = 1;
@@ -67,6 +68,10 @@ pub enum RecordBody {
     MessageTaken {
         id: u64,
     },
+    /// A command runs in the background
+    TaskStarted(TaskInfo),
+    /// It is over. Without this the process went away while it ran
+    TaskEnded(TaskInfo),
     /// A model request completed. `request` counts the requests of the turn from 0.
     AssistantMessage {
         turn: u64,
@@ -126,6 +131,8 @@ impl RecordBody {
             | RecordBody::ModelChanged { .. }
             | RecordBody::MessageWaiting(_)
             | RecordBody::MessageTaken { .. }
+            | RecordBody::TaskStarted(_)
+            | RecordBody::TaskEnded(_)
             | RecordBody::Unknown => None,
         }
     }
@@ -209,6 +216,9 @@ pub struct UserMessage {
     /// The `message_waiting` it was before
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<u64>,
+    /// capy itself says how these tasks ended
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<u64>,
 }
 
 /// A message as the user sent it, before anything is expanded

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use serde_json::json;
 
-use super::super::daemon_tests::{Shared, shows, text, waits_for};
+use super::super::daemon_tests::{Shared, shows, text, until, waits_for};
 use super::super::pointer::Pointer;
 use super::super::tests::*;
 use super::super::toast::Toast;
@@ -286,6 +286,30 @@ fn refused_while_an_unsaved_turn_runs_in_a_background_process() {
     assert_eq!(app.toast.text(), None);
     assert_eq!(failure(&mut app), NOT_SAVED);
     assert!(!app.exit);
+}
+
+#[test]
+fn refused_while_a_background_task_runs_in_this_process() {
+    let (_dir, store) = temp_store();
+    let call = json!({"id": "c1", "name": "bash", "arguments": {"command": "sleep 60", "background": true}});
+    let model = scripted(&[
+        json!({"events": [{"tool_call": call}]}),
+        json!({"events": [{"text": "It runs."}]}),
+        json!({"events": [{"text": "It's over."}]}),
+    ]);
+    let mut app = threaded_app(model, &store, None);
+    send(&mut app, "start it");
+    until(&mut app, "the reply", |app| {
+        app.running.is_none() && !app.tasks.is_empty()
+    });
+    with_staged(&mut app, &store);
+    typed(&mut app, "/update");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(failure(&mut app), TASKS_RUNNING);
+    app.client.blocking(Command::TaskStop { id: 1 }).unwrap();
+    // The end of a task the user stopped starts no turn
+    until(&mut app, "the end of the task", |app| app.tasks.is_empty());
+    assert_eq!(app.cannot_restart(), None);
 }
 
 #[test]

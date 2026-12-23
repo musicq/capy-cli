@@ -486,6 +486,7 @@ impl Upgrader {
         let wishes = self.wishes.borrow_and_update();
         let idle = status.state == State::Idle
             && !status.ended
+            && status.tasks == 0
             // Otherwise the daemon is about to leave
             && (status.clients > 0 || status.saved)
             && !wishes.clients.iter().any(|client| client.print);

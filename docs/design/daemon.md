@@ -133,6 +133,7 @@ writers.
 | No user message yet, last client leaves | Exit at once. Nothing was written to `threads/`. |
 | Idle, at least one client attached | Stay. |
 | Idle, no client | Exit after `daemon.linger` (default 10 minutes). The thread stays resumable from disk. |
+| Idle, a background task runs, no client | Stay (saved threads only; see [background-tasks.md](background-tasks.md)). |
 | Turn running, no client | Keep running to the end of the turn, then start the linger timer. |
 | Approval pending, no client | Wait up to 24 hours, then deny and end the turn. `capy threads` shows "needs approval". |
 | `--exit-when-done` (used by `capy -p`) | Exit when the turn ends. |
@@ -162,6 +163,7 @@ Before exiting, a daemon closes stdio MCP servers the way the MCP branch does
       journal.jsonl           append-only record of the thread (section 3)
       meta.json               small summary for listings, rewritten at turn end
       blobs/<sha256>          images, kept out of the journal
+      tasks/<n>.log           output of background tasks
   run/
     <thread-id>.lock          held by the live daemon
     <thread-id>.sock          its socket
@@ -361,6 +363,9 @@ Every record has `seq` (0, 1, 2, … per thread), `ts` (Unix milliseconds) and
 | `approval` | `turn`, `call_id`, `reason`, `allowed`, `by` (`client` or `policy`) | An approval is answered. |
 | `turn_ended` | `turn`, `outcome` (`completed`, `failed`, `cancelled`, `interrupted`), `error` | The turn is over. |
 | `model_changed` | `model`, `effort` | The thread's model or effort changes. |
+
+[background-tasks.md](background-tasks.md) adds `message_waiting`,
+`message_taken`, `task_started` and `task_ended`.
 
 Thinking and signatures are stored because the next request must send them
 back unchanged. Streaming deltas are not stored.
@@ -569,6 +574,9 @@ daemon → client   {"event":"tool_result","seq":41,"data":{…}}       durable 
 | `daemon.shutdown` | `force` | Exits when idle. With `force`, aborts the turn first (recorded as cancelled). |
 | `ping` | | `{}` |
 
+The methods and events for messages during a turn and for background tasks are
+in [background-tasks.md](background-tasks.md), section 5.
+
 Approvals are **not** a request from the daemon that a connection must
 answer. An approval is state in the session, announced by an event and
 answered by a client request. That way it survives the asking client going
@@ -709,7 +717,7 @@ they do with everything else meanwhile.
 - `[daemon] follow_updates = false` turns the rule off. Daemons then switch
   only when told (`daemon.upgrade`).
 - It is applied at the next **idle point**: no turn running, no approval
-  pending, the command inbox empty, no MCP server still connecting (bounded
+  pending, no background task, the command inbox empty, no MCP server still connecting (bounded
   wait of 30 seconds; after that such a server is simply restarted by the new
   version).
 - The daemon re-checks `current` at each turn end and every 5 minutes while

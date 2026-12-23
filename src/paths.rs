@@ -92,6 +92,11 @@ impl Home {
         self.thread_dir(id).join("blobs")
     }
 
+    /// What the thread's background tasks print, `<number>.log`
+    pub fn tasks_dir(&self, id: impl Display) -> PathBuf {
+        self.thread_dir(id).join("tasks")
+    }
+
     pub fn run_dir(&self) -> PathBuf {
         self.root.join("run")
     }

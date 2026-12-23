@@ -116,6 +116,8 @@ struct JsonRow<'a> {
     /// What the thread's process is doing: `idle`, `running` or `approval`. Null without one, or when the process
     /// doesn't say (a TUI that hosts the thread itself)
     state: Option<State>,
+    /// Background tasks that run in it
+    tasks: Option<usize>,
     pid: Option<u32>,
     /// The capy version of that process
     version: Option<String>,
@@ -192,6 +194,7 @@ fn list(
                 last_outcome: row.meta.last_outcome,
                 live: row.live,
                 state: info.as_ref().map(|info| info.state),
+                tasks: info.as_ref().map(|info| info.tasks),
                 pid: info.as_ref().map(|info| info.pid),
                 version: info.map(|info| info.version),
             })
@@ -300,6 +303,7 @@ mod tests {
             shown: title.to_string(),
             content: Vec::new(),
             waiting: None,
+            tasks: Vec::new(),
         };
         journal.user_message(message, &[]).unwrap();
         (id, lock)
@@ -358,6 +362,7 @@ mod tests {
             protocol: crate::proto::PROTOCOL,
             socket: "/nowhere".into(),
             state,
+            tasks: 0,
             started_ms: 0,
             switching: None,
         };
