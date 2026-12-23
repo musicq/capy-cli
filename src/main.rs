@@ -5,6 +5,7 @@ mod client;
 mod daemon;
 mod exec;
 mod headless;
+mod info;
 mod llm;
 mod mcp;
 mod paths;

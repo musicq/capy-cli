@@ -120,15 +120,22 @@ impl InputBox {
     }
 
     /// Sending failed (e.g. the model can't see images): put the text and images back so the user doesn't retype them.
-    /// The placeholders all move after the text, renumbered 1..n
+    /// The placeholders all move after the text, renumbered. A draft that is there meanwhile stays, below it
     pub fn restore(&mut self, submission: Submission) {
-        let tokens = placeholders(submission.images.len());
+        let known = self.images.len();
+        let tokens = placeholders(known, submission.images.len());
         let text = match (submission.text.is_empty(), tokens.is_empty()) {
             (_, true) => submission.text,
             (true, false) => tokens,
             (false, false) => format!("{} {tokens}", submission.text),
         };
-        self.images = submission.images;
+        self.images.extend(submission.images);
+        if self.textarea.lines().iter().all(String::is_empty) {
+            return self.paste(&text);
+        }
+        self.textarea.move_cursor(CursorMove::Jump(0, 0));
+        self.textarea.insert_newline();
+        self.textarea.move_cursor(CursorMove::Jump(0, 0));
         self.paste(&text);
     }
 
@@ -157,9 +164,10 @@ impl InputBox {
         self.manual_lines = draft.lines;
     }
 
-    /// Whether the first line is exactly this command
-    pub fn first_line_is(&self, command: &str) -> bool {
-        self.textarea.lines()[0].trim() == command
+    /// The first line, for a command in it. None if an image is part of it: then it's a message
+    pub fn first_line(&self) -> Option<&str> {
+        let line = &self.textarea.lines()[0];
+        placeholder_ranges(line).is_empty().then_some(line)
     }
 
     /// Take the first line out. The rest stays as it is, placeholders and images included, with the cursor at its end
@@ -320,16 +328,6 @@ impl InputBox {
         self.textarea.cursor().1
     }
 
-    /// Replace the first line (a completion from the command popup) and put the cursor at its end. The rest of the
-    /// text stays, and it's one edit that Ctrl+Z can undo
-    pub fn replace_first_line(&mut self, text: &str) {
-        self.textarea.move_cursor(CursorMove::Jump(0, 0));
-        self.textarea.start_selection();
-        self.textarea.move_cursor(CursorMove::End);
-        // insert_str replaces the selection
-        self.textarea.insert_str(text);
-    }
-
     /// Take all the text and clear the input box (the images go along). Blank content isn't sent
     pub fn submit(&mut self) -> Option<Submission> {
         if self
@@ -443,9 +441,9 @@ impl InputBox {
 static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[image (\d+)\]").expect("the placeholder regex is invalid"));
 
-/// The placeholders 1..=count, separated by spaces
-fn placeholders(count: usize) -> String {
-    (1..=count)
+/// The placeholders of `count` images that come after the first `known`, separated by spaces
+fn placeholders(known: usize, count: usize) -> String {
+    (known + 1..=known + count)
         .map(|n| format!("[image {n}]"))
         .collect::<Vec<_>>()
         .join(" ")
@@ -578,10 +576,12 @@ mod tests {
         input.attach(image(2));
         input.paste("\nthänks");
         input.manual_lines = Some(9);
-        assert!(input.first_line_is("/update") && !input.first_line_is("/up"));
+        assert_eq!(input.first_line(), Some("/update"));
         input.remove_first_line();
         assert_eq!(text(&input), "see [image 1] and [image 2]\nthänks");
         assert_eq!(cursor(&input), (1, 6));
+        // An image makes the line part of a message
+        assert_eq!(input.first_line(), None);
         input.textarea.move_cursor(CursorMove::Jump(0, 4));
 
         let mut other = InputBox::default();
@@ -776,6 +776,22 @@ mod tests {
         assert_eq!(widths, vec![100, 200]);
     }
 
+    #[test]
+    fn restore_goes_above_a_draft_and_keeps_its_images() {
+        let mut input = InputBox::default();
+        input.paste("draft ");
+        input.attach(image(100));
+        input.restore(Submission {
+            text: "/review".into(),
+            images: vec![image(200)],
+        });
+        assert_eq!(text(&input), "/review [image 2]\ndraft [image 1]");
+        assert_eq!(cursor(&input), (0, 17));
+        let sent = input.submit().unwrap();
+        let widths: Vec<_> = sent.images.iter().map(|i| i.width).collect();
+        assert_eq!(widths, vec![200, 100]);
+    }
+
     fn entries(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -877,22 +893,16 @@ mod tests {
     }
 
     #[test]
-    fn command_line_and_replacing_it() {
+    fn the_command_line_is_the_first_line_while_the_cursor_is_on_it() {
         let mut input = InputBox::default();
         input.paste("/mo");
         assert_eq!(input.command_line(), Some("/mo"));
-        input.replace_first_line("/model ");
-        assert_eq!(text(&input), "/model ");
-        assert_eq!(cursor(&input), (0, 7));
-        // A later line stays, and the cursor on it hides the first line
+        // The cursor on a later line hides the first line
         input.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         input.paste("more");
         assert_eq!(input.command_line(), None);
         input.textarea.move_cursor(CursorMove::Top);
-        assert_eq!(input.command_line(), Some("/model "));
-        input.replace_first_line("/model a/b");
-        assert_eq!(text(&input), "/model a/b\nmore");
-        assert_eq!(cursor(&input), (0, 10));
+        assert_eq!(input.command_line(), Some("/mo"));
         // A recalled entry isn't offered until it's edited
         let history = entries(&["/config"]);
         let mut input = InputBox::default();

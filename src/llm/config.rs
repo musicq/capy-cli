@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use super::http::WebApi;
 use super::model::{self, Api, DEFAULT_MODEL, Model, Price};
+use crate::info::{BREAK, code};
 use crate::paths::Home;
 use toml_edit::DocumentMut;
 
@@ -35,7 +36,7 @@ pub static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 /// Keep the effective settings and the result of loading them together so `/config`
 /// can explain how this session started even if the file has since changed.
 pub struct Registry {
-    /// Shared by the picker and the adapters so every listed model can be selected.
+    /// Shared by the model page and the adapters so every listed model can be selected.
     pub models: Vec<Model>,
     pub web: Option<WebApi>,
     /// Combine startup problems into one UI message that stays out of the model's history.
@@ -326,32 +327,47 @@ impl Registry {
             .startup_effort
             .map(|level| format!(" · {level}"))
             .unwrap_or_default();
-        let mut text = format!(
-            "Config file `{}` ({})\n\nStartup model `{}`{effort}\n",
-            self.path, self.status, self.startup
-        );
-        match &self.web {
-            Some(web) => text.push_str(&format!(
-                "\nWeb tools on (DeepSeek, {}, `{}`)\n",
-                web.source(),
-                web.base_url
-            )),
-            None => text.push_str("\nWeb tools off (missing DeepSeek key)\n"),
-        }
+        let web = match &self.web {
+            Some(web) => format!(
+                "on (DeepSeek, {}, {})",
+                code(web.source()),
+                code(&web.base_url)
+            ),
+            None => "off (missing DeepSeek key)".to_string(),
+        };
+        let threads = match self.threads {
+            threads if !threads.persist => "not saved (`[threads] persist = false`)".to_string(),
+            threads if threads.keep_days == 0 => "forever (`keep_days = 0`)".to_string(),
+            threads => format!("{} days", threads.keep_days),
+        };
+        let mut facts = vec![
+            (
+                "Config file",
+                format!("{} ({})", code(&self.path), self.status),
+            ),
+            ("Startup model", format!("{}{effort}", code(&self.startup))),
+            ("Web tools", web),
+            ("Threads kept", threads),
+        ];
         if !self.external_skills {
-            text.push_str("\nExternal skills off (`.agents`, `.claude` disabled in config)\n");
-        }
-        let threads = self.threads;
-        if !threads.persist {
-            text.push_str("\nThreads not saved (`[threads] persist = false`)\n");
-        } else if threads.keep_days == 0 {
-            text.push_str("\nThreads kept forever (`keep_days = 0`)\n");
-        } else {
-            text.push_str(&format!("\nThreads kept {} days\n", threads.keep_days));
+            let why = "off (`.agents`, `.claude` disabled in config)";
+            facts.push(("External skills", why.to_string()));
         }
         if !self.daemon.enabled {
-            text.push_str("\nBackground processes off (`[daemon] enabled = false`)\n");
+            let why = "off (`[daemon] enabled = false`)";
+            facts.push(("Background processes", why.to_string()));
         }
+        let width = facts
+            .iter()
+            .map(|(label, _)| label.len())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let facts: Vec<String> = facts
+            .into_iter()
+            .map(|(label, fact)| format!("*{label}*{}{fact}", " ".repeat(width - label.len())))
+            .collect();
+        let mut text = facts.join(BREAK);
         // A provider may have different endpoints or key sources on individual models.
         let mut groups = BTreeMap::new();
         for model in &self.models {
@@ -369,8 +385,15 @@ impl Registry {
                 .push(model.id.as_str());
         }
         for ((provider, url, source), ids) in groups {
+            let source = match source.as_str() {
+                "missing" => "**missing**".to_string(),
+                source => code(source),
+            };
+            let ids: Vec<String> = ids.into_iter().map(code).collect();
             text.push_str(&format!(
-                "\n- `{provider}` — `{url}` — {source} ({})",
+                "\n\n**{}**  {}  {source}{BREAK}*{}*",
+                code(provider),
+                code(url),
                 ids.join(", ")
             ));
         }
@@ -810,9 +833,9 @@ mod tests {
         .unwrap();
         let mut registry = Registry::load(Some(&path));
         let text = registry.describe();
-        assert!(
-            text.contains("Web tools on (DeepSeek, config file, `https://proxy.example/prefix`)")
-        );
+        assert!(text.contains(
+            "*Web tools*      on (DeepSeek, `config file`, `https://proxy.example/prefix`)"
+        ));
         assert!(!text.contains("SECRET"));
         let request = registry
             .web
@@ -829,7 +852,7 @@ mod tests {
         assert!(
             registry
                 .describe()
-                .contains("Web tools off (missing DeepSeek key)")
+                .contains("*Web tools*      off (missing DeepSeek key)")
         );
     }
 
@@ -892,7 +915,7 @@ mod tests {
         assert!(
             reloaded
                 .describe()
-                .contains("Startup model `anthropic/claude-opus-5-5` · low")
+                .contains("*Startup model*  `anthropic/claude-opus-5-5` · low")
         );
         assert!(!dir.path().join(".capy/config.toml.tmp").exists());
     }
@@ -1047,7 +1070,7 @@ mod tests {
         let registry = Registry::load(Some(&path));
         assert!(registry.warning.is_none(), "{:?}", registry.warning);
         assert!(!registry.external_skills());
-        assert!(registry.describe().contains("External skills off"));
+        assert!(registry.describe().contains("*External skills*  off"));
 
         // Saving model choice keeps [skills] intact.
         let opus = registry.find("anthropic/claude-opus-5-5").unwrap();
@@ -1090,7 +1113,7 @@ mod tests {
             let registry = Registry::load(Some(&path));
             assert!(registry.warning.is_none(), "{:?}", registry.warning);
             assert_eq!(registry.daemon().enabled, enabled, "{text}");
-            let described = registry.describe().contains("Background processes off");
+            let described = registry.describe().contains("*Background processes*  off");
             assert_eq!(described, !enabled);
         }
         fs::write(&path, "[daemon]\nenabled = 'no'\n").unwrap();
@@ -1113,7 +1136,7 @@ mod tests {
         let registry = Registry::load(Some(&path));
         assert!(registry.warning.is_none(), "{:?}", registry.warning);
         assert_eq!(registry.threads(), defaults);
-        assert!(registry.describe().contains("Threads kept 90 days"));
+        assert!(registry.describe().contains("*Threads kept*   90 days"));
 
         fs::write(&path, "[threads]\nkeep_days = 0\npersist = false\n").unwrap();
         let registry = Registry::load(Some(&path));
@@ -1125,7 +1148,7 @@ mod tests {
                 persist: false
             }
         );
-        assert!(registry.describe().contains("Threads not saved"));
+        assert!(registry.describe().contains("*Threads kept*   not saved"));
 
         fs::write(&path, "[threads]\nkeep_days = 7\n").unwrap();
         let registry = Registry::load(Some(&path));

@@ -108,12 +108,13 @@ fn a_click_on_the_label_restarts_and_the_new_client_looks_the_same() {
         json!({"events": [{"text": answer(20)}]}),
     ]);
     let mut app = threaded_app(model, &store, None);
-    send(&mut app, "/config");
+    let local = |app: &mut App| app.messages.push_local(Role::Assistant, "a\n\nnote".into());
+    local(&mut app);
     send(&mut app, "count");
     finish_turn(&mut app);
     send(&mut app, "run them");
     finish_turn(&mut app);
-    send(&mut app, "/skills");
+    local(&mut app);
     let (id, _) = app.thread.unwrap();
 
     // The state of someone in the middle of something
@@ -131,7 +132,7 @@ fn a_click_on_the_label_restarts_and_the_new_client_looks_the_same() {
     });
     app.usage_meter.view = UsageView::Cost;
     // Open the run of calls, then its first call, and leave both in view
-    app.messages.scroll_up_by(45);
+    app.messages.scroll_up_by(42);
     let rows = screen(&mut app, 100, 40);
     click(&mut app, 4, row_of(&rows, "2 tool calls"));
     let rows = screen(&mut app, 100, 40);
@@ -179,7 +180,7 @@ fn a_click_on_the_label_restarts_and_the_new_client_looks_the_same() {
 
     let mut app = new_client(model, &store, Some(id), &execed.state);
     let after = screen(&mut app, 100, 40);
-    // All but the last row, where the label was, and the scrollbar: /config and /skills made the old one longer
+    // All but the last row, where the label was, and the scrollbar: the local notes made the old one longer
     let text = |rows: &[String]| -> Vec<String> {
         rows[..39]
             .iter()
@@ -280,8 +281,10 @@ fn refused_while_an_unsaved_turn_runs_in_a_background_process() {
     shows(&mut app, "Half of it");
     with_staged(&mut app, shared.store());
     typed(&mut app, "/update");
+    app.toast = Toast::default();
     key(&mut app, KeyCode::Enter);
-    assert_eq!(app.toast.text(), Some(NOT_SAVED));
+    assert_eq!(app.toast.text(), None);
+    assert_eq!(failure(&mut app), NOT_SAVED);
     assert!(!app.exit);
 }
 
@@ -302,7 +305,8 @@ fn refused_while_a_turn_runs() {
     app.toast = Toast::default();
     typed(&mut app, "/update");
     key(&mut app, KeyCode::Enter);
-    assert_eq!(app.toast.text(), Some(TURN_RUNNING));
+    assert_eq!(app.toast.text(), None);
+    assert_eq!(failure(&mut app), TURN_RUNNING);
     assert!(!app.exit && !app.is_restarting() && app.running.is_some());
     assert!(!store.home().ui_state_file(std::process::id()).exists());
 
@@ -327,7 +331,7 @@ fn a_failed_exec_comes_back_to_the_same_app() {
     with_staged(&mut app, &store);
     typed(&mut app, "draft");
     let before = app.messages.dump();
-    app.update_and_restart();
+    app.update_and_restart().unwrap();
     let execed = fake_exec(&mut app);
     assert!(!app.exit && !app.is_restarting());
     assert_eq!(
@@ -349,12 +353,11 @@ fn a_failed_exec_comes_back_to_the_same_app() {
         "#!/bin/sh\nexit 1\n",
     )
     .unwrap();
-    app.update_and_restart();
+    let error = app.update_and_restart().unwrap_err();
     assert!(!app.exit && !app.is_restarting());
-    let toast = app.toast.text().unwrap();
     assert!(
-        toast.starts_with("Couldn't restart into capy 0.4.0: the new capy says"),
-        "{toast}"
+        error.starts_with("Couldn't restart into capy 0.4.0: the new capy says"),
+        "{error}"
     );
 }
 
@@ -368,7 +371,7 @@ fn an_unsaved_conversation_restarts_into_a_new_thread() {
     finish_turn(&mut app);
     with_staged(&mut app, &store);
     typed(&mut app, "next");
-    app.update_and_restart();
+    app.update_and_restart().unwrap();
     let execed = fake_exec(&mut app);
     assert_eq!(execed.args[0], "--restore-ui");
     let app = new_client(model, &store, None, &execed.state);
@@ -508,8 +511,8 @@ fn installs_capy_doesnt_manage_only_get_the_hint() {
     typed(&mut app, "/update");
     key(&mut app, KeyCode::Enter);
     assert_eq!(
-        app.toast.text(),
-        Some("/update can't update this capy: brew upgrade capy")
+        note(&mut app),
+        "✗ /update can't update this capy: brew upgrade capy"
     );
     assert!(!app.exit);
 }

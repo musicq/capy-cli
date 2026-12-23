@@ -18,6 +18,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthChar;
 
+use crate::info::{BREAK, code};
 use crate::paths::Home;
 
 /// Maximum `SKILL.md` file size read during discovery or slash invocation.
@@ -405,31 +406,33 @@ impl SkillCatalog {
                     .to_string()
             };
         }
-        let mut out = format!("Loaded skills ({}):\n", self.skills.len());
+        let n = self.skills.len();
+        let noun = if n == 1 { "skill" } else { "skills" };
+        let mut out = format!("*{n} {noun} loaded*");
         for skill in &self.skills {
             let slash = format!("/{}", skill.name);
-            let desc = collapse_whitespace(&skill.description);
-            out.push_str(&format!("\n- `{slash}` — {desc}  \n"));
             out.push_str(&format!(
-                "  {} · `{}`",
+                "\n\n**{}**{BREAK}{}{BREAK}*{} · {}*",
+                code(&slash),
+                code(&collapse_whitespace(&skill.description)),
                 skill.source.label(),
-                skill.path.display()
+                code(&skill.path.display().to_string())
             ));
             if is_builtin(&slash) {
                 out.push_str(&format!(
-                    " (slash invocation shadowed by built-in `{slash}`)"
+                    "{BREAK}*slash invocation shadowed by built-in `{slash}`*"
                 ));
             }
             for shadowed in &skill.shadowed {
                 out.push_str(&format!(
-                    "  \n  also in {} · `{}`, shadowed",
+                    "{BREAK}*also in {} · {}, shadowed*",
                     shadowed.source.label(),
-                    shadowed.path.display()
+                    code(&shadowed.path.display().to_string())
                 ));
             }
         }
         if !self.external_enabled {
-            out.push_str("\n\nExternal skill folders (`.agents`, `.claude`) are disabled.");
+            out.push_str("\n\n*External skill folders (`.agents`, `.claude`) are disabled.*");
         }
         out
     }

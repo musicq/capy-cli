@@ -14,10 +14,29 @@ use unicode_width::UnicodeWidthStr;
 
 use super::layout::{MessageBuilder, Part, Runs, parts_width, slice_runs, wrap};
 use crate::ui::highlight::{self, Palette};
-use crate::ui::theme::{ACCENT, CODE_BG, CODE_FG, LINK, MUTED, QUOTE};
+use crate::ui::theme::{ACCENT, CODE_BG, CODE_FG, ERROR, LINK, MODEL_LABEL, MUTED, QUOTE};
 
 /// Render one markdown message
 pub fn render(builder: &mut MessageBuilder, source: &str) {
+    render_as(builder, source, false);
+}
+
+/// Render the text of a command palette page. Its markdown is written for this (see info.rs): emphasis is for what
+/// should stand back, code is there to be shown exactly as it is and gets no colour, and a bold state has the state's
+pub fn render_page(builder: &mut MessageBuilder, source: &str) {
+    render_as(builder, source, true);
+}
+
+/// The colour of a state on a page, when it has one
+fn state_style(text: &str) -> Option<Style> {
+    match text {
+        "connected" => Some(Style::new().fg(ACCENT).bold()),
+        "failed" | "missing" | "disconnected" => Some(Style::new().fg(ERROR)),
+        _ => None,
+    }
+}
+
+fn render_as(builder: &mut MessageBuilder, source: &str, page: bool) {
     // Besides standard CommonMark, enable GitHub-style tables, strikethrough and task lists
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -29,6 +48,7 @@ pub fn render(builder: &mut MessageBuilder, source: &str) {
         fresh: false,
         code: None,
         table: None,
+        page,
     };
     for event in Parser::new_ext(source, options) {
         renderer.event(event);
@@ -74,6 +94,8 @@ struct Renderer<'a> {
     fresh: bool,
     code: Option<CodeBlock>,
     table: Option<Table>,
+    /// See render_page
+    page: bool,
 }
 
 impl Renderer<'_> {
@@ -81,11 +103,15 @@ impl Renderer<'_> {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
-            Event::Text(text) => self.push_text(&text, self.style()),
+            Event::Text(text) => {
+                let bold = self.style().add_modifier.contains(Modifier::BOLD);
+                let state = state_style(&text).filter(|_| self.page && bold);
+                self.push_text(&text, state.unwrap_or(self.style()));
+            }
             Event::Code(code) => {
                 // Inline code only changes colour, no background
-                let style = self.style().fg(CODE_FG);
-                self.push_text(&code, style);
+                let style = self.style();
+                self.push_text(&code, if self.page { style } else { style.fg(CODE_FG) });
             }
             // A single newline inside a paragraph is just a space in markdown
             Event::SoftBreak => self.push_text(" ", self.style()),
@@ -151,6 +177,7 @@ impl Renderer<'_> {
                     shown: false,
                 });
             }
+            Tag::Emphasis if self.page => self.push_style(Style::new().fg(MODEL_LABEL)),
             Tag::Emphasis => self.push_style(Style::new().add_modifier(Modifier::ITALIC)),
             Tag::Strong => self.push_style(Style::new().add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.push_style(Style::new().add_modifier(Modifier::CROSSED_OUT)),

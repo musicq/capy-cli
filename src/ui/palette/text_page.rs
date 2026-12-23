@@ -1,0 +1,229 @@
+//! A page of text to read: `/config`, `/skills` and `/mcp`. The message area's own code lays it out, scrolls it and
+//! selects in it; this puts that in the palette's box
+
+use std::time::Duration;
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use ratatui::widgets::Widget;
+
+use super::{Modal, PageAction, Place};
+use crate::ui::messages::{MessageList, MouseResult};
+
+/// Lines per wheel notch, as in the message area
+const WHEEL_LINES: u16 = 3;
+
+pub struct TextPage {
+    title: &'static str,
+    text: MessageList,
+    /// Where the box was drawn last time
+    area: Rect,
+}
+
+impl TextPage {
+    pub fn new(title: &'static str, markdown: String) -> Self {
+        Self {
+            title,
+            text: MessageList::page(markdown),
+            area: Rect::default(),
+        }
+    }
+
+    /// Ctrl+C isn't here: it's a global key and App takes it first
+    pub fn handle_key(&mut self, key: KeyEvent) -> PageAction {
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        match key.code {
+            KeyCode::Up => self.text.scroll_up_by(1),
+            KeyCode::Down => self.text.scroll_down_by(1),
+            KeyCode::Char('p') if ctrl => self.text.scroll_up_by(1),
+            KeyCode::Char('n') if ctrl => self.text.scroll_down_by(1),
+            KeyCode::PageUp => self.text.page_up(),
+            KeyCode::PageDown => self.text.page_down(),
+            KeyCode::Esc => return PageAction::Close,
+            _ => {}
+        }
+        PageAction::None
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> PageAction {
+        if let MouseResult::Copy(text) = self.text.handle_mouse(mouse) {
+            return PageAction::Copy(text);
+        }
+        if self.contains(Position::new(mouse.column, mouse.row)) {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.text.scroll_up_by(WHEEL_LINES),
+                MouseEventKind::ScrollDown => self.text.scroll_down_by(WHEEL_LINES),
+                _ => {}
+            }
+        }
+        PageAction::None
+    }
+
+    pub fn contains(&self, pos: Position) -> bool {
+        self.area.contains(pos)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.text.is_dragging() || self.text.is_selecting()
+    }
+
+    /// Whether what the mouse is over (or dragging) is text to select, not the scrollbar or the frame
+    pub fn on_text(&self, pos: Position) -> bool {
+        self.text.is_selecting() || (!self.text.is_dragging() && self.text.on_text(pos))
+    }
+
+    pub fn hide(&mut self) {
+        self.area = Rect::default();
+        self.text.hide();
+    }
+
+    pub fn next_tick(&self) -> Option<Duration> {
+        self.text.next_tick()
+    }
+
+    pub fn on_tick(&mut self) {
+        self.text.on_tick();
+    }
+
+    pub fn render(&mut self, place: Place, esc: &str, buf: &mut Buffer) {
+        let Some(modal) = Modal::open(place, Some(self.title), None, None, buf) else {
+            return self.hide();
+        };
+        self.area = modal.area;
+        modal.note(&format!("↑↓ scroll · drag to copy · Esc {esc}"), buf);
+        self.text.render(modal.body, buf);
+        if let Some(percent) = self.text.percent() {
+            modal.position(&format!("{percent}%"), buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{PLACE, place, text};
+    use super::*;
+    use ratatui::crossterm::event::MouseButton;
+
+    fn page(paragraphs: usize) -> TextPage {
+        let text: Vec<String> = (0..paragraphs)
+            .map(|i| format!("**`name-{i:02}`**  \n`about {i:02}`"))
+            .collect();
+        TextPage::new("Skills", text.join("\n\n"))
+    }
+
+    fn draw(page: &mut TextPage, place: Place) -> Vec<String> {
+        let mut buf = Buffer::empty(place.screen);
+        page.render(place, "back", &mut buf);
+        text(&buf)
+    }
+
+    fn press(page: &mut TextPage, code: KeyCode) {
+        page.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn mouse(page: &mut TextPage, kind: MouseEventKind, column: u16, row: u16) -> PageAction {
+        page.handle_mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn it_starts_at_the_top_and_keys_and_the_wheel_scroll_it() {
+        let mut page = page(20);
+        let rows = draw(&mut page, PLACE);
+        assert!(rows[0].starts_with("  ╭─ Command Palette › Skills ─"));
+        // 14 rows of text: no filter line. 59 lines in all, without an empty one at the end
+        assert!(rows[1].starts_with("  │  name-00 "), "{rows:#?}");
+        assert!(rows[14].starts_with("  │  about 04 "), "{rows:#?}");
+        assert!(rows[16].contains("↑↓ scroll · drag to copy · Esc back"));
+        assert!(rows[17].trim_end().ends_with("─ 0% ─╯"), "{rows:#?}");
+        press(&mut page, KeyCode::Up);
+        draw(&mut page, PLACE);
+        press(&mut page, KeyCode::Down);
+        assert!(draw(&mut page, PLACE)[1].contains("about 00"));
+        press(&mut page, KeyCode::Up);
+        press(&mut page, KeyCode::PageDown);
+        assert!(draw(&mut page, PLACE)[1].contains("about 04"));
+        mouse(&mut page, MouseEventKind::ScrollUp, 10, 5);
+        assert!(draw(&mut page, PLACE)[1].contains("about 03"));
+        // Not outside the box
+        mouse(&mut page, MouseEventKind::ScrollUp, 10, 22);
+        assert!(draw(&mut page, PLACE)[1].contains("about 03"));
+        for _ in 0..9 {
+            press(&mut page, KeyCode::PageDown);
+        }
+        let rows = draw(&mut page, PLACE);
+        assert!(rows[14].contains("about 19"), "{rows:#?}");
+        assert!(rows[17].trim_end().ends_with("─ 100% ─╯"), "{rows:#?}");
+    }
+
+    #[test]
+    fn text_that_fits_has_no_scrollbar_and_no_position() {
+        let mut page = page(5);
+        let rows = draw(&mut page, PLACE);
+        assert!(!rows.concat().contains(['█', '%']), "{rows:#?}");
+    }
+
+    #[test]
+    fn resizing_keeps_what_was_at_the_top() {
+        let words = "words of a long line that wraps ".repeat(20);
+        let mut page = TextPage::new(
+            "MCP",
+            format!("`{words}`\n\n`HERE`\n\n`{words}`\n\n`{words}`"),
+        );
+        draw(&mut page, PLACE);
+        // At the top it stays at the top, whatever the size
+        for (width, height) in [(40, 24), (120, 40), (80, 12)] {
+            let rows = draw(&mut page, place(width, height));
+            let first = rows.iter().position(|r| r.contains('╭')).unwrap() + 1;
+            assert!(rows[first].contains("│  words of a"), "{rows:#?}");
+        }
+        while !draw(&mut page, PLACE)[1].contains("HERE") {
+            press(&mut page, KeyCode::Down);
+        }
+        for (width, height) in [(60, 24), (120, 40), (80, 24)] {
+            let rows = draw(&mut page, place(width, height));
+            let first = rows.iter().position(|r| r.contains('╭')).unwrap() + 1;
+            assert!(rows[first].contains("HERE"), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn dragging_selects_and_the_scrollbar_drags() {
+        let mut page = page(20);
+        draw(&mut page, PLACE);
+        let left = MouseButton::Left;
+        mouse(&mut page, MouseEventKind::Down(left), 5, 1);
+        // Outside the box it's still the page's
+        mouse(&mut page, MouseEventKind::Drag(left), 79, 2);
+        assert!(page.is_dragging());
+        let PageAction::Copy(text) = mouse(&mut page, MouseEventKind::Up(left), 79, 2) else {
+            panic!("nothing copied");
+        };
+        assert_eq!(text, "name-00\nabout 00");
+        assert!(!page.is_dragging());
+        // The scrollbar is in the last column inside the border
+        assert!(page.on_text(Position::new(10, 5)) && !page.on_text(Position::new(75, 5)));
+        mouse(&mut page, MouseEventKind::Down(left), 75, 14);
+        assert!(page.is_dragging());
+        assert!(draw(&mut page, PLACE)[14].contains("about 19"));
+        page.hide();
+        assert!(!page.is_dragging() && !page.contains(Position::new(10, 5)));
+    }
+
+    #[test]
+    fn any_size_draws_inside_the_screen() {
+        for width in 1..90 {
+            for height in 1..30 {
+                let mut page = page(20);
+                draw(&mut page, place(width, height));
+                let screen = Rect::new(0, 0, width, height);
+                assert_eq!(page.area.intersection(screen), page.area);
+            }
+        }
+    }
+}

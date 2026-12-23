@@ -48,14 +48,6 @@ pub const MODEL_LABEL: Color = Color::Rgb(128, 128, 128);
 /// The update label next to it: the header's yuzu, so it is noticed once without shouting
 pub const UPDATE_LABEL: Color = Color::Rgb(216, 150, 42);
 
-// The model picker (see model_picker.rs), the approval panel's sibling. Mid-tones again, for light and dark terminals;
-// the model ids use the terminal's own foreground, and the quiet columns (provider, effort, vision) use MODEL_LABEL.
-
-/// The picker's border, title and filter: the header's muted teal, so it reads apart from the approval panel's orange
-pub const PICKER: Color = Color::Rgb(75, 143, 157);
-/// "no key" on a model row: a warm amber that warns before sending without looking like a failure
-pub const PICKER_NO_KEY: Color = Color::Rgb(200, 120, 50);
-
 /// Code: text colour of inline code, background of code blocks
 pub const CODE_FG: Color = Color::Rgb(229, 192, 123);
 pub const CODE_BG: Color = Color::Rgb(40, 44, 52);
@@ -103,7 +95,7 @@ pub const BUBBLE: Color = Color::Rgb(139, 147, 158);
 
 /// Quiet mid grey for the border label in tokens view, matching MODEL_LABEL
 pub const USAGE_METER: Color = Color::Rgb(128, 128, 128);
-/// Muted teal for USD cost values and the breakdown card's title, matching WATER / PICKER
+/// Muted teal for USD cost values and the breakdown card's title, matching WATER
 pub const USAGE_COST: Color = Color::Rgb(75, 143, 157);
 /// Neutral mid grey for breakdown labels, unpriced dashes and the footnote
 pub const USAGE_DIM: Color = Color::Rgb(128, 128, 128);

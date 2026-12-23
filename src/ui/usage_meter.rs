@@ -107,7 +107,7 @@ impl UsageMeter {
         }
     }
 
-    /// The input box is hidden (approval panel or model picker took its place): clear hit state, keep the chosen view
+    /// The input box is hidden (the approval panel took its place): clear hit state, keep the chosen view
     pub fn hide(&mut self) {
         self.area = Rect::default();
         self.hovered = false;

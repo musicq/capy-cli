@@ -8,12 +8,11 @@ mod history;
 mod input;
 mod messages;
 mod model_label;
-mod model_picker;
+mod palette;
 mod pointer;
 mod restart;
 mod terminal;
 mod theme;
-mod thread_picker;
 mod toast;
 mod turn;
 mod update;
@@ -56,7 +55,7 @@ use crate::thread::command::Live;
 use crate::thread::{ThreadId, ThreadStore};
 use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
-use command_popup::{CommandPopup, PopupView};
+use command_popup::CommandPopup;
 use commands::Item;
 pub(crate) use header::tilde;
 use header::{Header, Splash};
@@ -64,11 +63,12 @@ use history::History;
 use input::{InputBox, Submission};
 use messages::{MessageList, MouseResult, Role};
 use model_label::{ModelLabel, ModelName};
-use model_picker::{KeyStatus, ModelPicker, PickerAction, PickerRow};
+use palette::{
+    Choice as Pick, KeyStatus, ModelRow, Page, PageAction, Picker, Place, TextPage, ThreadRow,
+};
 use pointer::Pointer;
 use terminal::{Next, TerminalEvents};
 use theme::{ACCENT, MUTED};
-use thread_picker::{ThreadAction, ThreadPicker, ThreadRow};
 use toast::{Toast, ToastKind};
 use turn::TurnView;
 use update::Updates;
@@ -83,6 +83,12 @@ const FRAME: Duration = Duration::from_millis(40);
 const RECONNECT_QUIET: Duration = Duration::from_millis(300);
 /// What a request gets that can't wait for the connection to come back
 const RECONNECTING: &str = "Reconnecting to this thread. Try again in a moment";
+
+/// Why a command or a message has to wait
+const REPLY_RUNNING: &str = "Wait until this reply finishes";
+const STILL_SENDING: &str = "Your last message is still waiting for the connection";
+/// Why there are no earlier threads
+const NO_STORE: &str = "Threads aren't kept here (no HOME or CAPY_HOME)";
 
 /// Whether a slash name ("/model") is one of the TUI's own commands. They win over a skill of the same name,
 /// so the session leaves such a message unexpanded
@@ -205,8 +211,8 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
             manual: true,
         })?;
     };
-    if pick {
-        app.open_thread_picker();
+    if pick && let Err(e) = app.open_threads() {
+        app.toast.show(ToastKind::Error, e);
     }
     if let Some(state) = restored {
         app.restore_ui(state);
@@ -458,16 +464,10 @@ struct App {
     inputs: History,
     /// The current model, as the session last reported it
     model: CurrentModel,
-    /// The current model on the input box's bottom border: click to open the model picker
+    /// The current model on the input box's bottom border: click to open the model page
     model_label: ModelLabel,
-    /// The model or effort picker replaces the input box while open.
-    picker: Option<ModelPicker>,
-    /// The models the open model picker lists, in its row order, so a pick can be named to the session
-    picker_models: Vec<ModelInfo>,
-    /// The `/resume` picker, also in place of the input box
-    thread_picker: Option<ThreadPicker>,
-    /// The threads it lists, in its row order
-    picker_threads: Vec<ThreadId>,
+    /// The open page of the command palette, in front of the command list. An approval hides it until it's answered
+    page: Option<OpenPage>,
     /// The slash-command palette over the message area. Its rows follow the input box's text; this keeps the selection
     command_popup: CommandPopup,
     /// Token totals accumulated this session from its usage events, one entry per model in order of first use
@@ -534,6 +534,14 @@ enum Status {
     Thinking(u64),
 }
 
+/// A page of the command palette that is open
+struct OpenPage {
+    page: Page,
+    /// The input box's first line, when the page was chosen in the command list for it: Esc goes back there, and
+    /// choosing something takes the line away. None: opened directly, so there's nothing to go back to
+    line: Option<String>,
+}
+
 /// A turn the session is running
 #[derive(Default)]
 struct RunningTurn {
@@ -551,7 +559,7 @@ struct Approval {
     prompt: ApprovalPrompt,
 }
 
-/// The current model, from the session's ModelInfo. The label, picker and popup take effort levels as
+/// The current model, from the session's ModelInfo. The label and the pages take effort levels as
 /// &'static str, so they're interned
 struct CurrentModel {
     provider: String,
@@ -769,10 +777,7 @@ impl App {
             inputs,
             model,
             model_label: ModelLabel::default(),
-            picker: None,
-            picker_models: Vec::new(),
-            thread_picker: None,
-            picker_threads: Vec::new(),
+            page: None,
             command_popup: CommandPopup::default(),
             usage: Vec::new(),
             usage_meter: UsageMeter::default(),
@@ -806,8 +811,7 @@ impl App {
     fn show(&mut self, snapshot: Snapshot) {
         self.messages = MessageList::default();
         self.turn = TurnView::default();
-        self.picker = None;
-        self.thread_picker = None;
+        self.page = None;
         self.thread = snapshot.thread_id.map(|id| (id, true));
         self.replayed_until = snapshot.last_seq;
         self.skills = snapshot.skills;
@@ -864,51 +868,26 @@ impl App {
         self.adopt();
     }
 
-    /// `/new`: a fresh thread on the current model. Refused while a reply is running
-    fn new_thread(&mut self) {
-        if self.running.is_some() {
-            self.toast
-                .show(ToastKind::Error, "Wait until this reply finishes");
-            return;
-        }
-        match self.host.open(None, &self.model, &self.runtime) {
-            Ok(client) => {
-                self.switch_to(client);
-                self.toast.show(ToastKind::Success, "New thread");
-            }
-            Err(e) => self.toast.show(ToastKind::Error, e),
-        }
+    /// `/new`: a fresh thread on the current model
+    fn new_thread(&mut self) -> Result<(), String> {
+        let client = self.host.open(None, &self.model, &self.runtime)?;
+        self.switch_to(client);
+        self.toast.show(ToastKind::Success, "New thread");
+        Ok(())
     }
 
-    /// `/resume`: list this project's threads in place of the input box
-    fn open_thread_picker(&mut self) {
-        if self.running.is_some() {
-            self.toast
-                .show(ToastKind::Error, "Wait until this reply finishes");
-            return;
-        }
-        let Some(store) = self.host.store() else {
-            self.toast.show(
-                ToastKind::Error,
-                "Threads aren't kept here (no HOME or CAPY_HOME)",
-            );
-            return;
-        };
-        let rows = match store.list_project(&self.client.snapshot.project_dir) {
-            Ok(rows) => rows,
-            Err(e) => {
-                self.toast
-                    .show(ToastKind::Error, format!("Couldn't list threads: {e}"));
-                return;
-            }
-        };
+    /// `/resume`: the page with this project's threads
+    fn open_threads(&mut self) -> Result<(), String> {
+        let store = self.host.store().ok_or(NO_STORE)?;
+        let rows = store
+            .list_project(&self.client.snapshot.project_dir)
+            .map_err(|e| format!("Couldn't list threads: {e}"))?;
         let now = crate::thread::now_ms();
         let current = self.thread.map(|(id, _)| id);
-        self.picker_threads = rows.iter().map(|row| row.meta.id).collect();
         let rows = rows
             .into_iter()
             .map(|row| ThreadRow {
-                short: row.meta.id.short(),
+                id: row.meta.id,
                 when: crate::thread::ago(row.meta.updated_ms, now),
                 title: crate::thread::command::title(&row.meta.title, 80),
                 model: row.meta.model.clone().unwrap_or_default(),
@@ -918,53 +897,33 @@ impl App {
                 current: Some(row.meta.id) == current,
             })
             .collect();
-        self.thread_picker = Some(ThreadPicker::new(rows));
-    }
-
-    /// The user is done with the thread picker
-    fn picked_thread(&mut self, action: ThreadAction) {
-        self.thread_picker = None;
-        if let ThreadAction::Open(index) = action
-            && let Some(&id) = self.picker_threads.get(index)
-        {
-            self.resume_thread(id);
-        }
+        self.open_page(Page::Picker(Picker::threads(rows)));
+        Ok(())
     }
 
     /// `/resume ID`: a unique prefix names the thread
-    fn resume_by_prefix(&mut self, prefix: &str) {
-        let Some(store) = self.host.store() else {
-            return self.toast.show(
-                ToastKind::Error,
-                "Threads aren't kept here (no HOME or CAPY_HOME)",
-            );
-        };
-        match store.resolve(prefix) {
-            Ok(id) => self.resume_thread(id),
-            Err(e) => self.toast.show(ToastKind::Error, e.to_string()),
-        }
+    fn resume_by_prefix(&mut self, prefix: &str) -> Result<(), String> {
+        let store = self.host.store().ok_or(NO_STORE)?;
+        let id = store.resolve(prefix).map_err(|e| e.to_string())?;
+        self.resume_thread(id)
     }
 
     /// Replace the conversation with thread `id`. It is opened first, so a refusal (another process has it)
     /// leaves the current one as it was
-    fn resume_thread(&mut self, id: ThreadId) {
+    fn resume_thread(&mut self, id: ThreadId) -> Result<(), String> {
         if self.running.is_some() {
-            return self
-                .toast
-                .show(ToastKind::Error, "Wait until this reply finishes");
+            return Err(REPLY_RUNNING.to_string());
         }
         if self.thread.map(|(current, _)| current) == Some(id) {
-            return self
-                .toast
+            self.toast
                 .show(ToastKind::Success, "Already in this thread");
+            return Ok(());
         }
-        let client = match self.host.open(Some(id), &self.model, &self.runtime) {
-            Ok(client) => client,
-            Err(e) => return self.toast.show(ToastKind::Error, e),
-        };
+        let client = self.host.open(Some(id), &self.model, &self.runtime)?;
         self.switch_to(client);
         self.toast
             .show(ToastKind::Success, format!("Resumed thread {}", id.short()));
+        Ok(())
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
@@ -993,6 +952,9 @@ impl App {
             // Auto-scroll while drag-selecting at the edge runs on time: check every round whether it's due.
             // It's here rather than only when a timeout passed, because with the mouse moving events keep coming and the timeout never happens
             self.messages.on_tick();
+            if let Some(open) = &mut self.page {
+                open.page.on_tick();
+            }
             if self.receive_events() {
                 redraw = true;
             }
@@ -1027,7 +989,7 @@ impl App {
                 // Redraw if a notification is animating, auto-scroll is running or the status changed
                 Next::Timeout => {
                     self.toast.next_frame().is_some()
-                        || self.messages.next_tick().is_some()
+                        || self.next_autoscroll().is_some()
                         || self.status() != self.drawn_status
                 }
                 Next::Closed => return Ok(()),
@@ -1044,7 +1006,7 @@ impl App {
         };
         [
             self.toast.next_frame(),
-            self.messages.next_tick(),
+            self.next_autoscroll(),
             self.turn.next_second(),
             reconnecting,
             self.updates.next_wakeup(),
@@ -1053,6 +1015,12 @@ impl App {
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// When a selection dragged past the edge scrolls on: in the message area or on the open page
+    fn next_autoscroll(&self) -> Option<Duration> {
+        let page = self.page.as_ref().and_then(|open| open.page.next_tick());
+        page.or_else(|| self.messages.next_tick())
     }
 
     /// What the input box's border says now
@@ -1091,16 +1059,11 @@ impl App {
                     self.answer(choice);
                 }
             }
-            // While the model picker is open, keys go to it; the input box keeps its text for when it closes
-            _ if self.picker.is_some() => {
-                if let Some(action) = self.picker.as_mut().and_then(|p| p.handle_key(key)) {
-                    self.picked(action);
-                }
-            }
-            // The thread picker the same way
-            _ if self.thread_picker.is_some() => {
-                if let Some(action) = self.thread_picker.as_mut().and_then(|p| p.handle_key(key)) {
-                    self.picked_thread(action);
+            // While a page of the command palette is open, keys go to it; the input box keeps its text for when it closes
+            _ if self.page.is_some() => {
+                if let Some(open) = &mut self.page {
+                    let action = open.page.handle_key(key);
+                    self.act(action);
                 }
             }
             // While the command popup is open it takes ↑↓, Ctrl+P/N, Tab, Enter and Esc, ahead of the history and of
@@ -1122,8 +1085,13 @@ impl App {
                     && self
                         .input
                         .recall(key.code == KeyCode::Up, self.inputs.entries()) => {}
-            // `/update` doesn't send the box: what's below that line is a draft to keep
-            KeyCode::Enter if key.modifiers.is_empty() && self.update_line() => {}
+            // A command doesn't send the box: what's below its line is a draft to keep. (Shift+Enter and Alt+Enter
+            // are newlines)
+            KeyCode::Enter
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    && self.run_first_line() => {}
             // All other keys go to the input box
             _ => {
                 if let Some(submission) = self.input.handle_key(key) {
@@ -1142,12 +1110,13 @@ impl App {
 
     /// The command popup's rows for the input box as it is now, and whether it's open. Empty = closed: the text
     /// doesn't start with "/", the cursor isn't on the first line, nothing matches, Esc closed it, or the approval
-    /// panel or the model picker is up
+    /// panel or a page is in front of it (it keeps its selection then)
     fn sync_popup(&mut self) -> Vec<Item> {
-        let line = match self.input.command_line() {
-            Some(line) if !self.is_asking() && !self.panel_open() => line,
-            _ => "",
-        };
+        if self.is_asking() || self.page.is_some() {
+            self.command_popup.hide();
+            return Vec::new();
+        }
+        let line = self.input.command_line().unwrap_or_default();
         let items = commands::completions(line, &self.skills);
         let open = self.command_popup.sync(line, &items);
         if open { items } else { Vec::new() }
@@ -1159,30 +1128,141 @@ impl App {
         if items.is_empty() {
             return false;
         }
-        let plain = key.modifiers.is_empty();
-        let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let item = &items[self.command_popup.selected()];
         match key.code {
-            KeyCode::Up if plain => self.command_popup.step(-1),
-            KeyCode::Down if plain => self.command_popup.step(1),
-            KeyCode::Char('p') if ctrl => self.command_popup.step(-1),
-            KeyCode::Char('n') if ctrl => self.command_popup.step(1),
             // Tab and Enter both choose the row; Shift+Enter still inserts a newline
-            KeyCode::Tab | KeyCode::Enter if plain => self.run_item(item),
+            KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => self.run_item(item),
             KeyCode::Esc => self.command_popup.dismiss(),
-            _ => return false,
+            _ => return self.command_popup.handle_key(key),
         }
         true
     }
 
-    /// Choosing a popup row: complete it and send it as if typed. "/con" runs /config, "/mo" opens the model picker
+    /// Choosing a popup row runs it, whatever is typed: "/con" runs /config. Only the first line is the command's: a
+    /// draft on the lines below stays. A command with a page opens it over the popup, which stays as it is
+    /// underneath for Esc to go back to. When something is in the way, the popup says so and stays open
     fn run_item(&mut self, item: &Item) {
-        self.input.replace_first_line(&item.label);
-        if self.update_line() {
+        self.command_popup.clear_error();
+        let parsed = commands::parse(&item.label);
+        let command = parsed.map(|(command, _)| command);
+        if let Some(why) = self.must_wait(command) {
+            return self.command_popup.fail(why.to_string());
+        }
+        self.inputs.record(&item.label);
+        let Some(command) = command else {
+            self.input.remove_first_line();
+            return self.send(Submission {
+                text: item.label.clone(),
+                images: Vec::new(),
+            });
+        };
+        if command.has_page {
+            let line = self.input.command_line().map(str::to_string);
+            match commands::run(self, command, None, item.label.clone()) {
+                Ok(()) => {
+                    if let Some(open) = &mut self.page {
+                        open.line = line;
+                    }
+                }
+                Err(e) => self.command_popup.fail(e),
+            }
             return;
         }
-        if let Some(submission) = self.input.submit() {
-            self.submit(submission);
+        // The line goes first: /update takes the input box along as it is
+        let before = self.input.draft();
+        self.input.remove_first_line();
+        if let Err(e) = commands::run(self, command, None, item.label.clone()) {
+            self.input.set_draft(before);
+            self.command_popup.fail(e);
+        }
+    }
+
+    /// Enter with a command typed out on the first line, arguments and all, and the popup closed. Only that line is
+    /// run; the rest of the box is a draft and stays. Returns false if there's no command there
+    fn run_first_line(&mut self) -> bool {
+        let Some(line) = self.input.first_line().map(|line| line.trim().to_string()) else {
+            return false;
+        };
+        let Some((command, _)) = commands::parse(&line) else {
+            return false;
+        };
+        // The line stays, to press Enter again afterwards
+        if let Some(why) = self.must_wait(Some(command)) {
+            self.toast.show(ToastKind::Error, why);
+            return true;
+        }
+        self.input.remove_first_line();
+        self.submit(Submission {
+            text: line,
+            images: Vec::new(),
+        });
+        true
+    }
+
+    /// Why this command (None: a message or a skill, for the model) can't run now
+    fn must_wait(&self, command: Option<&commands::Command>) -> Option<&'static str> {
+        match command {
+            Some(command) if command.name == commands::UPDATE => self.cannot_update_yet(),
+            Some(command) if command.during_reply => None,
+            _ if self.sending() => Some(STILL_SENDING),
+            _ => self.running.is_some().then_some(REPLY_RUNNING),
+        }
+    }
+
+    /// Show a page of the command palette. Esc closes it, unless run_item says what to go back to
+    fn open_page(&mut self, page: Page) {
+        self.page = Some(OpenPage { page, line: None });
+    }
+
+    /// A click on the model label: /model, whether the command list is open or not
+    fn open_models_from_label(&mut self) {
+        let listed = !self.sync_popup().is_empty();
+        let line = match &self.page {
+            Some(open) => open.line.clone(),
+            None if listed => self.input.command_line().map(str::to_string),
+            None => None,
+        };
+        let command = commands::parse("/model").map(|(command, _)| command);
+        let opened = match self.must_wait(command) {
+            Some(why) => Err(why.to_string()),
+            None => self.open_models(),
+        };
+        match (opened, &mut self.page) {
+            (Ok(()), Some(open)) => open.line = line,
+            (Ok(()), None) => {}
+            (Err(e), None) if line.is_some() => self.command_popup.fail(e),
+            (Err(e), _) => self.toast.show(ToastKind::Error, e),
+        }
+    }
+
+    /// What came of a key or the mouse on the open page
+    fn act(&mut self, action: PageAction) {
+        match action {
+            PageAction::None => {}
+            PageAction::Close => self.page = None,
+            PageAction::Copy(text) => self.copy(&text),
+            PageAction::Choose(pick) => self.picked(pick),
+        }
+    }
+
+    /// A row of a page was chosen. When it worked the palette closes: the page, and the command list it came from with
+    /// the text typed for it. Otherwise the page says why not and stays
+    fn picked(&mut self, pick: Pick) {
+        let line = self.page.as_ref().and_then(|open| open.line.clone());
+        let result = match pick {
+            Pick::Model { name, effort } => self.pick_model(name, effort),
+            Pick::Effort(level) => self.confirm_effort(level),
+            Pick::Thread(id) => self.resume_thread(id),
+        };
+        match (result, &mut self.page) {
+            (Ok(()), _) => {
+                self.page = None;
+                if line.is_some() && self.input.first_line() == line.as_deref() {
+                    self.input.remove_first_line();
+                }
+            }
+            (Err(e), Some(open)) => open.page.fail(e),
+            (Err(e), None) => self.toast.show(ToastKind::Error, e),
         }
     }
 
@@ -1193,12 +1273,16 @@ impl App {
         // in the message area or on the input box's border is going on. A click on a row runs it, like Enter
         let items = self.sync_popup();
         let pos = Position::new(mouse.column, mouse.row);
-        let over_popup = self.command_popup.contains(pos)
+        let over_page = self.shown_page().is_some_and(|page| page.has_mouse(pos));
+        let over_popup = (over_page || self.command_popup.contains(pos))
             && !self.messages.is_dragging()
             && !self.messages.is_selecting()
             && !self.input.is_resizing();
         if let Some(entry) = self.command_popup.handle_mouse(mouse) {
             self.run_item(&items[entry]);
+        } else if let Some(page) = self.shown_page() {
+            let action = page.handle_mouse(mouse);
+            self.act(action);
         }
         // What's under the palette sees the mouse off screen, so nothing there reacts and old hovers end
         let mouse = if over_popup {
@@ -1210,14 +1294,16 @@ impl App {
         } else {
             mouse
         };
-        // The model label sits on the input box's bottom border: a click opens the model picker, like typing /model.
-        // While a panel is up the label isn't shown, its area is empty and it gets no clicks
+        // The model label sits on the input box's bottom border: a click opens the model page, like typing /model.
+        // While the approval panel is up the label isn't shown, its area is empty and it gets no clicks
         if self.model_label.handle_mouse(mouse) {
-            self.open_picker();
+            self.open_models_from_label();
         }
         // The update label next to it, like typing /update
-        if self.updates.handle_mouse(mouse) {
-            self.update_and_restart();
+        if self.updates.handle_mouse(mouse)
+            && let Err(e) = self.update_and_restart()
+        {
+            self.toast.show(ToastKind::Error, e);
         }
         // The usage meter sits on the input box's top border. Keep it out of the way while dragging to resize;
         // otherwise it handles its own hover/click before the input box's top-border resize sees the event
@@ -1236,22 +1322,6 @@ impl App {
                 self.answer(choice);
             }
             false
-        } else if let Some(picker) = &mut self.picker {
-            // The model picker covers the input box's place in the same way. The wheel over it scrolls its list,
-            // not the message area
-            let action = picker.handle_mouse(mouse);
-            let over = picker.contains(Position::new(mouse.column, mouse.row));
-            if let Some(action) = action {
-                self.picked(action);
-            }
-            over
-        } else if let Some(picker) = &mut self.thread_picker {
-            let action = picker.handle_mouse(mouse);
-            let over = picker.contains(Position::new(mouse.column, mouse.row));
-            if let Some(action) = action {
-                self.picked_thread(action);
-            }
-            over
         } else if over_meter {
             self.input.clear_top_hover();
             !matches!(
@@ -1292,23 +1362,13 @@ impl App {
     fn update_pointer(&mut self, pos: Position) -> io::Result<()> {
         // A click may just have run a command and closed the popup: then it has no rows for the hand pointer
         self.sync_popup();
-        // (over the panel, over a row that can be clicked) while the approval panel or the model picker is shown.
-        // Approval wins if both were somehow up, as it does for drawing and keys
         let approval = self.running.as_ref().and_then(|r| r.approval.as_ref());
-        let panel = match (approval, &self.picker, &self.thread_picker) {
-            (Some(approval), _, _) => Some((approval.prompt.contains(pos), false)),
-            (None, Some(picker), _) => Some((picker.contains(pos), picker.on_row(pos))),
-            (None, None, Some(picker)) => Some((picker.contains(pos), picker.on_row(pos))),
-            (None, None, None) => None,
-        };
-        let wanted = if let Some((over_panel, on_row)) = panel {
-            // While a panel is shown the input box isn't on screen, so ignore its border; the panel gets the normal arrow,
-            // except the picker's rows, which can be clicked
-            if self.messages.is_dragging() {
-                Pointer::Arrow
-            } else if on_row {
-                Pointer::Hand
-            } else if over_panel || self.messages.on_scrollbar(pos) {
+        let wanted = if let Some(approval) = approval {
+            // While the panel is shown the input box isn't on screen, so ignore its border; the panel gets the normal arrow
+            if self.messages.is_dragging()
+                || approval.prompt.contains(pos)
+                || self.messages.on_scrollbar(pos)
+            {
                 Pointer::Arrow
             } else if self.messages.on_toggle(pos) {
                 Pointer::Hand
@@ -1319,8 +1379,10 @@ impl App {
             Pointer::ResizeVertical
         } else if self.messages.is_dragging() {
             Pointer::Arrow
+        } else if let Some(open) = self.page.as_ref().filter(|open| open.page.has_mouse(pos)) {
+            open.page.pointer(pos)
         } else if self.command_popup.on_row(pos) {
-            // The palette's rows can be clicked; the rest of it is a panel like the picker's
+            // The palette's rows can be clicked; the rest of it is a panel
             Pointer::Hand
         } else if self.command_popup.contains(pos) {
             Pointer::Arrow
@@ -1358,14 +1420,9 @@ impl App {
     /// copied in Finder), read them as image attachments; otherwise paste it into the input box as text
     fn on_paste(&mut self, text: String) {
         self.splash.skip();
-        // While a picker is open, pasted text goes into its filter
-        if let Some(picker) = &mut self.picker {
-            picker.paste(&text);
-            return;
-        }
-        if let Some(picker) = &mut self.thread_picker {
-            picker.paste(&text);
-            return;
+        // While a page is open, pasted text goes into its filter
+        if let Some(page) = self.shown_page() {
+            return page.paste(&text);
         }
         let paths = attachment::image_paths(&text);
         if paths.is_empty() {
@@ -1486,26 +1543,25 @@ impl App {
 
     /// Send a user message: the session checks it, records it and starts the agent
     fn send(&mut self, submission: Submission) {
+        // Local commands stay out of the conversation sent to the model. They run from the same table the command
+        // popup lists, so the two can't drift apart
+        let parsed = match submission.images.is_empty() {
+            true => commands::parse(&submission.text),
+            false => None,
+        };
         // The previous reply isn't back yet, so don't send: put the text and images back in the input box so nothing is lost
-        if self.running.is_some() || self.sending() {
+        if let Some(why) = self.must_wait(parsed.map(|(command, _)| command)) {
             self.input.restore(submission);
-            let why = if self.sending() {
-                "Your last message is still waiting for the connection"
-            } else {
-                "Wait until this reply finishes"
-            };
             self.toast.show(ToastKind::Error, why);
             return;
         }
-        let Submission { text, images } = submission;
-        // Local commands stay out of the conversation sent to the model. They run from the same table the command
-        // popup lists, so the two can't drift apart
-        if images.is_empty()
-            && let Some((command, args)) = commands::parse(&text)
-        {
-            commands::run(self, command, args, text.clone());
+        if let Some((command, args)) = parsed {
+            if let Err(e) = commands::run(self, command, args, submission.text.clone()) {
+                self.toast.show(ToastKind::Error, e);
+            }
             return;
         }
+        let Submission { text, images } = submission;
 
         // The session refuses images a text-only model can't see, and expands a /skill invocation. It echoes the
         // message as the screen shows it (images as labels) in its user_message event
@@ -1528,27 +1584,24 @@ impl App {
         self.deliver(&Command::TurnSend(send), Sent::Message(submission));
     }
 
-    /// Levels offered by the /effort picker, in cycling order.
+    /// Levels offered by the /effort page, in cycling order.
     fn effort_levels(&self) -> &'static [&'static str] {
         self.model.efforts
     }
 
     /// Set the current model's effort, and save it for the next start
-    fn confirm_effort(&mut self, level: &'static str) {
+    fn confirm_effort(&mut self, level: &'static str) -> Result<(), String> {
         let command = Command::SetModel {
             model: self.model.name(),
             effort: Some(level.to_string()),
             save: true,
         };
-        match self.request(command) {
-            Ok(Response::ModelSet(set)) => {
-                self.toast
-                    .show(ToastKind::Success, format!("Effort: {level}"));
-                self.saved(set.save_error);
-            }
-            Ok(_) => {}
-            Err(e) => self.toast.show(ToastKind::Error, e.message),
+        if let Response::ModelSet(set) = self.request(command).map_err(|e| e.message)? {
+            self.toast
+                .show(ToastKind::Success, format!("Effort: {level}"));
+            self.saved(set.save_error);
         }
+        Ok(())
     }
 
     /// The session saves the model and effort in use to the config file, for the next start. A failure only costs
@@ -1560,65 +1613,45 @@ impl App {
         }
     }
 
-    /// Open the model picker in place of the input box (/model, or a click on the model label).
-    /// Refused while a reply is running, which also covers the approval panel: approval only happens during a reply
-    fn open_picker(&mut self) {
-        if self.running.is_some() {
-            self.toast
-                .show(ToastKind::Error, "Wait until this reply finishes");
-            return;
-        }
+    /// Open the model page (/model, or a click on the model label)
+    fn open_models(&mut self) -> Result<(), String> {
         let rows = match self.request(Command::ModelsList) {
             Ok(Response::Models { models }) => models,
-            Ok(_) => return,
-            Err(e) => return self.toast.show(ToastKind::Error, e.message),
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e.message),
         };
-        let current = rows
-            .iter()
-            .position(|row| self.model.is(&row.model))
-            .unwrap_or(0);
-        self.picker_models = rows.iter().map(|row| row.model.clone()).collect();
+        let current = rows.iter().position(|row| self.model.is(&row.model));
         let rows = rows
             .into_iter()
-            .map(|row| PickerRow {
+            .map(|row| ModelRow {
                 effort: row.model.effort.as_deref().map(intern),
                 efforts: intern_levels(&row.model.efforts),
                 provider: row.model.provider,
                 id: row.model.id,
                 vision: row.model.vision,
-                key: picker_key(row.key),
+                key: page_key(row.key),
             })
             .collect();
-        self.picker = Some(ModelPicker::new(rows, current));
+        self.open_page(Page::Picker(Picker::models(rows, current)));
+        Ok(())
     }
 
-    /// The user is done with the picker: close it, and switch if they chose another model.
+    /// Switch to the model chosen on its page (`name` is provider/id), if it's another one.
     /// No message goes into the conversation; the label and header show the new model, and a toast says so
-    fn picked(&mut self, action: PickerAction) {
-        self.picker = None;
-        let (index, effort) = match action {
-            PickerAction::Cancel => return,
-            PickerAction::Effort(level) => return self.confirm_effort(level),
-            PickerAction::Switch(index, effort) => (index, effort),
-        };
-        let Some(model) = self.picker_models.get(index).cloned() else {
-            return;
-        };
-        if self.model.is(&model) && effort == self.model.effort {
-            return;
+    fn pick_model(&mut self, name: String, effort: Option<&'static str>) -> Result<(), String> {
+        if self.model.name() == name && effort == self.model.effort {
+            return Ok(());
         }
         let command = Command::SetModel {
-            model: format!("{}/{}", model.provider, model.id),
+            model: name,
             effort: effort.map(str::to_string),
             save: true,
         };
-        let set = match self.request(command) {
-            Ok(Response::ModelSet(set)) => set,
-            Ok(_) => return,
-            Err(e) => return self.toast.show(ToastKind::Error, e.message),
+        let Response::ModelSet(set) = self.request(command).map_err(|e| e.message)? else {
+            return Ok(());
         };
         // Say it now if there's no key, rather than when the first request fails
-        let key = match picker_key(set.key) {
+        let key = match page_key(set.key) {
             KeyStatus::Found => "",
             KeyStatus::AntLogin => " (no key: will try ant login)",
             KeyStatus::Missing => " (no key)",
@@ -1634,6 +1667,7 @@ impl App {
             ),
         );
         self.saved(set.save_error);
+        Ok(())
     }
 
     /// /model provider/id: switch to that model and carry on with the same conversation
@@ -1657,12 +1691,15 @@ impl App {
         self.messages.push_local(Role::Assistant, reply);
     }
 
-    /// The markdown /config, /skills or /mcp shows: the session's view, which is the one in effect
-    fn info(&mut self, topic: Topic) -> String {
+    /// The page of /config, /skills or /mcp: the session's view, which is the one in effect
+    fn open_info(&mut self, title: &'static str, topic: Topic) -> Result<(), String> {
         match self.request(Command::InfoGet { topic }) {
-            Ok(Response::Info { markdown }) => markdown,
-            Ok(_) => String::new(),
-            Err(e) => format!("⚠ {}", e.message),
+            Ok(Response::Info { markdown }) => {
+                self.open_page(Page::Text(TextPage::new(title, markdown)));
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.message),
         }
     }
 
@@ -1887,9 +1924,12 @@ impl App {
         }
     }
 
-    /// The model or thread picker is up in place of the input box
-    fn panel_open(&self) -> bool {
-        self.picker.is_some() || self.thread_picker.is_some()
+    /// The open page, unless an approval is in front of it
+    fn shown_page(&mut self) -> Option<&mut Page> {
+        if self.is_asking() {
+            return None;
+        }
+        self.page.as_mut().map(|open| &mut open.page)
     }
 
     /// The session is waiting for the user's approval
@@ -1939,19 +1979,12 @@ impl App {
 
     // &mut self: the message area fixes its own scroll position while drawing
     fn render(&mut self, frame: &mut Frame) {
-        // At the bottom is the input box, the approval panel while waiting for approval, or the model picker. The height follows the content, but the message area keeps at least 3 rows
+        // At the bottom is the input box, or the approval panel while waiting for approval. The height follows the content, but the message area keeps at least 3 rows
         let screen = frame.area();
         let max_height = screen.height.saturating_sub(3);
-        let bottom_height = match (
-            self.running.as_ref().and_then(|r| r.approval.as_ref()),
-            &self.picker,
-            &self.thread_picker,
-        ) {
-            (Some(approval), _, _) => approval.prompt.height().min(max_height),
-            // A picker always keeps its title, one row and its keys, even if the message area gets less than 3 rows
-            (None, Some(picker), _) => picker.height().min(max_height).max(3).min(screen.height),
-            (None, None, Some(picker)) => picker.height().min(max_height).max(3).min(screen.height),
-            (None, None, None) => self.input.height(screen.width, max_height),
+        let bottom_height = match self.running.as_ref().and_then(|r| r.approval.as_ref()) {
+            Some(approval) => approval.prompt.height().min(max_height),
+            None => self.input.height(screen.width, max_height),
         };
         let [messages_area, bottom_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(bottom_height)])
@@ -1964,23 +1997,21 @@ impl App {
         }
 
         frame.render_widget(&mut self.messages, messages_area);
-        // While the approval panel or the model picker is up the model label isn't on screen; clear its area so an
-        // invisible label can't be hovered or clicked
-        if self.is_asking() || self.panel_open() {
+        // While the approval panel is up the model label isn't on screen; clear its area so an invisible label can't be
+        // hovered or clicked. The same goes for an open page: it is back once the approval is answered
+        if self.is_asking() {
+            if let Some(open) = &mut self.page {
+                open.page.hide();
+            }
             self.model_label.hide();
             self.updates.hide();
             self.usage_meter.hide();
         }
-        // With the approval panel or the picker up, the popup isn't drawn: this also forgets where it was, for the mouse
+        // With the approval panel or a page up, the popup isn't drawn: this also forgets where it was, for the mouse
         self.sync_popup();
         if let Some(approval) = self.approval_mut() {
             // No cursor during approval: typing doesn't go into the input box then
             frame.render_widget(&mut approval.prompt, bottom_area);
-        } else if let Some(picker) = &mut self.picker {
-            // No cursor in the picker either: typing goes into its filter
-            frame.render_widget(picker, bottom_area);
-        } else if let Some(picker) = &mut self.thread_picker {
-            frame.render_widget(picker, bottom_area);
         } else {
             frame.render_widget(&mut self.input, bottom_area);
             // The model goes on the input box's bottom border, left-aligned, 2 cells in from each side to stay clear of
@@ -2040,32 +2071,36 @@ impl App {
                 .collect();
             self.usage_meter
                 .render(&usage_rows, meter_border, frame.buffer_mut());
-            // The command palette goes over everything drawn so far
+            // The command palette goes over everything drawn so far: an open page, or else the command list
             let items = self.sync_popup();
-            let palette_cursor = if items.is_empty() {
-                None
-            } else {
-                let view = PopupView {
-                    items: &items,
-                    // As many as "/" alone lists: the palette keeps its size while typing narrows the list
-                    total: commands::completions("/", &self.skills).len(),
-                    cursor: self.input.cursor_column(),
-                };
-                self.command_popup
-                    .render(&view, messages_area, screen, frame.buffer_mut())
+            let place = Place {
+                // As many as "/" alone lists: the palette keeps its size while typing narrows the list
+                total: commands::completions("/", &self.skills).len(),
+                messages: messages_area,
+                screen,
             };
-            // While hovering the usage meter, show its breakdown card above the input box unless the command popup is open (popup wins)
-            if items.is_empty() {
-                self.usage_meter.render_tooltip(
-                    &usage_rows,
-                    screen,
-                    bottom_area.y,
-                    frame.buffer_mut(),
-                );
-            }
+            let buf = frame.buffer_mut();
+            let cursor = if let Some(open) = &mut self.page {
+                let esc = match open.line {
+                    Some(_) => "back",
+                    None => "close",
+                };
+                // A text page has none: typing goes nowhere then
+                open.page.render(place, esc, buf)
+            } else {
+                // While hovering the usage meter, show its breakdown card above the input box unless the palette is open (it wins)
+                if items.is_empty() {
+                    self.usage_meter
+                        .render_tooltip(&usage_rows, screen, bottom_area.y, buf);
+                }
+                let column = self.input.cursor_column();
+                self.command_popup
+                    .render(&items, column, place, buf)
+                    .or_else(|| self.input.cursor_position(bottom_area))
+            };
             // The real cursor can only be set through Frame: the palette or the input box computes the position, and
             // it's placed here
-            if let Some(pos) = palette_cursor.or_else(|| self.input.cursor_position(bottom_area)) {
+            if let Some(pos) = cursor {
                 frame.set_cursor_position(pos);
             }
         }
@@ -2085,8 +2120,8 @@ fn draw(terminal: &mut DefaultTerminal, render: impl FnOnce(&mut Frame)) -> io::
     result
 }
 
-/// The session's key status as the picker shows it
-fn picker_key(key: session::KeyStatus) -> KeyStatus {
+/// The session's key status as the model page shows it
+fn page_key(key: session::KeyStatus) -> KeyStatus {
     match key {
         session::KeyStatus::Found => KeyStatus::Found,
         session::KeyStatus::AntLogin => KeyStatus::AntLogin,
@@ -2094,7 +2129,7 @@ fn picker_key(key: session::KeyStatus) -> KeyStatus {
     }
 }
 
-/// Effort levels arrive from the session as strings, while the label, picker and popup keep `&'static str`.
+/// Effort levels arrive from the session as strings, while the label and the pages keep `&'static str`.
 /// The vocabulary is a handful of words, so each distinct one is leaked once
 fn intern(level: &str) -> &'static str {
     static SEEN: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
@@ -2371,10 +2406,7 @@ mod tests {
         }
         key(&mut app, KeyCode::Enter);
         let rows = screen(&mut app, 80, 40);
-        assert!(
-            rows.iter().any(|row| row.contains("Switch model")),
-            "{rows:#?}"
-        );
+        assert!(rows.iter().any(|row| row.contains("› Model")), "{rows:#?}");
     }
 
     #[test]
@@ -2428,18 +2460,30 @@ mod tests {
         assert_eq!(app.model.name(), "custom/extra/model");
         send(&mut app, "/model");
         let text = screen(&mut app, 140, 50).join("\n");
-        assert!(text.contains("› ● custom     extra/model"), "{text}");
-        assert!(
-            text.contains("extra/model                    vision  no key"),
-            "{text}"
+        let row = text.lines().find(|row| row.contains("●  custom"));
+        let columns: Vec<_> = row.unwrap().split_whitespace().collect();
+        assert_eq!(
+            columns,
+            [
+                "│",
+                "●",
+                "custom",
+                "extra/model",
+                "vision",
+                "no",
+                "key",
+                "│"
+            ]
         );
         key(&mut app, KeyCode::Esc);
         for command in ["/model anthropic/claude-haiku-5-5", "/config"] {
             send(&mut app, command);
         }
         let text = screen(&mut app, 140, 50).join("\n");
-        assert!(text.contains("Startup model custom/extra/model"), "{text}");
-        assert!(text.contains("https://custom.example"));
+        assert!(text.contains("Startup model  custom/extra/model"), "{text}");
+        key(&mut app, KeyCode::PageDown);
+        let text = screen(&mut app, 140, 50).join("\n");
+        assert!(text.contains("https://custom.example"), "{text}");
         assert_eq!(app.model.id, "claude-haiku-5-5");
         assert!(app.client.history().is_empty() && app.running.is_none());
         // /config shows how this session started; the switch is saved for the next one, the rest of the file kept
@@ -2619,82 +2663,137 @@ mod tests {
         rows.iter().position(|row| row.contains(text)).unwrap() as u16
     }
 
+    /// The open page's name, from the box's title. None: no page on screen
+    pub(super) fn page(app: &mut App) -> Option<String> {
+        let title = modal(app).first()?.clone();
+        let (_, name) = title.split_once(" › ")?;
+        Some(name.split(' ').next()?.to_string())
+    }
+
+    /// The palette's box on an 80×24 screen, without its left and right border: the title, the filter line, a blank
+    /// line, the rows, a blank line, the bottom line and the border. Empty while it's closed
+    pub(super) fn modal(app: &mut App) -> Vec<String> {
+        let rows = screen(app, 80, 24);
+        let Some(top) = rows
+            .iter()
+            .position(|row| row.contains(" Command Palette "))
+        else {
+            return Vec::new();
+        };
+        let end = rows.iter().position(|row| row.starts_with("  ╰")).unwrap();
+        rows[top..=end]
+            .iter()
+            .map(|row| {
+                let inside: String = row.chars().skip(3).take(74).collect();
+                inside.trim().to_string()
+            })
+            .collect()
+    }
+
+    /// The bottom line of the box
+    pub(super) fn note(app: &mut App) -> String {
+        let modal = modal(app);
+        modal[modal.len() - 2].clone()
+    }
+
+    /// The error at the bottom of the box, all of its lines
+    pub(super) fn failure(app: &mut App) -> String {
+        let mut lines = modal(app);
+        lines.pop();
+        let start = lines.iter().position(|line| line.starts_with('✗')).unwrap();
+        let text = lines[start..].join(" ");
+        text.trim_start_matches("✗ ").to_string()
+    }
+
+    /// The text on the accent bar
+    fn on_bar(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let bar: String = buf
+            .content()
+            .iter()
+            .filter(|cell| cell.bg == ACCENT)
+            .map(|cell| cell.symbol())
+            .collect();
+        bar.trim().to_string()
+    }
+
+    /// The whole input box, as text
+    fn draft(app: &App) -> String {
+        app.input.draft().text
+    }
+
     #[test]
-    fn slash_model_opens_the_picker_on_the_current_model() {
+    fn slash_model_opens_its_page_on_the_current_model() {
         let mut app = App::new().unwrap();
-        open_with_keys(&mut app);
-        assert!(app.picker.is_some());
+        typed(&mut app, "/");
+        let list = screen(&mut app, 80, 24);
+        typed(&mut app, "model");
+        key(&mut app, KeyCode::Enter);
         let rows = screen(&mut app, 80, 24);
-        // 6 models: 2 border rows + 6, at the bottom in place of the input box
-        assert!(rows[16].starts_with("╭ Switch model ─"), "{rows:#?}");
+        // The same box as the command list's
+        assert!(rows[2].starts_with("  ╭─ Command Palette › Model ─"));
+        assert_eq!(rows[15], list[15]);
+        assert!(rows[3].starts_with("  │ >  "), "{rows:#?}");
         assert!(
-            rows[17].starts_with("│ › ● deepseek   deepseek-flash"),
+            rows[5].starts_with("  │  ●  deepseek    deepseek-flash "),
             "{rows:#?}"
         );
-        assert!(
-            rows[23].contains("↑↓ choose · ←→ effort · Enter switch · Esc cancel · type to filter")
+        assert!(on_bar(&mut app).contains("‹ high ›"));
+        assert!(rows[6].starts_with("  │                 deepseek-v4-pro"));
+        assert_eq!(
+            note(&mut app),
+            "↑↓ choose · ←→ effort · Enter switch · Esc back"
         );
-        // The label isn't on screen, nor reachable by the mouse
-        assert!(!app.model_label.contains(Position::new(5, 23)));
-        // Nothing went into the conversation: no list, no "/model" message
-        assert!(!rows.iter().any(|row| row.contains("Available models")));
-        assert!(
-            !rows[..16]
-                .iter()
-                .any(|row| row.starts_with("> /model") || row.contains("│ /model"))
-        );
+        // Nothing went into the conversation
+        assert!(app.messages.dump().is_empty());
         assert!(app.client.history().is_empty() && app.running.is_none());
     }
 
     #[test]
-    fn picker_keys_wrap_and_enter_switches_quietly() {
+    fn model_page_keys_wrap_and_enter_switches_quietly() {
         let mut app = App::new().unwrap();
         let before = screen(&mut app, 80, 24);
         open_with_keys(&mut app);
         // Up from the first model wraps to the last one
         key(&mut app, KeyCode::Up);
-        let rows = screen(&mut app, 80, 24);
-        assert!(
-            rows[22].contains("› ") && rows[22].contains("claude-haiku-5-5"),
-            "{rows:#?}"
-        );
+        assert!(on_bar(&mut app).contains("claude-haiku-5-5"));
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_none());
+        assert_eq!(page(&mut app), None);
         assert_eq!(app.model.name(), "anthropic/claude-haiku-5-5");
         let toast = app.toast.text().unwrap();
         assert!(
             toast.starts_with("Switched to anthropic/claude-haiku-5-5 · medium"),
             "{toast}"
         );
+        app.toast = Toast::default();
         let rows = screen(&mut app, 80, 24);
-        // The label and the header show the new model; the input box is back
+        // The label and the header show the new model
         assert!(
             rows[23].starts_with("╰─ anthropic/claude-haiku-5-5 · medium ─"),
             "{rows:#?}"
         );
         assert!(rows[2].contains("claude-haiku-5-5"), "{rows:#?}");
-        // and nothing was added to the conversation: below the header, the message area looks as it did
-        assert_eq!(rows[6..19], before[6..19]);
-        // Focus is back in the input box
+        // and nothing was added to the conversation or left in the input box
+        assert_eq!(rows[6..22], before[6..22]);
         key(&mut app, KeyCode::Char('x'));
-        assert!(screen(&mut app, 80, 24)[20].starts_with("│ x"));
+        assert_eq!(draft(&app), "x");
     }
 
     #[test]
-    fn model_picker_previews_effort_until_confirmed() {
+    fn model_page_previews_effort_until_confirmed() {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Right);
-        assert!(screen(&mut app, 80, 24)[17].contains("‹ max ›"));
+        assert!(on_bar(&mut app).contains("‹ max ›"));
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Left);
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[22].contains("‹ low ›"));
-        assert!(rows[23].contains("←→ effort · Enter switch · Esc cancel"));
+        assert!(on_bar(&mut app).contains("‹ low ›"));
         key(&mut app, KeyCode::Left);
-        assert!(screen(&mut app, 80, 24)[22].contains("‹ max ›"));
+        assert!(on_bar(&mut app).contains("‹ max ›"));
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.id, "claude-haiku-5-5");
@@ -2704,7 +2803,8 @@ mod tests {
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.model.effort, Some("low"));
-        open_with_keys(&mut app);
+        // Back on the command list; Enter opens the page again, on the effort in use
+        key(&mut app, KeyCode::Enter);
         key(&mut app, KeyCode::Left);
         key(&mut app, KeyCode::Enter);
         assert!(
@@ -2718,40 +2818,45 @@ mod tests {
     }
 
     #[test]
-    fn clicking_effort_arrows_keeps_the_picker_open() {
+    fn clicking_effort_arrows_keeps_the_page_open() {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Up);
         for (arrow, expected) in [('›', "high"), ('‹', "medium")] {
             let rows = screen(&mut app, 80, 24);
-            let x = rows[22].rsplit_once(arrow).unwrap().0.chars().count();
-            click(&mut app, x as u16, 22);
-            assert!(screen(&mut app, 80, 24)[22].contains(&format!("‹ {expected} ›")));
+            let y = row_of(&rows, "claude-haiku-5-5  ");
+            let x = rows[usize::from(y)].rsplit_once(arrow).unwrap().0;
+            click(&mut app, x.chars().count() as u16, y);
+            assert!(on_bar(&mut app).contains(&format!("‹ {expected} ›")));
         }
+        assert_eq!(app.model.name(), "deepseek/deepseek-flash");
     }
 
     #[test]
-    fn effort_picker_marks_filters_and_confirms_without_a_message() {
+    fn effort_page_marks_filters_and_confirms_without_a_message() {
         let mut app = App::new().unwrap();
         use_model(&mut app, "anthropic/claude-opus-5-5");
         let before = screen(&mut app, 80, 24);
         send(&mut app, "/effort");
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[17].starts_with("╭ Thinking effort "));
-        assert!(rows[20].contains("› ● high"));
+        assert_eq!(page(&mut app).as_deref(), Some("Effort"));
+        assert_eq!(on_bar(&mut app), "●  high");
+        // Not opened from the command list, so there is nothing to go back to
+        assert_eq!(note(&mut app), "↑↓ choose · Enter switch · Esc close");
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Down);
-        assert!(screen(&mut app, 80, 24)[21].contains("›   xhigh"));
+        assert_eq!(on_bar(&mut app), "xhigh");
         key(&mut app, KeyCode::Esc);
+        assert!(modal(&mut app).is_empty());
         assert_eq!(app.model.effort, Some("high"));
 
         send(&mut app, "/effort");
         key(&mut app, KeyCode::Char('X'));
-        assert!(screen(&mut app, 80, 24)[18].contains("›   xhigh"));
+        assert_eq!(on_bar(&mut app), "xhigh");
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_none());
+        assert!(modal(&mut app).is_empty());
         assert_eq!(app.toast.text(), Some("Effort: xhigh"));
+        app.toast = Toast::default();
         let after = screen(&mut app, 80, 24);
         assert_eq!(before[6..19], after[6..19]);
         assert!(after[23].contains("claude-opus-5-5 · xhigh"));
@@ -2768,16 +2873,16 @@ mod tests {
         );
         send(&mut app, "/effort max");
         assert_eq!(app.toast.text(), Some("Effort: max"));
-        assert!(app.picker.is_none());
+        assert_eq!(page(&mut app), None);
         use_model(&mut app, "anthropic/claude-haiku-5-5");
         assert_eq!(app.model.effort, Some("medium"));
         send(&mut app, "/effort low");
         use_model(&mut app, "anthropic/claude-opus-5-5");
         assert!(bottom_row(&mut app, 80).contains("claude-opus-5-5 · max"));
         open_with_keys(&mut app);
+        assert!(on_bar(&mut app).contains("‹ max ›"));
         let rows = screen(&mut app, 80, 24);
-        assert!(rows[20].contains("‹ max ›"));
-        assert!(rows[22].contains("low"));
+        assert!(rows[usize::from(row_of(&rows, "claude-haiku-5-5"))].contains(" low "));
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
@@ -2812,7 +2917,7 @@ mod tests {
         for command in ["/effort", "/effort max"] {
             send(&mut app, command);
             assert_eq!(app.toast.text(), Some("plain has no effort setting"));
-            assert!(app.picker.is_none());
+            assert_eq!(page(&mut app), None);
         }
         use_model(&mut app, "anthropic/claude-opus-5-5");
         for command in ["/effort huge", "/effort max low"] {
@@ -2832,15 +2937,15 @@ mod tests {
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Esc);
-        assert!(app.picker.is_none());
+        assert_eq!(page(&mut app), None);
         assert_eq!(app.model.name(), "deepseek/deepseek-flash");
         assert!(app.toast.text().is_none());
         // Confirm the current model and its current effort.
-        open_with_keys(&mut app);
         key(&mut app, KeyCode::Enter);
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_none());
+        assert!(modal(&mut app).is_empty());
         assert!(app.toast.text().is_none());
+        assert_eq!(draft(&app), "");
     }
 
     #[test]
@@ -2858,7 +2963,7 @@ mod tests {
         };
         let mut app = start();
         assert_eq!(app.model.name(), "deepseek/deepseek-flash");
-        // A pick in the picker: Sonnet at xhigh
+        // A pick on the page: Sonnet at xhigh
         open_with_keys(&mut app);
         app.on_paste("sonnet".into());
         key(&mut app, KeyCode::Right);
@@ -2898,10 +3003,10 @@ mod tests {
         app.on_paste("claude".into());
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Right);
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[18].contains("claude-opus-5-5") && rows[18].contains("‹ xhigh ›"));
+        let bar = on_bar(&mut app);
+        assert!(bar.contains("claude-opus-5-5") && bar.contains("‹ xhigh ›"));
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_none());
+        assert_eq!(page(&mut app), None);
         assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
         assert_eq!(app.model.effort, Some("xhigh"));
         assert!(bottom_row(&mut app, 80).contains("claude-opus-5-5 · xhigh"));
@@ -2913,33 +3018,26 @@ mod tests {
         use_model(&mut app, "anthropic/claude-opus-5-5");
         open_with_keys(&mut app);
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_none());
+        assert_eq!(page(&mut app), None);
         assert!(app.toast.text().is_none());
 
         open_with_keys(&mut app);
         app.on_paste("plain".into());
         key(&mut app, KeyCode::Right);
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[23].contains("Enter switch") && !rows[23].contains("←→ effort"));
+        assert_eq!(note(&mut app), "↑↓ choose · Enter switch · Esc back");
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_none());
+        assert_eq!(page(&mut app), None);
         assert_eq!(app.model.id, "plain");
         assert_eq!(app.model.effort, None);
     }
 
     #[test]
-    fn deepseek_picker_offers_four_levels_on_both_models() {
+    fn deepseek_models_offer_four_levels() {
         let mut app = App::new().unwrap();
         for id in ["deepseek-v4-pro", "deepseek-flash"] {
             open_with_keys(&mut app);
             app.on_paste(id.into());
-            let row = |app: &mut App| {
-                // The model's row, not the title's "filter <id>"
-                let rows = screen(app, 80, 24);
-                rows.into_iter()
-                    .find(|row| row.contains(id) && row.contains('‹'))
-                    .unwrap()
-            };
+            let row = on_bar;
             assert!(row(&mut app).contains("‹ high ›"));
             // ←→ go through none, low, high, max, wrapping around
             key(&mut app, KeyCode::Left);
@@ -2986,27 +3084,21 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_filters_and_handles_no_match() {
+    fn a_page_filters_and_handles_no_match() {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
-        for c in "OPUS".chars() {
-            key(&mut app, KeyCode::Char(c));
-        }
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[16].contains("filter OPUS"), "{rows:#?}");
-        assert!(
-            rows[17].contains("› ") && rows[17].contains("anthropic  claude-opus-5-5"),
-            "{rows:#?}"
-        );
-        assert!(!rows[18].contains("claude"));
-        for c in "zz".chars() {
-            key(&mut app, KeyCode::Char(c));
-        }
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[17].contains("no matching model"), "{rows:#?}");
+        typed(&mut app, "OPUS");
+        let shown = modal(&mut app);
+        assert_eq!(shown[1], "> OPUS");
+        assert!(shown[3].starts_with("anthropic   claude-opus-5-5"));
+        assert_eq!(shown[4], "");
+        // The filter is the page's own: the input box keeps what was typed for the command list
+        assert_eq!(draft(&app), "/model");
+        typed(&mut app, "zz");
+        assert_eq!(modal(&mut app)[3], "no matching model");
         // Enter does nothing: still open, same model
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_some());
+        assert_eq!(page(&mut app).as_deref(), Some("Model"));
         assert_eq!(app.model.name(), "deepseek/deepseek-flash");
         key(&mut app, KeyCode::Backspace);
         key(&mut app, KeyCode::Backspace);
@@ -3023,7 +3115,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_picker_row_switches_and_shows_the_hand() {
+    fn clicking_a_page_row_switches_and_shows_the_hand() {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
         let rows = screen(&mut app, 80, 24);
@@ -3031,88 +3123,285 @@ mod tests {
         mouse(&mut app, MouseEventKind::Moved, 20, sonnet);
         assert_eq!(app.pointer, Pointer::Hand);
         // Hovering moves the highlight there
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[sonnet as usize].contains("› "), "{rows:#?}");
-        // The panel's border gets the arrow
-        mouse(&mut app, MouseEventKind::Moved, 20, 16);
+        assert!(on_bar(&mut app).contains("claude-sonnet-5-5"));
+        // The border gets the arrow
+        mouse(&mut app, MouseEventKind::Moved, 20, 2);
         assert_eq!(app.pointer, Pointer::Arrow);
         click(&mut app, 20, sonnet);
-        assert!(app.picker.is_none());
+        assert_eq!(page(&mut app), None);
         assert_eq!(app.model.name(), "anthropic/claude-sonnet-5-5");
         assert_eq!(app.model.effort, Some("high"));
     }
 
     #[test]
-    fn the_picker_wont_open_during_a_reply_or_approval() {
+    fn during_a_reply_only_the_info_pages_open_and_the_palette_says_why() {
         let mut app = App::new().unwrap();
         bottom_row(&mut app, 80);
         let tx = start_turn(&mut app);
-        open_with_keys(&mut app);
-        assert!(app.picker.is_none());
-        assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
-        // The typed /model is back in the input box, as with any refused send
-        assert!(screen(&mut app, 80, 24)[20].starts_with("│ /model"));
-        // The label click is refused the same way
-        app.toast = Toast::default();
+        for name in ["new", "resume", "model", "effort"] {
+            typed(&mut app, &format!("/{name}"));
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(page(&mut app), None);
+            assert_eq!(note(&mut app), "✗ Wait until this reply finishes");
+            // In the palette, which stays open, and nowhere else
+            assert!(app.toast.text().is_none());
+            assert_eq!(draft(&app), format!("/{name}"));
+            // Typing takes it away
+            key(&mut app, KeyCode::Backspace);
+            assert!(!note(&mut app).contains('✗'));
+            ctrl(&mut app, 'u');
+        }
+        for (name, title) in [("config", "Config"), ("skills", "Skills"), ("mcp", "MCP")] {
+            typed(&mut app, &format!("/{name}"));
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(page(&mut app).as_deref(), Some(title));
+            // Esc leaves the page and then the list; it doesn't cancel the reply
+            key(&mut app, KeyCode::Esc);
+            key(&mut app, KeyCode::Esc);
+            assert!(modal(&mut app).is_empty() && app.running.is_some());
+            ctrl(&mut app, 'u');
+        }
+        // With no palette open there is only the toast: the label, and a typed line
         click(&mut app, 5, 23);
-        assert!(app.picker.is_none());
         assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
-        // During approval the label is gone and opening is refused; approval keeps the bottom
-        let _answer = ask(&mut app, &tx, "bash");
-        app.open_picker();
-        assert!(app.picker.is_none());
+        app.toast = Toast::default();
+        typed(&mut app, "/model deepseek/deepseek-v4-pro");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
+        assert_eq!(draft(&app), "/model deepseek/deepseek-v4-pro");
+        ctrl(&mut app, 'u');
+
+        // An approval goes in front of an open page, which is back afterwards
+        typed(&mut app, "/config");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(page(&mut app).as_deref(), Some("Config"));
+        let mut answer = ask(&mut app, &tx, "bash");
         let rows = screen(&mut app, 80, 24);
-        assert!(
-            rows.iter().any(|row| row.contains("Approval needed")),
-            "{rows:#?}"
-        );
+        assert!(rows.iter().any(|row| row.contains("Approval needed")));
+        assert!(modal(&mut app).is_empty());
+        key(&mut app, KeyCode::Char('y'));
+        pump(&mut app);
+        assert_eq!(answer.try_recv(), Ok(true));
+        assert_eq!(page(&mut app).as_deref(), Some("Config"));
     }
 
     #[test]
-    fn clicking_the_model_label_opens_the_picker() {
+    fn a_reply_that_starts_behind_a_page_is_an_error_on_it() {
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        // Another client on the same thread sent something
+        let _tx = start_turn(&mut app);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(page(&mut app).as_deref(), Some("Model"));
+        assert!(note(&mut app).starts_with("✗ "), "{}", note(&mut app));
+        assert_eq!(app.model.name(), "deepseek/deepseek-flash");
+        key(&mut app, KeyCode::Down);
+        assert!(!note(&mut app).contains('✗'));
+    }
+
+    #[test]
+    fn esc_goes_back_to_the_command_list_as_it_was_and_then_closes() {
+        let mut app = App::new().unwrap();
+        typed(&mut app, "/c");
+        // config, mcp, update: the second one
+        key(&mut app, KeyCode::Down);
+        let list = screen(&mut app, 80, 24);
+        for _ in 0..2 {
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(page(&mut app).as_deref(), Some("MCP"));
+            assert!(note(&mut app).ends_with("Esc back"));
+            // Typing on a text page goes nowhere, least of all into the box behind it
+            typed(&mut app, "x");
+            key(&mut app, KeyCode::Esc);
+            assert_eq!(screen(&mut app, 80, 24), list);
+        }
+        key(&mut app, KeyCode::Esc);
+        assert!(modal(&mut app).is_empty());
+        assert_eq!(draft(&app), "/c");
+        assert!(app.messages.dump().is_empty());
+        // Ctrl+C quits from a page too
+        typed(&mut app, "o");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(page(&mut app).as_deref(), Some("Config"));
+        ctrl(&mut app, 'c');
+        assert!(app.exit);
+    }
+
+    #[test]
+    fn a_command_leaves_the_draft_below_it_alone() {
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        // "/con" and a draft below it, with the cursor on the first line
+        let above = |line: &str| {
+            let mut app = App::new().unwrap();
+            app.on_paste("my draft".into());
+            app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+            app.on_key(shift_enter);
+            key(&mut app, KeyCode::Up);
+            typed(&mut app, line);
+            app
+        };
+        // From the list: pages keep the line for Esc to go back to, and drop it once something is chosen
+        for (line, title) in [("/con", "Config"), ("/sk", "Skills"), ("/mc", "MCP")] {
+            let mut app = above(line);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(page(&mut app).as_deref(), Some(title));
+            assert_eq!(draft(&app), format!("{line}\nmy draft"));
+            assert!(app.running.is_none() && app.messages.dump().is_empty());
+        }
+        for line in ["/mod", "/eff"] {
+            let mut app = above(line);
+            key(&mut app, KeyCode::Enter);
+            key(&mut app, KeyCode::Down);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(page(&mut app), None);
+            assert_eq!(draft(&app), "my draft");
+            assert!(app.toast.text().is_some() && app.messages.dump().is_empty());
+        }
+        let mut app = above("/ne");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.toast.text(), Some("New thread"));
+        assert_eq!(draft(&app), "my draft");
+        // Typed out, with the list closed: the same, and with arguments
+        let mut app = above("/config");
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(page(&mut app).as_deref(), Some("Config"));
+        assert_eq!(draft(&app), "my draft");
+        key(&mut app, KeyCode::Esc);
+        assert!(modal(&mut app).is_empty());
+        let mut app = above("/model anthropic/claude-opus-5-5");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
+        assert_eq!(draft(&app), "my draft");
+        // Also with the cursor in the draft
+        let mut app = above("/effort max");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.toast.text(), Some("Effort: max"));
+        assert_eq!(draft(&app), "my draft");
+        // A message that only looks like one is still a message
+        let mut app = above("/config please");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.running.is_some());
+        assert_eq!(draft(&app), "");
+    }
+
+    #[test]
+    fn a_skill_chosen_in_the_list_is_sent_without_the_draft_below_it() {
+        let (mut app, _workspace, _home) = app_with_temp_skills();
+        typed(&mut app, "/rev");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.on_paste("my draft".into());
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.running.is_some());
+        assert_eq!(draft(&app), "my draft");
+        let shown = app.messages.dump();
+        assert!(shown.last().unwrap().contains(": /review\n"), "{shown:#?}");
+        // Typed out with text on the lines below, the text is the skill's
+        app.cancel();
+        app.input.set_draft(input::Draft::default());
+        app.on_paste("/review\nthis file".into());
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(draft(&app), "");
+        let shown = app.messages.dump();
+        assert!(shown.last().unwrap().contains("/review\nthis file"));
+    }
+
+    #[test]
+    fn a_text_page_scrolls_and_leaves_the_messages_behind_it_alone() {
+        let (mut app, _workspace, _home) = app_with_temp_skills();
+        for i in 0..30 {
+            app.messages
+                .push_local(Role::Assistant, format!("line {i}"));
+        }
+        typed(&mut app, "/config");
+        key(&mut app, KeyCode::Enter);
+        let behind = screen(&mut app, 80, 24)[0].clone();
+        let top = modal(&mut app)[1].clone();
+        assert!(top.starts_with("Config file"), "{top}");
+        key(&mut app, KeyCode::PageDown);
+        assert_ne!(modal(&mut app)[1], top);
+        key(&mut app, KeyCode::PageUp);
+        assert_eq!(modal(&mut app)[1], top);
+        mouse(&mut app, MouseEventKind::ScrollDown, 10, 6);
+        assert_ne!(modal(&mut app)[1], top);
+        assert_eq!(screen(&mut app, 80, 24)[0], behind);
+        // Over text the pointer is the text one, on the border the arrow
+        mouse(&mut app, MouseEventKind::Moved, 10, 6);
+        assert_eq!(app.pointer, Pointer::Text);
+        mouse(&mut app, MouseEventKind::Moved, 10, 2);
+        assert_eq!(app.pointer, Pointer::Arrow);
+        // A drag past the bottom scrolls on, on time
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 10, 6);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 10, 22);
+        assert!(app.next_autoscroll().is_some() && !app.messages.is_selecting());
+        assert!(app.next_wakeup().is_some());
+    }
+
+    #[test]
+    fn pages_have_the_cursor_on_their_filter_line_or_none() {
+        let cursor = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| app.render(frame)).unwrap();
+            let visible = terminal.backend().cursor_visible();
+            visible.then(|| terminal.get_cursor_position().unwrap())
+        };
+        let mut app = App::new().unwrap();
+        open_with_keys(&mut app);
+        typed(&mut app, "cl");
+        assert_eq!(cursor(&mut app), Some(Position::new(8, 3)));
+        key(&mut app, KeyCode::Esc);
+        ctrl(&mut app, 'u');
+        typed(&mut app, "/config");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(cursor(&mut app), None);
+    }
+
+    #[test]
+    fn clicking_the_model_label_opens_the_model_page() {
         let mut app = App::new().unwrap();
         bottom_row(&mut app, 80);
         assert!(app.model_label.contains(Position::new(5, 23)));
         mouse(&mut app, MouseEventKind::Moved, 5, 23);
         assert_eq!(app.pointer, Pointer::Hand);
+        typed(&mut app, "a draft");
         click(&mut app, 5, 23);
-        assert!(app.picker.is_some());
-        let rows = screen(&mut app, 80, 24);
-        assert!(rows[16].starts_with("╭ Switch model ─"), "{rows:#?}");
-        // The release that opened it didn't also pick the row now under the mouse
-        assert!(app.picker.is_some());
+        assert_eq!(page(&mut app).as_deref(), Some("Model"));
         assert_eq!(app.model.name(), "deepseek/deepseek-flash");
+        // Nothing to go back to: Esc closes, and the box is as it was
+        assert!(note(&mut app).ends_with("Esc close"));
+        key(&mut app, KeyCode::Esc);
+        assert!(modal(&mut app).is_empty());
+        assert_eq!(draft(&app), "a draft");
+        // With the command list open it goes back there
+        ctrl(&mut app, 'u');
+        typed(&mut app, "/");
+        click(&mut app, 5, 23);
+        assert!(note(&mut app).ends_with("Esc back"));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.model.name(), "deepseek/deepseek-v4-pro");
+        assert_eq!(draft(&app), "");
     }
 
     #[test]
-    fn a_short_terminal_still_shows_the_title_a_row_and_the_keys() {
-        for height in [3, 5, 8] {
+    fn a_small_terminal_still_shows_the_page_and_a_row() {
+        for (width, height) in [(80, 5), (80, 8), (30, 8), (24, 24)] {
             let mut app = App::new().unwrap();
             open_with_keys(&mut app);
-            let rows = screen(&mut app, 80, height);
-            let title = row_of(&rows, "Switch model") as usize;
+            let rows = screen(&mut app, width, height);
+            assert!(rows.iter().any(|r| r.contains(" Model ")), "{rows:#?}");
             assert!(
-                rows[title + 1].contains("› ● deepseek"),
-                "{height}: {rows:#?}"
-            );
-            assert!(
-                rows[height as usize - 1].contains("Enter switch"),
-                "{height}: {rows:#?}"
-            );
-            // The panel gets what's left above the message area's 3 rows, but never less than 3 rows itself
-            assert_eq!(
-                title,
-                height as usize - (height as usize - 3).max(3),
-                "{height}: {rows:#?}"
+                rows.iter()
+                    .any(|r| r.contains("●") && r.contains("deepseek")),
+                "{rows:#?}"
             );
             // Moving the cursor keeps it in view, even with a single row
             key(&mut app, KeyCode::Down);
-            let rows = screen(&mut app, 80, height);
-            assert!(
-                rows.iter()
-                    .any(|row| row.contains("› ") && row.contains("deepseek-v4-pro")),
-                "{height}: {rows:#?}"
-            );
+            let rows = screen(&mut app, width, height);
+            assert!(rows.iter().any(|r| r.contains("deepseek-v4-")), "{rows:#?}");
         }
     }
 
@@ -3120,7 +3409,7 @@ mod tests {
     fn slash_model_with_a_name_still_switches_directly() {
         let mut app = App::new().unwrap();
         send(&mut app, "/model anthropic/claude-opus-5-5");
-        assert!(app.picker.is_none());
+        assert_eq!(page(&mut app), None);
         assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
         let text = screen(&mut app, 80, 24).join("\n");
         assert!(
@@ -3252,7 +3541,7 @@ mod tests {
         mouse(&mut app, MouseEventKind::Moved, label.x, label.y);
         assert_eq!(app.pointer, Pointer::Arrow);
         click(&mut app, label.x, label.y);
-        assert!(app.picker.is_none());
+        assert!(app.page.is_none());
         // The input box's top border can't be dragged through it
         let border = Position::new(6, 9);
         assert!(app.input.on_top_border(border) && app.command_popup.contains(border));
@@ -3266,7 +3555,7 @@ mod tests {
         mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 10, 7);
         assert!(!app.input.is_resizing());
         assert_eq!(app.input.height(80, 20), 7);
-        assert!(app.picker.is_none() && app.input.command_line() == Some("/"));
+        assert!(app.page.is_none() && app.input.command_line() == Some("/"));
     }
 
     #[test]
@@ -3323,54 +3612,36 @@ mod tests {
 
     #[test]
     fn tab_chooses_a_command_like_enter() {
-        let mut app = App::new().unwrap();
-        // /model opens the model picker, the same one the label and a bare "/model" open
-        typed(&mut app, "/mo");
-        key(&mut app, KeyCode::Tab);
-        assert!(app.picker.is_some());
-        assert_eq!(app.input.command_line(), Some(""));
-        assert!(screen(&mut app, 80, 24).join("\n").contains("Switch model"));
-        key(&mut app, KeyCode::Esc);
-        // /effort opens the effort picker
-        typed(&mut app, "/ef");
-        key(&mut app, KeyCode::Tab);
-        assert!(app.picker.is_some());
-        assert!(
-            screen(&mut app, 80, 24)
-                .join("\n")
-                .contains("Thinking effort")
-        );
-        key(&mut app, KeyCode::Esc);
-        // A command without a picker runs
-        typed(&mut app, "/con");
-        key(&mut app, KeyCode::Tab);
-        assert!(
-            screen(&mut app, 140, 50)
-                .join("\n")
-                .contains("Startup model")
-        );
+        for (line, title) in [("/mo", "Model"), ("/ef", "Effort"), ("/con", "Config")] {
+            let mut app = App::new().unwrap();
+            typed(&mut app, line);
+            key(&mut app, KeyCode::Tab);
+            assert_eq!(page(&mut app).as_deref(), Some(title));
+            // The command's name isn't filled in
+            assert_eq!(draft(&app), line);
+        }
     }
 
     #[test]
-    fn effort_popup_uses_supported_levels_and_the_session_choice() {
+    fn effort_page_uses_supported_levels_and_the_session_choice() {
         let (mut app, _dir) = app_with_plain_model();
         typed(&mut app, "/effort");
         key(&mut app, KeyCode::Enter);
-        assert_eq!(app.toast.text(), Some("plain has no effort setting"));
-        assert!(app.picker.is_none());
+        assert_eq!(note(&mut app), "✗ plain has no effort setting");
+        assert_eq!(page(&mut app), None);
+        ctrl(&mut app, 'u');
 
         use_model(&mut app, "anthropic/claude-opus-5-5");
         typed(&mut app, "/effort");
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_some());
+        assert_eq!(page(&mut app).as_deref(), Some("Effort"));
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.text(), Some("Effort: xhigh"));
         assert_eq!(registry_effort(&app), Some("high"));
         typed(&mut app, "/effort");
         key(&mut app, KeyCode::Enter);
-        let text = screen(&mut app, 80, 24).join("\n");
-        assert!(text.contains("› ● xhigh"), "{text}");
+        assert_eq!(on_bar(&mut app), "●  xhigh");
         assert!(app.client.history().is_empty() && app.running.is_none());
     }
 
@@ -3387,11 +3658,14 @@ mod tests {
             app.inputs.entries().last().map(String::as_str),
             Some("/config")
         );
-        // A command that takes arguments runs without: /model opens the picker
+        key(&mut app, KeyCode::Esc);
+        ctrl(&mut app, 'u');
+        // A command that takes arguments runs without: /model opens its page
         typed(&mut app, "/mo");
         key(&mut app, KeyCode::Enter);
-        assert!(app.picker.is_some());
+        assert_eq!(page(&mut app).as_deref(), Some("Model"));
         key(&mut app, KeyCode::Esc);
+        ctrl(&mut app, 'u');
         // Arguments typed by hand still run "/model <name>"
         send(&mut app, "/model deepseek/deepseek-v4-pro");
         assert_eq!(app.model.name(), "deepseek/deepseek-v4-pro");
@@ -3459,15 +3733,11 @@ mod tests {
             ["agent  model", "agent  mcp", "thread  resume"]
         );
 
-        // With the picker open (/model typed, then the picker filled from the label)
+        // Behind a page the list isn't there for the mouse
         let mut app = App::new().unwrap();
         typed(&mut app, "/");
-        app.open_picker();
-        let rows = screen(&mut app, 80, 24);
-        assert!(
-            !rows.iter().any(|row| row.contains("Command Palette")),
-            "{rows:#?}"
-        );
+        app.open_models().unwrap();
+        assert_eq!(page(&mut app).as_deref(), Some("Model"));
         assert!(!app.command_popup.contains(Position::new(3, 10)));
 
         // During approval: keys go to the panel and the popup isn't drawn
@@ -3504,14 +3774,13 @@ mod tests {
                 .join("\n")
                 .contains("Startup model")
         );
-        assert!(popup_rows(&mut app).is_empty());
         assert_ne!(app.pointer, Pointer::Hand);
-        // /model opens its picker, as Enter and Tab do
-        typed(&mut app, "/");
+        key(&mut app, KeyCode::Esc);
         let model = popup_row_of(&mut app, "model");
         click(&mut app, 6, model);
-        assert!(app.picker.is_some());
-        assert_eq!(app.input.command_line(), Some(""));
+        // The release that opened it didn't also choose the row now under the mouse
+        assert_eq!(page(&mut app).as_deref(), Some("Model"));
+        assert_eq!(app.model.name(), "deepseek/deepseek-flash");
     }
 
     fn send_usage(tx: &UnboundedSender<AgentEvent>, usage: Usage) {
@@ -3875,25 +4144,29 @@ mod tests {
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Backspace);
 
-        // /skills prints loaded skills with source, path, and shadowed duplicates, staying out of history
+        // /skills shows loaded skills with source, path, and shadowed duplicates, adding nothing to the messages
+        let before = app.messages.dump();
         send(&mut app, "/skills");
         assert!(app.client.history().is_empty());
-        let text = screen(&mut app, 180, 40).join("\n");
-        assert!(text.contains("Loaded skills (1):"), "{text}");
-        assert!(text.contains("/review"), "{text}");
-        assert!(text.contains("project .capy"), "{text}");
-        assert!(text.contains("also in user ~/.claude"), "{text}");
-        assert!(text.contains("shadowed"), "{text}");
-        assert!(
-            text.contains(
-                &home
-                    .path()
-                    .join(".claude/skills/review/SKILL.md")
-                    .display()
-                    .to_string()
-            ),
-            "{text}"
-        );
+        assert_eq!(app.messages.dump(), before);
+        // Paths wrap in the box: compare without the breaks
+        let mut shown: String = String::new();
+        for line in &modal(&mut app)[1..12] {
+            shown += line.trim_end_matches(['│', '█']).trim();
+        }
+        for text in [
+            "1 skill loaded",
+            "/review",
+            "project .capy",
+            "also in user ~/.claude",
+        ] {
+            assert!(shown.contains(text), "{shown}");
+        }
+        assert!(shown.contains("shadowed"), "{shown}");
+        let path = home.path().join(".claude/skills/review/SKILL.md");
+        let path = path.display().to_string().replace([' ', '-'], "");
+        assert!(shown.replace([' ', '-'], "").contains(&path), "{shown}");
+        key(&mut app, KeyCode::Esc);
 
         // Typing /review with args expands SKILL.md body + folder path into model history
         send(&mut app, "/review src/main.rs");
@@ -4018,14 +4291,10 @@ mod tests {
         let mut app = threaded_app(model, &store, None);
         // Nothing to resume yet
         send(&mut app, "/resume");
-        assert!(app.thread_picker.is_some());
-        assert!(
-            screen(&mut app, 100, 30)
-                .join("\n")
-                .contains("no threads in this project yet")
-        );
+        assert_eq!(page(&mut app).as_deref(), Some("Resume"));
+        assert_eq!(modal(&mut app)[3], "no threads in this project yet");
         key(&mut app, KeyCode::Esc);
-        assert!(app.thread_picker.is_none());
+        assert!(modal(&mut app).is_empty());
 
         send(&mut app, "say hello");
         finish_turn(&mut app);
@@ -4041,14 +4310,10 @@ mod tests {
         assert!(!store.is_live(id));
 
         send(&mut app, "/resume");
-        let rows = screen(&mut app, 100, 30).join("\n");
-        assert!(rows.contains("Resume a thread"), "{rows}");
-        assert!(
-            rows.contains(&id.short()) && rows.contains("say hello"),
-            "{rows}"
-        );
+        assert_eq!(on_bar(&mut app), "just now   say hello");
+        assert!(note(&mut app).starts_with(&format!("{} · ", id.short())));
         key(&mut app, KeyCode::Enter);
-        assert!(app.thread_picker.is_none());
+        assert_eq!(page(&mut app), None);
         assert_eq!(app.messages.dump(), first);
         assert_eq!(app.thread, Some((id, true)));
         assert_eq!(
@@ -4057,11 +4322,7 @@ mod tests {
         );
         // The current thread is marked, and choosing it again changes nothing
         send(&mut app, "/resume");
-        assert!(
-            screen(&mut app, 100, 30)
-                .join("\n")
-                .contains(&format!("● {}", id.short()))
-        );
+        assert_eq!(on_bar(&mut app), "●  just now   say hello");
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.text(), Some("Already in this thread"));
         // /resume ID works too
@@ -4076,7 +4337,7 @@ mod tests {
         for command in ["/new", "/resume"] {
             send(&mut app, command);
             assert_eq!(app.toast.text(), Some("Wait until this reply finishes"));
-            assert!(app.thread_picker.is_none());
+            assert_eq!(page(&mut app), None);
             assert_eq!(app.thread.map(|(t, _)| t), Some(id));
         }
         key(&mut app, KeyCode::Esc);
@@ -4093,16 +4354,24 @@ mod tests {
         let (id, _) = owner.thread.unwrap();
 
         let mut other = threaded_app(model, &store, None);
-        send(&mut other, "/resume");
-        assert!(screen(&mut other, 100, 30).join("\n").contains("in use"));
+        typed(&mut other, "/res");
         key(&mut other, KeyCode::Enter);
+        assert!(note(&mut other).ends_with(" · in use"));
+        key(&mut other, KeyCode::Enter);
+        // On the page, which stays open
         assert_eq!(
-            other.toast.text().map(str::to_string),
-            Some(format!(
-                "thread {} is in use by another capy process",
-                id.short()
-            ))
+            note(&mut other),
+            format!("✗ thread {} is in use by another capy process", id.short())
         );
+        assert_eq!(page(&mut other).as_deref(), Some("Resume"));
+        assert!(other.toast.text().is_none());
         assert_eq!(other.thread, None);
+        // Once it's free, Enter opens it: the palette closes, the text typed for it included
+        owner.client.close_blocking();
+        drop(owner);
+        key(&mut other, KeyCode::Enter);
+        assert_eq!(other.thread, Some((id, true)));
+        assert!(modal(&mut other).is_empty());
+        assert_eq!(draft(&other), "");
     }
 }

@@ -21,7 +21,6 @@ use anyhow::Context as _;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use super::commands;
 use super::input::Draft;
 use super::messages::{Role, View};
 use super::toast::ToastKind;
@@ -119,19 +118,10 @@ pub fn discard(file: &Path) {
 }
 
 impl App {
-    /// Enter with `/update` as the input box's first line. The rest of the box is a draft, not part of the command:
-    /// it stays, and goes along to the new version. Returns false if that's not what is in the box
-    pub(super) fn update_line(&mut self) -> bool {
-        if !self.input.first_line_is(commands::UPDATE) {
-            return false;
-        }
-        // Refused during a turn: the line stays, to press Enter again afterwards
-        if self.cannot_restart().is_none() || self.updates.staged().is_none() {
-            self.input.remove_first_line();
-            self.inputs.record(commands::UPDATE);
-        }
-        self.update_and_restart();
-        true
+    /// Why `/update` has to wait. With nothing staged it doesn't: it says so
+    pub(super) fn cannot_update_yet(&self) -> Option<&'static str> {
+        self.cannot_restart()
+            .filter(|_| self.updates.staged().is_some())
     }
 
     /// Why this client can't restart now
@@ -144,25 +134,21 @@ impl App {
         }
     }
 
-    /// `/update`, or a click on the update label: leave the TUI to restart into the staged version
-    pub(super) fn update_and_restart(&mut self) {
+    /// `/update`, or a click on the update label: leave the TUI to restart into the staged version. A draft in the input
+    /// box goes along
+    pub(super) fn update_and_restart(&mut self) -> Result<(), String> {
         let Some(version) = self.updates.staged() else {
-            let text = self.updates.nothing_staged();
-            return self.toast.show(ToastKind::Error, text);
+            return Err(self.updates.nothing_staged());
         };
         if let Some(why) = self.cannot_restart() {
-            return self.toast.show(ToastKind::Error, why);
+            return Err(why.to_string());
         }
-        match self.prepare_restart(&version) {
-            Ok(restart) => {
-                self.restart = Some(restart);
-                self.exit = true;
-            }
-            Err(e) => self.toast.show(
-                ToastKind::Error,
-                format!("Couldn't restart into capy {version}: {e:#}"),
-            ),
-        }
+        let restart = self
+            .prepare_restart(&version)
+            .map_err(|e| format!("Couldn't restart into capy {version}: {e:#}"))?;
+        self.restart = Some(restart);
+        self.exit = true;
+        Ok(())
     }
 
     /// Everything that can fail while the TUI is still up: does the new version start, can the state be written

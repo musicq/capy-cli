@@ -246,7 +246,7 @@ pipes and an exit-and-respawn upgrade can come later.
 | `ui/*` | client | `App` drops `history`, `prompt`, `skills`, `registry`, `usage` and the agent task. It holds a `Client`. |
 | `ui/turn.rs` | client | Consumes protocol events instead of `AgentEvent`. |
 | `ui/history.rs` (input history) | client | None. It is a per-terminal convenience. |
-| `ui/model_picker.rs`, `usage_meter.rs` | client | Rows come from `models.list` and the thread snapshot. |
+| `ui/palette/picker.rs`, `usage_meter.rs` | client | Rows come from `models.list` and the thread snapshot. |
 | `/config`, `/skills`, `/mcp` | client asks daemon | `info.get` returns the markdown. The daemon's view is the one in effect. |
 | `headless.rs` (print-mode branch) | client | Drives a `Client` on an embedded or background daemon. |
 | `cli.rs`, `main.rs` | both | Dispatch to TUI, `-p`, `daemon`, `threads`, `update`. |
@@ -562,7 +562,7 @@ daemon → client   {"event":"tool_result","seq":41,"data":{…}}       durable 
 | `turn.cancel` | | `{}`. No-op when idle. |
 | `approval.answer` | `approval_id`, `allow` | `{}`. Error `stale` if already answered or the turn ended. |
 | `thread.set_model` | `model`, `effort`, `save` | `{model, effort, key}` with `key` = `found`, `ant_login` or `missing`. Errors: `busy`, `unknown_model`, `bad_effort`. `save: true` also writes `config.toml` (the TUI sets it, `-p` does not). |
-| `models.list` | | Rows for the picker: provider, id, effort, efforts, vision, key status. Never a key. |
+| `models.list` | | Rows for the model page: provider, id, effort, efforts, vision, key status. Never a key. |
 | `info.get` | `topic`: `config`, `skills`, `mcp` | `{markdown}` |
 | `daemon.status` | | Version, pid, uptime, state, attached clients, pending upgrade, MCP server states. |
 | `daemon.upgrade` | `exe`, `allow_downgrade` | `{scheduled: true}`. Applies at the next idle point. |
@@ -882,8 +882,9 @@ point: the daemon upgrades at idle and restarts its MCP servers. G4 then reads
 5. The daemon sees a newer client in `hello` and switches at its next idle
    point. The client shows a toast then: `Background process updated to 0.4.0`.
 
-Not restored: output of local commands in the message area (`/config`,
-`/skills`), since it was never part of the thread.
+Not restored: output of local commands in the message area (such as
+`/model NAME`), since it was never part of the thread, and an open page of the
+command palette.
 
 If the user ignores the label, the next `capy` they start is the new version
 anyway, because the launcher follows `current`.

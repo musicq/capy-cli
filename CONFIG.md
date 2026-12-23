@@ -228,11 +228,15 @@ Frontmatter rules (per the Agent Skills specification):
   the command palette that `/` opens, where skills appear after built-in
   commands). Capy sends the
   skill's `SKILL.md` body, its folder path, and your arguments to the model
-  while keeping the short `/<skill-name> [args]` line on screen. Built-in
+  while keeping the short `/<skill-name> [args]` line on screen. A skill picked
+  from the palette is sent without arguments, and text on the lines below the
+  command stays in the input box. Built-in
   command names (`/model`, `/effort`, `/config`, `/skills`, `/md`) always win
   over skills with the same name.
 - **Inspect loaded skills**: Run `/skills` to list every loaded skill with its
-  source label, path, and any shadowed lower-precedence copies.
+  source label, path, and any shadowed lower-precedence copies. Like `/config`
+  and `/mcp`, it opens in the command palette and adds nothing to the
+  conversation: ↑↓ and PageUp/PageDown scroll, dragging copies, Esc leaves.
 
 ## MCP servers
 
@@ -323,7 +327,7 @@ persist = true    # false: new threads are not written to disk and can't be resu
   root, else the working directory). `capy -r ID` (`--resume`) opens one by
   id or a unique prefix of it; `capy -r` alone opens a list to choose from.
 - In the TUI, `/resume` lists this project's threads (type to filter, Enter
-  opens, Esc cancels) and `/resume ID` opens one directly. `/new` starts a
+  opens, Esc leaves) and `/resume ID` opens one directly. `/new` starts a
   fresh thread. Neither works while a reply is running. The header shows the
   current thread's short id.
 - `capy threads` lists this project's threads, newest first; `--all` lists
@@ -405,7 +409,7 @@ the version.
 Click the label or type `/update` to restart into the new version in the same
 terminal. The thread opens again with your draft, attached images, scroll
 position, open tool rows, input box height and usage display. The output of
-local commands such as `/config` is not restored.
+local commands such as `/model NAME` is not restored.
 
 - To keep a draft, click the label, or type `/update` on a line of its own
   above the draft.

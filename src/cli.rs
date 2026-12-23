@@ -78,7 +78,7 @@ pub struct Cli {
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub continue_thread: bool,
 
-    /// Open the thread with this id (a unique prefix is enough). Without an id the TUI shows a picker
+    /// Open the thread with this id (a unique prefix is enough). Without an id the TUI shows the threads to choose from
     #[arg(
         short = 'r',
         long,
@@ -155,7 +155,7 @@ pub enum Launch {
     Continue,
     /// This thread (`-r ID`)
     Resume(String),
-    /// A new thread with the `/resume` picker open (`-r` alone)
+    /// A new thread with the `/resume` page open (`-r` alone)
     Pick,
     /// This thread, in its own directory (`capy attach ID`)
     Attach(String),

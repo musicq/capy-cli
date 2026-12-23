@@ -84,7 +84,7 @@ pub enum Command {
         #[serde(default)]
         save: bool,
     },
-    /// The rows of the model picker
+    /// The rows of the model page
     #[serde(rename = "models.list")]
     ModelsList,
     /// Markdown for `/config`, `/skills`, `/mcp`: the session's view is the one in effect
@@ -514,7 +514,7 @@ pub enum Show {
     Message,
 }
 
-/// A model as clients show it: the label, the picker, the effort popup
+/// A model as clients show it: the label, the model and effort pages
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub provider: String,

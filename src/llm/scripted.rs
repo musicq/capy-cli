@@ -806,7 +806,7 @@ mod tests {
         assert!(
             registry
                 .describe()
-                .contains(&format!("Startup model `{name}`"))
+                .contains(&format!("*Startup model*  `{name}`"))
         );
         // config.toml can't name the protocol
         for api in ["scripted", "Scripted"] {

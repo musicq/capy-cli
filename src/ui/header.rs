@@ -41,7 +41,7 @@ pub const LAST_FRAME: u8 = FRAMES - 1;
 pub const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 
 /// The hint line, as (key, what it does). The keys match the real bindings: Up/Down recall earlier inputs,
-/// /model opens the model picker
+/// /model opens the model page
 const HINTS_FULL: &[(&str, &str)] = &[("↑↓", "history"), ("/model", "switch model")];
 /// Shorter hints for terminals narrower than 58 columns
 const HINTS_SHORT: &[(&str, &str)] = &[("↑↓", "history"), ("/model", "")];

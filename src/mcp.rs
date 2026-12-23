@@ -37,6 +37,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
+use crate::info::{BREAK, code};
 use crate::llm::{ToolCall, ToolResult, ToolSpec};
 pub use config::{Approval, ServerConfig, Transport};
 
@@ -418,41 +419,46 @@ impl Mcp {
                 self.path
             );
         }
-        let mut text = format!("MCP servers in `{}`\n", self.path);
+        let mut text = format!("*Servers in {}*", code(&self.path));
         for server in &self.servers {
             let config = &server.config;
             let transport = match &config.transport {
-                Transport::Stdio { command, .. } => format!("stdio `{}`", program_name(command)),
-                Transport::Http { url, .. } => format!("HTTP `{}`", origin(url)),
-            };
-            let state = match &*lock(&server.state) {
-                State::Disabled => "disabled".to_string(),
-                State::Connecting => "connecting…".to_string(),
-                State::Connected { peer, .. } if peer.is_transport_closed() => {
-                    "disconnected (restart capy to reconnect)".to_string()
+                Transport::Stdio { command, .. } => {
+                    format!("stdio {}", code(program_name(command)))
                 }
+                Transport::Http { url, .. } => format!("HTTP {}", code(&origin(url))),
+            };
+            // The state, and what there is to say about it on a line of its own
+            let (state, more) = match &*lock(&server.state) {
+                State::Disabled => ("*disabled*".to_string(), None),
+                State::Connecting => ("connecting…".to_string(), None),
+                State::Connected { peer, .. } if peer.is_transport_closed() => (
+                    "**disconnected** (restart capy to reconnect)".to_string(),
+                    None,
+                ),
                 State::Connected { tools, .. } => {
                     let n = tools.len();
                     let noun = if n == 1 { "tool" } else { "tools" };
-                    let mut shown: Vec<_> = tools.iter().take(20).map(String::as_str).collect();
+                    let shown: Vec<_> = tools.iter().take(20).map(|tool| code(tool)).collect();
                     let more = n.saturating_sub(shown.len());
                     let more = if more > 0 {
                         format!(" and {more} more")
                     } else {
                         String::new()
                     };
-                    if shown.is_empty() {
-                        shown.push("none");
-                    }
-                    format!("connected, {n} {noun} ({}{more})", shown.join(", "))
+                    let tools = (n > 0).then(|| format!("{}{more}", shown.join(", ")));
+                    (format!("**connected**, {n} {noun}"), tools)
                 }
-                State::Failed(reason) => format!("failed: {reason}"),
+                State::Failed(reason) => ("**failed**".to_string(), Some(code(reason))),
             };
             text.push_str(&format!(
-                "\n- `{}` — {transport} — approval: {} — {state}",
-                config.name,
+                "\n\n**{}**  {state}{BREAK}*{transport} · approval: {}*",
+                code(&config.name),
                 config.approval.as_str()
             ));
+            if let Some(more) = more {
+                text.push_str(&format!("{BREAK}{more}"));
+            }
         }
         text
     }
@@ -986,12 +992,10 @@ mod tests {
 
         let status = mcp.status();
         assert!(
-            status.contains("- `fake` — stdio `fake_mcp_server"),
+            status.contains("**`fake`**  **connected**, 6 tools  \n*stdio `fake_mcp_server"),
             "{status}"
         );
-        assert!(
-            status.contains("connected, 6 tools (echo, fail, picture, env, slow, dotted.name)")
-        );
+        assert!(status.contains("`echo`, `fail`, `picture`, `env`, `slow`, `dotted.name`"));
         assert!(status.contains("approval: ask") && status.contains("approval: allow"));
         assert!(!status.contains("value-1234"));
 
@@ -1113,17 +1117,15 @@ mod tests {
 
         let status = mcp.status();
         assert!(
-            status.contains("- `off` — stdio `never-run` — approval: ask — disabled"),
+            status.contains("**`off`**  *disabled*  \n*stdio `never-run` · approval: ask*"),
             "{status}"
         );
-        assert!(
-            status.contains("- `refused` — HTTP `http://127.0.0.1:9` — approval: ask — failed: ")
-        );
-        assert!(
-            status.contains(
-                "- `stuck` — stdio `sleep` — approval: ask — failed: no answer within 1s"
-            )
-        );
+        assert!(status.contains(
+            "**`refused`**  **failed**  \n*HTTP `http://127.0.0.1:9` · approval: ask*  \n`"
+        ));
+        assert!(status.contains(
+            "**`stuck`**  **failed**  \n*stdio `sleep` · approval: ask*  \n`no answer within 1s"
+        ));
         for secret in ["URLSECRET", "HEADERSECRET", "/mcp"] {
             assert!(!status.contains(secret), "{status}");
         }

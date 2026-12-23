@@ -4,15 +4,14 @@
 use std::ops::Range;
 
 use super::messages::Role;
-use super::model_picker::ModelPicker;
-use super::toast::ToastKind;
+use super::palette::{Page, Picker};
 use super::{App, MARKDOWN_DEMO};
 use crate::session::{SkillInfo, Topic};
 
 /// The category of every skill in the command palette
 const SKILL_CATEGORY: &str = "skill";
 
-/// `/update`. App handles it before a message is sent, so that a draft below it stays (see restart.rs)
+/// `/update`. Whether it can run now is for restart.rs to say
 pub const UPDATE: &str = "/update";
 
 pub struct Command {
@@ -25,11 +24,16 @@ pub struct Command {
     /// Whether the popup lists it. /md is a development demo: it runs when typed, but isn't offered
     listed: bool,
     /// Whether it takes arguments when typed by hand ("/model anthropic/claude-opus-5-5", "/effort max").
-    /// The popup never lists arguments: choosing /model or /effort there opens its picker
+    /// The popup never lists arguments: choosing /model or /effort there opens its page
     takes_args: bool,
+    /// Whether it only looks, and so also runs while a reply is running
+    pub during_reply: bool,
+    /// Whether it opens a page of the command palette when it has no arguments
+    pub has_page: bool,
     /// Run it. The arguments are the trimmed text after the name, None when there are none;
-    /// text is the whole message as typed, for commands that echo it into the message area
-    run: fn(&mut App, Option<&str>, String),
+    /// text is the whole command as typed, for commands that echo it into the message area.
+    /// An error says why nothing happened; whoever ran it shows it, in the palette when it's open
+    run: fn(&mut App, Option<&str>, String) -> Result<(), String>,
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -39,6 +43,8 @@ pub const COMMANDS: &[Command] = &[
         description: "Start a new thread",
         listed: true,
         takes_args: false,
+        during_reply: false,
+        has_page: false,
         run: |app, _, _| app.new_thread(),
     },
     Command {
@@ -47,8 +53,10 @@ pub const COMMANDS: &[Command] = &[
         description: "Resume an earlier thread",
         listed: true,
         takes_args: true,
+        during_reply: false,
+        has_page: true,
         run: |app, args, _| match args {
-            None => app.open_thread_picker(),
+            None => app.open_threads(),
             Some(prefix) => app.resume_by_prefix(prefix),
         },
     },
@@ -58,6 +66,8 @@ pub const COMMANDS: &[Command] = &[
         description: "Switch model",
         listed: true,
         takes_args: true,
+        during_reply: false,
+        has_page: true,
         run: run_model,
     },
     Command {
@@ -66,6 +76,8 @@ pub const COMMANDS: &[Command] = &[
         description: "Change thinking effort",
         listed: true,
         takes_args: true,
+        during_reply: false,
+        has_page: true,
         run: run_effort,
     },
     Command {
@@ -74,11 +86,9 @@ pub const COMMANDS: &[Command] = &[
         description: "List loaded skills",
         listed: true,
         takes_args: false,
-        run: |app, _, text| {
-            app.messages.push_local(Role::User, text);
-            let markdown = app.info(Topic::Skills);
-            app.messages.push_local(Role::Assistant, markdown);
-        },
+        during_reply: true,
+        has_page: true,
+        run: |app, _, _| app.open_info("Skills", Topic::Skills),
     },
     Command {
         name: "/mcp",
@@ -86,11 +96,9 @@ pub const COMMANDS: &[Command] = &[
         description: "Show MCP servers and tools",
         listed: true,
         takes_args: false,
-        run: |app, _, text| {
-            app.messages.push_local(Role::User, text);
-            let markdown = app.info(Topic::Mcp);
-            app.messages.push_local(Role::Assistant, markdown);
-        },
+        during_reply: true,
+        has_page: true,
+        run: |app, _, _| app.open_info("MCP", Topic::Mcp),
     },
     Command {
         name: "/config",
@@ -98,11 +106,9 @@ pub const COMMANDS: &[Command] = &[
         description: "Show config and key sources",
         listed: true,
         takes_args: false,
-        run: |app, _, text| {
-            app.messages.push_local(Role::User, text);
-            let markdown = app.info(Topic::Config);
-            app.messages.push_local(Role::Assistant, markdown);
-        },
+        during_reply: true,
+        has_page: true,
+        run: |app, _, _| app.open_info("Config", Topic::Config),
     },
     Command {
         name: UPDATE,
@@ -110,6 +116,8 @@ pub const COMMANDS: &[Command] = &[
         description: "Restart into a new version",
         listed: true,
         takes_args: false,
+        during_reply: false,
+        has_page: false,
         run: |app, _, _| app.update_and_restart(),
     },
     Command {
@@ -118,10 +126,13 @@ pub const COMMANDS: &[Command] = &[
         description: "Markdown rendering demo",
         listed: false,
         takes_args: false,
+        during_reply: false,
+        has_page: false,
         run: |app, _, text| {
             app.messages.push_local(Role::User, text);
             app.messages
                 .push_local(Role::Assistant, MARKDOWN_DEMO.to_string());
+            Ok(())
         },
     },
 ];
@@ -146,40 +157,40 @@ pub fn parse(text: &str) -> Option<(&'static Command, Option<&str>)> {
 }
 
 /// Run a parsed command
-pub fn run(app: &mut App, command: &Command, args: Option<&str>, text: String) {
+pub fn run(
+    app: &mut App,
+    command: &Command,
+    args: Option<&str>,
+    text: String,
+) -> Result<(), String> {
     (command.run)(app, args, text)
 }
 
-/// /model without a name opens the picker and adds nothing to the conversation; with a name it switches directly
-fn run_model(app: &mut App, args: Option<&str>, text: String) {
+/// /model without a name opens its page and adds nothing to the conversation; with a name it switches directly
+fn run_model(app: &mut App, args: Option<&str>, text: String) -> Result<(), String> {
     match args.and_then(|args| args.split_whitespace().next()) {
-        None => app.open_picker(),
+        None => app.open_models(),
         Some(name) => {
             app.messages.push_local(Role::User, text);
             app.switch_model(name);
+            Ok(())
         }
     }
 }
 
-/// Open the effort picker or apply a level directly. Both stay out of the conversation.
-fn run_effort(app: &mut App, args: Option<&str>, _text: String) {
+/// Open the effort page or apply a level directly. Both stay out of the conversation.
+fn run_effort(app: &mut App, args: Option<&str>, _text: String) -> Result<(), String> {
     let levels = app.effort_levels();
     let Some(current) = app.model.effort else {
-        app.toast.show(
-            ToastKind::Error,
-            format!("{} has no effort setting", app.model.id),
-        );
-        return;
+        return Err(format!("{} has no effort setting", app.model.id));
     };
-    match args {
-        None => app.picker = Some(ModelPicker::efforts(levels, current)),
-        Some(argument) => match levels.iter().copied().find(|&level| level == argument) {
-            Some(level) => app.confirm_effort(level),
-            None => app.toast.show(
-                ToastKind::Error,
-                format!("Unknown effort. Choose {}", levels.join(", ")),
-            ),
-        },
+    let Some(argument) = args else {
+        app.open_page(Page::Picker(Picker::efforts(levels, current)));
+        return Ok(());
+    };
+    match levels.iter().copied().find(|&level| level == argument) {
+        Some(level) => app.confirm_effort(level),
+        None => Err(format!("Unknown effort. Choose {}", levels.join(", "))),
     }
 }
 

@@ -15,7 +15,8 @@ use ratatui::widgets::Widget;
 use serde::{Deserialize, Serialize};
 
 use super::header::Header;
-use layout::{Document, Toggle, VisualLine};
+pub use layout::wrap;
+use layout::{Document, TextPos, Toggle, VisualLine};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
 use selection::{ClickCounter, Hit, Selection};
 
@@ -28,6 +29,8 @@ pub enum Role {
     Assistant,
     /// A tool call: what was called and how it went
     Tool,
+    /// The text of a command palette page, alone in a list of its own: no marker in front, and quieter markdown
+    Page,
 }
 
 pub struct Message {
@@ -157,9 +160,22 @@ pub struct MessageList {
     restore_scroll: Option<Scroll>,
     /// The capy header, drawn above the first message and scrolling away with the conversation
     header: Option<Header>,
+    /// It's text to read from the top: what is at the top stays there when the size changes, rather than the bottom
+    keeps_top: bool,
 }
 
 impl MessageList {
+    /// A page of the command palette: one text, shown from its top
+    pub fn page(markdown: String) -> Self {
+        let mut list = Self {
+            keeps_top: true,
+            restore_scroll: Some(Scroll::Header { line: 0 }),
+            ..Self::default()
+        };
+        list.messages.push(Message::new(Role::Page, markdown));
+        list
+    }
+
     /// Set what the header shows (a splash frame, the model after /model). Returns whether it changed;
     /// only then is the layout redone
     pub fn set_header(&mut self, header: Header) -> bool {
@@ -181,6 +197,7 @@ impl MessageList {
                     Role::User => "user",
                     Role::Assistant => "assistant",
                     Role::Tool => "tool",
+                    Role::Page => "page",
                 };
                 format!(
                     "{role} done={} fold={:?}: {}\n{}",
@@ -593,6 +610,33 @@ impl MessageList {
         self.selecting
     }
 
+    /// Whether the mouse is over the text
+    pub fn on_text(&self, pos: Position) -> bool {
+        self.text_area.contains(pos)
+    }
+
+    /// It isn't on screen any more: nothing for the mouse to hit, and a drag that was going on is over
+    pub fn hide(&mut self) {
+        self.text_area = Rect::default();
+        self.scrollbar = MessageScrollbar::default();
+        self.selection = None;
+        self.selecting = false;
+        self.next_autoscroll = None;
+    }
+
+    /// How far down it is scrolled. None when all of it fits
+    pub fn percent(&self) -> Option<u32> {
+        let max = u32::from(self.max_scroll());
+        (max > 0).then(|| u32::from(self.top()) * 100 / max)
+    }
+
+    /// The first text at or below the top of the screen
+    fn top_text(&self) -> Option<TextPos> {
+        let (_, doc) = self.layout.as_ref()?;
+        let lines = doc.lines.iter().skip(usize::from(self.top()));
+        lines.filter_map(VisualLine::text_start).next()
+    }
+
     /// How far it can scroll up = total lines - visible lines
     fn max_scroll(&self) -> u16 {
         self.total_lines.saturating_sub(self.page_height)
@@ -616,6 +660,8 @@ impl Widget for &mut MessageList {
         // 1 cell on each side, roughly lined up with the text in the input box
         let area = text_area.inner(Margin::new(1, 0));
         self.text_area = area;
+        let anchor =
+            (self.keeps_top && self.page_height > 0).then(|| (self.top(), self.top_text()));
 
         // Width changed (or never laid out): redo the layout
         // The text width follows from the full width, so it's enough as the cache key for the header too
@@ -633,6 +679,14 @@ impl Widget for &mut MessageList {
         // Width and height are only known now: record them, then fix a scroll_up that went too far
         self.total_lines = doc.lines.len() as u16;
         self.page_height = area.height;
+        if let Some((top, text)) = anchor {
+            // The line that has this text now; the very top stays the very top
+            let line = text.filter(|_| top > 0).and_then(|text| {
+                let starts = |line: &VisualLine| line.text_start().is_some_and(|at| at <= text);
+                doc.lines.iter().rposition(starts)
+            });
+            self.keep_top = Some(line.map_or(top, |line| line as u16));
+        }
         if let Some(top) = self.keep_top.take() {
             self.scroll_up = self.max_scroll().saturating_sub(top);
         }

@@ -1,7 +1,7 @@
 //! The current model, shown as a quiet label on the left of the input box's bottom border.
 //!
 //! It has the whole border row to itself. Hover shows the hand pointer, press and release both on it is a click,
-//! and clicking it opens the model picker like `/model` does.
+//! and clicking it opens the model page like `/model` does.
 //! It only gets plain strings, so it doesn't depend on the model table's types
 
 use ratatui::buffer::Buffer;

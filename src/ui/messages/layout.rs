@@ -129,18 +129,23 @@ impl Document {
     /// messages of the run get no lines and an empty text, so nothing hidden can be selected or copied
     pub fn build(messages: &[Message], width: u16) -> Self {
         let mut doc = Document::default();
-        // Width available for content = total width - the role marker/indent in front
-        let text_width = usize::from(width).saturating_sub(PREFIX_WIDTH);
         let mut msg_index = 0;
         // End (exclusive) of the opened fold being drawn: its rows are nested under the summary line
         let mut fold_end = 0;
         while let Some(msg) = messages.get(msg_index) {
+            // Width available for content = total width - the role marker/indent in front
+            let prefix = match msg.role {
+                Role::Page => 0,
+                _ => PREFIX_WIDTH,
+            };
+            let text_width = usize::from(width).saturating_sub(prefix);
             let mut builder = MessageBuilder::new(msg_index, &msg.role, text_width);
             // The first message after what this iteration draws
             let mut next = msg_index + 1;
             match msg.role {
                 Role::User => render_plain(&mut builder, &msg.text),
                 Role::Assistant => markdown::render(&mut builder, &msg.text),
+                Role::Page => markdown::render_page(&mut builder, &msg.text),
                 Role::Tool => match msg.fold {
                     Some(fold) => {
                         let run = &messages[msg_index..(msg_index + fold.len).min(messages.len())];
@@ -164,6 +169,10 @@ impl Document {
             // Hidden messages of a closed run: keep texts indexed by message
             doc.texts
                 .extend(std::iter::repeat_n(String::new(), next - msg_index - 1));
+            // A page is alone, and ends with its text
+            if matches!(msg.role, Role::Page) {
+                break;
+            }
             // An empty line between messages, tool calls included: rows packed tight were hard to tell apart.
             // It belongs to no message's text
             doc.lines.push(VisualLine {
@@ -564,6 +573,7 @@ impl MessageBuilder {
             Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             // Tool call: a diamond on the first line, results indented below
             Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
+            Role::Page => (("", Style::new()), ("", Style::new())),
         };
         MessageBuilder {
             msg,
