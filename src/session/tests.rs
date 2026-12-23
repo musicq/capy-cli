@@ -10,6 +10,7 @@ use crate::client::{Client, Update, embedded};
 use crate::llm::{self, scripted};
 use crate::proto::Hello;
 
+mod auto;
 mod background;
 mod compaction;
 mod context;
@@ -884,6 +885,7 @@ fn commands_and_events_have_the_protocol_shape() {
     assert_eq!(
         parsed,
         Event::TurnEnded {
+            reason: None,
             turn: 2,
             outcome: Outcome::Cancelled,
             error: None
@@ -1283,6 +1285,7 @@ fn an_interrupted_turn_is_repaired_when_the_thread_is_opened() {
     assert_eq!(
         replay[n - 1],
         Event::TurnEnded {
+            reason: None,
             turn: 1,
             outcome: Outcome::Interrupted,
             error: None

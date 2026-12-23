@@ -458,6 +458,7 @@ impl ThreadStore {
                 records.push(journal.tool_result(turn, &result, Some(Synthetic::Interrupted))?);
             }
             records.push(journal.append(RecordBody::TurnEnded {
+                reason: None,
                 turn,
                 outcome: TurnOutcome::Interrupted,
                 error: None,

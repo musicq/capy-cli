@@ -140,6 +140,8 @@ pub struct Plan {
     pub wanted_tokens: u32,
     /// The conversation can't be sent as it is
     pub as_text: bool,
+    /// The provider refused a request of this size
+    pub refused: Option<u64>,
     /// The provider refused the thinking in it, so it is left out
     pub without_thinking: bool,
 }

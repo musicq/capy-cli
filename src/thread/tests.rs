@@ -126,6 +126,7 @@ fn start_turn(journal: &mut Journal, turn: u64, text: &str) {
 fn end_turn(journal: &mut Journal, turn: u64) {
     journal
         .append(RecordBody::TurnEnded {
+            reason: None,
             turn,
             outcome: TurnOutcome::Completed,
             error: None,
@@ -464,6 +465,7 @@ fn an_unfinished_turn_gets_interrupted_results_and_an_end() {
     assert_eq!(
         tail[2],
         &RecordBody::TurnEnded {
+            reason: None,
             turn: 2,
             outcome: TurnOutcome::Interrupted,
             error: None
@@ -541,6 +543,7 @@ fn history_stays_valid_when_an_ended_turn_left_a_call_open() {
         .unwrap();
     journal
         .append(RecordBody::TurnEnded {
+            reason: None,
             turn: 1,
             outcome: TurnOutcome::Failed,
             error: Some("network".into()),
@@ -1020,6 +1023,7 @@ fn child_writes_a_thread_with_keys_in_the_environment() {
         .unwrap();
     journal
         .append(RecordBody::TurnEnded {
+            reason: None,
             turn: 1,
             outcome: TurnOutcome::Failed,
             error: Some("HTTP 401: invalid x-api-key".into()),

@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{
-    ApprovalPolicy, CommandError, CommandResult, ContextInfo, ErrorCode, Event, Response, Session,
+    ApprovalPolicy, CommandError, CommandResult, ContextInfo, ErrorCode, Event, Level, Response,
+    Room, Session, Show,
 };
 use crate::agent::Next;
 use crate::compact::{self, Parts, Plan, Trigger, TurnKind};
@@ -45,16 +46,39 @@ struct Measured {
     model: String,
 }
 
+/// Compacting without being told to
+#[derive(Default)]
+pub(super) struct Auto {
+    /// It doesn't free enough, or keeps failing. Until the user compacts, switches the model or opens the thread again
+    stopped: bool,
+    /// Failures in a row
+    failures: u8,
+    /// After one, the next try is when the window is this full, in percent
+    next: u64,
+}
+
+/// After so many failures in a row it stops
+const MAX_FAILURES: u8 = 3;
+/// How much fuller the window has to be for another try, in points
+const NEXT_TRY: u64 = 5;
+/// A turn doesn't go on after a failure when the window is this full, in percent
+const TOO_FULL: u64 = 95;
+
+/// What has to happen before the next request
+enum Due {
+    Nothing,
+    Compaction(Trigger),
+    /// The turn can't go on, and why
+    End(String),
+}
+
 impl Session {
     /// thread.compact
     pub(super) fn compact(&mut self, focus: Option<String>) -> CommandResult {
         if self.running.is_some() {
             return Err(CommandError::busy());
         }
-        let keep = compact::unanswered(&self.history, self.checkpoint);
-        let from = usize::from(self.checkpoint);
-        let replaced = &self.history[from..self.history.len() - keep];
-        if compact::estimate_all(replaced) < compact::LEAST_TO_REPLACE {
+        if self.replaced(Trigger::Manual) < compact::LEAST_TO_REPLACE {
             return Err(CommandError::new(
                 ErrorCode::NothingToCompact,
                 "Nothing to compact yet",
@@ -68,6 +92,88 @@ impl Session {
         Ok(Response::Turn { turn })
     }
 
+    /// How many messages at the end stay as they are: the user's, as long as they have no answer. When there is no room
+    /// it is only those of this turn. An earlier one may be what doesn't fit
+    fn keep(&self, trigger: Trigger) -> usize {
+        let keep = compact::unanswered(&self.history, self.checkpoint);
+        match (&self.running, trigger) {
+            (Some(running), Trigger::Overflow) => {
+                keep.min(self.history.len().saturating_sub(running.first_message))
+            }
+            _ => keep,
+        }
+    }
+
+    /// Tokens in the messages that a compaction would replace now, besides an earlier checkpoint
+    fn replaced(&self, trigger: Trigger) -> u64 {
+        let end = self.history.len() - self.keep(trigger);
+        let from = usize::from(self.checkpoint).min(end);
+        compact::estimate_all(&self.history[from..end])
+    }
+
+    /// The window's size, and how full it is in percent
+    fn fullness(&self) -> Option<(u64, u64)> {
+        let window = self.running_model().context_window?;
+        Some((window, self.used().0.saturating_mul(100) / window.max(1)))
+    }
+
+    /// The percentage for automatic compaction, while there is any
+    fn trigger(&self) -> Option<u8> {
+        let on = self.compaction.auto && !self.auto.stopped;
+        on.then_some(self.compaction.at)
+    }
+
+    fn due(&self) -> Due {
+        let Some(running) = &self.running else {
+            return Due::Nothing;
+        };
+        if running.room.full {
+            let model = &running.model.id;
+            return match self.compaction.auto {
+                false => Due::End(format!(
+                    "This conversation no longer fits {model}'s context window. Use /compact, or /new."
+                )),
+                true if running.room.compacted
+                    || self.replaced(Trigger::Overflow) < compact::LEAST_TO_REPLACE =>
+                {
+                    Due::End(self.does_not_fit())
+                }
+                true => Due::Compaction(Trigger::Overflow),
+            };
+        }
+        // Found out in the turn before. The size of the window may be unknown
+        let full = self.full && self.compaction.auto;
+        if full && self.replaced(Trigger::Overflow) >= compact::LEAST_TO_REPLACE {
+            return Due::Compaction(Trigger::Overflow);
+        }
+        let Some((at, (window, percent))) = self.trigger().zip(self.fullness()) else {
+            return Due::Nothing;
+        };
+        // With little to replace, what fills the window is something else
+        let least = compact::LEAST_TO_REPLACE.max(window / 10);
+        match percent >= self.auto.next.max(at.into()) && self.replaced(Trigger::Auto) >= least {
+            true => Due::Compaction(Trigger::Auto),
+            false => Due::Nothing,
+        }
+    }
+
+    /// Why the turn ends when even a compacted conversation is too long
+    fn does_not_fit(&self) -> String {
+        let model = &self.running_model().id;
+        let keep = self.keep(Trigger::Overflow);
+        let new = compact::estimate_all(&self.history[self.history.len() - keep..]);
+        let rest = self.fixed_tokens() + compact::estimate_all(&self.history) - new;
+        if new > rest {
+            return format!(
+                "Your last message is too large for {model}'s context window. Send a shorter one."
+            );
+        }
+        format!(
+            "This conversation no longer fits {model}'s context window, and compacting it didn't help. \
+             Use /model for a model with a larger window, or /new."
+        )
+    }
+
     /// What the agent does next. It has reported everything so far, so the conversation is complete here
     pub(super) fn next_step(&mut self) -> Next {
         let Some(running) = &self.running else {
@@ -79,6 +185,17 @@ impl Session {
                 true => Next::Stop,
             };
         }
+        if running.error.is_some() {
+            return Next::Stop;
+        }
+        match self.due() {
+            Due::Nothing => {}
+            Due::Compaction(trigger) => return self.start_compaction(trigger),
+            Due::End(error) => {
+                self.fail(error);
+                return Next::Stop;
+            }
+        }
         self.tell_about_tasks();
         self.deliver_steers();
         Next::Go {
@@ -87,9 +204,16 @@ impl Session {
         }
     }
 
+    /// The turn ends with this once the agent is done
+    fn fail(&mut self, error: String) {
+        if let Some(running) = &mut self.running {
+            running.error = Some(error);
+        }
+    }
+
     fn start_compaction(&mut self, trigger: Trigger) -> Next {
         let model = self.running_model();
-        let keep = compact::unanswered(&self.history, self.checkpoint);
+        let keep = self.keep(trigger);
         let messages = self.history[..self.history.len() - keep].to_vec();
         let (used, _) = self.used();
         let system = compact::tokens(self.prompt.render(model).len());
@@ -97,6 +221,8 @@ impl Session {
         let kept = compact::estimate_all(&self.history[self.history.len() - keep..]);
         let size = used.saturating_sub(kept);
         let room = model.context_window.map(|w| compact::room(w, size));
+        // A request with all of it was too long. One with nearly all of it would be too
+        let refused = (trigger == Trigger::Overflow).then_some(used);
         let has_images = messages.iter().any(|message| match &**message {
             Message::User(content) => super::has_image(content),
             Message::ToolResult(result) => !result.images.is_empty(),
@@ -124,7 +250,9 @@ impl Session {
             }),
             wanted_tokens,
             as_text: has_images && !model.vision
-                || room.is_some_and(|room| room < compact::LEAST_ROOM),
+                || room.is_some_and(|room| room < compact::LEAST_ROOM)
+                || refused.is_some_and(|refused| size * 10 > refused * 7),
+            refused,
             without_thinking: false,
         };
         self.emit(Event::CompactionStarted {
@@ -145,8 +273,51 @@ impl Session {
         running.compacted = true;
         match result {
             Ok(summary) => self.put_checkpoint(compacting, summary),
-            Err(reason) => running.error = Some(reason),
+            Err(reason) => match compacting.trigger {
+                Trigger::Manual => self.fail(reason),
+                Trigger::Auto => self.auto_failed(&reason),
+                Trigger::Overflow | Trigger::Other => self.fail(self.too_long(&reason)),
+            },
         }
+    }
+
+    fn too_long(&self, reason: &str) -> String {
+        format!(
+            "This conversation is too long for {}'s context window, and compacting it failed: {}. \
+             Use /compact to try again, or /new.",
+            self.running_model().id,
+            reason.trim_end_matches('.')
+        )
+    }
+
+    /// The turn goes on without it as long as there is room
+    fn auto_failed(&mut self, reason: &str) {
+        let percent = self.fullness().map_or(0, |(_, percent)| percent);
+        self.auto.failures += 1;
+        self.auto.next = percent + NEXT_TRY;
+        self.auto.stopped = self.auto.failures >= MAX_FAILURES;
+        if percent >= TOO_FULL {
+            if let Some(running) = &mut self.running {
+                running.room.full = true;
+            }
+            return self.fail(self.too_long(reason));
+        }
+        let then = match self.auto.stopped {
+            false => "Going on without it.",
+            true => "capy won't try again by itself; /compact does.",
+        };
+        let reason = reason.trim_end_matches('.');
+        self.warn(format!("⚠ Couldn't compact: {reason}. {then}"));
+        self.tell_context();
+    }
+
+    /// A line in the conversation that isn't part of the thread
+    fn warn(&mut self, text: String) {
+        self.emit(Event::Notice {
+            level: Level::Warn,
+            show: Show::Message,
+            text,
+        });
     }
 
     fn put_checkpoint(&mut self, compacting: Compacting, summary: String) {
@@ -211,6 +382,24 @@ impl Session {
         if let Some(running) = &mut self.running {
             // The turn's messages are in the checkpoint now, or right after it
             running.first_message = usize::from(first == end);
+            running.room = Room {
+                full: false,
+                compacted: true,
+            };
+        }
+        self.full = false;
+        self.auto = Auto::default();
+        let trigger_tokens = |(window, _): (u64, u64)| window * u64::from(self.compaction.at) / 100;
+        let enough = self
+            .fullness()
+            .is_none_or(|fullness| tokens_after * 2 <= trigger_tokens(fullness));
+        if trigger != Trigger::Manual && !enough {
+            self.auto.stopped = true;
+            self.warn(
+                "⚠ Compacting doesn't free enough of the context window any more. \
+                 /compact tries again; /new starts fresh."
+                    .into(),
+            );
         }
         self.tell_context();
     }
@@ -276,7 +465,7 @@ impl Session {
             used,
             estimated,
             window: self.running_model().context_window,
-            at: None,
+            at: self.trigger(),
         }
     }
 

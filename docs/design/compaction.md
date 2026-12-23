@@ -16,7 +16,7 @@ compares other agents, whose proven parts this design uses. Provider facts were 
 | --- | --- | --- |
 | `manual` | `/compact`, while no reply runs | the thread has something to compact |
 | `auto` | before a model request, also in the middle of a turn | the window is known and at least 80% full |
-| `overflow` | the provider refused a request as too long, or the window filled up during a reply | once per request; the window may be unknown |
+| `overflow` | the provider refused a request as too long, or the window filled up during a reply | `auto` isn't false; once per request; the window may be unknown |
 
 ```toml
 [compaction]
@@ -255,18 +255,20 @@ a turn, and closes an unfinished one.
 | A steer arrives | It doesn't interrupt the compaction. It is in the request right after it |
 
 **When an automatic one fails**, the turn goes on without it if the window is less than 95% full, with a notice.
-Otherwise the turn ends with an error.
+Otherwise the turn ends with an error, as it does when an `overflow` one fails.
 
 ## 8. Limits
 
 **No loops.**
 
+- With less than 10% of the window to replace, or 4,000 tokens, an automatic one doesn't start: something else fills the
+  window.
 - The checkpoint is limited in every part, so it can't be too big because of a long message or tool result. What can be
   too big is what compaction doesn't touch: the system prompt, the tools and the new message.
 - If the estimated size after a compaction is still over half of the trigger, automatic compaction stops in this thread
   until the user compacts, switches the model, or the thread is opened again. The user is told once.
 - After a failed automatic one, the next try is when the window is 5 points fuller. After three failures in a row it
-  stops too.
+  stops too. The third notice says so.
 - `overflow` compacts once per request. If the retry is also too long, the turn fails.
 
 **Recognising "too long".** `http.rs` gives errors a type instead of only text. Status 413, or 400 and 422 with a known
@@ -275,12 +277,21 @@ services). DeepSeek doesn't document its message; it answers 400 with "This mode
 tokens. However, you requested 1150413 tokens (1150008 in the messages, 405 in the completion)" (tried on 2026-12-23).
 An unknown phrase is shown as an error, as today.
 
+**A message that is too large by itself** stays in the history without an answer, and would be in the way of every
+message after it. So `overflow` only keeps the messages of the running turn, and replaces earlier ones without an
+answer. The checkpoint has their beginning.
+
 **When it doesn't help**, the turn ends with one of these instead of raw JSON (which goes to the log):
 
 - `This conversation no longer fits deepseek-flash's context window, and compacting it didn't help. Use /model for a
   model with a larger window, or /new.`
 - `Your last message is too large for claude-opus-5-5's context window. Send a shorter one.`
 - With `auto = false`: `This conversation no longer fits claude-opus-5-5's context window. Use /compact, or /new.`
+- `This conversation is too long for claude-opus-5-5's context window, and compacting it failed: <reason>. Use /compact
+  to try again, or /new.`
+
+`turn_ended` gains `reason`: `context_full` for these, and for a reply that was cut off. The TUI shows them in red as they
+are, without "request failed:".
 
 **A reply cut off because the window is full.** Claude's `model_context_window_exceeded` is an unknown stop reason to
 capy: the turn counts as a success and tool calls run although the last one may be incomplete. Anthropic says to
@@ -328,6 +339,7 @@ it happened, not what the model has.
 | Esc during `/compact` | `⚠ Compaction cancelled. Nothing changed.` |
 | `/compact` failed | `⚠ Compaction failed: <reason>. Nothing changed.` |
 | An automatic one failed, the turn goes on | `⚠ Couldn't compact: <reason>. Going on without it.` |
+| The third one in a row | `⚠ Couldn't compact: <reason>. capy won't try again by itself; /compact does.` |
 | Automatic compaction stopped | `⚠ Compacting doesn't free enough of the context window any more. /compact tries again; /new starts fresh.` |
 | `/compact` with little in the thread | `Nothing to compact yet`, in the palette |
 | `/compact` while a reply runs | `Wait until this reply finishes`, in the palette |
@@ -368,9 +380,11 @@ All additive, protocol version 1, capability `compact`.
 | `compacted` | yes | `trigger`, `focus`, `summary`, `tokens_before`, `tokens_after` |
 | `context` | no | `used`, `estimated`, `window` (or null), `at` (or null: not automatic). After each reply, tool result, compaction and model switch |
 | `turn_started` | yes | gains `kind`: `compact` |
+| `turn_ended` | yes | gains `reason`: `context_full` (section 8) |
 
 The snapshot gains `context`, and the turn in progress in `synced` gains `compacting` (`trigger`, `elapsed_ms`). A
-failure in a turn that goes on is a `notice`; otherwise it is in `turn_ended`.
+failure in a turn that goes on is a `notice`; otherwise it is in `turn_ended`. A request that is made again after a
+refusal keeps its number, and `request_started` comes twice.
 
 A newer TUI with an older process has no `compact` capability: it says so, and shows no percentage. An older TUI with a
 newer process skips the events: it shows a turn without a message, and Esc works. `trigger` accepts unknown values.
@@ -395,8 +409,9 @@ Each works on its own and can be released.
 | 4 | Errors that are "too long": the text form, one retry, clear messages. Also for unknown windows | Known phrases and others. Scripted: refused once, refused always, a message that alone is too long |
 | 5 | Automatic compaction, `[compaction]`, `-p` | Before the first request and between tool calls, with a steer and a finished task at the same moment, failure, no loop with a system prompt that is too big |
 
-Step 2 works at any size that still fits, so it doesn't wait for step 4. The scripted model needs three additions: an
-error that counts as "too long", a window size for the model, and an expectation on the whole last message.
+Step 2 works at any size that still fits, so it doesn't wait for step 4. The scripted model has what this needs: errors
+with a status and a text that count as "too long", a window size (`CAPY_TEST_LLM_WINDOW`), and expectations on
+`max_tokens` and on a request without tools.
 
 A real check with each provider before the release of step 2, with a key the owner provides: that a Claude and a
 DeepSeek thread go on after a compaction with thinking and tools, that the summary request reads from the cache, and

@@ -57,6 +57,8 @@ pub struct Registry {
     threads: ThreadsConfig,
     /// `[daemon]`: whether threads run in background processes
     daemon: DaemonConfig,
+    /// `[compaction]`: when a long conversation is summarized
+    compaction: CompactionConfig,
 }
 
 /// Read the whole file before applying any settings so a bad entry can't leave a partial configuration.
@@ -84,6 +86,8 @@ struct Config {
     threads: ThreadsConfig,
     /// Background process settings (`[daemon]`).
     daemon: DaemonConfig,
+    /// When a long conversation is summarized (`[compaction]`).
+    compaction: CompactionConfig,
 }
 
 /// Skill discovery settings under `[skills]`.
@@ -122,6 +126,23 @@ pub struct DaemonConfig {
     /// An idle background process becomes the capy version of its newest client. False: only when told to
     /// (`capy update --rollback`). Default: true.
     pub follow_updates: bool,
+}
+
+/// Settings under `[compaction]`.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionConfig {
+    /// Summarize the conversation when the model's context window is nearly full. False: only on `/compact`.
+    /// Default: true.
+    pub auto: bool,
+    /// How full that is, in percent of the window. Default: 80.
+    pub at: u8,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self { auto: true, at: 80 }
+    }
 }
 
 impl Default for DaemonConfig {
@@ -186,6 +207,7 @@ struct BuiltConfig {
     external_skills: bool,
     threads: ThreadsConfig,
     daemon: DaemonConfig,
+    compaction: CompactionConfig,
 }
 
 impl Registry {
@@ -205,6 +227,7 @@ impl Registry {
             external_skills: true,
             threads: ThreadsConfig::default(),
             daemon: DaemonConfig::default(),
+            compaction: CompactionConfig::default(),
         };
         let Some(path) = path else { return registry };
         let text = match fs::read_to_string(path) {
@@ -233,12 +256,14 @@ impl Registry {
                 external_skills,
                 threads,
                 daemon,
+                compaction,
             }) => {
                 registry.models = models;
                 registry.web = web;
                 registry.external_skills = external_skills;
                 registry.threads = threads;
                 registry.daemon = daemon;
+                registry.compaction = compaction;
                 registry.status = "exists, loaded";
                 if let Some(name) = startup {
                     if registry.find(&name).is_some() {
@@ -305,6 +330,11 @@ impl Registry {
         self.threads
     }
 
+    /// `[compaction] auto` and `at`
+    pub fn compaction(&self) -> CompactionConfig {
+        self.compaction
+    }
+
     /// `[daemon] enabled`
     pub fn daemon(&self) -> DaemonConfig {
         self.daemon
@@ -351,6 +381,19 @@ impl Registry {
             ("Web tools", web),
             ("Threads kept", threads),
         ];
+        let window = self.find(&self.startup).and_then(|m| m.context_window);
+        let compaction = match (self.compaction, window) {
+            (config, _) if !config.auto => "only `/compact` (`[compaction] auto = false`)".into(),
+            (config, Some(window)) => {
+                let window = crate::ui::usage_meter::format_count(window);
+                format!("at {}% of the context window ({window} tokens)", config.at)
+            }
+            (config, None) => format!(
+                "at {}% of the context window (unknown for the startup model: set `context_window`)",
+                config.at
+            ),
+        };
+        facts.push(("Compaction", compaction));
         if !self.external_skills {
             let why = "off (`.agents`, `.claude` disabled in config)";
             facts.push(("External skills", why.to_string()));
@@ -519,6 +562,10 @@ impl Config {
 
     /// Merge entries before checking the startup name so a custom model can be the default.
     fn build(self) -> Result<BuiltConfig> {
+        ensure!(
+            (10..=95).contains(&self.compaction.at),
+            "[compaction] at is a percentage from 10 to 95"
+        );
         let mut models = model::builtins();
         for model in &mut models {
             Self::apply_provider(&self.providers, model);
@@ -589,6 +636,7 @@ impl Config {
             external_skills: self.skills.external,
             threads: self.threads,
             daemon: self.daemon,
+            compaction: self.compaction,
         })
     }
 }
@@ -1126,6 +1174,64 @@ mod tests {
         fs::write(&path, "[daemon]\nenabled = 'no'\n").unwrap();
         let registry = Registry::load(Some(&path));
         assert!(registry.daemon().enabled && registry.warning.is_some());
+    }
+
+    #[test]
+    fn compaction_is_automatic_at_80_percent_unless_the_file_says_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let default = CompactionConfig { auto: true, at: 80 };
+        let custom = "model = \"x/y\"\n[[models]]\nprovider = \"x\"\nid = \"y\"\napi = \"openai\"\n\
+                      base_url = \"https://x.example\"\napi_key_env = \"X_KEY\"\n";
+        for (text, expected, described) in [
+            (
+                "",
+                default,
+                "at 80% of the context window (1,000,000 tokens)",
+            ),
+            (
+                "[compaction]\nat = 60\n",
+                CompactionConfig { at: 60, ..default },
+                "at 60% of the context window (1,000,000 tokens)",
+            ),
+            (
+                "[compaction]\nauto = false\n",
+                CompactionConfig {
+                    auto: false,
+                    ..default
+                },
+                "only `/compact` (`[compaction] auto = false`)",
+            ),
+            (
+                custom,
+                default,
+                "unknown for the startup model: set `context_window`",
+            ),
+            (
+                &format!("{custom}context_window = 32000\n"),
+                default,
+                "at 80% of the context window (32,000 tokens)",
+            ),
+        ] {
+            fs::write(&path, text).unwrap();
+            let registry = Registry::load(Some(&path));
+            assert_eq!(registry.warning, None);
+            assert_eq!(registry.compaction(), expected, "{text}");
+            let config = registry.describe();
+            assert!(config.contains(described), "{config}");
+        }
+        for bad in [
+            "[compaction]\nat = 9\n",
+            "[compaction]\nat = 96\n",
+            "[compaction]\nat = '80%'\n",
+            "[compaction]\non = true\n",
+            &format!("{custom}context_window = 0\n"),
+        ] {
+            fs::write(&path, bad).unwrap();
+            let registry = Registry::load(Some(&path));
+            assert!(registry.warning.is_some(), "{bad}");
+            assert_eq!(registry.compaction(), default);
+        }
     }
 
     #[test]

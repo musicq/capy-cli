@@ -78,6 +78,7 @@ fn text(content: &[UserContent]) -> &str {
 
 fn plan(messages: Vec<Arc<Message>>) -> Plan {
     Plan {
+        refused: None,
         messages,
         again: false,
         focus: None,

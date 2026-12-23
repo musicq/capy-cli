@@ -27,6 +27,7 @@ use crate::llm::{
     UserContent,
 };
 use crate::prompt::SessionPrompt;
+use crate::session::EndReason;
 use crate::skills::{Skill, SkillSource};
 use crate::tasks::TaskInfo;
 
@@ -114,6 +115,8 @@ pub enum RecordBody {
         outcome: TurnOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<EndReason>,
     },
     ModelChanged {
         model: String,
@@ -1131,6 +1134,7 @@ mod tests {
             seq: 3,
             ts: 1_700_000_000_000,
             body: RecordBody::TurnEnded {
+                reason: None,
                 turn: 2,
                 outcome: TurnOutcome::Completed,
                 error: None,
@@ -1159,6 +1163,7 @@ mod tests {
         assert_eq!(
             record.body,
             RecordBody::TurnEnded {
+                reason: None,
                 turn: 1,
                 outcome: TurnOutcome::Other,
                 error: None

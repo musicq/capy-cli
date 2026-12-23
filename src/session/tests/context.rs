@@ -69,7 +69,7 @@ fn a_reopened_thread_knows_it_until_the_model_changes() {
         used: 6_000,
         estimated: false,
         window: Some(100_000),
-        at: None,
+        at: Some(80),
     };
     let mut h = reopen(model, &store, id);
     assert_eq!(h.client.snapshot.context, Some(known));

@@ -44,8 +44,8 @@ use tokio::task::JoinHandle;
 use crate::agent::{self, AgentEvent};
 use crate::compact::{Trigger, TurnKind};
 use crate::llm::{
-    Message, Model, Price, Registry, StopReason, StreamEvent, ToolCall, ToolResult, Usage,
-    UserContent,
+    CompactionConfig, Message, Model, Price, Registry, StopReason, StreamEvent, ToolCall,
+    ToolResult, Usage, UserContent,
 };
 use crate::prompt::SessionPrompt;
 use crate::skills::{self, SkillCatalog};
@@ -56,7 +56,7 @@ use crate::thread::{
 };
 use crate::tools;
 use background::Background;
-use compaction::{Compacting, Gauge};
+use compaction::{Auto, Compacting, Gauge};
 pub use handover::{Announce, Carry, Freeze};
 use project::Projector;
 use waiting::Waiting;
@@ -504,6 +504,9 @@ pub enum Event {
         turn: u64,
         outcome: Outcome,
         error: Option<String>,
+        /// When the error is one that `error` explains by itself
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<EndReason>,
     },
     ModelChanged {
         model: ModelInfo,
@@ -655,6 +658,17 @@ pub enum Outcome {
     Cancelled,
     /// Set by journal repair after a crash (phase 1b)
     Interrupted,
+}
+
+/// Why a turn failed, where that isn't just a failed request
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// The conversation doesn't fit the model's context window
+    ContextFull,
+    /// One from a newer capy
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1059,6 +1073,8 @@ pub struct Config {
     pub approval: ApprovalPolicy,
     /// Stop a turn before its request number `max_requests + 1`
     pub max_requests: Option<u32>,
+    /// When the conversation is compacted by itself
+    pub compaction: CompactionConfig,
     pub warnings: Vec<String>,
     /// MCP connection notices to pass on as `notice` events
     pub notices: Option<Notices>,
@@ -1088,6 +1104,7 @@ impl Config {
             effort: registry.startup_effort(),
             approval: ApprovalPolicy::Ask,
             max_requests: None,
+            compaction: registry.compaction(),
             warnings: Vec::new(),
             notices: None,
             store: None,
@@ -1122,6 +1139,10 @@ pub struct Session {
     /// Its first message is a checkpoint: it stands for everything before
     checkpoint: bool,
     gauge: Gauge,
+    /// The last reply was cut off because the context window was full
+    full: bool,
+    compaction: CompactionConfig,
+    auto: Auto,
     /// Token totals, one entry per model in order of first use
     usage: Vec<UsageRow>,
     web_requests: u64,
@@ -1194,8 +1215,10 @@ struct Running {
     compacting: Option<Compacting>,
     /// What `/compact` was told to pay attention to
     focus: Option<String>,
-    /// This turn's compaction is over, whether it worked or not
+    /// `/compact` is over, whether it worked or not
     compacted: bool,
+    /// What the provider said about the room for the current request
+    room: Room,
     /// The tokens of the current request
     tokens: Usage,
     /// The model serving this turn, so usage is attributed to it even if the model changes later
@@ -1231,6 +1254,23 @@ struct Running {
     approval: Option<PendingApproval>,
 }
 
+/// The room for the current request in the model's context window
+#[derive(Default)]
+struct Room {
+    /// There is none: the request was refused, or the window filled up during the reply
+    full: bool,
+    /// The conversation was compacted for this request already
+    compacted: bool,
+}
+
+impl Running {
+    /// The request was refused, and is made once more in another way
+    fn repeat_request(&mut self) {
+        self.request = None;
+        self.requests = self.requests.saturating_sub(1);
+    }
+}
+
 struct PendingApproval {
     info: ApprovalInfo,
     reply: oneshot::Sender<bool>,
@@ -1258,6 +1298,7 @@ impl Session {
             effort,
             approval,
             max_requests,
+            compaction,
             mut warnings,
             notices,
             store,
@@ -1284,6 +1325,9 @@ impl Session {
                     history: Vec::new(),
                     checkpoint: false,
                     gauge: Gauge::default(),
+                    full: false,
+                    compaction,
+                    auto: Auto::default(),
                     usage: Vec::new(),
                     web_requests: 0,
                     approval,
@@ -1346,6 +1390,9 @@ impl Session {
                         .iter()
                         .any(|r| matches!(r.body, RecordBody::Compaction(_))),
                     gauge: Gauge::default(),
+                    full: false,
+                    compaction,
+                    auto: Auto::default(),
                     usage: Vec::new(),
                     web_requests: 0,
                     approval,
@@ -2072,6 +2119,7 @@ impl Session {
             compacting: None,
             focus: None,
             compacted: false,
+            room: Room::default(),
             tokens: Usage::default(),
             model: self.model,
             effort,
@@ -2161,6 +2209,10 @@ impl Session {
                 let _ = reply.send(self.next_step());
             }
             AgentEvent::Compacted(result) => self.compacted(result),
+            AgentEvent::TooLong => {
+                running.repeat_request();
+                running.room.full = true;
+            }
             AgentEvent::RequestStart => {
                 if let Some(max) = running.max_requests
                     && running.requests >= max
@@ -2207,11 +2259,17 @@ impl Session {
             AgentEvent::Stream(StreamEvent::ThinkingDelta(_) | StreamEvent::Done(_)) => {}
             // The journal keeps it. If the thread is opened again it is refused, and left out, again
             AgentEvent::ForgetThinking => {
+                running.repeat_request();
                 crate::llm::forget_thinking(&mut self.history);
                 self.gauge = Gauge::default();
             }
             AgentEvent::Reply(reply) => {
                 running.request = None;
+                running.room.full = reply.stop == StopReason::ContextFull;
+                if !running.room.full {
+                    running.room.compacted = false;
+                }
+                self.full = running.room.full;
                 let tokens = running.tokens;
                 for call in reply.tool_calls() {
                     running.unfinished.push(call.id.clone());
@@ -2490,6 +2548,8 @@ impl Session {
                 Outcome::Interrupted => TurnOutcome::Interrupted,
             },
             error,
+            reason: (outcome == Outcome::Failed && running.room.full)
+                .then_some(EndReason::ContextFull),
         });
         if outcome == Outcome::Completed {
             self.go_on();
@@ -2533,6 +2593,8 @@ impl Session {
             },
         };
         self.model = model;
+        self.full = false;
+        self.auto = Auto::default();
         if let Some(level) = level {
             self.set_effort(level);
         }

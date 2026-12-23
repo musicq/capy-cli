@@ -2072,7 +2072,12 @@ impl App {
                 record_usage(&mut self.usage, model, usage);
                 self.usage_meter.web_requests += web_requests;
             }
-            Event::TurnEnded { outcome, error, .. } => {
+            Event::TurnEnded {
+                outcome,
+                error,
+                reason,
+                ..
+            } => {
                 let compact = self.running.as_ref().is_some_and(|running| running.compact);
                 match outcome {
                     Outcome::Completed if compact => self.turn.done(messages),
@@ -2091,7 +2096,7 @@ impl App {
                     }
                     _ => {
                         if let Some(error) = error {
-                            self.turn.error(messages, &error);
+                            self.turn.error(messages, &error, reason);
                         }
                         self.turn.done(messages);
                     }
@@ -2144,7 +2149,12 @@ impl App {
                     self.toast.show(kind, text);
                 }
                 Show::Message => {
-                    messages.push(Role::Assistant, text);
+                    let role = match level {
+                        Level::Info => Role::Assistant,
+                        Level::Warn => Role::Warning,
+                        Level::Error => Role::Error,
+                    };
+                    messages.push(role, text);
                 }
             },
         }

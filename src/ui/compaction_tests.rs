@@ -27,6 +27,7 @@ fn turn(app: &mut App, kind: Option<TurnKind>) {
 
 fn ended(app: &mut App, outcome: Outcome, error: Option<&str>) {
     let ended = SessionEvent::TurnEnded {
+        reason: None,
         turn: 2,
         outcome,
         error: error.map(str::to_string),
@@ -239,4 +240,89 @@ fn the_command_says_why_it_cannot_run_in_the_palette() {
     turn(&mut app, None);
     key(&mut app, KeyCode::Enter);
     assert!(note(&mut app).contains("Wait until this reply finishes"));
+}
+
+#[test]
+fn a_conversation_that_does_not_fit_says_what_to_do_in_red() {
+    let mut app = App::new().unwrap();
+    for (error, shown) in [
+        (
+            "This conversation no longer fits claude-opus-5-5's context window, and compacting it didn't help. \
+             Use /model for a model with a larger window, or /new.",
+            "⚠ This conversation no longer fits claude-opus-5-5's context window, and",
+        ),
+        (
+            crate::agent::CUT_OFF_FULL,
+            "⚠ The reply was cut off: the context window is full",
+        ),
+    ] {
+        turn(&mut app, None);
+        let failed = SessionEvent::TurnEnded {
+            turn: 2,
+            outcome: Outcome::Failed,
+            error: Some(error.into()),
+            reason: Some(session::EndReason::ContextFull),
+        };
+        event(&mut app, failed);
+        let text = screen(&mut app, 80, 24).join("\n");
+        assert!(text.contains(shown), "{text}");
+        assert!(!text.contains("request failed"), "{text}");
+        assert_eq!(colour_of(&mut app, &shown[..12]), ERROR);
+    }
+}
+
+#[test]
+fn a_notice_about_it_is_a_warning_and_the_turn_goes_on() {
+    let mut app = App::new().unwrap();
+    turn(&mut app, None);
+    let notice = SessionEvent::Notice {
+        level: Level::Warn,
+        show: Show::Message,
+        text: "⚠ Couldn't compact: the network request timed out. Going on without it.".into(),
+    };
+    event(&mut app, notice);
+    assert!(app.running.is_some());
+    assert_eq!(colour_of(&mut app, "⚠ Couldn't"), WARNING);
+}
+
+#[test]
+fn the_border_shows_how_full_the_window_is() {
+    let mut app = App::new().unwrap();
+    let usage = SessionEvent::Usage {
+        model: "a/b".into(),
+        id: "b".into(),
+        usage: Usage {
+            input: 2_400_000,
+            ..Usage::default()
+        },
+        web_requests: 0,
+        price: Price::default(),
+    };
+    event(&mut app, usage);
+    let context = |used, estimated| {
+        SessionEvent::Context(session::ContextInfo {
+            used,
+            estimated,
+            window: Some(1_000_000),
+            at: Some(80),
+        })
+    };
+    event(&mut app, context(680_000, false));
+    assert!(screen(&mut app, 80, 24)[19].contains("─ 68% · 2.4M tokens ─"));
+    assert_eq!(colour_of(&mut app, "68%"), WARNING);
+    // The status and the percentage matter more than the count
+    turn(&mut app, Some(TurnKind::Compact));
+    let started = SessionEvent::CompactionStarted {
+        trigger: Trigger::Manual,
+        tokens_before: 680_000,
+    };
+    event(&mut app, started);
+    let narrow = screen(&mut app, 46, 24)[19].clone();
+    assert!(
+        narrow.contains("esc to cancel ─") && narrow.contains("─ 68% ─"),
+        "{narrow}"
+    );
+    event(&mut app, context(38_000, true));
+    ended(&mut app, Outcome::Completed, None);
+    assert!(screen(&mut app, 80, 24)[19].contains("─ ~3% · 2.4M tokens ─"));
 }

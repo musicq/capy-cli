@@ -12,7 +12,7 @@ use super::tasks::clock;
 use super::usage_meter::format_short;
 use crate::compact::Trigger;
 use crate::llm::StopReason;
-use crate::session::{CallInfo, InProgress, Outcome};
+use crate::session::{CallInfo, EndReason, InProgress, Outcome};
 
 #[derive(Default)]
 pub struct TurnView {
@@ -286,8 +286,17 @@ impl TurnView {
         }
     }
 
-    pub fn error(&mut self, messages: &mut MessageList, error: &str) {
+    pub fn error(&mut self, messages: &mut MessageList, error: &str, reason: Option<EndReason>) {
         self.thinking_since = None;
+        self.compacting_since = None;
+        if reason == Some(EndReason::ContextFull) {
+            // It says what to do, in whole sentences
+            let mut chars = error.chars();
+            let first = chars.next().into_iter().flat_map(char::to_uppercase);
+            let text = format!("⚠ {}{}", first.collect::<String>(), chars.as_str());
+            messages.push(Role::Error, text);
+            return;
+        }
         messages.push(Role::Assistant, format!("⚠ request failed: {error}"));
     }
 

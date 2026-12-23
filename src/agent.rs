@@ -25,7 +25,7 @@ use crate::tools::{self, Host};
 pub type Events = UnboundedSender<AgentEvent>;
 
 /// The error of a turn whose reply ended in the middle for lack of room
-const CUT_OFF_FULL: &str = "the reply was cut off: the context window is full";
+pub const CUT_OFF_FULL: &str = "the reply was cut off: the context window is full";
 
 /// What the agent tells the session
 pub enum AgentEvent {
@@ -41,6 +41,8 @@ pub enum AgentEvent {
     /// The provider doesn't take the thinking of earlier replies any more: leave it out from here on. The same request
     /// follows once more, after another `Step`
     ForgetThinking,
+    /// The provider refused the request because the conversation doesn't fit. Another `Step` follows
+    TooLong,
     /// The model replied with a message. Goes into the history
     Reply(AssistantMessage),
     /// About to run a call that is hard to undo (tools::risk); ask the user to approve. reason says why it asks.
@@ -106,23 +108,32 @@ async fn turn(
 ) -> anyhow::Result<()> {
     let provider = llm::provider_for(&model.api);
     let mut recoveries = 0;
+    let mut forgot = false;
     loop {
         if !next_step(provider, model, &mut ctx, events).await? {
             return Ok(());
         }
         emit(events, AgentEvent::RequestStart)?;
         let reply = match request(provider, model, &ctx, events).await {
-            // Once: without thinking there is nothing left to refuse
-            Err(e) if llm::refusal(&e) == Some(Refusal::OldThinking) => {
-                tracing::warn!("asking again without earlier thinking: {e:#}");
-                emit(events, AgentEvent::ForgetThinking)?;
-                if !next_step(provider, model, &mut ctx, events).await? {
-                    return Ok(());
+            Ok(reply) => reply,
+            Err(e) => match llm::refusal(&e) {
+                // Once: without thinking there is nothing left to refuse
+                Some(Refusal::OldThinking) if !forgot => {
+                    tracing::warn!("asking again without earlier thinking: {e:#}");
+                    forgot = true;
+                    emit(events, AgentEvent::ForgetThinking)?;
+                    continue;
                 }
-                request(provider, model, &ctx, events).await?
-            }
-            reply => reply?,
+                // The session has it summarized, or ends the turn
+                Some(Refusal::TooLong) => {
+                    tracing::warn!("the conversation is too long: {e:#}");
+                    emit(events, AgentEvent::TooLong)?;
+                    continue;
+                }
+                _ => return Err(e),
+            },
         };
+        forgot = false;
         if !handle_reply(reply, host, events, &mut recoveries).await? {
             return Ok(());
         }
@@ -173,8 +184,8 @@ async fn summarize(
     };
     let mut asked_again = false;
     // The size that was refused, if one was
-    let mut refused = None;
-    while !plan.as_text && refused.is_none() {
+    let mut refused = plan.refused;
+    while !plan.as_text {
         ctx.messages = compact::request(&plan, asked_again);
         match ask_for_summary(provider, model, &ctx, events).await {
             Ok(summary) => return Ok(summary),
@@ -184,12 +195,13 @@ async fn summarize(
                 llm::forget_thinking(&mut plan.messages);
                 plan.without_thinking = true;
             }
-            Err(Failure::OldThinking) => refused = Some(plan.size),
-            Err(Failure::NoRoom) => refused = Some(plan.size),
-            // It had less room than it should have
-            Err(Failure::CutOff) if plan.max_tokens < plan.wanted_tokens => {
+            Err(Failure::OldThinking) => plan.as_text = true,
+            Err(Failure::NoRoom) => {
                 refused = Some(plan.size);
+                plan.as_text = true;
             }
+            // It had less room than it should have
+            Err(Failure::CutOff) if plan.max_tokens < plan.wanted_tokens => plan.as_text = true,
             Err(Failure::CutOff) => return Err("the summary was cut off".into()),
             Err(Failure::Other(reason)) => return Err(reason),
         }
@@ -337,7 +349,8 @@ async fn handle_reply(
     }
     match stop {
         StopReason::Refusal => return Ok(false),
-        StopReason::ContextFull => bail!(CUT_OFF_FULL),
+        // The session makes room before the next request, or ends the turn
+        StopReason::ContextFull => return Ok(true),
         _ => {}
     }
     if *recoveries >= 2 {
@@ -537,12 +550,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reply_cut_off_by_a_full_window_runs_nothing_and_fails() {
+    async fn a_reply_cut_off_by_a_full_window_runs_nothing() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = tool_reply(StopReason::ContextFull);
         let host = Host::test(".").0;
-        let error = handle_reply(reply, &host, &tx, &mut 0).await.unwrap_err();
-        assert_eq!(error.to_string(), CUT_OFF_FULL);
+        // The session decides before the next request whether there is a way to go on
+        assert!(handle_reply(reply, &host, &tx, &mut 0).await.unwrap());
         assert!(matches!(rx.try_recv(), Ok(AgentEvent::Reply(_))));
         for id in ["read", "write"] {
             assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolResult(r))
@@ -772,7 +785,8 @@ mod tests {
                 | AgentEvent::ToolStart(_)
                 | AgentEvent::WebRequest
                 | AgentEvent::Compacted(_)
-                | AgentEvent::ForgetThinking => {}
+                | AgentEvent::ForgetThinking
+                | AgentEvent::TooLong => {}
                 AgentEvent::Reply(reply) => {
                     for call in reply.tool_calls() {
                         println!("  call {}", tools::describe(call));

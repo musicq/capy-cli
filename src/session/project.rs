@@ -144,7 +144,9 @@ impl Projector {
                 turn,
                 outcome,
                 error,
+                reason,
             } => Event::TurnEnded {
+                reason: *reason,
                 turn: *turn,
                 outcome: match outcome {
                     TurnOutcome::Completed => Outcome::Completed,

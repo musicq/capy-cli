@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -146,7 +146,8 @@ impl Document {
             match &msg.role {
                 Role::Notice => render_notice(&mut builder, &msg.text),
                 Role::Divider => render_divider(&mut builder, msg),
-                Role::Warning => render_warning(&mut builder, &msg.text),
+                Role::Warning => render_warning(&mut builder, &msg.text, WARNING),
+                Role::Error => render_warning(&mut builder, &msg.text, ERROR),
                 Role::Task(task) => render_task(&mut builder, task),
                 Role::User => render_plain(&mut builder, &msg.text),
                 Role::Assistant => markdown::render(&mut builder, &msg.text),
@@ -310,8 +311,8 @@ fn render_divider(builder: &mut MessageBuilder, msg: &Message) {
     }
 }
 
-fn render_warning(builder: &mut MessageBuilder, text: &str) {
-    let style = Style::new().fg(WARNING);
+fn render_warning(builder: &mut MessageBuilder, text: &str, color: Color) {
+    let style = Style::new().fg(color);
     builder.next_marker = Some(("", Style::new()));
     let (mark, rest) = text.split_once(' ').unwrap_or(("", text));
     let first = [Part::Text(format!("{mark} "), style)];
@@ -677,7 +678,7 @@ impl MessageBuilder {
             Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             // Tool call: a diamond on the first line, results indented below
             Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
-            Role::Notice | Role::Divider | Role::Warning => {
+            Role::Notice | Role::Divider | Role::Warning | Role::Error => {
                 (("  ", Style::new()), ("  ", Style::new()))
             }
             Role::Page | Role::Task(_) => (("", Style::new()), ("", Style::new())),

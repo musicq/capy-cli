@@ -36,6 +36,8 @@ pub enum Role {
     Divider,
     /// Something didn't work
     Warning,
+    /// The conversation can't go on like this. `⚠` and what to do, in red
+    Error,
     /// A command palette page about a background task: the text is its output
     Task(TaskText),
     /// The text of a command palette page, alone in a list of its own: no marker in front, and quieter markdown
@@ -245,6 +247,7 @@ impl MessageList {
                     Role::Notice => "notice",
                     Role::Divider => "divider",
                     Role::Warning => "warning",
+                    Role::Error => "error",
                     Role::Task(_) | Role::Page => "page",
                 };
                 format!(
