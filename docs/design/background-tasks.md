@@ -130,8 +130,8 @@ Code: `ui/waiting.rs` and `ui/tasks.rs`.
   there isn't room for both; when even that doesn't fit, the token count goes.
 - A task that ended is a line of its own, from `task_ended`. The `user_message` that tells the model isn't shown.
 - `/tasks` (also while a reply runs) lists them, and Enter shows the output of one. An open page asks again every second.
-  Only the page of a task has a key to stop it. While output comes in, that page's top border stays where it is and the
-  bottom one moves down until it is above the input box. It doesn't move up again when there is less output.
+  Only the page of a task has a key to stop it. The page of a task that runs is as tall as there is room for from the
+  start, and stays so when the task ends: output that comes in doesn't move it. Opened after the end it fits its text.
 - Ctrl+C asks when it would stop a task: in a TUI that hosts the thread itself, or when the thread isn't on disk. Ctrl+C
   again quits.
 - With a background process without `waiting`, a message has to wait for the reply as before, and capy says why. Without

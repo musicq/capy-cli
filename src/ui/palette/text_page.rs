@@ -21,8 +21,9 @@ pub struct TextPage {
     task: Option<Task>,
     /// Where the box was drawn last time
     area: Rect,
-    /// The width of the text and its rows, as drawn last time: at the same width the box doesn't get smaller again
-    rows: (u16, u16),
+    /// The box is as tall as there is room for, whatever the text. For a task that ran when the page was opened: neither
+    /// its output nor its end moves the box
+    full: bool,
 }
 
 /// The background task it is about
@@ -40,11 +41,12 @@ impl TextPage {
             text: MessageList::page(markdown),
             task: None,
             area: Rect::default(),
-            rows: (0, 0),
+            full: false,
         }
     }
 
     pub fn task(id: u64, text: TaskText) -> Self {
+        let full = text.running;
         Self {
             title: format!("Tasks › Task {id}"),
             task: Some(Task {
@@ -54,7 +56,7 @@ impl TextPage {
             }),
             text: MessageList::task_page(text),
             area: Rect::default(),
-            rows: (0, 0),
+            full,
         }
     }
 
@@ -144,15 +146,11 @@ impl TextPage {
     }
 
     pub fn render(&mut self, place: Place, esc: &str, buf: &mut Buffer) {
-        // Output that grows moves the bottom border down. Output that shrinks (its beginning is cut, a progress line is
-        // gone) doesn't move it up, so it isn't there and back every second
-        let width = place.text_columns();
-        let rows = self.text.rows(width);
-        self.rows = match self.rows {
-            (same, tallest) if same == width => (width, rows.max(tallest)),
-            _ => (width, rows),
+        let rows = match self.full {
+            true => u16::MAX,
+            false => self.text.rows(place.text_columns()),
         };
-        let Some(modal) = Modal::open_text(place, &self.title, self.rows.1, buf) else {
+        let Some(modal) = Modal::open_text(place, &self.title, rows, buf) else {
             return self.hide();
         };
         self.area = modal.area;
@@ -308,54 +306,59 @@ mod tests {
     }
 
     #[test]
-    fn it_is_as_tall_as_its_text_down_to_the_input_box() {
+    fn it_is_as_tall_as_its_text_and_centred_above_the_input_box() {
         // 3 cells on each side, up to 120
-        assert_eq!(area(5, place(100, 40)), Rect::new(3, 1, 94, 9));
-        assert_eq!(area(5, place(200, 60)), Rect::new(40, 1, 120, 9));
-        // The input box begins in row 35
-        assert_eq!(area(29, place(100, 40)).bottom(), 34);
-        assert_eq!(area(30, place(100, 40)).bottom(), 34);
-        assert_eq!(area(99, place(100, 40)).bottom(), 34);
+        assert_eq!(area(5, place(100, 40)), Rect::new(3, 13, 94, 9));
+        // The input box begins in row 60: 25 or 26 rows on each side
+        assert_eq!(area(5, place(190, 65)), Rect::new(35, 25, 120, 9));
+        // At its tallest from the second row to one above the input box
+        let full = Rect::new(3, 1, 94, 33);
+        assert_eq!(area(29, place(100, 40)), full);
+        assert_eq!(area(99, place(100, 40)), full);
+        assert_eq!(area(99, place(190, 65)), Rect::new(35, 1, 120, 58));
         // No smaller than the command list
         assert_eq!(area(99, PLACE), Rect::new(2, 0, 76, 18));
-        assert_eq!(area(5, PLACE), Rect::new(2, 0, 76, 9));
+        assert_eq!(area(5, PLACE), Rect::new(2, 5, 76, 9));
         // A tall input box: over it, but only when the text needs the room
         let tall = Place {
             above_input: 10,
             ..place(100, 40)
         };
         assert_eq!(area(5, tall), Rect::new(3, 0, 94, 9));
-        assert_eq!(area(99, tall), Rect::new(3, 0, 94, 18));
+        assert_eq!(area(99, tall), Rect::new(3, 11, 94, 18));
+        // The same page in a terminal of another size
+        let mut page = page(3);
+        for (width, height) in [(190, 65), (100, 35), (190, 65)] {
+            draw(&mut page, place(width, height));
+            let above = page.area.y;
+            let below = height - 5 - page.area.bottom();
+            assert!(below - above <= 1 && above > 5, "{:?}", page.area);
+        }
     }
 
     #[test]
-    fn output_that_changes_only_moves_the_bottom_border_down() {
-        let text = |lines: usize| TaskText {
+    fn a_running_tasks_box_never_moves() {
+        let text = |lines: usize, running| TaskText {
             command: "make".into(),
             state: ("running".into(), String::new()),
-            running: true,
+            running,
             saved: false,
             output: vec!["行 line"; lines].join("\n"),
         };
-        let mut page = TextPage::task(1, text(2));
-        let mut area = |lines, place| {
-            page.update_task(1, text(lines));
-            draw(&mut page, place);
-            page.area
-        };
-        let large = place(100, 40);
-        let first = area(2, large);
-        let more = area(8, large);
-        assert_eq!(more.height, first.height + 6);
-        assert_eq!(
-            (more.x, more.y, more.width),
-            (first.x, first.y, first.width)
-        );
-        // Less of it: no change
-        assert_eq!(area(3, large), more);
-        assert_eq!(area(500, large).bottom(), 34);
-        // Another width lays it out anew
-        assert_eq!(area(2, place(90, 40)).height, first.height);
+        let large = place(190, 65);
+        let mut page = TextPage::task(1, text(0, true));
+        // As tall as there is room for from the start, while it runs and after it
+        for (lines, running) in [(0, true), (8, true), (500, true), (3, true), (4, false)] {
+            page.update_task(1, text(lines, running));
+            draw(&mut page, large);
+            assert_eq!(page.area, Rect::new(35, 1, 120, 58), "{lines} lines");
+        }
+        draw(&mut page, place(100, 40));
+        assert_eq!(page.area, Rect::new(3, 1, 94, 33));
+        // Opened after its end it is like any other text
+        let mut page = TextPage::task(1, text(4, false));
+        draw(&mut page, large);
+        assert!(page.area.height < 20 && page.area.y > 19, "{:?}", page.area);
     }
 
     #[test]

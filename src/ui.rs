@@ -2337,7 +2337,6 @@ impl App {
             let place = Place {
                 // As many as "/" alone lists: the palette keeps its size while typing narrows the list
                 total: commands::completions("/", &self.skills).len(),
-                messages: messages_area,
                 above_input: bottom_area.y - screen.y,
                 screen,
             };
@@ -2369,7 +2368,6 @@ impl App {
         if let Some(question) = &mut self.quitting {
             let place = Place {
                 total: 2,
-                messages: messages_area,
                 above_input: bottom_area.y - screen.y,
                 screen,
             };
@@ -4215,10 +4213,25 @@ mod tests {
         let list = box_of(&mut app, 120, 40);
         key(&mut app, KeyCode::Enter);
         let (left, right, top, bottom) = box_of(&mut app, 120, 40);
-        assert_eq!((left, right, top), (3, 116, 1));
-        assert!(bottom < 34, "{bottom}");
-        // The list is where it was
+        assert_eq!((left, right), (3, 116));
+        // With the same centre, give or take the odd row
+        let middle = |top: u16, bottom: usize| usize::from(top) + bottom;
+        assert!(middle(top, bottom).abs_diff(middle(list.2, list.3)) <= 1);
+        // On a tall terminal too, and with messages that wait above the input box
+        app.queue = vec![WaitingMessage {
+            id: 1,
+            mode: WaitMode::Queue,
+            shown: "later".into(),
+            held: false,
+        }];
+        let (_, _, top, bottom) = box_of(&mut app, 190, 65);
         key(&mut app, KeyCode::Esc);
+        let tall = box_of(&mut app, 190, 65);
+        assert!(middle(top, bottom).abs_diff(middle(tall.2, tall.3)) <= 1);
+        // The 60 rows above the input box
+        assert!(middle(tall.2, tall.3).abs_diff(59) <= 1, "{tall:?}");
+        app.queue.clear();
+        // The list is where it was
         assert_eq!(box_of(&mut app, 120, 40), list);
         // And a page to choose from is as large as it
         for _ in 0..3 {

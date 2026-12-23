@@ -1,7 +1,8 @@
 //! The box in the middle of the screen that the command palette and its pages share: where it goes, its frame and
 //! title, the filter line, the bottom line, and how a row is coloured. The command list is command_popup.rs; the
 //! pages it opens are here: lists to choose from (picker.rs), drawn in a box of the same size and in the same place, so
-//! going from one to the other changes only what's inside, and text to read (text_page.rs), in a larger box
+//! going from one to the other changes only what's inside, and text to read (text_page.rs), in a larger box with the
+//! same centre
 
 mod list;
 mod picker;
@@ -63,16 +64,14 @@ pub struct Place {
     /// How many commands there are without a filter. The height goes by it, so the box keeps its size while typing
     /// and from page to page
     pub total: usize,
-    /// The message area: the box goes in the middle of it
-    pub messages: Rect,
-    /// How many rows of the screen are above the input box
+    /// How many rows of the screen are above the input box: the box goes in the middle of them
     pub above_input: u16,
     pub screen: Rect,
 }
 
 impl Place {
-    /// The box, and whether it has a bottom line. In the middle of the message area, or of the whole screen when that
-    /// is too short for all of it. None = no room
+    /// The box, and whether it has a bottom line. In the middle of the space above the input box, or of the whole screen
+    /// when that is too short for all of it. None = no room
     fn shape(&self) -> Option<(Rect, bool)> {
         let screen = self.screen;
         if !fits(screen) {
@@ -82,22 +81,30 @@ impl Place {
         // Without the borders and the padding
         let inner = width - 4;
         let wanted = self.total.clamp(1, usize::from(MAX_ROWS)) as u16;
-        let bounds = if self.messages.height >= wanted + FRAME_ROWS + NOTE_ROWS {
-            self.messages
-        } else {
-            screen
-        };
-        let room = bounds.height - FRAME_ROWS;
+        let bounds = self.bounds(wanted + FRAME_ROWS + NOTE_ROWS);
+        let room = bounds - FRAME_ROWS;
         let note = inner >= MIN_NOTE_WIDTH && room >= NOTE_ROWS + wanted.min(MIN_ROWS_WITH_NOTE);
         let below = if note { NOTE_ROWS } else { 0 };
         let height = FRAME_ROWS + wanted.min(room - below) + below;
-        let area = Rect::new(
+        Some((self.centred(width, height, bounds), note))
+    }
+
+    /// How many rows from the top of the screen a box of this height goes in the middle of
+    fn bounds(&self, height: u16) -> u16 {
+        match self.above_input {
+            above if above >= height => above.min(self.screen.height),
+            _ => self.screen.height,
+        }
+    }
+
+    fn centred(&self, width: u16, height: u16, bounds: u16) -> Rect {
+        let screen = self.screen;
+        Rect::new(
             screen.x + (screen.width - width) / 2,
-            bounds.y + (bounds.height - height) / 2,
+            screen.y + (bounds - height) / 2,
             width,
             height,
-        );
-        Some((area, note))
+        )
     }
 
     fn width(&self) -> u16 {
@@ -120,30 +127,23 @@ impl Place {
         self.text_width().saturating_sub(4)
     }
 
-    /// The same as shape for a page of text of so many rows. Its top is near the top of the screen and doesn't depend on
-    /// the text, so text that grows only moves the bottom border. It ends above the input box, with a row between them.
-    /// Where that leaves less than FULL_HEIGHT, it can go on over the input box up to that
+    /// The same as shape for a page of text of so many rows. At its tallest it leaves a row free at the top of the
+    /// screen and one above the input box. Where that is less than FULL_HEIGHT it can get as tall as that, over the
+    /// input box if need be
     fn text_shape(&self, rows: u16) -> Option<(Rect, bool)> {
         let screen = self.screen;
         if !fits(screen) {
             return None;
         }
         let width = self.text_width();
-        let (top, bottom) = match self.above_input.min(screen.height) {
-            above if above >= FULL_HEIGHT + 2 => (1, above - 1),
-            _ => (0, FULL_HEIGHT.min(screen.height)),
-        };
+        let above = self.above_input.min(screen.height);
+        let tallest = above.saturating_sub(2).max(FULL_HEIGHT.min(screen.height));
         // Without the borders
-        let room = bottom - top - 2;
+        let room = tallest - 2;
         let note = width - 4 >= MIN_NOTE_WIDTH && room >= NOTE_ROWS + MIN_ROWS_WITH_NOTE;
         let below = if note { NOTE_ROWS } else { 0 };
-        let area = Rect::new(
-            screen.x + (screen.width - width) / 2,
-            screen.y + top,
-            width,
-            2 + rows.clamp(1, room - below) + below,
-        );
-        Some((area, note))
+        let height = 2 + rows.clamp(1, room - below) + below;
+        Some((self.centred(width, height, self.bounds(height)), note))
     }
 }
 
@@ -523,7 +523,6 @@ pub mod tests {
     /// 26 commands over the message area above a 5-row input box: a box of 76 x 18 at 2,0
     pub const PLACE: Place = Place {
         total: 26,
-        messages: Rect::new(0, 0, 80, 19),
         above_input: 19,
         screen: SCREEN,
     };
@@ -532,7 +531,6 @@ pub mod tests {
     pub fn place(width: u16, height: u16) -> Place {
         Place {
             total: 26,
-            messages: Rect::new(0, 0, width, height.saturating_sub(5)),
             above_input: height.saturating_sub(5),
             screen: Rect::new(0, 0, width, height),
         }

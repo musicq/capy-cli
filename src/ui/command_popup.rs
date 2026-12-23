@@ -302,11 +302,13 @@ mod tests {
     }
 
     #[test]
-    fn it_is_centred_over_the_messages_or_the_screen_when_they_are_short() {
+    fn it_is_centred_above_the_input_box_or_on_the_screen_when_that_is_short() {
         let items = many(26);
         let (popup, _) = draw_sized(&items, 120, 45);
         assert_eq!(popup.area, Rect::new(22, 11, 76, 18));
-        // The message area has 15 rows here, too few for all of it
+        let (popup, _) = draw_sized(&items, 190, 65);
+        assert_eq!(popup.area, Rect::new(57, 21, 76, 18));
+        // 15 rows are above the input box here, too few for all of it
         let (popup, _) = draw_sized(&items, 60, 20);
         assert_eq!(popup.area, Rect::new(2, 1, 56, 18));
     }
@@ -427,7 +429,6 @@ mod tests {
             let mut buf = Buffer::empty(screen);
             let place = Place {
                 total: 1,
-                messages: screen,
                 above_input: 24,
                 screen,
             };
