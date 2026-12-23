@@ -700,8 +700,13 @@ impl Widget for &mut MessageList {
         // 1 cell on each side, roughly lined up with the text in the input box
         let area = text_area.inner(Margin::new(1, 0));
         self.text_area = area;
+        // Only a new width moves the lines. Otherwise the top stays, also when it's an empty line
+        let rewraps = |(width, _): &(u16, Document)| *width != area.width;
         let anchor = (self.keeps_top && self.page_height > 0 && !std::mem::take(&mut self.settled))
-            .then(|| (self.top(), self.top_text()));
+            .then(|| {
+                let text = self.layout.as_ref().is_some_and(rewraps);
+                (self.top(), text.then(|| self.top_text()).flatten())
+            });
 
         // Width changed (or never laid out): redo the layout
         // The text width follows from the full width, so it's enough as the cache key for the header too

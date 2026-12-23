@@ -1,5 +1,5 @@
-//! A page of text to read: `/config`, `/skills`, `/mcp` and the output of a background task. The message area's own code lays it out, scrolls it and
-//! selects in it; this puts that in the palette's box
+//! A page of text to read: `/config`, `/skills`, `/mcp` and the output of a background task. The message area's own
+//! code lays it out, scrolls it and selects in it; this puts that in the palette's box
 
 use std::time::Duration;
 
@@ -216,6 +216,22 @@ mod tests {
         let rows = draw(&mut page, PLACE);
         assert!(rows[14].contains("about 19"), "{rows:#?}");
         assert!(rows[17].trim_end().ends_with("─ 100% ─╯"), "{rows:#?}");
+    }
+
+    #[test]
+    fn an_empty_line_at_the_top_stays_there() {
+        let mut page = page(20);
+        let top = |page: &mut TextPage, code| {
+            press(page, code);
+            draw(page, PLACE)[1].clone()
+        };
+        draw(&mut page, PLACE);
+        assert!(top(&mut page, KeyCode::Down).contains("about 00"));
+        let empty = top(&mut page, KeyCode::Down);
+        assert!(!empty.contains(char::is_alphanumeric), "{empty}");
+        assert!(top(&mut page, KeyCode::Down).contains("name-01"));
+        assert_eq!(top(&mut page, KeyCode::Up), empty);
+        assert!(top(&mut page, KeyCode::Up).contains("about 00"));
     }
 
     #[test]
