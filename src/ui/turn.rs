@@ -327,6 +327,24 @@ impl TurnView {
         }
     }
 
+    /// This call started a sub-agent: its row is no longer the call's, which only says that it started
+    pub fn agent_started(
+        &mut self,
+        messages: &mut MessageList,
+        call_id: &str,
+        id: u64,
+        title: &str,
+    ) {
+        let index = match self.running_tools.remove(call_id) {
+            Some((index, _)) => index,
+            None => messages.push(Role::Tool, String::new()),
+        };
+        messages.set_agent(index, id, title);
+        if matches!(self.phase, Some((Phase::Running(_), _))) {
+            self.phase = None;
+        }
+    }
+
     pub fn error(&mut self, messages: &mut MessageList, error: &str, reason: Option<EndReason>) {
         self.phase = None;
         self.compacting_since = None;

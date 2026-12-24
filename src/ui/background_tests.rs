@@ -239,7 +239,7 @@ fn the_palettes_own_keys_win_and_commands_are_not_queued() {
     assert!(
         modal(&mut app)
             .iter()
-            .any(|row| row == "no background tasks in this thread yet")
+            .any(|row| row == "nothing has run in the background in this thread yet")
     );
     // Esc goes back to the list, then closes it, and only then stops the reply
     key(&mut app, KeyCode::Esc);
@@ -391,7 +391,7 @@ fn the_tasks_page_lists_filters_shows_output_and_stops() {
         rows[4].starts_with("2  echo 转 换 完 成 ; until") && rows[4].contains("failed 0:0"),
         "{rows:#?}"
     );
-    assert_eq!(note(&mut app), "↑↓ choose · Enter show output · Esc back");
+    assert_eq!(note(&mut app), "↑↓ choose · Enter open · Esc back");
     // By command, state or number. The page goes on asking, and keeps the filter
     typed(&mut app, "FAIL");
     assert!(modal(&mut app)[3].starts_with("2  echo"));
@@ -561,7 +561,13 @@ fn quitting_asks_only_when_it_would_stop_a_task() {
     assert!(!app.exit && app.quitting.is_none());
     // Leaving the thread would stop it too
     send(&mut app, "/new");
-    assert_eq!(app.toast.text(), Some(tasks::LEAVING_STOPS));
+    assert_eq!(
+        app.toast.text(),
+        Some(
+            "A background task is still running, and leaving this thread would stop it. Wait until it is done, or \
+             stop it in /tasks"
+        )
+    );
     ctrl_c(&mut app);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);

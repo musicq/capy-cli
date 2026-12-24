@@ -93,7 +93,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/tasks",
         category: "agent",
-        description: "Show background tasks",
+        description: "Show agents and background tasks",
         listed: true,
         takes_args: false,
         during_reply: true,

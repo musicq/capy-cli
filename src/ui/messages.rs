@@ -30,6 +30,9 @@ pub enum Role {
     Assistant,
     /// A tool call: what was called and how it went
     Tool,
+    /// The sub-agent with this number, where the model started it: its title and how it is doing. It isn't folded, as
+    /// it goes on after its turn
+    Agent(u64),
     /// What became of a background task, as tasks::notice says it
     Notice,
     /// The conversation before it was replaced by a summary for the model. The summary is the detail
@@ -137,6 +140,8 @@ pub enum MouseResult {
     Handled,
     /// A selection was finished (mouse released); this is the selected text, for the layer above to copy
     Copy(String),
+    /// The row of this sub-agent was clicked
+    OpenAgent(u64),
 }
 
 /// The message area: keeps all messages in order, sticks to the newest by default, can scroll back
@@ -163,6 +168,8 @@ pub struct MessageList {
     clicks: ClickCounter,
     /// Last mouse position while drag-selecting. Auto-scroll keeps going from it even when the mouse rests outside the text area
     drag_pos: Position,
+    /// Where the mouse is, for the row under it
+    mouse: Position,
     /// When the next auto-scroll happens. None = no auto-scroll needed now
     next_autoscroll: Option<Instant>,
     /// Whether the press landed on an expandable title; if nothing was selected on release, expand/collapse it
@@ -212,11 +219,10 @@ impl MessageList {
         };
         // The beginning of a long output is cut, and moves with every line that is added. Who reads in the middle of
         // it would lose their place
-        let slides = new.output.starts_with("... (") && self.scroll_up > 0 && new.running;
-        let output = std::mem::take(&mut text.output);
-        *text = new;
+        let slides = new.is_cut() && self.scroll_up > 0 && new.running;
+        let old = std::mem::replace(text, new);
         if slides {
-            text.output = output;
+            text.keep_output_of(old);
         }
         self.layout = None;
         if !at_end {
@@ -246,6 +252,7 @@ impl MessageList {
                     Role::User => "user",
                     Role::Assistant => "assistant",
                     Role::Tool => "tool",
+                    Role::Agent(_) => "agent",
                     Role::Notice => "notice",
                     Role::Divider => "divider",
                     Role::Warning => "warning",
@@ -384,6 +391,31 @@ impl MessageList {
         }
     }
 
+    /// The call in this message started a sub-agent: from now on it is that one's row
+    pub fn set_agent(&mut self, index: usize, id: u64, title: &str) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.role = Role::Agent(id);
+            msg.text = title.to_string();
+            self.layout = None;
+        }
+    }
+
+    /// Bring a sub-agent's row up to date. Returns whether it changed
+    pub fn update_agent(&mut self, id: u64, title: &str, state: &str) -> bool {
+        let mut rows = self.messages.iter_mut().rev();
+        let Some(msg) = rows.find(|msg| matches!(msg.role, Role::Agent(agent) if agent == id))
+        else {
+            return false;
+        };
+        let text = format!("{title}\n{state}");
+        if msg.text == text {
+            return false;
+        }
+        msg.text = text;
+        self.layout = None;
+        true
+    }
+
     /// Give a message expandable detail
     pub fn set_detail(&mut self, index: usize, detail: String) {
         if let Some(msg) = self.messages.get_mut(index) {
@@ -434,6 +466,7 @@ impl MessageList {
                 Some(fold) => fold.expanded = !fold.expanded,
                 None => return,
             },
+            Toggle::Agent => return,
         }
         // After a compaction the line is the last thing on screen, and the summary would open below the edge
         let opened = matches!(msg.role, Role::Divider) && msg.expanded;
@@ -516,6 +549,7 @@ impl MessageList {
 
     /// Handle a mouse event
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> MouseResult {
+        self.mouse = Position::new(mouse.column, mouse.row);
         // The scrollbar comes first; events it doesn't want may be text selection
         match self
             .scrollbar
@@ -578,6 +612,9 @@ impl MessageList {
                     None => {
                         let released = self.toggle_at(Position::new(mouse.column, mouse.row));
                         if let Some((index, what)) = pressed.filter(|&p| released == Some(p)) {
+                            if let Role::Agent(id) = self.messages[index].role {
+                                return MouseResult::OpenAgent(id);
+                            }
                             self.toggle(index, what);
                         }
                         true
@@ -792,6 +829,10 @@ impl Widget for &mut MessageList {
         self.scroll_up = self.scroll_up.min(self.max_scroll());
         let top = self.top();
 
+        let hovered = match self.selecting {
+            true => None,
+            false => self.toggle_at(self.mouse),
+        };
         // Draw line by line starting at line top; set_line clips whatever is wider than the area.
         // The selected part gets its highlight in to_line
         for (y, line) in (area.y..area.bottom()).zip(doc.lines.iter().skip(usize::from(top))) {
@@ -801,7 +842,16 @@ impl Widget for &mut MessageList {
             } else {
                 (area.x, area.width)
             };
-            buf.set_line(x, y, &line.to_line(selected), width);
+            let mut shown = line.to_line(selected);
+            // A click opens its page
+            if line.toggle == Some(Toggle::Agent) && hovered == Some((line.msg, Toggle::Agent)) {
+                for span in &mut shown.spans {
+                    if span.style == layout::AGENT_TITLE {
+                        span.style = span.style.underlined();
+                    }
+                }
+            }
+            buf.set_line(x, y, &shown, width);
         }
 
         self.scrollbar

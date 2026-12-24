@@ -13,8 +13,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::markdown;
 use super::{Message, Role};
+use crate::subagent::Step;
 use crate::ui::highlight::{self, Palette};
-use crate::ui::tasks::TaskText;
+use crate::ui::tasks::{AgentText, TaskText};
 use crate::ui::theme::{
     ACCENT, DETAIL_TEXT, DIFF_ADD, DIFF_DEL, ERROR, MUTED, TOOL, TOOL_DIM, TOOL_DONE, TOOL_NAME,
     TOOL_OK, USER_TEXT, WARNING,
@@ -47,6 +48,8 @@ pub enum Toggle {
     Detail,
     /// The folded run of tool calls that starts at this message
     Fold,
+    /// Nothing here: a sub-agent's page opens
+    Agent,
 }
 
 /// One screen line after wrapping
@@ -145,6 +148,7 @@ impl Document {
             let mut next = msg_index + 1;
             match &msg.role {
                 Role::Notice => render_notice(&mut builder, &msg.text),
+                Role::Agent(_) => render_agent(&mut builder, msg),
                 Role::Divider => render_divider(&mut builder, msg),
                 Role::Warning => render_warning(&mut builder, &msg.text, WARNING),
                 Role::Error => render_warning(&mut builder, &msg.text, ERROR),
@@ -319,11 +323,115 @@ fn render_warning(builder: &mut MessageBuilder, text: &str, color: Color) {
     builder.paragraph(&[(rest.to_string(), style)], &first, &[]);
 }
 
+pub const AGENT_TITLE: Style = Style::new().add_modifier(Modifier::BOLD);
+
+/// A sub-agent: its title, and under it how it is doing, in one line however long that is. So the row never changes its
+/// height while it runs
+fn render_agent(builder: &mut MessageBuilder, msg: &Message) {
+    let (title, state) = tool_parts(msg);
+    let failed = tool_failed(msg);
+    if failed {
+        builder.next_marker = Some(("◆ ", Style::new().fg(ERROR)));
+    }
+    let name = Style::new().fg(TOOL_NAME).add_modifier(Modifier::BOLD);
+    let runs = [
+        ("agent".to_string(), name),
+        ("  ".to_string(), Style::new()),
+        (title.to_string(), AGENT_TITLE),
+    ];
+    builder.paragraph(&runs, &[], &[]);
+    if !state.is_empty() {
+        let quiet = Style::new().fg(TOOL_DIM);
+        let state = cut(state, builder.width);
+        let (how, rest) = state.split_at(match failed {
+            true => state.find(" · ").unwrap_or(state.len()),
+            false => 0,
+        });
+        let line = vec![
+            Part::Text(how.to_string(), Style::new().fg(ERROR)),
+            Part::Text(rest.to_string(), quiet),
+        ];
+        builder.push_line(line, true);
+    }
+    for line in &mut builder.lines {
+        line.toggle = Some(Toggle::Agent);
+    }
+}
+
+/// The text in at most so many cells
+fn cut(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut cut = String::new();
+    for c in text.graphemes(true) {
+        if cut.width() + c.width() + 1 > width {
+            break;
+        }
+        cut.push_str(c);
+    }
+    cut.push('…');
+    cut
+}
+
+/// A sub-agent's page: what it is, its task, each step, and what it wrote. The last text is the report
+fn render_agent_page(builder: &mut MessageBuilder, title: &str, agent: &AgentText) {
+    let quiet = Style::new().fg(TOOL_DIM);
+    builder.paragraph(&[(agent.about.clone(), quiet)], &[], &[]);
+    builder.push_line(Vec::new(), true);
+    builder.paragraph(&[(title.to_string(), AGENT_TITLE)], &[], &[]);
+    let mut last_was_call = false;
+    for (i, step) in agent.steps.iter().enumerate() {
+        let is_call = matches!(step, Step::Call { .. });
+        // The task belongs to its title, calls stand together, and Markdown brings its own empty line
+        let is_text = matches!(step, Step::Text { .. });
+        if i > 0 && !is_text && !(is_call && last_was_call) {
+            builder.push_line(Vec::new(), true);
+        }
+        last_was_call = is_call;
+        match step {
+            Step::Prompt { text } => {
+                // Later ones are from capy
+                let style = if i == 0 { Style::new() } else { quiet };
+                for line in text.trim().split('\n') {
+                    builder.paragraph(&[(line.to_string(), style)], &[], &[]);
+                }
+            }
+            Step::Text { text } => markdown::render(builder, text.trim()),
+            Step::Call { title, result } => {
+                let (name, rest) = title.split_at(title.find(' ').unwrap_or(title.len()));
+                let bold = Style::new().fg(TOOL_NAME).add_modifier(Modifier::BOLD);
+                let mut runs = vec![(name.to_string(), bold), (rest.to_string(), Style::new())];
+                if let Some(result) = result {
+                    let failed = result.starts_with('✗');
+                    let style = Style::new().fg(if failed { ERROR } else { TOOL_DIM });
+                    runs.push(("  · ".to_string(), quiet));
+                    runs.push((result.replace('\n', " "), style));
+                }
+                builder.paragraph(&runs, &[], &[Part::Decor("  ".to_string(), quiet)]);
+            }
+            Step::Gap { steps } => {
+                let gap = format!("… {steps} earlier steps left out");
+                builder.paragraph(&[(gap, quiet)], &[], &[]);
+            }
+            Step::Unknown => {}
+        }
+    }
+    if let Some((text, failed)) = &agent.end {
+        let style = Style::new().fg(if *failed { ERROR } else { WARNING });
+        builder.push_line(Vec::new(), true);
+        builder.paragraph(&[(text.clone(), style)], &[], &[]);
+    }
+}
+
 /// Cells of the labels on a task's page
 const LABEL: usize = 10;
 
 /// A task's page: the command and its state, then the output as it is
 fn render_task(builder: &mut MessageBuilder, task: &TaskText) {
+    if let Some(agent) = &task.agent {
+        return render_agent_page(builder, &task.command, agent);
+    }
     let quiet = Style::new().fg(TOOL_DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let mut field = |label: &str, runs: &[(String, Style)]| {
@@ -678,6 +786,7 @@ impl MessageBuilder {
             Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             // Tool call: a diamond on the first line, results indented below
             Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
+            Role::Agent(_) => (("◆ ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             Role::Notice | Role::Divider | Role::Warning | Role::Error => {
                 (("  ", Style::new()), ("  ", Style::new()))
             }

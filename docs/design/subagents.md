@@ -302,24 +302,29 @@ are refused, or run with `--allow-risky`, as in the main thread.
 | Row, thinking or writing | `0:31 · 97.0k tokens · thinking` or `writing` |
 | Row, asking | `0:40 · 120.3k tokens · needs approval` |
 | Row, being stopped | `stopping…` |
+| Row, another model than the thread's | its short name as well: `haiku 5.5 · 0:24 · …`, ended `done · haiku 5.5 · 1:12 · …` |
 | Row, ended | `done · 1:12 · 340.2k tokens`; also `partial`, `✗ failed`, `stopped`, `interrupted` in front |
 | Line at the end | `✓ agent 3 finished · 1:12`, `✓ agent 3 finished with a partial report · 30:00`, `✗ agent 3 failed · 0:18`, `■ agent 3 was stopped · 0:40`, `■ agent 3 was interrupted: capy stopped while it ran` |
 | Input box, top border | ` 1 agent running · 0:24 `, ` 3 agents running `, ` 3 agents, 1 task running `; short: ` 4 running ` |
 | `/tasks` | number, `agent  Find where approvals expire`, `running 0:24`; `needs approval 0:40` |
 | `/tasks`, empty and keys | `nothing has run in the background in this thread yet`; `↑↓ choose · Enter open · Esc close` |
-| Its page | Title `Tasks › Agent 3`. First line `explore · deepseek-flash high · running, 0:24 · 7 requests · 86.4k tokens · $0.01`. Keys `↑↓ scroll · S stop agent · Esc back` |
+| Its page | Title `Tasks › Agent 3` (after `Command Palette ›`). First line `explore · deepseek-flash high · running, 0:24 · 7 requests · 86.4k tokens · $0.01`. Keys `↑↓ scroll · S stop agent · Esc back` |
 | Approval | Title `Agent 5 needs approval`, below it `Update the parser tests`, then today's lines. With more: `1 more waiting` |
-| Quitting | `2 agents and 1 task are still running, and quitting stops them` |
+| Quitting, without a background process | `2 agents and 1 task are still running, and quitting stops them`; `Stay` or `Stop them all and quit` |
 | Esc | Toast `Stopped. 2 agents are still running · /tasks` |
 
 - Time runs from the start and includes waiting. Tokens are everything its requests took, cached input too: the same
   count as on the border, so the numbers add up. It isn't the size of its context.
 - The row is a kind of message of its own. As a tool call it would be folded away when the turn ends, while it still
   runs. It stays where the call was and goes on changing after the turn.
+- The row is two lines high in every width: a long state ends in `…`. Under the mouse the title is underlined.
+- A fifth sub-agent that was refused stays an ordinary failed call.
 - A click on the row opens the page. The messages have no cursor, so from the keyboard it is `/tasks` and Enter.
-- `S` stops at once, as for commands. The page shows the text of `task.output`, asked for every second. From step 8 on
-  it looks like a thread, with Markdown and calls that open.
-- The card on the border shows, below the models, `of which agents` with tokens and cost.
+- `S` stops at once, as for commands. The page shows the `steps` of `task.output`, asked for every second:
+  the task, a line for each call with what came of it (`· 1 match`, an error in red), and the texts as Markdown. A text
+  appears when its reply is complete. From step 8 on the page looks like a thread: text as it is written, and calls that
+  open.
+- The card on the border shows, below the total, `of which agents` with tokens and cost.
 
 ## 10. The user's own
 

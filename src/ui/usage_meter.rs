@@ -2,8 +2,8 @@
 //!
 //! Click to toggle between estimated USD cost (`$0.42`) and compact tokens (`48.2k tokens`).
 //! Hover shows a breakdown card above the input box (how full the context window is, input, cache write, cache
-//! read, output, and per model when more than one model was used). It only takes plain counts and list prices, not
-//! the model table's Model type
+//! read, output, per model when more than one model was used, and what sub-agents took of it). It only takes plain
+//! counts and list prices, not the model table's Model type
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -175,6 +175,7 @@ impl UsageMeter {
     pub fn render_tooltip(
         &self,
         models: &[ModelUsage<'_>],
+        agents: &[ModelUsage<'_>],
         screen: Rect,
         above: u16,
         buf: &mut Buffer,
@@ -240,6 +241,15 @@ impl UsageMeter {
             format_cost(session_cost),
         );
 
+        // Web calls aren't in it: they are counted for the whole thread
+        let agent_row = (!sum_usage(agents).is_empty()).then(|| {
+            (
+                "of which agents",
+                format_count(sum_usage(agents).total()),
+                format_cost(total_cost(agents, 0)),
+            )
+        });
+
         let note = match session_cost {
             Cost::Exact(_) => "estimated from list prices",
             Cost::Partial(_) => "partial · estimated from list prices",
@@ -257,6 +267,7 @@ impl UsageMeter {
             .map(|(l, _, _)| l.width())
             .chain(category_rows.iter().map(|(l, _, _)| l.width()))
             .chain([total_row.0.width()])
+            .chain(agent_row.iter().map(|(l, _, _)| l.width()))
             .max()
             .unwrap_or(0);
         let count_width = model_rows
@@ -332,6 +343,9 @@ impl UsageMeter {
             Style::new().bold(),
             cost_style.bold(),
         ));
+        if let Some((label, count, cost)) = &agent_row {
+            lines.push(row_line(label, count, cost, dim, Style::new(), cost_style));
+        }
         lines.push(Line::from(Span::styled(
             note,
             dim.add_modifier(Modifier::DIM),
@@ -788,7 +802,7 @@ mod tests {
             meter.render(&models, Rect::new(2, 19, 76, 1), &mut buf);
             let x = meter.area.x + 1;
             meter.handle_mouse(mouse(MouseEventKind::Moved, x, 19));
-            meter.render_tooltip(&models, screen, 19, &mut buf);
+            meter.render_tooltip(&models, &[], screen, 19, &mut buf);
             let text = rows(&buf, screen).join("\n");
             assert!(text.contains(line), "{text}");
         }
@@ -857,7 +871,7 @@ mod tests {
         let mut buf = Buffer::empty(screen);
         meter.render(&models, border, &mut buf);
         // Not hovered: tooltip does not draw
-        meter.render_tooltip(&models, screen, 19, &mut buf);
+        meter.render_tooltip(&models, &[], screen, 19, &mut buf);
         assert!(
             !rows(&buf, screen)
                 .iter()
@@ -867,7 +881,7 @@ mod tests {
         // Move onto the meter -> tooltip appears with per-model lines, breakdown, partial note
         let hit_x = meter.area.x + 2;
         meter.handle_mouse(mouse(MouseEventKind::Moved, hit_x, 19));
-        meter.render_tooltip(&models, screen, 19, &mut buf);
+        meter.render_tooltip(&models, &[], screen, 19, &mut buf);
         let text = rows(&buf, screen).join("\n");
         assert!(text.contains("Session usage"), "{text}");
         assert!(text.contains("claude-opus-5-5"), "{text}");

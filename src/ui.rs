@@ -503,6 +503,10 @@ struct App {
     queue: Vec<WaitingMessage>,
     /// What the thread's process can do (proto.rs)
     capabilities: Vec<String>,
+    /// Those the user stopped here, until they have ended
+    stopping: Vec<u64>,
+    /// The part of `usage` that is the sub-agents'
+    agents_usage: Vec<(UsageModel, Usage)>,
     /// When the open page about tasks was last brought up to date
     refreshed: Instant,
     /// The question before quitting would stop a background task. In front of everything
@@ -827,6 +831,8 @@ impl App {
             runtime,
             running: None,
             tasks: Vec::new(),
+            stopping: Vec::new(),
+            agents_usage: Vec::new(),
             queue: Vec::new(),
             capabilities: Vec::new(),
             refreshed: Instant::now(),
@@ -867,18 +873,20 @@ impl App {
         self.replayed_until = snapshot.last_seq;
         self.skills = snapshot.skills;
         self.model = CurrentModel::new(&snapshot.model);
-        self.usage = snapshot
-            .usage
-            .into_iter()
-            .map(|row| {
+        let rows = |rows: Vec<session::UsageRow>| {
+            let row = |row: session::UsageRow| {
                 let model = UsageModel {
                     name: row.model,
                     id: row.id,
                     price: row.price,
                 };
                 (model, row.usage)
-            })
-            .collect();
+            };
+            rows.into_iter().map(row).collect()
+        };
+        self.usage = rows(snapshot.usage);
+        self.agents_usage = rows(snapshot.agents_usage);
+        self.stopping.clear();
         self.usage_meter.web_requests = snapshot.web_requests;
         self.usage_meter.context = snapshot.context;
         self.running = (snapshot.state != State::Idle).then(RunningTurn::default);
@@ -941,7 +949,7 @@ impl App {
     /// `/new`: a fresh thread on the current model
     fn new_thread(&mut self) -> Result<(), String> {
         if self.leaving_stops_tasks() {
-            return Err(tasks::LEAVING_STOPS.to_string());
+            return Err(tasks::leaving_stops(&self.tasks));
         }
         let client = self.host.open(None, &self.model, &self.runtime)?;
         self.switch_to(client);
@@ -993,7 +1001,7 @@ impl App {
             return Ok(());
         }
         if self.leaving_stops_tasks() {
-            return Err(tasks::LEAVING_STOPS.to_string());
+            return Err(tasks::leaving_stops(&self.tasks));
         }
         let client = self.host.open(Some(id), &self.model, &self.runtime)?;
         self.switch_to(client);
@@ -1038,6 +1046,9 @@ impl App {
                 redraw = true;
             }
             if self.turn.tick(&mut self.messages) {
+                redraw = true;
+            }
+            if self.update_agents() {
                 redraw = true;
             }
             self.refresh_page();
@@ -1092,6 +1103,7 @@ impl App {
             self.toast.next_frame(),
             self.next_autoscroll(),
             self.turn.next_second(),
+            self.next_agent_second(),
             tasks::only(&self.tasks).map(|ms| Duration::from_millis(1000 - ms % 1000)),
             self.next_refresh(),
             reconnecting,
@@ -1497,6 +1509,13 @@ impl App {
             MouseResult::Handled => true,
             MouseResult::Copy(text) => {
                 self.copy(&text);
+                true
+            }
+            MouseResult::OpenAgent(id) => {
+                // The question is where a page would be
+                if !self.is_asking() {
+                    self.open_task(id);
+                }
                 true
             }
         };
@@ -2064,13 +2083,16 @@ impl App {
                 usage,
                 web_requests,
                 price,
-                ..
+                agent,
             } => {
                 let model = UsageModel {
                     name: model,
                     id,
                     price,
                 };
+                if agent.is_some() {
+                    record_usage(&mut self.agents_usage, model.clone(), usage);
+                }
                 record_usage(&mut self.usage, model, usage);
                 self.usage_meter.web_requests += web_requests;
             }
@@ -2087,7 +2109,15 @@ impl App {
                         let why = error.unwrap_or_default();
                         self.turn.not_compacted(messages, outcome, &why);
                     }
-                    Outcome::Cancelled => self.turn.cancel(messages),
+                    Outcome::Cancelled => {
+                        self.turn.cancel(messages);
+                        // They cost money, and nothing else says that Esc wasn't for them
+                        if !replayed && self.tasks.iter().any(|task| task.agent.is_some()) {
+                            let running = tasks::running(&self.tasks);
+                            let text = format!("Stopped. {running} still running · /tasks");
+                            self.toast.show(ToastKind::Success, text);
+                        }
+                    }
                     Outcome::Interrupted => {
                         self.turn.interrupted(messages);
                         // Just now, not somewhere in the history. Not part of the thread
@@ -2126,6 +2156,11 @@ impl App {
             }
             Event::QueueChanged { messages } => self.queue = messages,
             Event::TaskStarted { task } => {
+                if task.agent.is_some() {
+                    let (id, title) = (task.id, &task.command);
+                    self.turn.agent_started(messages, &task.call_id, id, title);
+                    messages.update_agent(id, title, &tasks::agent_state(&task, false));
+                }
                 // The snapshot knows better what still runs, and so does a client that was away
                 if !replayed && self.tasks.iter().all(|known| known.id != task.id) {
                     self.tasks.push(task);
@@ -2139,6 +2174,8 @@ impl App {
             }
             Event::TaskEnded { task } => {
                 self.tasks.retain(|known| known.id != task.id);
+                self.stopping.retain(|&id| id != task.id);
+                messages.update_agent(task.id, &task.command, &tasks::agent_state(&task, false));
                 messages.push(Role::Notice, tasks::notice(&task));
                 if self.tasks.is_empty() {
                     self.quitting = None;
@@ -2353,16 +2390,9 @@ impl App {
             let right = meter_border.right();
             // The session's cost left of the model
             let usage_names = usage_display_names(&self.usage);
-            let usage_rows: Vec<ModelUsage<'_>> = self
-                .usage
-                .iter()
-                .zip(&usage_names)
-                .map(|((model, usage), name)| ModelUsage {
-                    name: name.as_str(),
-                    usage: *usage,
-                    price: model.price,
-                })
-                .collect();
+            let usage_rows = usage_rows_of(&self.usage, &usage_names);
+            let agent_names = usage_display_names(&self.agents_usage);
+            let agent_rows = usage_rows_of(&self.agents_usage, &agent_names);
             // The background tasks go left of it: as long as that leaves them any room, both are there
             self.drawn_task_time = self.task_time();
             let labels = tasks::labels(&self.tasks);
@@ -2415,8 +2445,13 @@ impl App {
             } else {
                 // While hovering the usage meter, show its breakdown card above the input box unless the palette is open (it wins)
                 if items.is_empty() {
-                    self.usage_meter
-                        .render_tooltip(&usage_rows, screen, bottom_area.y, buf);
+                    self.usage_meter.render_tooltip(
+                        &usage_rows,
+                        &agent_rows,
+                        screen,
+                        bottom_area.y,
+                        buf,
+                    );
                 }
                 let column = self.input.cursor_column();
                 self.command_popup
@@ -2533,6 +2568,16 @@ fn record_usage(totals: &mut Vec<(UsageModel, Usage)>, model: UsageModel, delta:
     }
 }
 
+fn usage_rows_of<'a>(totals: &[(UsageModel, Usage)], names: &'a [String]) -> Vec<ModelUsage<'a>> {
+    let rows = totals.iter().zip(names);
+    rows.map(|((model, usage), name)| ModelUsage {
+        name,
+        usage: *usage,
+        price: model.price,
+    })
+    .collect()
+}
+
 /// Short model names for the usage tooltip: use the model id unless two used models share an id
 fn usage_display_names(totals: &[(UsageModel, Usage)]) -> Vec<String> {
     totals
@@ -2552,6 +2597,9 @@ fn usage_display_names(totals: &[(UsageModel, Usage)]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+#[path = "ui/agent_tests.rs"]
+mod agent_tests;
 #[cfg(test)]
 #[path = "ui/background_tests.rs"]
 mod background_tests;
@@ -4222,7 +4270,7 @@ mod tests {
             (long, before)
         );
         // The question before quitting
-        app.quitting = Some(Picker::quit(1));
+        app.quitting = Some(Picker::quit("x".into(), "y".into()));
         assert_eq!(in_box(&mut app), blank);
         key(&mut app, KeyCode::Esc);
         assert_eq!(in_box(&mut app), shown);

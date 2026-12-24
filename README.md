@@ -13,6 +13,8 @@ files, runs commands and reports back.
   skills you already have in `.claude/skills` and `.agents/skills`.
 - **Threads:** conversations are saved on disk and run in the background, so you
   can quit, even in the middle of a reply, and pick them up later.
+- **Sub-agents:** for a broad question capy can start up to four helpers that
+  look things up in parallel and report back. They only read.
 - **Headless mode:** `capy -p` runs one task for scripts and other agents.
 
 ## Install
@@ -80,10 +82,20 @@ In the TUI, type `/` to see the commands and your skills.
 
 You can go on typing while capy works: Enter sends the message into the running
 reply (a command that is running moves to the background), Tab keeps it for
-afterwards, and Esc stops the reply. `/tasks` lists the commands that run in the
-background, with their output. When a thread gets long, capy
-replaces what the model has of it with a summary, by itself when the model's
-context window is nearly full or on `/compact`. Everything stays on screen.
+afterwards, and Esc stops the reply. `/tasks` lists the commands and sub-agents
+that run in the background, with their output.
+
+A sub-agent is a row in the conversation; click it, or choose it in `/tasks`, to
+see what it does, and press S there to stop it. Esc stops only the reply. It
+searches and reads files and the web, and can't change files or run commands. It
+uses the thread's model unless you ask for another one, in the chat or in
+`AGENTS.md` ("use Haiku for searches"); only models you have a key for can be
+chosen. Its tokens and cost count towards the thread's; point at the cost to see
+its share. `capy -p` doesn't use sub-agents yet.
+
+When a thread gets long, capy replaces what the model has of it with a summary,
+by itself when the model's context window is nearly full or on `/compact`.
+Everything stays on screen.
 
 `capy -p` denies
 anything that would ask for approval unless you pass `--allow-risky`.

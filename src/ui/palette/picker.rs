@@ -88,6 +88,8 @@ pub struct ThreadRow {
 /// One background task, as plain strings
 pub struct TaskRow {
     pub id: u64,
+    /// "agent", or nothing for a command
+    pub kind: &'static str,
     /// On one line
     pub command: String,
     /// "running 1:12"
@@ -114,17 +116,14 @@ enum Rows {
     Efforts(&'static [&'static str]),
     Threads(Vec<ThreadRow>),
     Tasks(Vec<TaskRow>),
-    /// Stay, or quit and stop so many tasks
-    Quit(usize),
+    /// Stay, or quit and stop what runs: the question, and the second answer
+    Quit(String, String),
 }
 
 impl Rows {
     /// The two answers to the question before quitting
-    fn answers(tasks: usize) -> [&'static str; 2] {
-        match tasks {
-            1 => ["Stay", "Stop the task and quit"],
-            _ => ["Stay", "Stop the tasks and quit"],
-        }
+    fn answers(stop: &str) -> [&str; 2] {
+        ["Stay", stop]
     }
 }
 
@@ -135,7 +134,7 @@ impl Rows {
             Rows::Efforts(levels) => levels.len(),
             Rows::Threads(rows) => rows.len(),
             Rows::Tasks(rows) => rows.len(),
-            Rows::Quit(_) => 2,
+            Rows::Quit(..) => 2,
         }
     }
 
@@ -150,9 +149,9 @@ impl Rows {
             }
             Rows::Tasks(rows) => {
                 let row = &rows[row];
-                has(&row.command) || has(&row.id.to_string()) || has(&row.state)
+                has(&row.command) || has(row.kind) || has(&row.id.to_string()) || has(&row.state)
             }
-            Rows::Quit(tasks) => has(Self::answers(*tasks)[row]),
+            Rows::Quit(_, stop) => has(Self::answers(stop)[row]),
         }
     }
 }
@@ -207,9 +206,9 @@ impl Picker {
         Self::new(Rows::Tasks(rows), None)
     }
 
-    /// The question before quitting stops this many tasks. Enter alone stays
-    pub fn quit(tasks: usize) -> Self {
-        Self::new(Rows::Quit(tasks), None)
+    /// The question before quitting stops something, and the answer that does it. Enter alone stays
+    pub fn quit(question: String, stop: String) -> Self {
+        Self::new(Rows::Quit(question, stop), None)
     }
 
     pub fn lists_tasks(&self) -> bool {
@@ -259,7 +258,7 @@ impl Picker {
             Rows::Efforts(_) => "Effort",
             Rows::Threads(_) => "Resume",
             Rows::Tasks(_) => "Tasks",
-            Rows::Quit(_) => "Quit",
+            Rows::Quit(..) => "Quit",
         }
     }
 
@@ -375,7 +374,7 @@ impl Picker {
             Rows::Efforts(levels) => Choice::Effort(levels[row]),
             Rows::Threads(rows) => Choice::Thread(rows[row].id),
             Rows::Tasks(rows) => Choice::Task(rows[row].id),
-            Rows::Quit(_) => Choice::Quit(row == 1),
+            Rows::Quit(..) => Choice::Quit(row == 1),
         })
     }
 
@@ -474,11 +473,12 @@ impl Picker {
                 Rows::Tasks(rows) => {
                     let row = &rows[row];
                     cells.quiet(&row.id.to_string(), columns.lead, &needle);
+                    cells.quiet(row.kind, columns.kind, &needle);
                     cells.name(&row.command, columns.name, &needle);
                     cells.quiet(&row.state, columns.state, &needle);
                 }
-                Rows::Quit(tasks) => {
-                    cells.name(Rows::answers(*tasks)[row], columns.name, &needle);
+                Rows::Quit(_, stop) => {
+                    cells.name(Rows::answers(stop)[row], columns.name, &needle);
                 }
             }
             Line::from(cells.spans).render(line, buf);
@@ -489,9 +489,11 @@ impl Picker {
                 Rows::Efforts(_) => "no matching effort",
                 Rows::Threads(rows) if rows.is_empty() => "no threads in this project yet",
                 Rows::Threads(_) => "no matching thread",
-                Rows::Tasks(rows) if rows.is_empty() => "no background tasks in this thread yet",
+                Rows::Tasks(rows) if rows.is_empty() => {
+                    "nothing has run in the background in this thread yet"
+                }
                 Rows::Tasks(_) => "no matching task",
-                Rows::Quit(_) => "no matching answer",
+                Rows::Quit(..) => "no matching answer",
             };
             let width = usize::from(modal.body.width) - 1;
             let quiet = Style::new().fg(MODEL_LABEL);
@@ -525,13 +527,8 @@ impl Picker {
                 let parts: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
                 parts.join(" · ")
             }
-            Rows::Tasks(_) => format!("↑↓ choose · Enter show output · Esc {esc}"),
-            Rows::Quit(1) => {
-                "A background task is still running, and quitting stops it".to_string()
-            }
-            Rows::Quit(n) => {
-                format!("{n} background tasks are still running, and quitting stops them")
-            }
+            Rows::Tasks(_) => format!("↑↓ choose · Enter open · Esc {esc}"),
+            Rows::Quit(question, _) => question.clone(),
         }
     }
 }
@@ -541,6 +538,8 @@ impl Picker {
 struct Columns {
     /// In front of the name: a model's provider, a thread's time, a task's number
     lead: usize,
+    /// Which tasks are sub-agents
+    kind: usize,
     name: usize,
     effort: usize,
     vision: usize,
@@ -571,16 +570,18 @@ impl Columns {
             }
             Rows::Tasks(rows) => {
                 columns.lead = widest(&mut rows.iter().map(|r| r.id.to_string().len()));
+                columns.kind = widest(&mut rows.iter().map(|r| r.kind.len()));
                 // Room for one more digit, so that nothing moves every minute
                 columns.state = widest(&mut rows.iter().map(|r| r.state.width() + 1));
                 widest(&mut rows.iter().map(|r| r.command.width()))
             }
-            Rows::Quit(_) => 0,
+            Rows::Quit(..) => 0,
         };
         let wanted = longest.min(MIN_NAME_WIDTH);
         loop {
             let quiet = [
                 columns.lead,
+                columns.kind,
                 columns.effort,
                 columns.vision,
                 columns.key,
@@ -595,6 +596,7 @@ impl Columns {
             for column in [
                 &mut columns.vision,
                 &mut columns.key,
+                &mut columns.kind,
                 &mut columns.lead,
                 &mut columns.effort,
                 &mut columns.state,

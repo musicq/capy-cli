@@ -30,6 +30,7 @@ pub struct TextPage {
 /// The background task it is about
 struct Task {
     id: u64,
+    is_agent: bool,
     running: bool,
     /// The user pressed S
     stopping: bool,
@@ -49,9 +50,13 @@ impl TextPage {
     pub fn task(id: u64, text: TaskText) -> Self {
         let full = text.running;
         Self {
-            title: format!("Tasks › Task {id}"),
+            title: match text.agent {
+                Some(_) => format!("Tasks › Agent {id}"),
+                None => format!("Tasks › Task {id}"),
+            },
             task: Some(Task {
                 id,
+                is_agent: text.agent.is_some(),
                 running: text.running,
                 stopping: false,
             }),
@@ -155,11 +160,13 @@ impl TextPage {
             return self.hide();
         };
         self.area = modal.area;
-        let stop = match self.running_task() {
-            Some(_) if !self.is_stopping() => " · S stop task",
-            _ => "",
+        let is_agent = self.task.as_ref().is_some_and(|task| task.is_agent);
+        let what = match (self.running_task(), is_agent) {
+            (Some(_), true) if !self.is_stopping() => " · S stop agent",
+            (Some(_), false) if !self.is_stopping() => " · drag to copy · S stop task",
+            _ => " · drag to copy",
         };
-        modal.note(&format!("↑↓ scroll · drag to copy{stop} · Esc {esc}"), buf);
+        modal.note(&format!("↑↓ scroll{what} · Esc {esc}"), buf);
         self.text.render(modal.body, buf);
         if let Some(percent) = self.text.percent() {
             modal.position(&format!("{percent}%"), buf);
@@ -345,6 +352,7 @@ mod tests {
             running,
             saved: false,
             output: vec!["行 line"; lines].join("\n"),
+            agent: None,
         };
         let large = place(190, 65);
         let mut page = TextPage::task(1, text(0, true));

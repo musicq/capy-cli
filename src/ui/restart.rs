@@ -41,6 +41,9 @@ pub const TURN_RUNNING: &str =
     "Update after this turn finishes: without a background process, restarting would stop it.";
 pub const TASKS_RUNNING: &str =
     "A background task is still running, and restarting would stop it. Try again when it is done.";
+/// The same with sub-agents among them
+pub const AGENTS_RUNNING: &str =
+    "Agents are still running, and restarting would stop them. Try again when they are done.";
 /// `/update` during a turn of a thread that only its process knows: nobody could find it again
 pub const NOT_SAVED: &str =
     "Update after this turn finishes: this conversation is not saved, so restarting would lose it.";
@@ -130,7 +133,12 @@ impl App {
     fn cannot_restart(&self) -> Option<&'static str> {
         // Only a background process keeps them while this one is replaced
         if matches!(self.host, Host::Embedded(_)) && self.leaving_stops_tasks() {
-            return Some(TASKS_RUNNING);
+            let agents = self.tasks.iter().any(|task| task.agent.is_some());
+            return Some(if agents {
+                AGENTS_RUNNING
+            } else {
+                TASKS_RUNNING
+            });
         }
         self.running.as_ref()?;
         match (&self.host, self.thread) {
