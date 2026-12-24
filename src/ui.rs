@@ -652,12 +652,8 @@ impl App {
 
     #[cfg(test)]
     fn with_registry(registry: &'static llm::Registry) -> io::Result<Self> {
-        Self::with_registry_and_skills(
-            registry,
-            SessionPrompt::capture()?,
-            home_dir().as_deref(),
-            SkillCatalog::default(),
-        )
+        let (prompt, home) = tests::workspace();
+        Self::with_registry_and_skills(registry, prompt, Some(&home), SkillCatalog::default())
     }
 
     #[cfg(test)]
@@ -2700,6 +2696,13 @@ mod tests {
         }
     }
 
+    /// Where test Apps work, and the home directory to start them with: the screen shows it as ~. Not the checkout,
+    /// whose path would be on the screen: it's different on every machine, and may have the words a test looks for
+    pub(super) fn workspace() -> (SessionPrompt, PathBuf) {
+        let dir = std::env::temp_dir();
+        (SessionPrompt::capture_in(dir.clone()).unwrap(), dir)
+    }
+
     /// The whole screen as text, one string per row
     pub(super) fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -2915,18 +2918,19 @@ mod tests {
 
     #[test]
     fn model_label_sits_top_right_and_the_bottom_says_where() {
-        let mut app = App::new().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("project");
+        std::fs::create_dir(&dir).unwrap();
+        let prompt = SessionPrompt::capture_in(dir).unwrap();
+        let skills = SkillCatalog::default();
+        let mut app =
+            App::with_registry_and_skills(&llm::REGISTRY, prompt, Some(home.path()), skills)
+                .unwrap();
         let row = model_row(&mut app, 80);
         assert!(row.ends_with("─ deepseek flash high ─╮"), "{row}");
+        // Nothing else is down there
         let bottom = bottom_row(&mut app, 80);
-        assert!(
-            !bottom.contains("deepseek") && !bottom.contains("Enter"),
-            "{bottom}"
-        );
-        assert!(
-            bottom.ends_with(&format!(" {} ─╯", app.header_dir)),
-            "{bottom}"
-        );
+        assert_eq!(bottom, format!("╰{} ~/project ─╯", "─".repeat(66)));
     }
 
     #[test]
@@ -4906,11 +4910,12 @@ mod tests {
         store: &ThreadStore,
         resume: Option<session::Resume>,
     ) -> App {
+        let (prompt, home) = workspace();
         App::start(Start {
             registry: &llm::REGISTRY,
-            prompt: SessionPrompt::capture().unwrap(),
+            prompt,
             skills: Some(SkillCatalog::default()),
-            home: None,
+            home: Some(home),
             store: Some(store.clone()),
             resume,
             notes: Vec::new(),

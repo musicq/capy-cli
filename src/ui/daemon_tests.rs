@@ -53,11 +53,7 @@ impl Dial for Phone {
 }
 
 fn config(model: &'static llm::Model, store: &ThreadStore) -> Config {
-    let mut config = Config::new(
-        &llm::REGISTRY,
-        SessionPrompt::capture().unwrap(),
-        SkillCatalog::default(),
-    );
+    let mut config = Config::new(&llm::REGISTRY, workspace().0, SkillCatalog::default());
     config.model = model;
     config.store = Some(store.clone());
     config
@@ -104,7 +100,7 @@ impl Shared {
             client,
             Host::Daemon(self.store.clone()),
             runtime,
-            None,
+            Some(workspace().1),
             std::sync::mpsc::channel().1,
         )
     }
