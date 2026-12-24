@@ -654,7 +654,7 @@ fn mcp_server(sandbox: &Sandbox) -> impl Fn() -> Vec<i64> {
     assert!(fake.is_file(), "cargo test builds {}", fake.display());
     let server = sandbox.program(
         "server",
-        &format!("echo $$ >> {}\nexec {}", pids.display(), fake.display()),
+        &format!("echo $$ >> {}\nexec '{}'", pids.display(), fake.display()),
     );
     fs::create_dir_all(&sandbox.home).unwrap();
     fs::set_permissions(&sandbox.home, fs::Permissions::from_mode(0o700)).unwrap();
