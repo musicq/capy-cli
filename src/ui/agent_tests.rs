@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
 use serde_json::{Value, json};
 
-use super::daemon_tests::{Shared, text, until};
+use super::daemon_tests::{Shared, says_goodbye, text, until};
 use super::tests::*;
 use super::theme::TOOL_NAME;
 use super::*;
@@ -365,9 +365,9 @@ fn a_fifth_is_refused_and_quitting_asks() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
     assert!(app.exit);
-    app.leave();
-    // Opened again: they were interrupted, and what they did is still there
     let id = app.thread.unwrap().0;
+    assert_eq!(app.leave(), Some(says_goodbye(&store, id, false)));
+    // Opened again: they were interrupted, and what they did is still there
     let resumed = session::open(&store, id).unwrap();
     let mut again = threaded_app(scripted(&[]), &store, Some(resumed));
     sees(
@@ -383,6 +383,56 @@ fn a_fifth_is_refused_and_quitting_asks() {
     let rows = modal(&mut again).concat();
     assert!(rows.contains("› Agent 4 ─") && rows.contains(" · interrupted, "));
     assert!(rows.contains("Please look into it: Four") && rows.contains("glob  *.none"));
+}
+
+#[test]
+fn quitting_while_only_an_agent_runs() {
+    let gates = Gates::new();
+    let mut script = vec![json!({"events": [start("a", ONE)]}), says("It looks.")];
+    script.extend(gates.works(ONE, "one"));
+    let one_runs = |app: &mut App| {
+        send(app, "go");
+        sees(app, "It looks.");
+        finish_turn(app);
+        assert!(app.running.is_none() && app.tasks.len() == 1);
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    };
+
+    // In a background process it goes on: no question, and the way back to it
+    let shared = Shared::new(&script, true);
+    let mut app = shared.app();
+    one_runs(&mut app);
+    assert!(app.exit && app.quitting.is_none());
+    let id = app.thread.unwrap().0;
+    let goodbye = app.leave().unwrap();
+    assert_eq!(goodbye, says_goodbye(shared.store(), id, true));
+    let said = goodbye.text(false);
+    assert!(said.contains("This thread is still running in the background.\nTo go back to it:  "));
+    drop(app);
+    gates.open("one");
+    let mut back = shared.app();
+    sees(&mut back, "✓ agent 1 finished");
+
+    // Without one, quitting would stop it
+    let gates = Gates::new();
+    script.truncate(2);
+    script.extend(gates.works(ONE, "never"));
+    let (_dir, store) = temp_store();
+    let mut app = threaded_app(scripted(&script), &store, None);
+    one_runs(&mut app);
+    assert!(!app.exit);
+    assert_eq!(modal(&mut app)[3..5], ["Stay", "Stop the agent and quit"]);
+    assert_eq!(
+        note(&mut app),
+        "1 agent is still running, and quitting stops it"
+    );
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.exit);
+    let id = app.thread.unwrap().0;
+    let goodbye = app.leave().unwrap();
+    assert_eq!(goodbye, says_goodbye(&store, id, false));
+    assert!(!goodbye.text(false).contains("running"));
 }
 
 #[test]

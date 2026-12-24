@@ -231,7 +231,7 @@ its events, and passes on approvals, usage and the end.
 | Case | What happens |
 | --- | --- |
 | Resume | Sub-agents that ended are listed, can be read, and later can be continued |
-| Quit | With a background process they go on, as commands do. Without one capy asks, then stops them |
+| Quit | With a background process they go on, as commands do, and capy prints how to go back to the thread. Without one capy asks, then stops them |
 | Crash | A sub-agent can't outlive the process, so it is `interrupted`, never "unknown". Its journal is repaired like any thread's. Nothing starts again by itself |
 | Compaction in the sub-agent | At the same percentage as in a thread. Its task stays, among the user's own words |
 | Compaction in the main thread | The checkpoint lists those that run, and the last 10 that ended, with number, kind and title. Reports are part of what is summarized |
