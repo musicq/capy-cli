@@ -15,10 +15,10 @@ built yet. What is called "tried" was tried on 2026-12-25 with a small model of 
 ╭ Take back ───────────────────────────────────────────────────────────────╮
 │ ◆ "make the parser faster" and what came after it                        │
 │                                                                          │
+│   stays       README.md           you changed it too                     │
+│   goes away   src/simd.rs         new                                    │
 │   goes back   src/parser.rs                                              │
 │   goes back   Cargo.toml          changed while `cargo add memchr` ran   │
-│   goes away   src/simd.rs         new                                    │
-│   stays       README.md           you changed it too                     │
 │                                                                          │
 │   Can't be taken back: `git push origin main`                            │
 │   Not checked: ignored folders, other folders, databases, the network    │
@@ -254,10 +254,15 @@ approval.
 | Panel, keys | ` Enter take back · Esc leave `; a long list also `PgUp PgDn scroll` |
 | Panel, looking | `Looking at what changed…`, when it takes over 0.2 s |
 | Panel, no file | `No files changed` |
-| Panel, a task | `Stops task 3   npm run dev` |
+| Panel, a file | `goes back`, `goes away … new`, `comes back … deleted`, `stays`. For a command: `changed while … ran`, `deleted while … ran` |
+| Panel, why a file stays | `you changed it too` · `has text of yours from src/tree.rs` · `changed while task 3 ran` · `capy stopped while a command ran` · `git moved it to try-simd` · `over 10 MB` · `can't be read` · `its record is gone` · `something else is in its place` |
+| Panel, an ignored file | `.env changed while … ran. capy has no copy of it` |
+| Panel, git | `1 commit stays: 3f2a9c1` · `capy switched from main to try-simd. That stays` |
+| Panel, commands not recorded | `2 commands ran, and what they changed stays: this folder is too large`, or `this is your home folder`, `git isn't installed`, `this thread isn't saved` |
+| Panel, a task | `Stops task 3   npm run dev`, and the key is ` Enter stop and take back ` |
 | Panel, changed since | `Something changed in the meantime. This is the new list` |
 | Line in the thread | `↩ Took back "make the parser faster" · 2 files back, 1 gone, 1 stays · /redo` |
-| Below it, for each file that stays | `README.md stays, you changed it too` |
+| Below it, for each file that stays | `README.md stays, you changed it too`; when writing failed, `src/parser.rs stays: permission denied` |
 | After `/redo` | `↪ Put back "make the parser faster" · 3 files` |
 | Toast, nothing there | `Nothing to take back`; `Nothing to put back` |
 | Toast, too late | `/redo only works until the next message` |
@@ -267,6 +272,8 @@ approval.
 - Enter counts only 0.3 s after the list is there. Otherwise the Enter that sent `/undo` could answer it.
 - At most 12 files are shown, first those that stay, then those that go away, then those that go back. Then
   `and 14 more`.
+- **The input box.** The message goes above what is there. If that is still the text that the last `/undo` put there, it
+  is replaced instead, and `/redo` takes it out again. Text that the user changed is never removed.
 - Names are cut in the middle, and the reason goes before the name does.
 - *Not in the first version: a shortcut.* Esc twice does this in Claude Code. In capy Esc stops a reply, and people
   press it more than once.
@@ -290,14 +297,17 @@ would see the question. The output formats don't change.
 
 ## 9. The sandbox
 
-[sandbox.md](sandbox.md) is written at the same time. Where the two meet:
+`sandbox.md` was written at the same time, in a workspace of its own. It leaves these points to this design:
 
-- capy's own git runs outside the box, so it must never use the project's git config. The store of its own takes care of
-  that.
-- Commands must not be able to write to `~/.capy/threads`: they could forge a record.
-- Folders that the user opens for a thread aren't recorded, only what capy's file tools do there. The panel should
-  name the opened folders in `Not checked`. This is for that design to say.
-- With a box, "other folders" gets much shorter, and so does the list of things to be afraid of.
+- **Caches, temp folders and opened folders aren't part of an undo**, only what capy's file tools do there. They can be
+  huge, and other programs write there. The line `Not checked: …` covers them.
+- **capy's git calls for the record run in the box too**, with the thread's `undo` folder open for writing. The store of
+  its own already keeps the project's git config out. So this is a second wall, and the record doesn't wait for the
+  sandbox. It hasn't been tried together.
+- **`rm -rf` in the project still asks.** The record doesn't have ignored files, such as `.env` or a local database, and
+  it can be switched off by its limits. It could go for files that are all in the record, later.
+
+And this design counts on that one for closing `~/.capy` to commands: they could forge a record.
 
 ## 10. What others do
 
