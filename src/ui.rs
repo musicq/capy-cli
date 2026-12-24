@@ -2,6 +2,7 @@ mod approval;
 mod clipboard;
 mod command_popup;
 mod commands;
+mod goodbye;
 mod header;
 mod highlight;
 mod history;
@@ -22,7 +23,7 @@ mod waiting;
 mod workspace;
 
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -64,6 +65,7 @@ use approval::{ApprovalPrompt, Choice};
 use clipboard::Clipboard;
 use command_popup::CommandPopup;
 use commands::Item;
+use goodbye::{Continue, Goodbye};
 pub(crate) use header::tilde;
 use header::{Header, Splash};
 use history::History;
@@ -255,7 +257,10 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
         app.runtime.block_on(crate::mcp::shutdown());
     }
     if let Some(goodbye) = goodbye {
-        println!("{goodbye}");
+        let mut out = io::stdout();
+        let styled = goodbye::styled(out.is_terminal(), std::env::var_os("NO_COLOR"));
+        // Nobody reads it when the terminal is gone
+        let _ = out.write_all(goodbye.text(styled).as_bytes());
     }
     result
 }
@@ -906,41 +911,28 @@ impl App {
     }
 
     /// The TUI is about to exit: let go of the thread. An embedded turn is cancelled (recorded as cancelled), the
-    /// journal flushed and the thread released. A daemon goes on with its turn. Returns the line to print
-    fn leave(&mut self) -> Option<String> {
+    /// journal flushed and the thread released. A daemon goes on with its turn. Returns what to print
+    fn leave(&mut self) -> Option<Goodbye> {
         self.receive_events();
         let saved = self
             .thread
             .filter(|(_, saved)| *saved)
-            .map(|(id, _)| id.short());
-        if self.client.is_remote() && self.running.is_some() && self.link == LinkState::Up {
-            if let Some(id) = saved {
-                return Some(format!(
-                    "Thread {id} is still running. Reattach: capy -c · Stop: capy threads stop {id}"
-                ));
-            }
+            .and_then(|(id, _)| Some((self.host.store()?, id)));
+        let command =
+            saved.and_then(|(store, id)| goodbye::command(store, id, home_dir().as_deref()));
+        // Without a connection nobody knows what the process does, or whether there is one
+        let connected = self.client.is_remote() && self.link == LinkState::Up;
+        let running = connected
+            && (self.running.is_some() || !self.tasks.is_empty())
+            && saved.is_some_and(|(store, id)| store.is_live(id));
+        if connected && !self.is_saved() && self.running.is_some() {
             // Nothing on disk names this thread, so nobody could come back to it
             let _ = self.request(Command::TurnCancel);
         }
-        if let Some(id) = &saved
-            && self.client.is_remote()
-            && !self.tasks.is_empty()
-        {
-            let what = match self.tasks.len() {
-                1 => "A background task is".to_string(),
-                n => format!("{n} background tasks are"),
-            };
-            return Some(format!(
-                "{what} still running in thread {id}. Reattach: capy -c · Stop: capy threads stop {id}"
-            ));
-        }
         self.client.close_blocking();
-        let unsent = self
-            .sending()
-            .then(|| "Your last message was not sent.".to_string());
-        let saved = saved.map(|id| format!("Thread {id} saved. Continue: capy -c"));
-        let lines: Vec<String> = unsent.into_iter().chain(saved).collect();
-        (!lines.is_empty()).then(|| lines.join("\n"))
+        let unsent = !running && self.sending();
+        let thread = command.map(|command| Continue { command, running });
+        (unsent || thread.is_some()).then_some(Goodbye { unsent, thread })
     }
 
     /// Show another session: the current one is closed (its thread flushed and released) and the new one adopted

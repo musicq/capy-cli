@@ -167,6 +167,16 @@ pub(super) fn shows(app: &mut App, what: &str) {
     until(app, what, |app| text(app).contains(what));
 }
 
+/// What quitting says about a thread
+pub(super) fn says_goodbye(store: &ThreadStore, id: ThreadId, running: bool) -> Goodbye {
+    let command = goodbye::command(store, id, home_dir().as_deref()).unwrap();
+    assert!(command.ends_with(&format!("capy -r {}", id.short())));
+    Goodbye {
+        unsent: false,
+        thread: Some(Continue { command, running }),
+    }
+}
+
 pub(super) fn waits_for(gate: &Path) -> Value {
     json!({"events": [{"text": "Half of it"}, {"wait_for_file": gate}, {"text": " and the rest."}]})
 }
@@ -239,23 +249,34 @@ fn quitting_during_a_turn_leaves_it_running() {
     send(&mut app, "tell me");
     shows(&mut app, "Half of it");
     let (id, _) = app.thread.unwrap();
-    assert_eq!(
-        app.leave().unwrap(),
-        format!(
-            "Thread {0} is still running. Reattach: capy -c · Stop: capy threads stop {0}",
-            id.short()
-        )
-    );
+    assert_eq!(app.leave(), Some(says_goodbye(&shared.store, id, true)));
     drop(app);
     assert_eq!(shared.state(), State::Running);
     std::fs::write(&gate, "").unwrap();
     let mut back = shared.app();
     finish_turn(&mut back);
     assert!(text(&mut back).contains("Half of it and the rest."));
-    assert_eq!(
-        back.leave().unwrap(),
-        format!("Thread {} saved. Continue: capy -c", id.short())
-    );
+    assert_eq!(back.leave(), Some(says_goodbye(&shared.store, id, false)));
+}
+
+#[test]
+fn quitting_without_a_connection_does_not_say_that_anything_runs() {
+    let gates = tempfile::tempdir().unwrap();
+    let shared = Shared::new(&[waits_for(&gates.path().join("never"))], true);
+    let mut app = shared.app();
+    send(&mut app, "tell me");
+    shows(&mut app, "Half of it");
+    let (id, _) = app.thread.unwrap();
+    shared.cut();
+    until(&mut app, "the cut", |app| app.link != LinkState::Up);
+    // The last thing it heard is that a reply runs
+    assert!(app.running.is_some());
+    assert_eq!(app.leave(), Some(says_goodbye(&shared.store, id, false)));
+
+    // The thread was deleted meanwhile: nothing to go on with
+    shared.session().close_blocking(End::Interrupted);
+    shared.store.remove(id).unwrap();
+    assert_eq!(app.leave(), None);
 }
 
 #[test]
@@ -377,7 +398,11 @@ fn quitting_says_so_when_a_message_was_not_sent() {
     until(&mut app, "the cut", |app| app.link != LinkState::Up);
     typed(&mut app, "hello");
     key(&mut app, KeyCode::Enter);
-    assert_eq!(app.leave().unwrap(), "Your last message was not sent.");
+    let unsent = Goodbye {
+        unsent: true,
+        thread: None,
+    };
+    assert_eq!(app.leave(), Some(unsent));
 }
 
 #[test]

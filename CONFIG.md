@@ -387,7 +387,8 @@ it, so quitting or closing the terminal during a reply leaves the thread
 running:
 
 ```
-Thread 0193a5b2c4d1 is still running. Reattach: capy -c · Stop: capy threads stop 0193a5b2c4d1
+This thread is still running in the background.
+To go back to it:  capy -r 0193a5b2c4d1
 ```
 
 - `capy attach ID` opens a thread from any directory. `capy -c` and `capy -r`

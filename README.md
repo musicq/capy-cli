@@ -74,8 +74,9 @@ capy -p --detach "fix the failing test"   # the same in the background; prints t
 capy update          # install the newest release; also --check, --status and --rollback
 ```
 
-Quitting during a reply leaves the thread running; `capy -c` attaches to it
-again. In the TUI, type `/` to see the commands and your skills.
+When you quit, capy prints the command that opens the thread again. Quitting
+during a reply leaves the thread running, and the same command goes back to it.
+In the TUI, type `/` to see the commands and your skills.
 
 You can go on typing while capy works: Enter sends the message into the running
 reply (a command that is running moves to the background), Tab keeps it for

@@ -313,8 +313,7 @@ for unfinished calls on cancel. That logic moves, it is not rewritten.
   model. A user message is rendered when the daemon's `user_message` event
   arrives, by every client including the sender, so all show the same order.
 - **Detach:** close the connection. Quitting the TUI while a turn runs
-  detaches and prints
-  `Thread 0193a5b2 is still running. Reattach: capy -c · Stop: capy threads stop 0193a5b2`.
+  detaches and prints how to go back (section 10, "Quitting").
   Esc still cancels the turn.
 - **Listing:** `capy threads` and `/resume` read `threads/*/meta.json`,
   filter by project, and mark live ones from `run/`. No daemon is contacted.
@@ -1306,7 +1305,7 @@ As built (phase 1c wired the 1b storage library into the session):
 - **Quitting with a reply running cancels it** (journalled as cancelled) until
   phase 2 can detach it. A new `Inbox::Close` / `Client::close` cancels,
   syncs the journal and drops journal and lock before the TUI exits, which
-  then prints `Thread <short> saved. Continue: capy -c`.
+  then prints how to continue the thread.
 - **`/new` and `/resume`** build a new session from the startup prompt and
   skills and the current model; both are refused while a turn runs. MCP
   notices reach whichever session is current through a relay that holds only
@@ -1387,9 +1386,16 @@ As built (phase 1c wired the 1b storage library into the session):
   answer; a `-p` client doesn't count.
 - **Panics** are logged. Only a crash of the session ends the daemon, not one
   of a single connection.
-- **Quitting during a turn** prints
-  `Thread 0193a5b2c4d1 is still running. Reattach: capy -c`. The `· Stop: …`
-  half of 2.3 waits for `capy threads stop` (phase 3).
+- **Quitting** (`src/ui/goodbye.rs`) prints
+  `To continue this thread:  capy -r 0193a5b2c4d1`, or, while a reply or a
+  background task goes on in the background process,
+  `This thread is still running in the background.` and
+  `To go back to it:  capy -r 0193a5b2c4d1`. It names the thread that is open,
+  by its whole id if another one shares the short one, and starts with
+  `CAPY_HOME=…` when the threads aren't in `~/.capy`. It says nothing if capy
+  couldn't open the thread again: nothing was sent, it isn't saved, it was
+  deleted, or its directory is gone. Without a connection to the process it
+  doesn't claim that anything runs.
 - **When the daemon goes away** the TUI says so and keeps the screen; `/new`
   and `/resume` work. `-p` fails.
 - **`/update` with a daemon** restarts only the client. It is still refused
@@ -1450,8 +1456,8 @@ As built (phase 1c wired the 1b storage library into the session):
   by a task), the client and the next animation at once, and draws session events
   at most every 40 ms. An idle TUI takes no CPU time, except for a look at the
   update watcher every 5 seconds.
-- **`capy threads stop ID`** cancels a running turn, so the hint shown on
-  quitting does what it says; it does not ask for `--force` first. `--force` is
+- **`capy threads stop ID`** cancels a running turn; it does not ask for
+  `--force` first. `--force` is
   for a process that doesn't answer: it is asked for 3 seconds, then gets
   `SIGTERM`, then `SIGKILL`.
 - **Live state:** `idle`, `running` or `waiting for approval`, plus the version if

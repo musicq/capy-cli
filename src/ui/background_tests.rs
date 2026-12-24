@@ -7,7 +7,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 
-use super::daemon_tests::{Shared, shows, text, until, waits_for};
+use super::daemon_tests::{Shared, says_goodbye, shows, text, until, waits_for};
 use super::tests::*;
 use super::*;
 
@@ -518,13 +518,8 @@ fn quitting_asks_only_when_it_would_stop_a_task() {
     until(&mut app, "the task", |app| app.tasks.len() == 1);
     ctrl_c(&mut app);
     assert!(app.exit && app.quitting.is_none());
-    let short = app.thread.unwrap().0.short();
-    assert_eq!(
-        app.leave().unwrap(),
-        format!(
-            "A background task is still running in thread {short}. Reattach: capy -c · Stop: capy threads stop {short}"
-        )
-    );
+    let id = app.thread.unwrap().0;
+    assert_eq!(app.leave(), Some(says_goodbye(shared.store(), id, true)));
 
     // In a thread that isn't on disk nobody could come back to it
     let unsaved = Shared::new(&script, false);
@@ -570,8 +565,8 @@ fn quitting_asks_only_when_it_would_stop_a_task() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
     assert!(app.exit);
-    app.leave();
     let id = app.thread.unwrap().0;
+    assert_eq!(app.leave(), Some(says_goodbye(&store, id, false)));
     let resumed = session::open(&store, id).unwrap();
     let again = threaded_app(scripted(&[]), &store, Some(resumed));
     assert!(

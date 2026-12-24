@@ -105,6 +105,23 @@ impl Sandbox {
         })
     }
 
+    /// What quitting says about a thread that can be continued
+    fn to_continue(&self, id: &str) -> String {
+        format!("To continue this thread:  {}", self.command(id))
+    }
+
+    /// The same while its background process goes on with something
+    fn to_go_back(&self, id: &str) -> String {
+        format!(
+            "This thread is still running in the background.\nTo go back to it:  {}",
+            self.command(id)
+        )
+    }
+
+    fn command(&self, id: &str) -> String {
+        format!("CAPY_HOME={} capy -r {}", self.home.display(), short(id))
+    }
+
     fn info(&self, id: &str) -> Option<Value> {
         let file = self.home.join("run").join(format!("{id}.json"));
         serde_json::from_slice(&fs::read(file).ok()?).ok()
@@ -219,6 +236,8 @@ struct Tui {
     process: Process,
     keyboard: File,
     screen: Arc<Mutex<Screen>>,
+    /// Every byte so far
+    output: Arc<Mutex<Vec<u8>>>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -254,10 +273,13 @@ impl Tui {
         let mut answers = output.try_clone().unwrap();
         let screen = Arc::new(Mutex::new(Screen::default()));
         let shared = screen.clone();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let all = bytes.clone();
         let reader = std::thread::spawn(move || {
             let mut buffer = [0; 4096];
             // An error means that nobody has the other end any more, like 0
             while let Ok(read @ 1..) = output.read(&mut buffer) {
+                all.lock().unwrap().extend_from_slice(&buffer[..read]);
                 let asked = shared.lock().unwrap().feed(&buffer[..read]);
                 if asked {
                     let _ = answers.write_all(b"\x1b[?1;2c");
@@ -268,6 +290,7 @@ impl Tui {
             process,
             keyboard,
             screen,
+            output: bytes,
             reader: Some(reader),
         }
     }
@@ -467,11 +490,10 @@ fn the_tui_is_a_client_of_a_background_process() {
         (row["live"] == true && row["state"] == "idle" && said).then_some(())
     });
     // Whether it knows that the turn is over is a matter of timing. Another one is told when it attaches
-    assert!(tui.quit().contains("capy -c"));
+    assert!(tui.quit().ends_with(&sandbox.command(&id)));
     let mut tui = sandbox.tui(&["-c"]);
     tui.shows("All good here.");
-    let id = short(&id);
-    assert_eq!(tui.quit(), format!("Thread {id} saved. Continue: capy -c"));
+    assert_eq!(tui.quit(), sandbox.to_continue(&id));
 }
 
 #[test]
@@ -485,12 +507,7 @@ fn quitting_in_the_middle_of_a_turn_detaches() {
     tui.shows("Half of it");
     let id = sandbox.thread();
     let name = &*short(&id);
-    assert_eq!(
-        flat(&tui.quit()),
-        format!(
-            "Thread {name} is still running. Reattach: capy -c · Stop: capy threads stop {name}"
-        )
-    );
+    assert_eq!(tui.quit(), sandbox.to_go_back(&id));
     // The run file follows a moment after the turn
     wait_for("the state in the list", || {
         let list = sandbox.run(&["threads"]);
@@ -503,10 +520,89 @@ fn quitting_in_the_middle_of_a_turn_detaches() {
     assert!(tui.text().contains("take your time"));
     sandbox.open("go");
     tui.shows("Half of it and the rest.");
-    assert!(tui.quit().contains("capy -c"));
+    assert!(tui.quit().ends_with(&sandbox.command(&id)));
     let mut tui = sandbox.tui(&["-r", name]);
     tui.shows("Half of it and the rest.");
-    assert!(tui.quit().contains("saved"));
+    assert_eq!(tui.quit(), sandbox.to_continue(&id));
+}
+
+#[test]
+fn quitting_names_the_thread_that_is_open() {
+    let sandbox = Sandbox::new(&[says("One.")]);
+    // Nothing was said, so there is nothing to continue
+    assert_eq!(sandbox.tui(&[]).quit(), "");
+    let mut tui = sandbox.tui(&[]);
+    tui.send("first");
+    tui.shows("One.");
+    let first = sandbox.thread();
+    sandbox.logged("turn 1 ended", 1);
+    tui.shows("Ask anything, or type / for commands");
+    tui.press("/new\r");
+    tui.shows("New thread");
+    // The one from before is not the one that is open
+    assert_eq!(tui.quit(), "");
+
+    let mut tui = sandbox.tui(&[]);
+    tui.send("second");
+    tui.shows("One.");
+    sandbox.logged("turn 1 ended", 2);
+    tui.shows("Ask anything, or type / for commands");
+    tui.press(&format!("/resume {first}\r"));
+    tui.shows("Resumed thread");
+    assert_eq!(tui.quit(), sandbox.to_continue(&first));
+}
+
+#[test]
+fn quitting_a_thread_that_is_not_saved_says_nothing() {
+    let sandbox = Sandbox::new(&[says("One.")]);
+    fs::create_dir(&sandbox.home).unwrap();
+    let config = "[threads]\npersist = false\n";
+    fs::write(sandbox.home.join("config.toml"), config).unwrap();
+    for no_daemon in ["", "1"] {
+        let mut command = sandbox.capy(&[]);
+        command.env("CAPY_NO_DAEMON", no_daemon);
+        let mut tui = Tui::start(command);
+        tui.shows("switch model");
+        tui.send("first");
+        tui.shows("One.");
+        assert_eq!(tui.quit(), "");
+    }
+}
+
+/// With the threads in ~/.capy the id is enough. No colours with NO_COLOR
+#[test]
+fn the_printed_command_works_as_it_is() {
+    let sandbox = Sandbox::new(&[says("One.")]);
+    let capy = |args: &[&str], no_color: &str| {
+        let mut command = sandbox.capy(args);
+        command
+            .env_remove("CAPY_HOME")
+            .env("HOME", sandbox.dir.path().canonicalize().unwrap())
+            .env("NO_COLOR", no_color)
+            .env("CAPY_NO_DAEMON", "1");
+        let mut tui = Tui::start(command);
+        tui.shows("switch model");
+        tui
+    };
+    let mut tui = capy(&[], "");
+    tui.send("first");
+    tui.shows("One.");
+    let said = tui.quit();
+    let (label, command) = said.split_once("  ").unwrap();
+    assert_eq!(label, "To continue this thread:");
+    let words: Vec<&str> = command.split(' ').collect();
+    assert_eq!(words[0], "capy");
+    let mut tui = capy(&words[1..], "1");
+    tui.shows("One.");
+    let output = tui.output.clone();
+    assert_eq!(tui.quit(), said);
+    let output = output.lock().unwrap();
+    let plain = format!("\r\n{label}  {command}\r\n\r\n");
+    assert!(
+        output.ends_with(plain.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
 }
 
 #[test]
@@ -542,7 +638,7 @@ fn a_killed_daemon_is_replaced_and_the_screen_stays() {
     assert_eq!(seqs, (0..journal.len() as u64).collect::<Vec<_>>());
     tui.send("continue");
     tui.shows("Picked up.");
-    assert!(tui.quit().contains("capy -c"));
+    assert!(tui.quit().ends_with(&sandbox.command(&id)));
 }
 
 #[test]
@@ -571,7 +667,7 @@ fn a_compacted_thread_goes_on_from_its_summary() {
     std::fs::write(&go, "").unwrap();
     tui.shows("Seven.");
     tui.shows("▸ Compacted ·");
-    assert!(tui.quit().contains("capy -c"));
+    assert!(tui.quit().ends_with(&sandbox.command(&id)));
 
     // Another process has only the file
     sandbox.run(&["threads", "stop", &short(&id)]);
@@ -631,7 +727,7 @@ fn a_process_that_hangs_can_be_stopped_by_force() {
     tui.shows("Hi.");
     let id = sandbox.thread();
     let name = &*short(&id);
-    assert!(tui.quit().contains("capy -c"));
+    assert!(tui.quit().ends_with(&sandbox.command(&id)));
     let pid = sandbox.pid(&id);
     kill(pid, Signal::STOP);
     let stopped = sandbox.run(&["threads", "stop", name, "--force"]);
@@ -648,7 +744,7 @@ fn attach_works_from_any_directory() {
     tui.send("hello");
     tui.shows("Hi.");
     let id = sandbox.thread();
-    assert!(tui.quit().contains("capy -c"));
+    assert!(tui.quit().ends_with(&sandbox.command(&id)));
     let elsewhere = sandbox.path("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     let mut command = sandbox.capy(&["attach", &id[..13]]);
@@ -657,7 +753,7 @@ fn attach_works_from_any_directory() {
     tui.shows("Hi.");
     // The thread's directory, not this one
     tui.shows(&sandbox.work.display().to_string());
-    assert!(tui.quit().contains("saved"));
+    assert_eq!(tui.quit(), sandbox.to_continue(&id));
 
     let output = sandbox.capy(&["attach", "ffffffff"]).output().unwrap();
     assert!(!output.status.success());
@@ -741,7 +837,7 @@ fn a_tui_stays_while_its_daemon_is_upgraded() {
         assert_eq!(text.matches(once).count(), 1, "{once}: {text}");
     }
     assert!(!text.contains("⚠"), "{text}");
-    assert!(tui.quit().contains("capy -c"));
+    assert!(tui.quit().ends_with(&sandbox.command(&id)));
 }
 
 #[test]
@@ -827,7 +923,7 @@ fn an_update_restarts_the_tui_and_the_turn_goes_on() {
     sandbox.open("go");
     tui.shows("Half of it and the rest.");
     assert_eq!(sandbox.pid(&id), daemon);
-    assert!(tui.quit().contains("capy -c"));
+    assert!(tui.quit().ends_with(&sandbox.command(&id)));
 }
 
 #[test]
@@ -851,11 +947,7 @@ fn without_a_background_process_the_thread_runs_in_the_tui() {
     let list = sandbox.run(&["threads"]);
     assert!(list.lines().next().unwrap().ends_with("  in use"), "{list}");
     // Quitting ends it all
-    let name = &*short(&id);
-    assert_eq!(
-        tui.quit(),
-        format!("Thread {name} saved. Continue: capy -c")
-    );
+    assert_eq!(tui.quit(), sandbox.to_continue(&id));
     let journal = sandbox.journal(&id);
     assert!(journal.last().unwrap().to_string().contains("cancelled"));
 
@@ -867,7 +959,7 @@ fn without_a_background_process_the_thread_runs_in_the_tui() {
     .unwrap();
     let mut tui = sandbox.tui(&["-c"]);
     tui.shows("take your time");
-    assert!(tui.quit().contains("saved"));
+    assert_eq!(tui.quit(), sandbox.to_continue(&id));
     no_trace(&id);
 }
 
@@ -888,7 +980,7 @@ fn when_no_background_process_can_start_the_tui_hosts_the_thread() {
     tui.shows("Running without a background process");
     tui.send("hello");
     tui.shows("Hi.");
-    assert!(tui.quit().contains("saved. Continue: capy -c"));
+    assert!(tui.quit().starts_with("To continue this thread:"));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
