@@ -71,7 +71,7 @@ struct Args {
 pub async fn run(call: &ToolCall, host: &Host) -> anyhow::Result<String> {
     let args: Args = parse_args(&call.arguments)?;
     if args.background {
-        if !host.background {
+        if !host.kit.background() {
             bail!("background commands aren't available in this run; run it without background");
         }
         let limit = args.timeout_secs.map(Duration::from_secs);
@@ -89,7 +89,7 @@ pub async fn run(call: &ToolCall, host: &Host) -> anyhow::Result<String> {
         &call.id,
         &args.command,
         Duration::from_secs(limit),
-        host.background,
+        host.kit.background(),
         MAX_OUTPUT_CHARS,
     );
     match waited.await? {

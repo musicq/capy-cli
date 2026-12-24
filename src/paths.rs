@@ -29,6 +29,8 @@ const MAX_SOCKET_PATH: usize = 107;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Home {
     root: PathBuf,
+    /// The one directory for the files of the one thread here: a sub-agent's, inside its thread's
+    nested: Option<PathBuf>,
 }
 
 impl Home {
@@ -43,17 +45,27 @@ impl Home {
         if let Some(root) = capy_home.filter(|value| !value.is_empty()) {
             let root = PathBuf::from(root);
             let root = std::path::absolute(&root).unwrap_or(root);
-            return Some(Self { root });
+            return Some(Self::new(root));
         }
         let home = home.filter(|value| !value.is_empty())?;
-        Some(Self {
-            root: PathBuf::from(home).join(".capy"),
-        })
+        Some(Self::new(PathBuf::from(home).join(".capy")))
     }
 
     /// A root given directly (tests)
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            nested: None,
+        }
+    }
+
+    /// The same home for a sub-agent of a thread: its journal, blobs and lock are all directly in `dir`, whatever its
+    /// id, so nothing that looks at the threads finds them
+    pub fn nested(&self, dir: PathBuf) -> Self {
+        Self {
+            root: self.root.clone(),
+            nested: Some(dir),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -73,11 +85,15 @@ impl Home {
     }
 
     pub fn threads_dir(&self) -> PathBuf {
-        self.root.join("threads")
+        let nested = self.nested.clone();
+        nested.unwrap_or_else(|| self.root.join("threads"))
     }
 
     pub fn thread_dir(&self, id: impl Display) -> PathBuf {
-        self.threads_dir().join(id.to_string())
+        match &self.nested {
+            Some(dir) => dir.clone(),
+            None => self.threads_dir().join(id.to_string()),
+        }
     }
 
     pub fn journal_file(&self, id: impl Display) -> PathBuf {
@@ -97,8 +113,14 @@ impl Home {
         self.thread_dir(id).join("tasks")
     }
 
+    /// The thread's sub-agents, each in a folder with its number
+    pub fn agents_dir(&self, id: impl Display) -> PathBuf {
+        self.thread_dir(id).join("agents")
+    }
+
     pub fn run_dir(&self) -> PathBuf {
-        self.root.join("run")
+        let nested = self.nested.clone();
+        nested.unwrap_or_else(|| self.root.join("run"))
     }
 
     /// Held with an exclusive lock by the thread's live owner (section 1.3)
@@ -541,5 +563,16 @@ pub(crate) mod tests {
         let err = home.ensure_private_dir(&home.threads_dir()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_sub_agents_files_are_all_in_its_threads_folder() {
+        let home = Home::new("/h");
+        let dir = home.agents_dir("t").join("3");
+        assert_eq!(dir, Path::new("/h/threads/t/agents/3"));
+        let nested = home.nested(dir.clone());
+        assert_eq!(nested.journal_file("x"), dir.join("journal.jsonl"));
+        assert_eq!(nested.lock_file("x"), dir.join("x.lock"));
+        assert_eq!(nested.config_file(), home.config_file());
     }
 }

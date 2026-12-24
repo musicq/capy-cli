@@ -87,7 +87,7 @@ pub const DEFAULT_MODEL: &str = "deepseek/deepseek-flash";
 impl Model {
     /// Start with the known provider URL and no optional features. A new provider
     /// must supply its own URL before the registry can accept the model.
-    pub(super) fn new(provider: &str, id: &str, api: Api) -> Self {
+    pub(crate) fn new(provider: &str, id: &str, api: Api) -> Self {
         Self {
             provider: provider.into(),
             id: id.into(),

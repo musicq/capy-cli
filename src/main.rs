@@ -15,6 +15,7 @@ mod proto;
 mod session;
 mod shell;
 mod skills;
+mod subagent;
 mod tasks;
 mod thread;
 mod tools;

@@ -150,7 +150,9 @@ pub struct Welcome {
 
 /// What this daemon can do beyond the bare protocol
 /// `tasks`: `task.list`, `task.output` and `task.stop`. `waiting`: `turn.steer`, `turn.queue`, `queue.list` and `queue.take`
-pub const CAPABILITIES: &[&str] = &["images", "skills", "mcp", "tasks", "waiting", "compact"];
+pub const CAPABILITIES: &[&str] = &[
+    "images", "skills", "mcp", "tasks", "waiting", "compact", "agents",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonInfo {

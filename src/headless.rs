@@ -224,6 +224,8 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             session::Event::Usage {
                 usage,
                 web_requests,
+                // This run starts no sub-agents. A thread it goes on with may still have some
+                agent: None,
                 ..
             } => {
                 self.usage.add(*usage);

@@ -703,6 +703,10 @@ impl Client {
         self.engine().test_op(session::TestOp::System)
     }
 
+    pub fn snapshot_now(&self) -> session::Snapshot {
+        self.engine().test_op(session::TestOp::Snapshot)
+    }
+
     pub fn usage(&self) -> (Vec<session::UsageRow>, u64) {
         self.engine().test_op(session::TestOp::Usage)
     }

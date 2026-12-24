@@ -4,7 +4,7 @@ Goal: the main thread gets answers without the searching and reading that led to
 worked on at the same time.
 
 A sub-agent is a second conversation with a model, in the same workspace. The main agent writes its task, and gets back
-one report. Nothing here is built yet.
+one report. Steps 1 to 3 of section 13 are built: `explore` in the TUI. The rest is a plan.
 
 ## 1. What it is for
 
@@ -45,9 +45,10 @@ account [most systems with several agents][cog-2] stop there.
 
 ## 2. The tool
 
-`agent` takes `title` (3 to 6 words, for the user), `prompt` and `kind`. It returns at once: `Started as agent 3`. The
-number comes from the same counter as background tasks, so "3" means one thing in a thread, and the `task` tool works on
-it: `output` gives the full report, or what it has done so far, and `stop` stops it.
+`agent` takes `title` (3 to 6 words, for the user), `prompt`, and `model` when the user wants another one (section 3).
+From step 5 on it also takes `kind`; as long as there is one kind, there is nothing to choose. It returns at once:
+`Started as agent 3`. The number comes from the same counter as background tasks, so "3" means one thing in a thread,
+and the `task` tool works on it: `output` gives the full report, or what it has done so far, and `stop` stops it.
 
 **Waiting is ending the reply.** There is no call that waits: steers go out only between requests, so a call that takes
 five minutes would block them. The end of a sub-agent reaches the model as the end of a command does: with the next
@@ -70,7 +71,7 @@ counts as running. A message from the user takes along the reports that are ther
 | `AGENTS.md` | no | yes |
 | Skills | no | the list, as in the main thread |
 | Folder, date, git state | yes | yes |
-| Model and effort | the thread's | the thread's |
+| Model and effort | the thread's, or the one the user asked for | the same |
 
 Both get a short system prompt of their own: what a sub-agent is, that nobody can answer it, and what a report looks
 like. The rest comes from the snapshot that the thread took at its start. Neither gets the conversation, its images or
@@ -83,14 +84,38 @@ couldn't check it.
 - *Rejected: `bash` with an instruction not to write*, as Claude Code's and OpenCode's explorers have it. They do so
   with permission rules that capy doesn't have.
 
-**The same model.** It always has a key, the window fits, and the results are what the user expects from the model they
-chose. capy starts with DeepSeek Flash, where a cheaper one would save almost nothing. With Claude it matters: Haiku 5.5
-takes an `explore` run from $0.20 to $0.01. A file named `explore` with a `model` line does that (section 10). When the
-model of a file has no key, the thread's is used, and the sub-agent's page says so. Switching the thread's model changes
-only sub-agents that start later.
+**The same model, unless the user says otherwise.** Without `model` a sub-agent gets the thread's model and effort. That
+always has a key, the window fits, and the results are what the user expects from the model they chose. capy starts with
+DeepSeek Flash, where a cheaper one would save almost nothing. With Claude it matters: Haiku 5.5 takes an `explore` run
+from $0.20 to $0.01.
 
-- *Rejected: a `model` parameter of the tool.* The model would guess at names. OpenCode has one and tells the model
-  never to use it unasked.
+The main agent sets `model` only when the user clearly asked for it, in the conversation or in their `AGENTS.md`: "use
+Haiku for the searches", "use a cheaper model for searching". It never does so on its own, and the tool's description
+says that. A model would guess at names, so:
+
+- **The list is in the tool's description**, with prices, the cheapest first. It has the models that capy has a key for.
+  One that runs on the `ant` login is listed only when the thread's own model does too: whether the login works is known
+  only once it is used.
+- **It doesn't cost the cache.** The list depends on the config, which is read when the process starts, and on the
+  thread's model. Each model has a cache of its own, so `/model` starts a new one anyway. A key that is added later is
+  there after a restart, as it is for `/model`.
+- **It can be out of date in one way**: when a thread goes on in a new process with another config. Then the description
+  is new as well, and costs the cache once.
+- **A wrong name starts nothing.** The name has to be one of the list, as `provider/id` or as the id alone when only one
+  provider has it. The error says whether capy doesn't know the model or has no key for it, lists the valid names, and
+  tells the model to ask the user rather than take another one. Nothing is ever switched silently.
+- **Its effort** is the one the user chose for that model in this thread, or else the model's default. The thread's
+  effort isn't carried over: `xhigh` means something else, or nothing, for another model.
+
+The row begins with the model's short name when it isn't the thread's (`haiku 5.5 · 0:24 · …`), and the page always
+names model and effort. Every request is counted under the model that answered it, so the cost is right with any
+mixture. Switching the thread's model changes only sub-agents that start later.
+
+- *Rejected: a list in the system prompt or in a message.* The system prompt is frozen with the thread, so the list
+  would be stale after a change of the config. A message can be compacted away.
+- *Rejected: an `enum` in the schema.* Some services refuse a call outside it with an error that says less than capy's,
+  or force the model to pick one of the names, which would be a silent switch.
+- *Rejected: words like `cheap` instead of names.* The user couldn't say which one, and the prices are in the list.
 - *Rejected: a cheaper model by default.* A weak explorer that misses something costs more than it saves, and it may
   need another provider's key.
 
@@ -143,8 +168,8 @@ Two changes to what exists:
 | At the same time | 4, of which 1 that can write. Commands have their own 4 | The call fails and says which ones run |
 | Started without a word from the user | 20 | The call fails and says so. Together with today's 20 turns this ends a loop |
 | Depth | 1: no `agent` tool in a sub-agent | |
-| Requests | `explore` 40, `general` 100 | It is asked for its report now; calls it still makes are refused. The report is marked partial |
-| Time | 30 minutes, without the time it waits for approvals | The same, before its next request. A command that runs is left to its own time limit |
+| Requests | `explore` 40, `general` 100 | It is asked for its report now; calls it still makes are refused, and after 2 more requests it ends. The report is marked partial |
+| Time | 30 minutes, without the time it waits for approvals | The same, before its next request. A command that runs is left to its own time limit. A request that still hangs 5 minutes later is given up |
 | Tokens and cost | none | |
 
 There is no limit in dollars because custom models may have no prices. The number of requests bounds the cost. The
@@ -175,7 +200,8 @@ something to check, not an instruction.
 
 **Trying again.** capy doesn't repeat a request that the service refused: the turn fails and the user sends it again. A
 sub-agent has no user, and four at once meet limits sooner. So a request that failed before any output, with 429, a 5xx
-or a broken connection, is sent again after 2 and after 10 seconds. The main agent could use the same later.
+or a broken connection, is sent again after 2 and after 10 seconds. One that failed for a lasting reason, such as a
+wrong key, isn't. The main agent could use the same later.
 
 **Follow-ups** (step 6). `agent` with `continue: 3` and a `prompt` goes on with the same conversation, kind and model,
 and gets its limits anew. It works after a restart and after any of the ends above. While 3 still runs the call fails.
@@ -196,7 +222,7 @@ its events, and passes on approvals, usage and the end.
 | Where | What |
 | --- | --- |
 | `threads/<id>/agents/<n>/` | Its journal and images, in the format of a thread |
-| The thread's journal | `agent_started` (number, call, title, kind, model), `agent_ended` (state, time, requests, files, report), and a `usage` record for each of its requests, with `agent: n`. Not `task_started`: an older version would tell the model that a command was lost |
+| The thread's journal | `agent_started` (number, call, title, kind, model, effort), `agent_ended` (the same with state, time, requests, usage, limit or error, and the report), and a `usage` record for each of its requests, with `agent: n`. Not `task_started`: an older version would tell the model that a command was lost |
 
 | Case | What happens |
 | --- | --- |
@@ -230,17 +256,19 @@ The context display stays the main thread's: a sub-agent's requests must not cou
 
 ### Protocol
 
-Additive, version 1, capability `agents`. A sub-agent is a task with a field `agent`: `{kind, model, doing, requests,
-usage, partial, approval}`. `command` holds the title, so that an older client shows something sensible.
+Additive, version 1, capability `agents`. A sub-agent is a task with a field `agent`: `{kind, model, effort,
+other_model, turn, doing, requests, usage, limit, error}`; step 5 adds `approval`. `limit` (`requests`, `time`) says
+that the report is partial, `error` that it failed. `command` holds the title and `exit_code` is 0 or 1, so that an
+older client shows something sensible.
 
 | Method or event | Change |
 | --- | --- |
 | `task.list`, `task.stop` | As they are |
-| `task.output` | For a sub-agent: its task, a line for each call, its texts and its report, as text |
+| `task.output` | For a sub-agent: its task, a line for each call, its texts and its report, as text in `output` and one by one in `steps` (`prompt`, `text`, `call`, `gap`). Of a long work the task and the end |
 | `task_started`, `task_ended` | As they are, with `agent`. New `stopped_by`: `crash` |
-| `task_progress` | New, not durable, at most one a second for each sub-agent: `doing`, `requests`, `usage` |
+| `task_progress` | New, not durable, at most one a second for each sub-agent: the whole `task` |
 | `approval_requested` | Gains `agent: {id, title}` |
-| `usage` | Gains `agent` |
+| `usage` | Gains `agent`. The snapshot has the same tokens in `agents_usage`, by model |
 | `task.watch`, `task.unwatch` | Step 8: the sub-agent's snapshot and then its events, to this client only |
 
 Streamed text isn't sent to all clients. Four sub-agents would fill the queue of a slow one.
@@ -305,7 +333,7 @@ have such files already.
 | --- | --- |
 | `name`, `description` | Required. The description tells the model when to use it, and counts as the user's asking |
 | `tools`, `disallowedTools` | Used. `Read`, `Edit`, `Write`, `Bash`, `Glob`, `Grep`, `WebSearch`, `WebFetch` and `mcp__…` are translated; capy's own names work too. capy can't keep a pattern such as `Bash(git *)`: in either list the whole tool is taken away, with a warning. Unknown names are left out with one too |
-| `model` | A full name (`anthropic/claude-haiku-5-5` or the id), `inherit`, or `haiku`, `sonnet`, `opus`, `fable` for the newest that capy knows |
+| `model` | A full name (`anthropic/claude-haiku-5-5` or the id), `inherit`, which is what applies without it, or `haiku`, `sonnet`, `opus`, `fable` for the newest that capy knows |
 | `effort`, `maxTurns` | Used; `maxTurns` at most the limit above |
 | `omitClaudeMd` | Used. Without it the file gets `AGENTS.md` |
 | `permissionMode` | `plan` takes away all tools that can write. Others are ignored, as rights come from the thread |
@@ -390,7 +418,8 @@ Where the decisions come from:
 | One turn when all have ended | Own | Fewer replies that say nothing. None of the others was seen to do it |
 | No shell in `explore` | Own | capy has no rules that would keep a shell from writing |
 | `explore` without `AGENTS.md` | Claude Code | The main agent has read it and writes the task |
-| The thread's model | Claude Code, Codex, OpenCode | |
+| The thread's model by default | Claude Code, Codex, OpenCode | |
+| Another model when the user asked for one | Claude Code and OpenCode, whose tools have a `model` too; OpenCode's says never to use it unasked | Own: the names are listed with prices, and a wrong one starts nothing |
 | One writer | Cognition | |
 | A denial refuses one call | Claude Code | |
 | 4 at once, depth 1 | Codex, pi | The terminal shows four at a glance |

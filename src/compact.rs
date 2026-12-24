@@ -472,6 +472,8 @@ pub struct Parts {
     pub again: bool,
     /// Background tasks that run: `task 3, running for 2m 5s: cargo test`
     pub tasks: Vec<(u64, String, String)>,
+    /// Sub-agents that run, and the last ones that ended, a line each
+    pub agents: Vec<String>,
     /// Skills the user called, with their SKILL.md, the last one last
     pub skills: Vec<(String, PathBuf)>,
     /// From the messages of the turn that still runs
@@ -523,6 +525,11 @@ pub fn checkpoint(parts: Parts) -> Vec<UserContent> {
         &mut text,
         "Background tasks that run now (use the task tool with their number)",
         &tasks.join("\n"),
+    );
+    section(
+        &mut text,
+        "Agents you started (the task tool with their number has the whole report)",
+        &parts.agents.join("\n"),
     );
     let skip = parts.skills.len().saturating_sub(MAX_SKILLS);
     let skills: Vec<String> = parts.skills[skip..]

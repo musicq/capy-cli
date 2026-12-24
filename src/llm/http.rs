@@ -94,6 +94,8 @@ pub enum Refusal {
     OldThinking,
     /// The conversation doesn't fit the model's context window
     TooLong,
+    /// Too many requests, or an error on the server's side: the same request may work in a moment
+    Unavailable,
 }
 
 /// An error that is a [`Refusal`], with what the server said
@@ -114,6 +116,23 @@ impl std::error::Error for Refused {}
 /// Why the request was refused, if it was for one of the known reasons
 pub fn refusal(error: &anyhow::Error) -> Option<Refusal> {
     error.downcast_ref::<Refused>().map(|refused| refused.why)
+}
+
+/// The same request may work in a moment: the server was busy or had an error, or the connection broke
+pub fn may_pass(error: &anyhow::Error) -> bool {
+    let network = |e: &reqwest::Error| {
+        e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
+    };
+    refusal(error) == Some(Refusal::Unavailable)
+        || error
+            .chain()
+            .any(|e| e.downcast_ref::<reqwest::Error>().is_some_and(network))
+}
+
+/// An error the server reports in the middle of a reply that began well
+pub(super) fn unavailable(message: String) -> anyhow::Error {
+    let why = Refusal::Unavailable;
+    Refused { why, message }.into()
 }
 
 /// An error in a few words, for a line that only names the reason. The log has all of it
@@ -164,7 +183,12 @@ fn known(status: u16, body: &str) -> Option<Refusal> {
     let long = says("prompt is too long")
         || says("maximum context length")
         || says("context_length_exceeded");
-    (status == 413 || (matches!(status, 400 | 422) && long)).then_some(Refusal::TooLong)
+    match status {
+        413 => Some(Refusal::TooLong),
+        400 | 422 if long => Some(Refusal::TooLong),
+        429 | 500..=599 => Some(Refusal::Unavailable),
+        _ => None,
+    }
 }
 
 /// Send a request. On failure (wrong key, no balance, bad parameters...) the server explains why in the body, so read it and include it in the error
@@ -203,7 +227,33 @@ mod tests {
         let signature = "messages.1.content.0: Invalid `signature` in `thinking` block";
         assert_eq!(why(400, signature), Some(Refusal::OldThinking));
         assert_eq!(why(400, "max_tokens: too large"), None);
-        assert_eq!(why(500, bound), None);
+        assert_eq!(why(500, bound), Some(Refusal::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn an_error_that_may_pass_is_told_apart() {
+        for (status, passes) in [
+            (400, false),
+            (401, false),
+            (402, false),
+            (404, false),
+            (413, false),
+            (429, true),
+            (500, true),
+            (503, true),
+            (529, true),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            assert_eq!(may_pass(&refused("test", status, "no")), passes, "{status}");
+        }
+        // Nobody listens on a port that was just given back
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = port.local_addr().unwrap();
+        drop(port);
+        let model = Model::new("custom", "test", Api::OpenAiCompletions);
+        let request = reqwest::Client::new().post(format!("http://{address}/"));
+        assert!(may_pass(&send(request, &model).await.unwrap_err()));
+        assert!(!may_pass(&anyhow::anyhow!("no API key")));
     }
 
     #[test]

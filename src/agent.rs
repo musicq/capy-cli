@@ -8,6 +8,7 @@
 //! (AgentEvent) through a channel
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use tokio::sync::mpsc::UnboundedSender;
@@ -18,6 +19,7 @@ use crate::llm::{
     self, AssistantMessage, Context, Message, Model, Provider, Refusal, StopReason, StreamEvent,
     ToolCall, ToolResult,
 };
+use crate::subagent;
 use crate::tools::{self, Host};
 
 /// Where the agent's events go: the session folds them into the history and tells its clients.
@@ -52,6 +54,14 @@ pub enum AgentEvent {
         reason: &'static str,
         reply: oneshot::Sender<bool>,
     },
+    /// Start a sub-agent. The session does it, so that nothing starts for a turn that is over. The answer is the
+    /// call's result
+    StartAgent {
+        call: ToolCall,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// The request failed before anything came back, and is sent once more
+    Again,
     /// This call runs now: it needs no approval, or has it
     ToolStart(String),
     /// A successful, billable DeepSeek search or fetch, independent of the chat model.
@@ -70,6 +80,8 @@ pub enum Next {
     Go {
         messages: Vec<Arc<Message>>,
         max_tokens: Option<u32>,
+        /// A sub-agent is at its limit: its calls don't run any more
+        closing: bool,
     },
     /// Have it summarized first
     Compact(Box<Plan>),
@@ -89,9 +101,9 @@ pub async fn run_turn(
         system,
         effort,
         messages: Vec::new(),
-        tools: tools::specs(llm::REGISTRY.web.is_some(), host.background),
+        tools: tools::specs(llm::REGISTRY.web.is_some(), host.kit),
         max_tokens: None,
-        agent: None,
+        agent: host.agent.clone(),
     };
 
     if let Err(e) = turn(model, ctx, &host, &events).await {
@@ -110,13 +122,25 @@ async fn turn(
     let provider = llm::provider_for(&model.api);
     let mut recoveries = 0;
     let mut forgot = false;
+    // Waits before a failed request is sent again. Only for sub-agents: a thread has a user who can decide that
+    let mut waits = waits(host);
     loop {
-        if !next_step(provider, model, &mut ctx, events).await? {
+        let Some(step) = next_step(provider, model, &mut ctx, events).await? else {
             return Ok(());
-        }
+        };
         emit(events, AgentEvent::RequestStart)?;
-        let reply = match request(provider, model, &ctx, events).await {
+        let mut begun = false;
+        let reply = match request(provider, model, &ctx, events, &mut begun).await {
             Ok(reply) => reply,
+            Err(e) if !begun && llm::may_pass(&e) => {
+                let Some(wait) = waits.next() else {
+                    return Err(e);
+                };
+                tracing::warn!("asking again in {wait:?}: {e:#}");
+                emit(events, AgentEvent::Again)?;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
             Err(e) => match llm::refusal(&e) {
                 // Once: without thinking there is nothing left to refuse
                 Some(Refusal::OldThinking) if !forgot => {
@@ -135,19 +159,30 @@ async fn turn(
             },
         };
         forgot = false;
-        if !handle_reply(reply, host, events, &mut recoveries).await? {
+        waits = self::waits(host);
+        if !handle_reply(reply, host, events, &mut recoveries, step.closing).await? {
             return Ok(());
         }
     }
 }
 
-/// Get the conversation as it is now into `ctx`, after a compaction if one is due. False: the turn is over
+fn waits(host: &Host) -> impl Iterator<Item = Duration> + use<> {
+    let waits = host.agent.as_ref().map(|_| subagent::RETRY_AFTER);
+    waits.into_iter().flatten()
+}
+
+/// What the session said about the next request, besides the conversation
+struct Step {
+    closing: bool,
+}
+
+/// Get the conversation as it is now into `ctx`, after a compaction if one is due. None: the turn is over
 async fn next_step(
     provider: &dyn Provider,
     model: &'static Model,
     ctx: &mut Context,
     events: &Events,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<Step>> {
     loop {
         let (reply, next) = oneshot::channel();
         emit(events, AgentEvent::Step(reply))?;
@@ -155,16 +190,17 @@ async fn next_step(
             Next::Go {
                 messages,
                 max_tokens,
+                closing,
             } => {
                 ctx.messages = messages;
                 ctx.max_tokens = max_tokens;
-                return Ok(true);
+                return Ok(Some(Step { closing }));
             }
             Next::Compact(plan) => {
                 let summary = summarize(provider, model, ctx, &plan, events).await;
                 emit(events, AgentEvent::Compacted(summary))?;
             }
-            Next::Stop => return Ok(false),
+            Next::Stop => return Ok(None),
         }
     }
 }
@@ -272,7 +308,7 @@ async fn ask_for_summary(
                 return Err(match llm::refusal(&e) {
                     Some(Refusal::OldThinking) => Failure::OldThinking,
                     Some(Refusal::TooLong) => Failure::NoRoom,
-                    None => Failure::Other(llm::short_reason(&e)),
+                    Some(Refusal::Unavailable) | None => Failure::Other(llm::short_reason(&e)),
                 });
             }
             None => {
@@ -283,18 +319,23 @@ async fn ask_for_summary(
     }
 }
 
-/// One model request. Its deltas go to the UI as they arrive; what it returns is the complete reply
+/// One model request. Its deltas go to the UI as they arrive; what it returns is the complete reply. `begun`: some of
+/// the reply arrived
 async fn request(
     provider: &dyn Provider,
     model: &'static Model,
     ctx: &Context,
     events: &Events,
+    begun: &mut bool,
 ) -> anyhow::Result<AssistantMessage> {
     let mut stream = provider.stream(model, ctx);
     loop {
         match stream.next().await {
             Some(Ok(StreamEvent::Done(reply))) => return Ok(reply),
-            Some(Ok(event)) => emit(events, AgentEvent::Stream(event))?,
+            Some(Ok(event)) => {
+                *begun |= !matches!(event, StreamEvent::Usage(_));
+                emit(events, AgentEvent::Stream(event))?
+            }
             Some(Err(e)) => return Err(e),
             None => bail!("the connection closed before the reply was complete"),
         }
@@ -307,6 +348,7 @@ async fn handle_reply(
     host: &Host,
     events: &Events,
     recoveries: &mut u8,
+    closing: bool,
 ) -> anyhow::Result<bool> {
     let calls: Vec<_> = reply.tool_calls().cloned().collect();
     let stop = reply.stop.clone();
@@ -333,6 +375,9 @@ async fn handle_reply(
         StopReason::Refusal => {
             "Not run: the reply was cut off or refused, so the tool call may be incomplete"
         }
+        _ if closing => {
+            "Not run: you have reached your limit. Write your report now, without calling tools"
+        }
         _ => {
             *recoveries = 0;
             return run_calls(&calls, host, events).await;
@@ -352,6 +397,8 @@ async fn handle_reply(
         StopReason::Refusal => return Ok(false),
         // The session makes room before the next request, or ends the turn
         StopReason::ContextFull => return Ok(true),
+        // The session decides how often it may still try
+        _ if closing => return Ok(true),
         _ => {}
     }
     if *recoveries >= 2 {
@@ -365,6 +412,16 @@ async fn handle_reply(
 /// the user. Returns `Ok(false)` when the user denies an action and the turn should stop early.
 async fn run_calls(calls: &[ToolCall], host: &Host, events: &Events) -> anyhow::Result<bool> {
     for (i, call) in calls.iter().enumerate() {
+        // Before anything else looks at the call: what isn't offered doesn't exist, whatever the model writes
+        if !host.kit.has(&call.name) {
+            emit(events, AgentEvent::ToolResult(tools::unknown(call)))?;
+            continue;
+        }
+        if call.name == tools::AGENT {
+            let result = start_agent(call, events).await?;
+            emit(events, AgentEvent::ToolResult(result))?;
+            continue;
+        }
         // Dry-run before approval so the user isn't prompted for an edit that is doomed to fail.
         if let Some(result) = tools::check(call).await {
             emit(events, AgentEvent::ToolResult(result))?;
@@ -417,6 +474,21 @@ async fn run_calls(calls: &[ToolCall], host: &Host, events: &Events) -> anyhow::
         }
     }
     Ok(true)
+}
+
+async fn start_agent(call: &ToolCall, events: &Events) -> anyhow::Result<ToolResult> {
+    emit(events, AgentEvent::ToolStart(call.id.clone()))?;
+    let (reply, answer) = oneshot::channel();
+    let call = call.clone();
+    let call_id = call.id.clone();
+    emit(events, AgentEvent::StartAgent { call, reply })?;
+    let answer = answer.await.map_err(|_| anyhow!("the session is closed"))?;
+    Ok(ToolResult {
+        call_id,
+        is_error: answer.is_err(),
+        content: answer.unwrap_or_else(|error| format!("Error: {error}")),
+        images: Vec::new(),
+    })
 }
 
 /// Ask the user whether to run this tool call. If the UI closes without answering, treat it as denied
@@ -478,7 +550,7 @@ mod tests {
     async fn cutoff_skips_the_whole_batch_and_retries_with_results() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = tool_reply(StopReason::MaxTokens);
-        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0)
+        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0, false)
             .await
             .unwrap();
         assert!(retry);
@@ -501,13 +573,13 @@ mod tests {
         let mut recoveries = 0;
         for _ in 0..2 {
             let reply = tool_reply(StopReason::MaxTokens);
-            let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries)
+            let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries, false)
                 .await
                 .unwrap();
             assert!(retry);
         }
         let reply = tool_reply(StopReason::MaxTokens);
-        let error = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries)
+        let error = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries, false)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("kept hitting the output limit"));
@@ -527,7 +599,7 @@ mod tests {
         let mut recoveries = 2;
         let mut reply = tool_reply(StopReason::ToolUse);
         reply.content.pop(); // Just the complete read_file call.
-        let keep_going = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries)
+        let keep_going = handle_reply(reply, &Host::test(".").0, &tx, &mut recoveries, false)
             .await
             .unwrap();
         assert!(keep_going);
@@ -541,7 +613,7 @@ mod tests {
             stop: StopReason::MaxTokens,
             content: vec![AssistantContent::Text("half writ".into())],
         };
-        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0)
+        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0, false)
             .await
             .unwrap();
         assert!(!retry);
@@ -556,7 +628,11 @@ mod tests {
         let reply = tool_reply(StopReason::ContextFull);
         let host = Host::test(".").0;
         // The session decides before the next request whether there is a way to go on
-        assert!(handle_reply(reply, &host, &tx, &mut 0).await.unwrap());
+        assert!(
+            handle_reply(reply, &host, &tx, &mut 0, false)
+                .await
+                .unwrap()
+        );
         assert!(matches!(rx.try_recv(), Ok(AgentEvent::Reply(_))));
         for id in ["read", "write"] {
             assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolResult(r))
@@ -568,7 +644,7 @@ mod tests {
             stop: StopReason::ContextFull,
             content: vec![AssistantContent::Text("half writ".into())],
         };
-        let error = handle_reply(reply, &host, &tx, &mut 0).await;
+        let error = handle_reply(reply, &host, &tx, &mut 0, false).await;
         assert_eq!(error.unwrap_err().to_string(), CUT_OFF_FULL);
     }
 
@@ -576,7 +652,7 @@ mod tests {
     async fn refusal_skips_calls_and_stops_without_retrying() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reply = tool_reply(StopReason::Refusal);
-        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0)
+        let retry = handle_reply(reply, &Host::test(".").0, &tx, &mut 0, false)
             .await
             .unwrap();
         assert!(!retry);
@@ -776,7 +852,8 @@ mod tests {
                         messages
                             .send(Next::Go {
                                 messages: history.clone(),
-                                max_tokens: None
+                                max_tokens: None,
+                                closing: false,
                             })
                             .is_ok()
                     );
@@ -785,6 +862,8 @@ mod tests {
                 AgentEvent::Stream(_)
                 | AgentEvent::ToolStart(_)
                 | AgentEvent::WebRequest
+                | AgentEvent::StartAgent { .. }
+                | AgentEvent::Again
                 | AgentEvent::Compacted(_)
                 | AgentEvent::ForgetThinking
                 | AgentEvent::TooLong => {}

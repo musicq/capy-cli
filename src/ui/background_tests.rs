@@ -459,6 +459,7 @@ fn the_output_page_grows_and_keeps_its_place() {
         started_ms: crate::thread::now_ms(),
         elapsed_ms: None,
         tail: String::new(),
+        agent: None,
     };
     let page = |lines: std::ops::Range<usize>, note: &str| {
         let lines: Vec<String> = lines.map(|i| format!("line {i}")).collect();

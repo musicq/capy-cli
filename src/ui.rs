@@ -2064,6 +2064,7 @@ impl App {
                 usage,
                 web_requests,
                 price,
+                ..
             } => {
                 let model = UsageModel {
                     name: model,
@@ -2130,6 +2131,11 @@ impl App {
                     self.tasks.push(task);
                 }
                 self.refresh_soon();
+            }
+            Event::TaskProgress { task } => {
+                if let Some(known) = self.tasks.iter_mut().find(|known| known.id == task.id) {
+                    *known = task;
+                }
             }
             Event::TaskEnded { task } => {
                 self.tasks.retain(|known| known.id != task.id);

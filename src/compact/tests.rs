@@ -62,6 +62,7 @@ fn parts(messages: Vec<Arc<Message>>) -> Parts {
         messages,
         again: false,
         tasks: Vec::new(),
+        agents: Vec::new(),
         skills: Vec::new(),
         images: Vec::new(),
         running: false,

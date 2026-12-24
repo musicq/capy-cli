@@ -322,6 +322,7 @@ fn the_border_leaves_how_full_the_window_is_to_the_card() {
         },
         web_requests: 0,
         price: Price::default(),
+        agent: None,
     };
     event(&mut app, usage);
     let context = SessionEvent::Context(session::ContextInfo {

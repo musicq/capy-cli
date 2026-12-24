@@ -1,4 +1,4 @@
-//! task: read what a background task printed, or stop it. Background tasks come from bash (bash.rs)
+//! task: read what a background task printed, or stop it. Background tasks come from bash (bash.rs) and agent (agent.rs)
 
 use anyhow::{anyhow, bail};
 use serde::Deserialize;
@@ -6,18 +6,26 @@ use serde_json::{Value, json};
 
 use super::{Host, parse_args};
 use crate::llm::ToolSpec;
-use crate::tasks::{StoppedBy, TaskState};
+use crate::tasks::{StoppedBy, TaskInfo, TaskState};
 
 /// As much as bash returns
 const MAX_OUTPUT_CHARS: usize = 30_000;
 
-pub fn spec() -> ToolSpec {
+/// `agents`: whether there can be sub-agents
+pub fn spec(agents: bool) -> ToolSpec {
+    let mut description = "Read the output of a background task (a command run with bash's background: true, or one \
+                           that was moved to the background), or stop the task and everything it started. You get a \
+                           message when a task finishes, so don't use this to wait for it."
+        .to_string();
+    if agents {
+        description.push_str(
+            " Agents are such tasks too: output gives an agent's whole work with its report, stop ends it.",
+        );
+    }
+
     ToolSpec {
         name: "task".to_string(),
-        description: "Read the output of a background task (a command run with bash's background: true, or \
-                      one that was moved to the background), or stop the task and everything it started. You \
-                      get a message when a task finishes, so don't use this to wait for it."
-            .to_string(),
+        description,
         parameters: json!({
             "type": "object",
             "properties": {
@@ -51,11 +59,7 @@ pub async fn run(arguments: &Value, host: &Host) -> anyhow::Result<String> {
     if matches!(args.action, Action::Stop) {
         let before = tasks.get(args.id).ok_or_else(unknown)?;
         if before.state != TaskState::Running {
-            bail!(
-                "background task {} isn't running: it {}",
-                args.id,
-                before.outcome()
-            );
+            bail!("{} isn't running: it {}", name(&before), before.outcome());
         }
         tasks.stop_and_wait(args.id, StoppedBy::Model).await;
     }
@@ -70,12 +74,21 @@ pub async fn run(arguments: &Value, host: &Host) -> anyhow::Result<String> {
         }
         None => output.to_string(),
     };
-    let state = format!("Background task {} {}.", info.id, info.outcome());
-    Ok(if output.is_empty() {
+    let state = format!("{} {}.", name(&info), info.outcome());
+    Ok(if info.agent.is_some() {
+        format!("{state} Its work so far:\n{output}")
+    } else if output.is_empty() {
         format!("{state} It has printed nothing")
     } else {
         format!("{state} Its output:\n{output}")
     })
+}
+
+fn name(task: &TaskInfo) -> String {
+    match task.agent {
+        Some(_) => format!("Agent {}", task.id),
+        None => format!("Background task {}", task.id),
+    }
 }
 
 pub fn describe(arguments: &Value) -> String {

@@ -101,6 +101,7 @@ impl Projector {
                 model,
                 usage,
                 web_requests,
+                agent,
                 ..
             } => {
                 let found = self.find(model);
@@ -110,6 +111,7 @@ impl Projector {
                     usage: (*usage).into(),
                     web_requests: *web_requests,
                     price: found.map_or(Price::default(), |m| m.price),
+                    agent: *agent,
                 }
             }
             RecordBody::ToolResult(stored) => {
@@ -161,6 +163,8 @@ impl Projector {
             },
             RecordBody::TaskStarted(task) => Event::TaskStarted { task: task.clone() },
             RecordBody::TaskEnded(task) => Event::TaskEnded { task: task.clone() },
+            RecordBody::AgentStarted(task) => Event::TaskStarted { task: task.clone() },
+            RecordBody::AgentEnded { task, .. } => Event::TaskEnded { task: task.clone() },
             // Clients hear of these through `queue_changed`
             RecordBody::MessageWaiting(_)
             | RecordBody::MessageTaken { .. }

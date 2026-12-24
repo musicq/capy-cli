@@ -181,7 +181,9 @@ async fn welcome_carries_the_version_and_the_snapshot() {
     assert_eq!(welcome["daemon"]["version"], proto::VERSION);
     assert_eq!(
         welcome["capabilities"],
-        json!(["images", "skills", "mcp", "tasks", "waiting", "compact"])
+        json!([
+            "images", "skills", "mcp", "tasks", "waiting", "compact", "agents"
+        ])
     );
     let thread = &welcome["thread"];
     assert_eq!(thread["state"], "idle");

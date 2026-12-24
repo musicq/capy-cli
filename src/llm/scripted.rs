@@ -171,6 +171,14 @@ pub fn model(script: &str) -> anyhow::Result<Model> {
     Ok(new_model(&id))
 }
 
+/// The same under an id that the test chose, for a script that has to name another model
+#[cfg(test)]
+pub fn model_named(id: &str, script: &str) -> anyhow::Result<Model> {
+    let steps = parse(script).map_err(anyhow::Error::msg)?;
+    register(id.into(), "test script".into(), Ok(steps));
+    Ok(new_model(id))
+}
+
 /// How many requests a script has taken so far, so a test can check that nothing was left over.
 #[cfg(test)]
 pub fn consumed(model: &Model) -> usize {

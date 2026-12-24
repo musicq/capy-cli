@@ -9,20 +9,25 @@
 //! Background tasks have a number, counted per thread, and at most [`MAX_RUNNING`] run at a time. Their output goes to
 //! `threads/<id>/tasks/<number>.log` too. The session hears of every task that starts and ends through [`News`]; it
 //! keeps the records and tells the model. A task lives as long as the session: dropping `News` stops them all.
+//!
+//! A sub-agent (subagent.rs) is a task too: it has a number from the same counter, and is listed, stopped and lost like
+//! a command. It has no process and no log. Its work is kept here step by step, and is in its own journal.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::llm::Usage;
 use crate::shell::{self, Exit, Shell, lock};
+use crate::subagent::{self, AgentInfo, Ending, Limit, Step, Transcript};
 use crate::thread::now_ms;
 
-/// Background tasks that may run at the same time in one thread
+/// Commands that may run in the background at the same time in one thread
 pub const MAX_RUNNING: usize = 4;
 /// A command the user's message finds running gets this long from its start before it is moved: most are over by then
 const GRACE: Duration = Duration::from_secs(1);
@@ -41,15 +46,17 @@ pub const ASKED: &str = "it asked for something on the terminal (a password or a
                          answer it";
 
 /// A background task, for clients and in the journal
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskInfo {
     /// Counts from 1 in each thread
     pub id: u64,
+    /// A sub-agent's title
     pub command: String,
     /// The tool call that started it
     pub call_id: String,
     pub state: TaskState,
-    /// None while it runs, and when a signal ended it
+    /// None while it runs, and when a signal ended it. A sub-agent has 0, or 1 when it failed, for clients that only
+    /// know commands
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     /// With `state: stopped`
@@ -63,6 +70,9 @@ pub struct TaskInfo {
     /// The last lines it printed
     #[serde(default)]
     pub tail: String,
+    /// It is a sub-agent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Box<AgentInfo>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +94,8 @@ pub enum StoppedBy {
     Model,
     /// The time limit the model set
     Limit,
+    /// capy went away without stopping it. Only of sub-agents, which can't go on without capy
+    Crash,
     /// capy stopped (or was quit without a background process)
     #[serde(other)]
     Quit,
@@ -94,6 +106,18 @@ pub enum StoppedBy {
 pub enum Change {
     Started(TaskInfo),
     Ended(TaskInfo),
+    /// A sub-agent does something else now, or used more. Not for the record
+    Progress(TaskInfo),
+    /// What a request of this sub-agent took
+    Usage {
+        agent: u64,
+        /// `provider/id`
+        model: String,
+        usage: Usage,
+        web_requests: u64,
+    },
+    /// With its report, or the last text it wrote
+    AgentEnded(TaskInfo, String),
 }
 
 /// How the wait for a command ended
@@ -128,6 +152,8 @@ struct State {
     rows: Vec<Row>,
     last_id: u64,
     logs: Option<PathBuf>,
+    /// The folder with a folder for each sub-agent
+    agents: Option<PathBuf>,
 }
 
 /// What decides whether a command is moved
@@ -135,7 +161,9 @@ struct State {
 struct Load {
     /// The user said something that the model hasn't got yet
     steered: bool,
+    /// Commands
     running: usize,
+    agents: usize,
 }
 
 struct Row {
@@ -147,21 +175,54 @@ struct Row {
     /// While it runs, and afterwards if there is no log to read
     shell: Option<Arc<Shell>>,
     stopped_by: Option<StoppedBy>,
+    agent: Option<AgentRow>,
+}
+
+/// What a sub-agent has instead of a shell
+struct AgentRow {
+    /// Tells it to stop
+    stop: Arc<Notify>,
+    /// None: another process ran it. Its folder has them
+    transcript: Option<Transcript>,
+    dir: Option<PathBuf>,
+    /// Once it ended
+    report: String,
+}
+
+impl AgentRow {
+    fn steps(&self) -> Vec<Step> {
+        match (&self.transcript, &self.dir) {
+            (Some(transcript), _) => transcript.steps.clone(),
+            (None, Some(dir)) => subagent::read_transcript(dir).steps,
+            (None, None) => Vec::new(),
+        }
+    }
 }
 
 impl Row {
     fn info(&self) -> TaskInfo {
         let mut info = self.info.clone();
-        if info.state == TaskState::Running
-            && let Some(shell) = &self.shell
-        {
+        if info.state == TaskState::Running {
             info.elapsed_ms = Some(millis(self.since));
-            info.tail = tail(&shell.output().text(TAIL_CHARS));
+            if let Some(shell) = &self.shell {
+                info.tail = tail(&shell.output().text(TAIL_CHARS));
+            }
         }
         info
     }
 
     fn output(&self, max: usize) -> String {
+        if let Some(agent) = &self.agent {
+            let running = self.info.state == TaskState::Running;
+            let text = match running || agent.report.is_empty() {
+                true => subagent::steps_as_text(&subagent::last_steps(&agent.steps())),
+                false => agent.report.clone(),
+            };
+            return match text.char_indices().nth(max) {
+                Some((end, _)) => format!("{}\n[cut here]", &text[..end]),
+                None => text,
+            };
+        }
         if let Some(shell) = &self.shell {
             return shell.output().text(max);
         }
@@ -265,9 +326,9 @@ impl Tasks {
         command: &str,
         limit: Option<Duration>,
     ) -> anyhow::Result<u64> {
-        if self.running() >= MAX_RUNNING {
+        if self.0.load.borrow().running >= MAX_RUNNING {
             anyhow::bail!(
-                "{MAX_RUNNING} background tasks are running already, which is the most there can be. \
+                "{MAX_RUNNING} background commands are running already, which is the most there can be. \
                  Stop one with `task`, or wait until one finishes"
             );
         }
@@ -310,15 +371,8 @@ impl Tasks {
         shell: &Arc<Shell>,
     ) -> u64 {
         let mut state = self.state();
-        // A log may be there whose record was lost in a crash
-        let (id, log) = loop {
-            state.last_id += 1;
-            let id = state.last_id;
-            let log = state.logs.as_ref().map(|dir| dir.join(format!("{id}.log")));
-            if !log.as_ref().is_some_and(|path| path.exists()) {
-                break (id, log);
-            }
-        };
+        let id = state.new_id();
+        let log = state.log_of(id);
         let log = log.filter(|path| {
             let made = shell.output().log_to(path.clone());
             if let Err(e) = &made {
@@ -337,17 +391,137 @@ impl Tasks {
                 started_ms: now_ms().saturating_sub(millis(since)),
                 elapsed_ms: None,
                 tail: String::new(),
+                agent: None,
             },
             since,
             moved,
             log,
             shell: Some(shell.clone()),
             stopped_by: None,
+            agent: None,
         };
         let _ = self.0.changes.send(Change::Started(row.info()));
         state.rows.push(row);
         self.0.load.send_modify(|load| load.running += 1);
         id
+    }
+
+    /// Give a sub-agent that is about to start its number. Returns it as it is at the start, its folder if the thread is
+    /// saved, and what tells it to stop. [`Tasks::agent_ended`] has to follow
+    pub fn add_agent(
+        &self,
+        call_id: &str,
+        title: &str,
+        agent: AgentInfo,
+    ) -> (TaskInfo, Option<PathBuf>, Arc<Notify>) {
+        let mut state = self.state();
+        let id = state.new_id();
+        let dir = state.agent_dir(id);
+        let info = TaskInfo {
+            id,
+            command: title.to_string(),
+            call_id: call_id.to_string(),
+            state: TaskState::Running,
+            exit_code: None,
+            stopped_by: None,
+            started_ms: now_ms(),
+            elapsed_ms: None,
+            tail: String::new(),
+            agent: Some(Box::new(agent)),
+        };
+        let stop = Arc::new(Notify::new());
+        state.rows.push(Row {
+            info: info.clone(),
+            since: Instant::now(),
+            moved: false,
+            log: None,
+            shell: None,
+            stopped_by: None,
+            agent: Some(AgentRow {
+                stop: stop.clone(),
+                transcript: Some(Transcript::default()),
+                dir: dir.clone(),
+                report: String::new(),
+            }),
+        });
+        self.0.load.send_modify(|load| load.agents += 1);
+        (info, dir, stop)
+    }
+
+    /// Change what is known of a running sub-agent
+    pub fn agent_changed(&self, id: u64, change: impl FnOnce(&mut AgentInfo, &mut Transcript)) {
+        let mut state = self.state();
+        let row = state.rows.iter_mut().find(|row| row.info.id == id);
+        if let Some(row) = row
+            && let Some(info) = &mut row.info.agent
+            && let Some(transcript) = row.agent.as_mut().and_then(|a| a.transcript.as_mut())
+        {
+            change(info, transcript);
+        }
+    }
+
+    /// Have the session tell clients how far it is
+    pub fn agent_progress(&self, id: u64) {
+        if let Some(info) = self.get(id) {
+            let _ = self.0.changes.send(Change::Progress(info));
+        }
+    }
+
+    pub fn agent_usage(&self, id: u64, model: String, usage: Usage, web_requests: u64) {
+        self.agent_changed(id, |info, _| info.usage.add(usage));
+        let _ = self.0.changes.send(Change::Usage {
+            agent: id,
+            model,
+            usage,
+            web_requests,
+        });
+    }
+
+    pub fn agent_ended(&self, id: u64, ending: Ending) {
+        let mut state = self.state();
+        let Some(row) = state.rows.iter_mut().find(|row| row.info.id == id) else {
+            return;
+        };
+        let mut info = row.info();
+        info.state = match ending.stopped {
+            true => TaskState::Stopped,
+            false => TaskState::Finished,
+        };
+        info.stopped_by = (ending.stopped).then(|| row.stopped_by.unwrap_or(StoppedBy::Quit));
+        info.exit_code = (!ending.stopped).then_some(i32::from(ending.error.is_some()));
+        info.tail = short_tail(&ending.report);
+        if let Some(agent) = &mut info.agent {
+            agent.doing = None;
+            agent.limit = ending.limit;
+            agent.error = ending.error;
+        }
+        row.info = info.clone();
+        if let Some(agent) = &mut row.agent {
+            agent.report = ending.report.clone();
+        }
+        let _ = self.0.changes.send(Change::AgentEnded(info, ending.report));
+        self.0.load.send_modify(|load| load.agents -= 1);
+    }
+
+    /// What a sub-agent has done so far, or in all. None: it isn't one
+    pub fn agent_steps(&self, id: u64) -> Option<Vec<Step>> {
+        let state = self.state();
+        let row = state.rows.iter().find(|row| row.info.id == id)?;
+        Some(row.agent.as_ref()?.steps())
+    }
+
+    /// Its report, or the last text it wrote
+    pub fn report(&self, id: u64) -> Option<String> {
+        let state = self.state();
+        let row = state.rows.iter().find(|row| row.info.id == id)?;
+        Some(row.agent.as_ref()?.report.clone())
+    }
+
+    /// The sub-agents that run
+    pub fn agents(&self) -> Vec<TaskInfo> {
+        let state = self.state();
+        let running = |row: &&Row| row.agent.is_some() && row.info.state == TaskState::Running;
+        state.rows.iter().filter(running).map(Row::info).collect()
     }
 
     /// Wait for a task in the background
@@ -411,6 +585,11 @@ impl Tasks {
 
     fn stop_row(row: &mut Row, by: StoppedBy, stop: fn(&Arc<Shell>) -> bool) -> bool {
         let running = row.info.state == TaskState::Running;
+        if let Some(agent) = row.agent.as_ref().filter(|_| running) {
+            row.stopped_by.get_or_insert(by);
+            agent.stop.notify_one();
+            return true;
+        }
         let Some(shell) = row.shell.as_ref().filter(|_| running) else {
             return false;
         };
@@ -453,14 +632,16 @@ impl Tasks {
             Self::stop_row(row, by, Shell::stop_gently);
         }
         let mut load = self.0.load.subscribe();
-        let gone = load.wait_for(|load| load.running == 0);
+        let gone = load.wait_for(|load| load.running + load.agents == 0);
         if tokio::time::timeout(STOPPING, gone).await.is_err() {
             tracing::warn!("background tasks didn't stop in time");
         }
     }
 
+    /// Commands and sub-agents
     pub fn running(&self) -> usize {
-        self.0.load.borrow().running
+        let load = *self.0.load.borrow();
+        load.running + load.agents
     }
 
     /// The user said something that the model hasn't got yet: a command it waits for goes to the background
@@ -475,6 +656,11 @@ impl Tasks {
     /// Where the logs go. None: the thread isn't saved
     pub fn set_logs(&self, dir: Option<PathBuf>) {
         self.state().logs = dir;
+    }
+
+    /// Where the sub-agents' folders go
+    pub fn set_agents(&self, dir: Option<PathBuf>) {
+        self.state().agents = dir;
     }
 
     /// The running tasks and the last ones that ended, by id
@@ -517,34 +703,66 @@ impl Tasks {
         Some((row.info.id, row.moved))
     }
 
-    /// Take in a record of a thread that is opened again
-    pub fn restore(&self, info: &TaskInfo) {
+    /// Take in a record of a thread that is opened again. `report`: of a sub-agent that ended
+    pub fn restore(&self, info: &TaskInfo, report: &str) {
         let mut state = self.state();
         state.last_id = state.last_id.max(info.id);
-        state.rows.retain(|row| row.info.id != info.id);
-        let log = state.logs.as_ref();
+        let is_agent = info.agent.is_some();
         let row = Row {
             info: info.clone(),
             since: Instant::now(),
             moved: false,
-            log: log.map(|dir| dir.join(format!("{}.log", info.id))),
+            log: state.log_of(info.id).filter(|_| !is_agent),
             shell: None,
             stopped_by: None,
+            agent: is_agent.then(|| AgentRow {
+                stop: Arc::default(),
+                transcript: None,
+                dir: state.agent_dir(info.id),
+                report: report.to_string(),
+            }),
         };
-        state.rows.push(row);
+        if let Some(known) = state.rows.iter_mut().find(|row| row.info.id == info.id) {
+            *known = row;
+        } else {
+            state.rows.push(row);
+        }
     }
 
-    /// After the last record: what was still running when the thread's process went away. Nothing is known of them, and
-    /// their pids may be somebody else's by now, so nothing is done to them either
-    pub fn lost(&self) -> Vec<TaskInfo> {
+    /// What a sub-agent took, from the record. The one of its end has the sum, if there is one
+    pub fn restore_usage(&self, id: u64, usage: Usage) {
+        let mut state = self.state();
+        let row = state.rows.iter_mut().find(|row| row.info.id == id);
+        let running = row.filter(|row| row.info.state == TaskState::Running);
+        if let Some(agent) = running.and_then(|row| row.info.agent.as_mut()) {
+            agent.usage.add(usage);
+        }
+    }
+
+    /// After the last record: what was still running when the thread's process went away. Nothing is known of the
+    /// commands, and their pids may be somebody else's by now, so nothing is done to them either. A sub-agent ended with
+    /// the process. With each comes the last text a sub-agent wrote
+    pub fn lost(&self) -> Vec<(TaskInfo, String)> {
         let mut state = self.state();
         let mut lost = Vec::new();
         for row in &mut state.rows {
             if row.info.state == TaskState::Running {
-                row.info.state = TaskState::Unknown;
                 row.info.elapsed_ms = None;
-                row.info.tail = tail(&row.output(TAIL_CHARS));
-                lost.push(row.info.clone());
+                match &mut row.agent {
+                    Some(agent) => {
+                        let steps = agent.steps();
+                        agent.report = subagent::last_text(&steps).trim().to_string();
+                        row.info.state = TaskState::Stopped;
+                        row.info.stopped_by = Some(StoppedBy::Crash);
+                        row.info.tail = short_tail(&agent.report);
+                    }
+                    None => {
+                        row.info.state = TaskState::Unknown;
+                        row.info.tail = tail(&row.output(TAIL_CHARS));
+                    }
+                }
+                let report = row.agent.as_ref().map(|agent| agent.report.clone());
+                lost.push((row.info.clone(), report.unwrap_or_default()));
             }
         }
         lost
@@ -575,9 +793,50 @@ impl Drop for News {
     }
 }
 
+impl State {
+    /// The next number. A log or a folder may be there whose record was lost in a crash, or skipped by an older version
+    fn new_id(&mut self) -> u64 {
+        loop {
+            self.last_id += 1;
+            let id = self.last_id;
+            let taken = [self.log_of(id), self.agent_dir(id)];
+            if !taken.iter().flatten().any(|path| path.exists()) {
+                return id;
+            }
+        }
+    }
+
+    fn log_of(&self, id: u64) -> Option<PathBuf> {
+        let dir = self.logs.as_ref()?;
+        Some(dir.join(format!("{id}.log")))
+    }
+
+    fn agent_dir(&self, id: u64) -> Option<PathBuf> {
+        Some(self.agents.as_ref()?.join(id.to_string()))
+    }
+}
+
+/// The end of a report, as short as the end of a command's output
+fn short_tail(report: &str) -> String {
+    let skip = report.chars().count().saturating_sub(TAIL_CHARS);
+    let report: String = report.chars().skip(skip).collect();
+    tail(&report)
+}
+
 impl TaskInfo {
+    /// `agent 3` or `task 3`
+    pub fn name(&self) -> String {
+        match self.agent {
+            Some(_) => format!("agent {}", self.id),
+            None => format!("task {}", self.id),
+        }
+    }
+
     /// `finished with exit code 0 after 2m 5s`
     pub fn outcome(&self) -> String {
+        if let Some(agent) = &self.agent {
+            return self.agent_outcome(agent);
+        }
         let what = match (self.state, self.stopped_by) {
             (TaskState::Running, _) => "is running",
             (TaskState::Finished, _) => match self.exit_code {
@@ -594,11 +853,39 @@ impl TaskInfo {
                     .to_string();
             }
         };
+        self.timed(what)
+    }
+
+    fn timed(&self, what: &str) -> String {
         match (self.state, self.elapsed_ms) {
             (_, None) => what.to_string(),
             (TaskState::Running, Some(ms)) => format!("{what} for {}", duration(ms)),
             (_, Some(ms)) => format!("{what} after {}", duration(ms)),
         }
+    }
+
+    fn agent_outcome(&self, agent: &AgentInfo) -> String {
+        let what = match (self.state, self.stopped_by) {
+            (TaskState::Running, _) => "is running",
+            (TaskState::Stopped, Some(StoppedBy::User)) => "was stopped by the user",
+            (TaskState::Stopped, Some(StoppedBy::Model)) => "was stopped",
+            (TaskState::Stopped | TaskState::Unknown, _) => {
+                "was interrupted because capy stopped while it ran"
+            }
+            (TaskState::Finished, _) => match (&agent.error, agent.limit) {
+                (Some(error), _) => return format!("{}: {error}", self.timed("failed")),
+                (None, Some(limit)) => {
+                    let limit = match limit {
+                        Limit::Requests => "limit of requests",
+                        Limit::Time | Limit::Other => "time limit",
+                    };
+                    let finished = self.timed("finished");
+                    return format!("{finished}, at its {limit}: the report is partial");
+                }
+                (None, None) => "finished",
+            },
+        };
+        self.timed(what)
     }
 }
 

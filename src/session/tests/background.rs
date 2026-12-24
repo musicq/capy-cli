@@ -17,7 +17,7 @@ fn calls(calls: &[serde_json::Value]) -> serde_json::Value {
     json!({"events": calls})
 }
 
-fn says(text: &str) -> serde_json::Value {
+pub(super) fn says(text: &str) -> serde_json::Value {
     json!({"events": [{"text": text}]})
 }
 
@@ -29,12 +29,12 @@ fn until(file: &Path) -> String {
     )
 }
 
-fn open_gate(file: &Path) {
+pub(super) fn open_gate(file: &Path) {
     std::fs::write(file, "").unwrap();
 }
 
 /// The tasks each message that isn't the user's is about, with its turn
-fn told(events: &[Event]) -> Vec<(u64, Vec<u64>)> {
+pub(super) fn told(events: &[Event]) -> Vec<(u64, Vec<u64>)> {
     let told = events.iter().filter_map(|event| match event {
         Event::UserMessage { turn, tasks, .. } if !tasks.is_empty() => Some((*turn, tasks.clone())),
         _ => None,
@@ -49,14 +49,14 @@ fn position(events: &[Event], name: &str) -> usize {
 }
 
 impl Harness {
-    fn tasks(&self) -> Vec<TaskInfo> {
+    pub(super) fn tasks(&self) -> Vec<TaskInfo> {
         match self.client.blocking(Command::TaskList) {
             Ok(Response::Tasks { tasks }) => tasks,
             other => panic!("{other:?}"),
         }
     }
 
-    fn end_of_turn(&mut self, number: u64) -> Vec<Event> {
+    pub(super) fn end_of_turn(&mut self, number: u64) -> Vec<Event> {
         self.until(|event| matches!(event, Event::TurnEnded { turn, .. } if *turn == number))
     }
 
@@ -65,7 +65,7 @@ impl Harness {
     }
 
     /// Nothing starts by itself
-    fn stays_idle(&mut self) {
+    pub(super) fn stays_idle(&mut self) {
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(self.client.state(), State::Idle);
         let events = self.client.drain();
@@ -248,7 +248,7 @@ fn the_model_reads_and_stops_a_task_itself() {
     assert!(
         results[3]
             .1
-            .starts_with("Error: background task 1 isn't running")
+            .starts_with("Error: Background task 1 isn't running")
     );
     assert!(!is_running(&sleep));
     // It knows already
@@ -409,7 +409,7 @@ fn print_mode_has_no_background() {
     assert!(h.tasks().is_empty());
 }
 
-fn copy(from: &Path, to: &Path) {
+pub(super) fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();

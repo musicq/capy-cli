@@ -80,6 +80,15 @@ pub enum RecordBody {
     TaskStarted(TaskInfo),
     /// It is over. Without this the process went away while it ran
     TaskEnded(TaskInfo),
+    /// The same for a sub-agent. Types of their own: an older capy would take it for a command that was lost
+    AgentStarted(TaskInfo),
+    /// `report`: or the last text it wrote
+    AgentEnded {
+        #[serde(flatten)]
+        task: TaskInfo,
+        #[serde(default)]
+        report: String,
+    },
     /// A model request completed. `request` counts the requests of the turn from 0.
     AssistantMessage {
         turn: u64,
@@ -97,6 +106,9 @@ pub enum RecordBody {
         usage: StoredUsage,
         #[serde(default)]
         web_requests: u64,
+        /// The sub-agent that made it. `turn` is the one that started that
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<u64>,
     },
     ToolResult(StoredToolResult),
     /// An approval was answered. `approval_id` is the session's id for it (optional, added in phase 1c)
@@ -147,6 +159,8 @@ impl RecordBody {
             | RecordBody::MessageTaken { .. }
             | RecordBody::TaskStarted(_)
             | RecordBody::TaskEnded(_)
+            | RecordBody::AgentStarted(_)
+            | RecordBody::AgentEnded { .. }
             | RecordBody::Unknown => None,
         }
     }
@@ -985,6 +999,7 @@ impl Journal {
             model: model.to_string(),
             usage: usage.into(),
             web_requests,
+            agent: None,
         })
     }
 

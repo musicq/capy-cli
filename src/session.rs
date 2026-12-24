@@ -26,6 +26,9 @@
 //! Commands in the background (tasks.rs, background.rs): the session records when a task starts and ends, tells the
 //! model with the next request, and starts a turn for it when nothing else is going on.
 //!
+//! Sub-agents (subagent.rs, agents.rs): each is a session of its own that this one starts and listens to. To the clients
+//! and the model it is a background task with a report.
+//!
 //! Threads (design section 3): the session journals before it emits. Every durable event is first appended to the
 //! thread's journal as a record, and what goes to clients is the projection of the written record (`project.rs`),
 //! with the record's `seq`. The thread's directory, journal and lock are created at the first user message, so a
@@ -49,19 +52,22 @@ use crate::llm::{
 };
 use crate::prompt::SessionPrompt;
 use crate::skills::{self, SkillCatalog};
+use crate::subagent::{Limits, Role, Step};
 use crate::tasks::{Change, StoppedBy, TaskInfo};
 use crate::thread::{
     self, ApprovalBy, Journal, Opened, Record, RecordBody, Synthetic, ThreadId, ThreadLock,
     ThreadMeta, ThreadStarted, ThreadStore, TurnOutcome, journal::StoredToolResult,
 };
 use crate::tools;
+use agents::Child;
 use background::Background;
 use compaction::{Auto, Compacting, Gauge};
 pub use handover::{Announce, Carry, Freeze};
-use project::Projector;
+pub use project::Projector;
 use waiting::Waiting;
 pub use waiting::{WaitMode, WaitingMessage};
 
+mod agents;
 mod background;
 mod compaction;
 mod handover;
@@ -289,6 +295,9 @@ pub enum Response {
     TaskOutput {
         task: TaskInfo,
         output: String,
+        /// What a sub-agent did. `output` says the same as text
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<Step>,
     },
     Task {
         task: TaskInfo,
@@ -452,6 +461,10 @@ pub enum Event {
     TaskEnded {
         task: TaskInfo,
     },
+    /// A sub-agent does something else now, or used more. At most one a second for each
+    TaskProgress {
+        task: TaskInfo,
+    },
     /// The messages that wait changed: all of them, in the order they will be sent
     QueueChanged {
         messages: Vec<WaitingMessage>,
@@ -501,6 +514,9 @@ pub enum Event {
         usage: Usage,
         web_requests: u64,
         price: Price,
+        /// A sub-agent made it
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<u64>,
     },
     TurnEnded {
         turn: u64,
@@ -742,6 +758,9 @@ pub struct Snapshot {
     pub state: State,
     pub model: ModelInfo,
     pub usage: Vec<UsageRow>,
+    /// The part of `usage` that sub-agents took
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents_usage: Vec<UsageRow>,
     pub web_requests: u64,
     pub skills: Vec<SkillInfo>,
     /// Shown once at the top of the message area
@@ -1094,6 +1113,10 @@ pub struct Config {
     pub carry: Option<Carry>,
     /// On resume, the thread's model and effort win over `model` and `effort` (the TUI). `capy -p` picks its own
     pub thread_model: bool,
+    /// It is a sub-agent's session
+    pub role: Option<Role>,
+    /// For the sub-agents it starts
+    pub agent_limits: Limits,
     /// Hand each agent run to a test instead of running the agent loop
     #[cfg(test)]
     pub manual: Option<std::sync::mpsc::Sender<ManualRun>>,
@@ -1117,6 +1140,8 @@ impl Config {
             resume: None,
             carry: None,
             thread_model: true,
+            role: None,
+            agent_limits: Limits::default(),
             #[cfg(test)]
             manual: None,
         }
@@ -1150,6 +1175,8 @@ pub struct Session {
     auto: Auto,
     /// Token totals, one entry per model in order of first use
     usage: Vec<UsageRow>,
+    /// The part that sub-agents took
+    agents_usage: Vec<UsageRow>,
     web_requests: u64,
     approval: ApprovalPolicy,
     max_requests: Option<u32>,
@@ -1166,6 +1193,9 @@ pub struct Session {
     sent: HashMap<String, u64>,
     waiting: Waiting,
     background: Background,
+    /// It is a sub-agent's session
+    child: Option<Child>,
+    agent_limits: Limits,
     /// Startup warnings, part of every snapshot
     warnings: Vec<String>,
     /// A clone for each Attached, to detach with. Weak: the session ends when the last handle is gone
@@ -1313,6 +1343,8 @@ impl Session {
             resume,
             carry,
             thread_model,
+            role,
+            agent_limits,
             #[cfg(test)]
             manual,
         } = config;
@@ -1336,6 +1368,7 @@ impl Session {
                     compaction,
                     auto: Auto::default(),
                     usage: Vec::new(),
+                    agents_usage: Vec::new(),
                     web_requests: 0,
                     approval,
                     max_requests,
@@ -1348,6 +1381,8 @@ impl Session {
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(),
+                    child: role.map(Child::new),
+                    agent_limits,
                     warnings: Vec::new(),
                     inbox: inbox.downgrade(),
                     status,
@@ -1401,6 +1436,7 @@ impl Session {
                     compaction,
                     auto: Auto::default(),
                     usage: Vec::new(),
+                    agents_usage: Vec::new(),
                     web_requests: 0,
                     approval,
                     max_requests,
@@ -1413,6 +1449,8 @@ impl Session {
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(),
+                    child: role.map(Child::new),
+                    agent_limits,
                     warnings: Vec::new(),
                     inbox: inbox.downgrade(),
                     status,
@@ -1528,6 +1566,7 @@ impl Session {
             state: self.state(),
             model: self.model_info(self.model),
             usage: self.usage.clone(),
+            agents_usage: self.agents_usage.clone(),
             web_requests: self.web_requests,
             skills: self
                 .skills
@@ -1948,8 +1987,7 @@ impl Session {
     ) {
         // Every caller has just started a turn or is in one
         let turn = self.turns;
-        self.background.alone = 0;
-        self.background.told_limit = false;
+        self.background.heard_user();
         if let Some(id) = &client_msg_id {
             self.sent.insert(id.clone(), turn);
         }
@@ -2090,20 +2128,23 @@ impl Session {
             usage,
             web_requests,
             price,
+            agent,
         } = event
         {
             self.web_requests += web_requests;
-            if !usage.is_empty() {
-                match self.usage.iter_mut().find(|row| row.model == *model) {
-                    Some(row) => row.usage.add(*usage),
-                    None => self.usage.push(UsageRow {
-                        model: model.clone(),
-                        id: id.clone(),
-                        usage: *usage,
-                        price: *price,
-                    }),
-                }
+            if usage.is_empty() {
+                return;
             }
+            let row = UsageRow {
+                model: model.clone(),
+                id: id.clone(),
+                usage: *usage,
+                price: *price,
+            };
+            if agent.is_some() {
+                add_row(&mut self.agents_usage, row.clone());
+            }
+            add_row(&mut self.usage, row);
         }
     }
 
@@ -2161,6 +2202,8 @@ impl Session {
         let system = self.prompt.render(self.running_model());
         let root = self.prompt.workspace_root().to_path_buf();
         let tasks = self.background.tasks.clone();
+        let kit = self.kit();
+        let agent = self.child.as_ref().map(|child| child.role.title.clone());
         #[cfg(test)]
         let manual = self.manual.clone();
         let Some(running) = &mut self.running else {
@@ -2169,7 +2212,8 @@ impl Session {
         let host = tools::Host {
             root,
             tasks,
-            background: running.policy == ApprovalPolicy::Ask,
+            kit,
+            agent,
         };
         let (tx, events) = mpsc::unbounded_channel();
         running.events = events;
@@ -2315,6 +2359,11 @@ impl Session {
                 reason,
                 reply,
             } => self.approve(call, reason, reply),
+            AgentEvent::Again => running.repeat_request(),
+            AgentEvent::StartAgent { call, reply } => {
+                // If the agent is gone, so is the turn, and this event never arrives
+                let _ = reply.send(self.start_agent(&call));
+            }
             AgentEvent::ToolStart(call_id) => {
                 running.tool = Some((call_id.clone(), Instant::now()));
                 self.emit(Event::ToolStarted { call_id });
@@ -2532,7 +2581,10 @@ impl Session {
             let result = ToolResult {
                 call_id,
                 content: match task {
-                    Some((id, _)) => tools::in_background(id),
+                    Some((id, _)) => match self.background.tasks.agent_steps(id) {
+                        Some(_) => tools::agent_started(id, None),
+                        None => tools::in_background(id),
+                    },
                     None => unfinished.to_string(),
                 },
                 is_error: task.is_none(),
@@ -2551,6 +2603,12 @@ impl Session {
             return;
         };
         self.activity += 1;
+        if let Some(child) = &mut self.child {
+            child.before += running.requests;
+        }
+        if outcome == Outcome::Cancelled {
+            self.hush_agents();
+        }
         tracing::info!(
             "turn {} ended: {outcome:?} after {} requests",
             running.turn,
@@ -2673,6 +2731,7 @@ impl Session {
             model: model.name(),
             usage: delta.into(),
             web_requests,
+            agent: None,
         });
     }
 
@@ -2699,6 +2758,13 @@ impl Session {
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             },
         );
+    }
+}
+
+fn add_row(rows: &mut Vec<UsageRow>, new: UsageRow) {
+    match rows.iter_mut().find(|row| row.model == new.model) {
+        Some(row) => row.usage.add(new.usage),
+        None => rows.push(new),
     }
 }
 
@@ -2795,6 +2861,8 @@ pub enum TestOp {
     System(oneshot::Sender<String>),
     Usage(oneshot::Sender<(Vec<UsageRow>, u64)>),
     State(oneshot::Sender<State>),
+    /// What a client that attached now would get
+    Snapshot(oneshot::Sender<Snapshot>),
 }
 
 #[cfg(test)]
@@ -2819,6 +2887,9 @@ impl Session {
             }
             TestOp::Usage(reply) => {
                 let _ = reply.send((self.usage.clone(), self.web_requests));
+            }
+            TestOp::Snapshot(reply) => {
+                let _ = reply.send(self.snapshot());
             }
             TestOp::State(reply) => {
                 let _ = reply.send(self.state());

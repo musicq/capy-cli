@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{
-    ApprovalPolicy, CommandError, CommandResult, ContextInfo, ErrorCode, Event, Level, Response,
-    Room, Session, Show,
+    CommandError, CommandResult, ContextInfo, ErrorCode, Event, Level, Response, Room, Session,
+    Show,
 };
 use crate::agent::Next;
 use crate::compact::{self, Parts, Plan, Trigger, TurnKind};
@@ -196,9 +196,13 @@ impl Session {
                 return Next::Stop;
             }
         }
+        if let Some(end) = self.agent_limit() {
+            return end;
+        }
         self.tell_about_tasks();
         self.deliver_steers();
         Next::Go {
+            closing: self.is_closing(),
             messages: self.history.clone(),
             max_tokens: self.reply_limit(),
         }
@@ -354,6 +358,7 @@ impl Session {
             messages: self.history[..end].to_vec(),
             again: self.checkpoint,
             tasks: self.running_tasks(),
+            agents: self.agents_so_far(),
             images,
             // With a new message the model starts on that
             running: goes_on && keep == 0,
@@ -439,7 +444,7 @@ impl Session {
     fn running_tasks(&self) -> Vec<(u64, String, String)> {
         let tasks = self.background.tasks.list().into_iter();
         tasks
-            .filter(|task| task.state == TaskState::Running)
+            .filter(|task| task.state == TaskState::Running && task.agent.is_none())
             .map(|task| (task.id, task.outcome(), task.command.replace('\n', " ")))
             .collect()
     }
@@ -486,9 +491,8 @@ impl Session {
 
     /// The system prompt and the tools
     fn fixed_tokens(&self) -> u64 {
-        let policy = self.running.as_ref().map_or(self.approval, |r| r.policy);
         let web = crate::llm::REGISTRY.web.is_some();
-        let tools = tools::specs(web, policy == ApprovalPolicy::Ask);
+        let tools = tools::specs(web, self.kit());
         compact::estimate_fixed(&self.prompt.render(self.running_model()), &tools)
     }
 

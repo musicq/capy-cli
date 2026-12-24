@@ -229,7 +229,7 @@ impl App {
     /// A row of that page was chosen: its output, over the list
     pub(super) fn open_task(&mut self, id: u64) {
         let (task, output) = match self.request(Command::TaskOutput { id }) {
-            Ok(Response::TaskOutput { task, output }) => (task, output),
+            Ok(Response::TaskOutput { task, output, .. }) => (task, output),
             Ok(_) => return,
             Err(e) => match &mut self.page {
                 Some(open) => return open.page.fail(e.message),
@@ -310,7 +310,7 @@ impl App {
             (Some(Page::Picker(picker)), Response::Tasks { tasks }) => {
                 picker.update_tasks(rows(tasks));
             }
-            (Some(Page::Text(page)), Response::TaskOutput { task, output }) => {
+            (Some(Page::Text(page)), Response::TaskOutput { task, output, .. }) => {
                 let stopping = page.is_stopping();
                 page.update_task(task.id, TaskText::new(&task, output, saved, stopping));
             }
@@ -358,6 +358,7 @@ mod tests {
             started_ms: now_ms(),
             elapsed_ms: Some(124_900),
             tail: String::new(),
+            agent: None,
         }
     }
 

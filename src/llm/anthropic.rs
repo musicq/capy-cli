@@ -181,7 +181,16 @@ fn request_body(model: &Model, ctx: &Context) -> Value {
         body["cache_control"] = json!({"type": "ephemeral"});
     }
     if !ctx.system.is_empty() {
-        body["system"] = ctx.system.clone().into();
+        body["system"] = match model.compat.prompt_caching && ctx.agent.is_some() {
+            // The mark above is at the end of the request, where sub-agents differ. They share what is before their
+            // task, and this one lets the next of them read it from the cache
+            true => json!([{
+                "type": "text",
+                "text": ctx.system,
+                "cache_control": {"type": "ephemeral"},
+            }]),
+            false => ctx.system.clone().into(),
+        };
     }
     if !ctx.tools.is_empty() {
         body["tools"] = ctx.tools.iter().map(tool_json).collect();
@@ -405,7 +414,13 @@ impl Partial {
                 let message = event["error"]["message"]
                     .as_str()
                     .unwrap_or("unknown error");
-                return Err(anyhow!("Anthropic returned an error: {message}"));
+                let text = format!("Anthropic returned an error: {message}");
+                return Err(match event["error"]["type"].as_str() {
+                    Some("overloaded_error" | "api_error" | "rate_limit_error") => {
+                        http::unavailable(text)
+                    }
+                    _ => anyhow!(text),
+                });
             }
             // content_block_stop, message_stop, ping: nothing to do
             _ => {}
@@ -772,7 +787,11 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
     fn error_event() {
         let mut partial = Partial::default();
         let event = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
-        assert!(partial.apply(&event).is_err());
+        let error = partial.apply(&event).unwrap_err();
+        assert!(http::may_pass(&error), "{error}");
+        let event =
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "No"}});
+        assert!(!http::may_pass(&partial.apply(&event).unwrap_err()));
     }
 
     #[test]
@@ -841,5 +860,22 @@ data: {"type":"message_stop"}
                 cache_write: 500,
             }
         );
+    }
+
+    #[test]
+    fn sub_agents_share_the_cache_up_to_their_task() {
+        let mut ctx = Context {
+            system: "You look.".into(),
+            ..Context::default()
+        };
+        assert_eq!(request_body(claude(), &ctx)["system"], "You look.");
+        ctx.agent = Some("x".into());
+        assert_eq!(
+            request_body(claude(), &ctx)["system"],
+            json!([{"type": "text", "text": "You look.", "cache_control": {"type": "ephemeral"}}])
+        );
+        // Unknown endpoints may not know the field
+        let other = Model::new("compatible", "custom", Api::AnthropicMessages);
+        assert_eq!(request_body(&other, &ctx)["system"], "You look.");
     }
 }

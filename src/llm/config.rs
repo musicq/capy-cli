@@ -294,6 +294,17 @@ impl Registry {
         registry
     }
 
+    /// Exactly these models
+    #[cfg(test)]
+    pub fn of(models: Vec<Model>) -> Self {
+        let startup = models[0].name();
+        Self {
+            models,
+            startup,
+            ..Self::load(None)
+        }
+    }
+
     /// Add the test model from CAPY_TEST_LLM_SCRIPT and start with it: setting the variable means a test is
     /// driving capy, and the TUI has no flag to pick a model. The config's `model` and `effort` give way.
     pub(super) fn add_scripted(&mut self, model: Model) {

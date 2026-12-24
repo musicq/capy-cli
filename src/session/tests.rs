@@ -10,6 +10,7 @@ use crate::client::{Client, Update, embedded};
 use crate::llm::{self, scripted};
 use crate::proto::Hello;
 
+mod agents;
 mod auto;
 mod background;
 mod compaction;
@@ -958,6 +959,7 @@ fn commands_and_events_have_the_protocol_shape() {
         Response::TaskOutput {
             task: task.clone(),
             output: "o".into(),
+            steps: vec![Step::Text { text: "o".into() }],
         },
         Response::Task { task },
     ] {

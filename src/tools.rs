@@ -6,6 +6,7 @@
 //! Dispatch here is a match on the name rather than trait + dyn: there are only a few tools,
 //! so you can see them all at a glance; and run is an async fn, which would hit the "async fn can't be dyn" problem in a dyn trait
 
+mod agent;
 mod bash;
 mod edit_file;
 mod glob;
@@ -26,9 +27,10 @@ use ignore::WalkBuilder;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::llm::{REGISTRY, ToolCall, ToolResult, ToolSpec};
+use crate::llm::{Model, REGISTRY, Registry, ToolCall, ToolResult, ToolSpec};
 use crate::mcp;
 use crate::tasks::Tasks;
+pub use agent::{NAME as AGENT, parse as parse_agent, started as agent_started};
 pub use bash::in_background;
 pub use risk::risk;
 
@@ -38,8 +40,38 @@ pub struct Host {
     /// The directory capy started in, where file edits may go without asking
     pub root: PathBuf,
     pub tasks: Tasks,
-    /// Commands can go on in the background. Not in `capy -p`: nobody would hear of their end
-    pub background: bool,
+    pub kit: Kit,
+    /// The title of the sub-agent whose turn this is
+    pub agent: Option<String>,
+}
+
+/// Which tools a conversation has. Only these are offered, and only these run
+#[derive(Clone, Copy)]
+pub enum Kit {
+    /// `capy -p`: nothing goes on in the background, as nobody would hear of its end
+    Print,
+    /// A thread with a user. The models are for its sub-agents, the last one is its own
+    Full(&'static Registry, &'static Model),
+    /// A sub-agent that finds things out: it can't change a file or run a command
+    Explore,
+}
+
+/// What [`Kit::Explore`] has. Nothing here may write, run a program or ask for approval
+const EXPLORE: &[&str] = &["read_file", "ls", "glob", "grep", "web_search", "web_fetch"];
+
+impl Kit {
+    /// Whether a call of this name may run
+    pub fn has(self, name: &str) -> bool {
+        match self {
+            Kit::Explore => EXPLORE.contains(&name),
+            Kit::Print => name != AGENT,
+            Kit::Full(..) => true,
+        }
+    }
+
+    pub fn background(self) -> bool {
+        matches!(self, Kit::Full(..))
+    }
 }
 
 #[cfg(test)]
@@ -50,7 +82,8 @@ impl Host {
         let host = Self {
             root: root.into(),
             tasks,
-            background: true,
+            kit: Kit::Full(&REGISTRY, REGISTRY.startup()),
+            agent: None,
         };
         (host, news)
     }
@@ -60,8 +93,8 @@ impl Host {
 pub const WORKSPACE_DIR: &str = ".";
 
 /// The tool list sent to the model: the built-in tools, the web tools (with a DeepSeek key), then the tools of
-/// the connected MCP servers
-pub fn specs(web_enabled: bool, background: bool) -> Vec<ToolSpec> {
+/// the connected MCP servers. A sub-agent has fewer
+pub fn specs(web_enabled: bool, kit: Kit) -> Vec<ToolSpec> {
     let mut tools = vec![
         read_file::spec(),
         ls::spec(),
@@ -69,16 +102,28 @@ pub fn specs(web_enabled: bool, background: bool) -> Vec<ToolSpec> {
         grep::spec(),
         edit_file::spec(),
         write_file::spec(),
-        bash::spec(background),
+        bash::spec(kit.background()),
     ];
-    if background {
-        tools.push(task::spec());
+    if let Kit::Full(registry, model) = kit {
+        tools.push(task::spec(true));
+        tools.push(agent::spec(registry, model));
     }
     if web_enabled {
         tools.extend([web_search::spec(), web_fetch::spec()]);
     }
     tools.extend(mcp::specs());
+    tools.retain(|tool| kit.has(&tool.name));
     tools
+}
+
+/// The answer to a call of a tool that this conversation doesn't have
+pub fn unknown(call: &ToolCall) -> ToolResult {
+    ToolResult {
+        call_id: call.id.clone(),
+        content: format!("Error: no tool named {}", call.name),
+        is_error: true,
+        images: Vec::new(),
+    }
 }
 
 /// Show at most this many lines in the approval preview
@@ -122,6 +167,9 @@ pub fn preview(call: &ToolCall) -> String {
 
 /// Run one tool call. Errors aren't returned upwards; they become an is_error result for the model, so it can adjust
 pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
+    if !host.kit.has(&call.name) {
+        return unknown(call);
+    }
     // MCP results can carry images, so they build their own ToolResult
     if mcp::is_mcp(&call.name) {
         return mcp::run(call).await;
@@ -218,6 +266,7 @@ pub fn describe(call: &ToolCall) -> String {
             format!("{}  {short}{more}{background}", call.name)
         }
         "task" => task::describe(&call.arguments),
+        AGENT => format!("agent  {}", agent::one_line(arg("title"))),
         name if mcp::is_mcp(name) => mcp::describe(call),
         other => other.to_string(),
     }
@@ -269,6 +318,10 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
             0 => "no output".to_string(),
             1 => "1 line".to_string(),
             n => format!("{n} lines"),
+        },
+        AGENT => match agent::number(&result.content) {
+            Some(id) => format!("started · agent {id}"),
+            None => String::new(),
         },
         name if mcp::is_mcp(name) => mcp::summarize(result),
         _ => String::new(),
@@ -602,12 +655,13 @@ mod tests {
     #[test]
     fn web_tools_require_a_key_and_only_results_cost_money() {
         // In capy -p nobody would hear of a background task's end
-        let print = specs(false, false);
-        assert!(!print.iter().any(|s| s.name == "task"));
+        let full = Kit::Full(&REGISTRY, REGISTRY.startup());
+        let print = specs(false, Kit::Print);
+        assert!(!print.iter().any(|s| s.name == "task" || s.name == AGENT));
         let bash = print.iter().find(|s| s.name == "bash").unwrap();
         assert!(!bash.parameters.to_string().contains("background"));
         assert!(
-            !specs(false, true)
+            !specs(false, full)
                 .iter()
                 .any(|s| s.name.starts_with("web_"))
         );
@@ -619,7 +673,7 @@ mod tests {
                 "web_fetch  https://example.org",
             ),
         ] {
-            assert!(specs(true, true).iter().any(|s| s.name == name));
+            assert!(specs(true, full).iter().any(|s| s.name == name));
             let call = ToolCall {
                 id: "c".into(),
                 name: name.into(),
@@ -709,5 +763,114 @@ mod tests {
             describe(&call("ls", json!({"path": "/definitely/elsewhere"}))),
             "ls  /definitely/elsewhere"
         );
+    }
+
+    #[test]
+    fn a_sub_agent_that_explores_has_only_tools_that_read() {
+        let names = |web| -> Vec<String> {
+            let specs = specs(web, Kit::Explore);
+            specs.into_iter().map(|spec| spec.name).collect()
+        };
+        assert_eq!(names(false), ["read_file", "ls", "glob", "grep"]);
+        assert_eq!(names(true), EXPLORE);
+        // None of them ever asks for approval
+        for name in EXPLORE {
+            let call = ToolCall {
+                id: "c".into(),
+                name: name.to_string(),
+                arguments: json!({"path": "/etc/passwd", "pattern": "x", "url": "https://example.org"}),
+            };
+            assert!(risk(&call, std::path::Path::new("/tmp")).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_kit_lacks_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.txt");
+        let (mut host, _news) = Host::test(dir.path());
+        host.kit = Kit::Explore;
+        let path = file.to_str().unwrap();
+        for (name, arguments) in [
+            ("write_file", json!({"path": path, "content": "x"})),
+            ("bash", json!({"command": format!("touch {path}")})),
+            (
+                "bash",
+                json!({"command": format!("touch {path}"), "background": true}),
+            ),
+            (
+                "edit_file",
+                json!({"path": path, "edits": [{"old_string": "", "new_string": "x"}]}),
+            ),
+            ("task", json!({"action": "stop", "id": 1})),
+            ("agent", json!({"title": "t", "prompt": "p"})),
+            ("mcp__server__tool", json!({})),
+            ("Read_File", json!({"path": path})),
+        ] {
+            let call = ToolCall {
+                id: "c".into(),
+                name: name.into(),
+                arguments,
+            };
+            let result = run(&call, &host).await;
+            assert!(result.is_error);
+            assert_eq!(result.content, format!("Error: no tool named {name}"));
+        }
+        assert!(!file.exists());
+        assert_eq!(host.tasks.last_id(), 0);
+    }
+
+    #[tokio::test]
+    async fn each_kit_offers_what_it_runs_and_nothing_else() {
+        let model = REGISTRY.startup();
+        let names = |kit| -> Vec<String> {
+            let specs = specs(true, kit);
+            specs.into_iter().map(|spec| spec.name).collect()
+        };
+        let mut explore = names(Kit::Explore);
+        explore.sort();
+        assert_eq!(
+            explore,
+            ["glob", "grep", "ls", "read_file", "web_fetch", "web_search"]
+        );
+        let full = names(Kit::Full(&REGISTRY, model));
+        assert!(full.contains(&"agent".to_string()) && full.contains(&"task".to_string()));
+        let print = names(Kit::Print);
+        assert!(!print.contains(&"agent".to_string()) && !print.contains(&"task".to_string()));
+
+        // Calling one anyway does nothing
+        let (mut host, _news) = Host::test(".");
+        host.kit = Kit::Explore;
+        let dir = std::env::temp_dir().join(format!("capy-kit-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("new");
+        let write = format!("touch '{}'", file.display());
+        for (name, arguments) in [
+            ("write_file", json!({"path": file, "content": "x"})),
+            ("bash", json!({"command": write})),
+            ("bash", json!({"command": write, "background": true})),
+            ("task", json!({"action": "stop", "id": 1})),
+            ("agent", json!({"title": "x", "prompt": "y"})),
+            ("mcp__files__write", json!({"path": file})),
+            ("Bash", json!({"command": write})),
+        ] {
+            let call = ToolCall {
+                id: "c".into(),
+                name: name.into(),
+                arguments,
+            };
+            let result = run(&call, &host).await;
+            assert_eq!(result.content, format!("Error: no tool named {name}"));
+            assert!(result.is_error);
+        }
+        assert!(!file.exists());
+        fs::remove_dir(&dir).unwrap();
+        host.kit = Kit::Print;
+        let call = ToolCall {
+            id: "c".into(),
+            name: "agent".into(),
+            arguments: json!({"title": "x", "prompt": "y"}),
+        };
+        assert!(run(&call, &host).await.is_error);
     }
 }

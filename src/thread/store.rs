@@ -305,6 +305,14 @@ impl ThreadStore {
         self
     }
 
+    /// Where a sub-agent's journal goes: directly into `dir`
+    pub fn nested(&self, dir: PathBuf) -> Self {
+        Self {
+            home: self.home.nested(dir),
+            persist: self.persist,
+        }
+    }
+
     pub fn home(&self) -> &Home {
         &self.home
     }
