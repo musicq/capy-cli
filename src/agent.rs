@@ -91,6 +91,7 @@ pub async fn run_turn(
         messages: Vec::new(),
         tools: tools::specs(llm::REGISTRY.web.is_some(), host.background),
         max_tokens: None,
+        agent: None,
     };
 
     if let Err(e) = turn(model, ctx, &host, &events).await {

@@ -196,6 +196,8 @@ pub struct Context {
     pub tools: Vec<ToolSpec>,
     /// Less than the model's own output limit, for a request that has less room. None: the model's
     pub max_tokens: Option<u32>,
+    /// The title of the sub-agent whose conversation this is. None: the thread's own
+    pub agent: Option<String>,
 }
 
 /// Token counts reported by one model request. Adapters emit deltas as they arrive

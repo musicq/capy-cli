@@ -59,9 +59,22 @@ A line has these fields, all optional:
 | `events` | What the request streams, in order (below). |
 | `stop` | The reply's stop reason: `end_turn`, `tool_use`, `max_tokens`, `model_context_window_exceeded`, `refusal`, or any other string (kept as is). Default: `tool_use` if the reply has tool calls, else `end_turn`. |
 | `error` | End the request with an error instead of a reply, after the events: `{"status": 529, "message": "overloaded"}`. With `status` the error reads like a server's (`test returned 529 <unknown status code>: overloaded`). Without it, `message` is the error as is, like a connection that fails mid-stream. Not together with `stop`. |
+| `agent` | The title of the sub-agent this request belongs to. Without it the line is for the thread itself. |
 | `expect` | Checks on the request capy sends (below). A failed check ends the request with an error that says what differed. |
 
 `{}` is a valid line: an empty reply that ends the turn.
+
+**Sub-agents.** They run at the same time as the thread that started them and
+as each other, so "the next line" would depend on timing. Each conversation
+therefore takes its own lines in order: the thread those without `agent`, and a
+sub-agent those with its title. Lines of different conversations may stand in
+any order. Two sub-agents with the same title share their lines.
+
+```jsonl
+{"events":[{"tool_call":{"id":"a1","name":"agent","arguments":{"title":"Find callers","prompt":"…"}}}]}
+{"events":[{"text":"It looks for the callers."}]}
+{"agent":"Find callers","events":[{"wait_for_file":"/tmp/x/go"},{"text":"There are none."}]}
+```
 
 **Events.** Each is an object with one key.
 

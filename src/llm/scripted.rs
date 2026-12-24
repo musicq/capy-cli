@@ -5,6 +5,8 @@
 //! or a key. Each line of the script is one model request: the deltas to stream, optional pauses between them,
 //! usage numbers, and how the request ends (a reply with a stop reason, or an error). Requests take the lines
 //! in order; running out is an error. A line can also check what capy sent (`expect`).
+//! A sub-agent runs at the same time as its thread and as other sub-agents, so a line can name the one it is for
+//! (`agent`): every conversation has its own lines, and the order between them doesn't matter.
 //! The format is documented in docs/testing.md.
 //!
 //! The scripts live in a table keyed by model id, not in the provider, because `provider_for` hands out one
@@ -48,8 +50,8 @@ struct Script {
     /// Where the steps came from, for error messages.
     source: String,
     steps: Result<Vec<Step>, String>,
-    /// Index of the step the next request takes.
-    next: usize,
+    /// How many steps each conversation has taken: a sub-agent's by its title, the thread's own under None
+    taken: HashMap<Option<String>, usize>,
 }
 
 /// One script line, parsed and checked.
@@ -59,6 +61,9 @@ struct Step {
     /// 1-based line in the script, for error messages. Not part of the JSON.
     #[serde(skip)]
     line: usize,
+    /// The title of the sub-agent this line is for. Without it the line is for the thread itself
+    #[serde(default)]
+    agent: Option<String>,
     #[serde(default)]
     expect: Option<Expect>,
     #[serde(default)]
@@ -173,7 +178,7 @@ pub fn consumed(model: &Model) -> usize {
         .lock()
         .unwrap()
         .get(&model.id)
-        .map_or(0, |script| script.next)
+        .map_or(0, |script| script.taken.values().sum())
 }
 
 fn register(id: String, source: String, steps: Result<Vec<Step>, String>) {
@@ -182,7 +187,7 @@ fn register(id: String, source: String, steps: Result<Vec<Step>, String>) {
         Script {
             source,
             steps,
-            next: 0,
+            taken: HashMap::new(),
         },
     );
 }
@@ -254,7 +259,7 @@ impl Provider for Scripted {
     fn stream(&self, model: &'static Model, ctx: &Context) -> EventStream {
         // Take the step and check the request now, while ctx is borrowed; play the stream in a task like
         // the real adapters do
-        let step = take(&model.id).and_then(|(n, step)| {
+        let step = take(&model.id, ctx.agent.as_deref()).and_then(|(n, step)| {
             if let Some(expect) = &step.expect {
                 expect
                     .check(ctx)
@@ -276,8 +281,8 @@ impl Provider for Scripted {
     }
 }
 
-/// The next step of the model's script, with its 1-based request number.
-fn take(id: &str) -> Result<(usize, Step), String> {
+/// The next step of the model's script for this conversation, with its 1-based request number.
+fn take(id: &str, agent: Option<&str>) -> Result<(usize, Step), String> {
     let mut scripts = SCRIPTS.lock().unwrap();
     let Some(script) = scripts.get_mut(id) else {
         return Err(format!("no script for {PROVIDER_NAME}/{id}"));
@@ -286,15 +291,27 @@ fn take(id: &str) -> Result<(usize, Step), String> {
         .steps
         .as_ref()
         .map_err(|e| format!("{}: {e}", script.source))?;
-    let n = script.next + 1;
-    let Some(step) = steps.get(script.next).cloned() else {
+    let taken = script.taken.entry(agent.map(str::to_string)).or_default();
+    let mut own = steps.iter().filter(|step| step.agent.as_deref() == agent);
+    let n = *taken + 1;
+    let Some(step) = own.nth(*taken).cloned() else {
+        let count = steps
+            .iter()
+            .filter(|step| step.agent.as_deref() == agent)
+            .count();
+        let (whose, has) = match agent {
+            Some(title) => (
+                format!(" of the agent {title:?}"),
+                format!("{count} for it"),
+            ),
+            None => (String::new(), count.to_string()),
+        };
         return Err(format!(
-            "{}: no step left for request {n} (the script has {})",
-            script.source,
-            steps.len()
+            "{}: no step left for request {n}{whose} (the script has {has})",
+            script.source
         ));
     };
-    script.next += 1;
+    *taken = n;
     Ok((n, step))
 }
 
@@ -787,7 +804,7 @@ mod tests {
     #[test]
     fn unknown_models_and_unreadable_scripts_fail_clearly() {
         assert_eq!(
-            take("never-registered").unwrap_err(),
+            take("never-registered", None).unwrap_err(),
             "no script for test/never-registered"
         );
         register(
@@ -796,7 +813,7 @@ mod tests {
             Err("line 2: oops".into()),
         );
         assert_eq!(
-            take("broken-for-test").unwrap_err(),
+            take("broken-for-test", None).unwrap_err(),
             "CAPY_TEST_LLM_SCRIPT /x: line 2: oops"
         );
     }
@@ -835,6 +852,49 @@ mod tests {
         // config.toml can't name the protocol
         for api in ["scripted", "Scripted"] {
             assert!(serde_json::from_value::<Api>(json!(api)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn every_conversation_has_its_own_lines() {
+        let model = leak(
+            r#"{"agent":"b","events":[{"text":"b1"}]}
+{"events":[{"text":"main1"}]}
+{"agent":"a","events":[{"text":"a1"}]}
+{"agent":"a","events":[{"text":"a2"}]}
+{"events":[{"text":"main2"}]}"#,
+        );
+        let ctx = |agent: Option<&str>| Context {
+            agent: agent.map(str::to_string),
+            ..user("hi")
+        };
+        let text = async |agent| {
+            let (events, error) = request(model, &ctx(agent)).await;
+            assert_eq!(error, None);
+            done(&events).text()
+        };
+        // At the same time, and in another order than the script's
+        let (a, main) = tokio::join!(text(Some("a")), text(None));
+        assert_eq!((a.as_str(), main.as_str()), ("a1", "main1"));
+        let (main, a, b) = tokio::join!(text(None), text(Some("a")), text(Some("b")));
+        assert_eq!(
+            (main.as_str(), a.as_str(), b.as_str()),
+            ("main2", "a2", "b1")
+        );
+        assert_eq!(consumed(model), 5);
+        for (agent, says) in [
+            (None, "no step left for request 3 (the script has 2)"),
+            (
+                Some("a"),
+                "no step left for request 3 of the agent \"a\" (the script has 2 for it)",
+            ),
+            (
+                Some("c"),
+                "no step left for request 1 of the agent \"c\" (the script has 0 for it)",
+            ),
+        ] {
+            let (_, error) = request(model, &ctx(agent)).await;
+            assert!(error.as_ref().unwrap().contains(says), "{error:?}");
         }
     }
 }
