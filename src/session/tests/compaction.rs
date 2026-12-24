@@ -261,7 +261,7 @@ fn cancelling_or_a_failure_changes_nothing() {
     let (mut h, _) = Harness::scripted(&script(&[
         talk("one"),
         json!({"events": [{"usage": {"input": 5}}, {"text": SUMMARY}, {"wait_for_file": gate.path()}]}),
-        json!({"events": [], "error": {"status": 500, "message": "overloaded"}}),
+        json!({"events": [], "error": {"status": 403, "message": "overloaded"}}),
         json!({"events": [{"text": SUMMARY}], "stop": "max_tokens"}),
         json!({"events": [{"text": "I'd rather go on."}]}),
         json!({"expect": {"last_user_contains": "was not a summary"},
@@ -283,7 +283,7 @@ fn cancelling_or_a_failure_changes_nothing() {
     };
     assert!(messages.len() == 1 && messages[0].held);
     for reason in [
-        "test returned 500 Internal Server Error: overloaded",
+        "test returned 403 Forbidden: overloaded",
         "the summary was cut off",
         "the model didn't write a summary",
     ] {

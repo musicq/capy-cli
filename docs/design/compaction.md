@@ -128,7 +128,7 @@ oldest part first: tool results, then tool calls, then whole messages, of which 
 as there is room. An earlier checkpoint always stays in full. If the provider refuses that too, capy tries 50% and 35%,
 and then gives up.
 
-Network errors are handled as in any request: capy has no retries today, and compaction doesn't add any.
+A busy or unreachable provider is asked again, as in any request ([retries.md](retries.md)).
 
 ## 4. Thinking, and switching models
 
@@ -381,7 +381,7 @@ All additive, protocol version 1, capability `compact`.
 | `compacted` | yes | `trigger`, `focus`, `summary`, `tokens_before`, `tokens_after` |
 | `context` | no | `used`, `estimated`, `window` (or null), `at` (or null: not automatic). After each reply, tool result, compaction and model switch |
 | `turn_started` | yes | gains `kind`: `compact` |
-| `turn_ended` | yes | gains `reason`: `context_full` (section 8) |
+| `turn_ended` | yes | gains `reason`: `context_full` (section 8), and `unavailable` ([retries.md](retries.md)) |
 
 The snapshot gains `context`, and the turn in progress in `synced` gains `compacting` (`trigger`, `elapsed_ms`). A
 failure in a turn that goes on is a `notice`; otherwise it is in `turn_ended`. A request that is made again after a

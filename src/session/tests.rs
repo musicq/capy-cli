@@ -16,6 +16,7 @@ mod background;
 mod compaction;
 mod context;
 mod refusals;
+mod retry;
 mod waiting;
 
 /// A session on its own runtime, and helpers to wait for what it emits

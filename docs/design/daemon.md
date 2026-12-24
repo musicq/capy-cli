@@ -593,6 +593,7 @@ it in the snapshot.
 | `user_message` | yes | `turn`, `shown`, `client_msg_id` | local echo in `App::send` |
 | `turn_started` | yes | `turn`, `model`, `effort` | |
 | `request_started` | no | `turn`, `request` | `AgentEvent::RequestStart` |
+| `retry` | no | `retry`: `reason`, `wait_ms`, `attempt`, `of`; or null when a reply comes in ([retries.md](retries.md)) | `AgentEvent::Retry` |
 | `thinking_started` | no | | the first `StreamEvent::ThinkingDelta` of a request |
 | `text_delta` | no | `text` | `StreamEvent::TextDelta` |
 | `tool_call_started` | no | `name` | `StreamEvent::ToolCallStart` |

@@ -484,7 +484,7 @@ async fn a_failed_turn_says_why_and_policies_travel_with_the_message() {
     let dir = tempfile::tempdir().unwrap();
     let risky = format!("rm -rf {}", dir.path().join("nothing-here").display());
     let session = session(&[
-        json!({"error": {"status": 529, "message": "overloaded"}}),
+        json!({"error": {"status": 400, "message": "refused"}}),
         // This session's own policy is to ask
         json!({"events": [bash("r1", &risky)]}),
         // As `capy -p` sends it: a call that needs approval is denied, and the model carries on
@@ -496,12 +496,7 @@ async fn a_failed_turn_says_why_and_policies_travel_with_the_message() {
     raw.call("turn.send", json!({"text": "one"})).await;
     let ended = raw.event("turn_ended").await.pop().unwrap();
     assert_eq!(ended["data"]["outcome"], "failed");
-    assert!(
-        ended["data"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("overloaded")
-    );
+    assert!(ended["data"]["error"].as_str().unwrap().contains("refused"));
 
     raw.call("turn.send", json!({"text": "two"})).await;
     raw.event("approval_requested").await;

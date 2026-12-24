@@ -119,6 +119,9 @@ struct ErrorSpec {
     #[serde(default)]
     status: Option<u16>,
     message: String,
+    /// The server's `retry-after`, in seconds
+    #[serde(default)]
+    retry_after: Option<u64>,
 }
 
 /// Checks on the request capy sends. A failed check ends the request with an error that says what differed.
@@ -401,7 +404,13 @@ async fn play(step: Step, tx: &EventSender) -> anyhow::Result<()> {
             .status
             .and_then(|s| reqwest::StatusCode::from_u16(s).ok())
         {
-            Some(status) => return Err(http::refused(PROVIDER_NAME, status, &error.message)),
+            Some(status) => {
+                let hints = http::Hints {
+                    after: error.retry_after.map(Duration::from_secs),
+                    again: None,
+                };
+                return Err(http::refused(PROVIDER_NAME, status, &error.message, hints));
+            }
             None => bail!("{}", error.message),
         }
     }

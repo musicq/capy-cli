@@ -47,8 +47,8 @@ use tokio::task::JoinHandle;
 use crate::agent::{self, AgentEvent};
 use crate::compact::{Trigger, TurnKind};
 use crate::llm::{
-    CompactionConfig, Message, Model, Price, Registry, StopReason, StreamEvent, ToolCall,
-    ToolResult, Usage, UserContent,
+    CompactionConfig, Message, Model, Price, Registry, RetryInfo, StopReason, StreamEvent,
+    ToolCall, ToolResult, Until, Usage, UserContent,
 };
 use crate::prompt::SessionPrompt;
 use crate::skills::{self, SkillCatalog};
@@ -474,6 +474,12 @@ pub enum Event {
         turn: u64,
         request: u32,
     },
+    /// The request failed before anything of the reply arrived, and is sent again after a wait: `request_started`
+    /// follows then, except in a compaction. None: a reply comes in now, or nobody waits any more
+    Retry {
+        #[serde(default)]
+        retry: Option<RetryInfo>,
+    },
     /// The model started to think in this request. Once per request; the thinking itself stays in the session
     ThinkingStarted,
     TextDelta {
@@ -569,6 +575,9 @@ pub struct InProgress {
     /// The conversation is being summarized
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacting: Option<CompactingInfo>,
+    /// The last request failed. `wait_ms` is what is left of the wait
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -687,6 +696,8 @@ pub enum Outcome {
 pub enum EndReason {
     /// The conversation doesn't fit the model's context window
     ContextFull,
+    /// The provider was busy, had an error or wasn't reachable, and trying again didn't help
+    Unavailable,
     /// One from a newer capy
     #[serde(other)]
     Other,
@@ -1254,6 +1265,10 @@ struct Running {
     focus: Option<String>,
     /// `/compact` is over, whether it worked or not
     compacted: bool,
+    /// The request failed: what the clients were told, and until when it waits
+    retry: Option<(RetryInfo, Until)>,
+    /// It went on failing until the agent gave up
+    gave_up: bool,
     /// What the provider said about the room for the current request
     room: Room,
     /// The tokens of the current request
@@ -1640,6 +1655,10 @@ impl Session {
             compacting: running.compacting.as_ref().map(|c| CompactingInfo {
                 trigger: c.trigger,
                 elapsed_ms: c.started.elapsed().as_millis() as u64,
+            }),
+            retry: running.retry.as_ref().map(|(retry, until)| RetryInfo {
+                wait_ms: until.left().as_millis() as u64,
+                ..retry.clone()
             }),
         })
     }
@@ -2168,6 +2187,8 @@ impl Session {
             compacting: None,
             focus: None,
             compacted: false,
+            retry: None,
+            gave_up: false,
             room: Room::default(),
             tokens: Usage::default(),
             model: self.model,
@@ -2244,6 +2265,23 @@ impl Session {
             return;
         };
         let turn = running.turn;
+        let answers = matches!(
+            event,
+            Some(
+                AgentEvent::Stream(_)
+                    | AgentEvent::Answered
+                    | AgentEvent::Reply(_)
+                    | AgentEvent::Compacted(_)
+                    | AgentEvent::ForgetThinking
+                    | AgentEvent::TooLong
+            )
+        );
+        if answers && running.retry.take().is_some() {
+            self.emit(Event::Retry { retry: None });
+        }
+        let Some(running) = &mut self.running else {
+            return;
+        };
         let Some(event) = event else {
             // The agent always ends with Done; without it the task died (a panic)
             let error = running
@@ -2359,7 +2397,15 @@ impl Session {
                 reason,
                 reply,
             } => self.approve(call, reason, reply),
-            AgentEvent::Again => running.repeat_request(),
+            AgentEvent::Retry(retry) => {
+                // The one for a summary doesn't count as a request
+                if running.request.is_some() {
+                    running.repeat_request();
+                }
+                running.retry = Some((retry.clone(), Until::after(retry.wait())));
+                self.emit(Event::Retry { retry: Some(retry) });
+            }
+            AgentEvent::Answered => {}
             AgentEvent::StartAgent { call, reply } => {
                 // If the agent is gone, so is the turn, and this event never arrives
                 let _ = reply.send(self.start_agent(&call));
@@ -2389,6 +2435,11 @@ impl Session {
             }
             AgentEvent::Error(error) => {
                 running.request = None;
+                running.error = Some(error);
+            }
+            AgentEvent::GaveUp(error) => {
+                running.request = None;
+                running.gave_up = true;
                 running.error = Some(error);
             }
             AgentEvent::Done => self.run_done(),
@@ -2623,8 +2674,11 @@ impl Session {
                 Outcome::Interrupted => TurnOutcome::Interrupted,
             },
             error,
-            reason: (outcome == Outcome::Failed && running.room.full)
-                .then_some(EndReason::ContextFull),
+            reason: match outcome {
+                Outcome::Failed if running.room.full => Some(EndReason::ContextFull),
+                Outcome::Failed if running.gave_up => Some(EndReason::Unavailable),
+                _ => None,
+            },
         });
         if outcome == Outcome::Completed {
             self.go_on();

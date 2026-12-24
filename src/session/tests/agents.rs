@@ -304,13 +304,13 @@ fn only_so_many_start_without_a_word_from_the_user() {
 }
 
 #[test]
-fn a_busy_service_is_asked_again_twice() {
+fn a_busy_service_is_asked_again() {
     let gate = Gate::new();
     let first = |title: &str, status: u16| {
         gate.hold(json!({"agent": title, "error": {"status": status, "message": "slow down"}}))
     };
     let busy = |title: &str, status: u16| json!({"agent": title, "error": {"status": status, "message": "slow down"}});
-    let (mut h, model) = Harness::scripted(&script(&[
+    let mut lines = vec![
         calls(&[
             start("a", "once"),
             start("b", "always"),
@@ -324,13 +324,13 @@ fn a_busy_service_is_asked_again_twice() {
         busy("once", 529),
         json!({"agent": "once", "expect": {"tool_results": ["l"]}, "events": [{"text": "Got through."}]}),
         first("always", 429),
-        busy("always", 429),
-        busy("always", 500),
         first("refused", 401),
         // Some of the reply was there already
         gate.hold(json!({"agent": "late", "events": [{"text": "I think"}], "error": {"status": 500, "message": "oops"}})),
         says("Seen."),
-    ]));
+    ];
+    lines.extend(vec![busy("always", 500); 10]);
+    let (mut h, model) = Harness::scripted(&script(&lines));
     h.send("go").unwrap();
     h.turn();
     gate.open();
@@ -338,25 +338,14 @@ fn a_busy_service_is_asked_again_twice() {
     let tasks = h.tasks();
     let agent = |i: usize| tasks[i].agent.clone().unwrap();
     assert_eq!((agent(0).error, agent(0).requests), (None, 2));
-    let error = agent(1).error.unwrap();
-    assert!(
-        error.contains("500 Internal Server Error: slow down"),
-        "{error}"
-    );
+    let error = "test had a server error (500), and 10 more tries didn't help (500: slow down)";
+    assert_eq!(agent(1).error.as_deref(), Some(error));
     assert_eq!(tasks[1].exit_code, Some(1));
     assert!(agent(2).error.unwrap().contains("401"));
     assert!(agent(3).error.unwrap().contains("oops"));
-    assert_eq!(scripted::consumed(model), 13);
+    assert_eq!(scripted::consumed(model), lines.len());
     let heard = h.heard();
-    assert!(heard[1].contains("Agent 2 failed after 0s: test returned 500"));
-    // A thread's own request isn't repeated: its user decides
-    let (mut h, model) = Harness::scripted(&script(&[
-        json!({"error": {"status": 429, "message": "slow down"}}),
-        says("Not reached"),
-    ]));
-    h.send("go").unwrap();
-    assert_eq!(ended(&h.turn()).0, Outcome::Failed);
-    assert_eq!(scripted::consumed(model), 1);
+    assert!(heard[1].contains("Agent 2 failed after 0s: test had a server error"));
 }
 
 #[test]

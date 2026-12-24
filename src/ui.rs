@@ -12,6 +12,7 @@ mod model_label;
 mod palette;
 mod pointer;
 mod restart;
+mod retry;
 mod tasks;
 mod terminal;
 mod theme;
@@ -517,6 +518,8 @@ struct App {
     drawn_status: Option<Status>,
     /// The seconds the only background task has run, as drawn last time
     drawn_task_time: Option<u64>,
+    /// The same for the line about a failed request
+    drawn_retry: Option<retry::Shown>,
     /// The startup animation that draws the header at the top of the message area
     splash: Splash,
     /// The working directory as the header shows it (home as ~). Fixed for the session
@@ -840,6 +843,7 @@ impl App {
             turn: TurnView::default(),
             drawn_status: None,
             drawn_task_time: None,
+            drawn_retry: None,
             splash,
             workspace,
             header_dir,
@@ -1085,6 +1089,7 @@ impl App {
                     self.toast.next_frame().is_some()
                         || self.next_autoscroll().is_some()
                         || self.status() != self.drawn_status
+                        || self.turn.retry_shown() != self.drawn_retry
                         || self.task_time() != self.drawn_task_time
                 }
                 Next::Closed => return Ok(()),
@@ -2047,6 +2052,7 @@ impl App {
                 messages.push(Role::User, shown);
             }
             Event::RequestStarted { .. } => self.turn.request_start(),
+            Event::Retry { retry } => self.turn.retry(retry),
             Event::ThinkingStarted => self.turn.thinking(),
             Event::TextDelta { text } => self.turn.text_delta(messages, text),
             Event::ToolCallStarted { name } => self.turn.tool_call_start(messages, name),
@@ -2288,8 +2294,12 @@ impl App {
             true => 0,
             false => waiting::height(&self.queue).min(max_height - bottom_height),
         };
-        let [messages_area, queue_area, bottom_area] = Layout::vertical([
+        self.drawn_retry = self.turn.retry_shown().filter(|_| !self.is_asking());
+        let retry_height = u16::from(self.drawn_retry.is_some())
+            .min(max_height.saturating_sub(bottom_height + queue_height));
+        let [messages_area, retry_area, queue_area, bottom_area] = Layout::vertical([
             Constraint::Fill(1),
+            Constraint::Length(retry_height),
             Constraint::Length(queue_height),
             Constraint::Length(bottom_height),
         ])
@@ -2303,6 +2313,10 @@ impl App {
 
         frame.render_widget(&mut self.messages, messages_area);
         // Lined up with the text in the input box
+        let retry_area = retry_area.inner(Margin::new(2, 0));
+        if let Some(retry) = &self.drawn_retry {
+            frame.render_widget(retry.line(retry_area.width.into()), retry_area);
+        }
         let queue_area = queue_area.inner(Margin::new(2, 0));
         let lines = waiting::lines(
             &self.queue,
@@ -2609,6 +2623,9 @@ mod compaction_tests;
 #[cfg(test)]
 #[path = "ui/daemon_tests.rs"]
 mod daemon_tests;
+#[cfg(test)]
+#[path = "ui/retry_tests.rs"]
+mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

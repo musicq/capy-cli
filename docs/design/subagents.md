@@ -202,10 +202,8 @@ something to check, not an instruction.
 | Stopped by the model | The same, as the result of the call | no |
 | capy quit or crashed | That it was interrupted, and the last text it wrote | no, with the next request |
 
-**Trying again.** capy doesn't repeat a request that the service refused: the turn fails and the user sends it again. A
-sub-agent has no user, and four at once meet limits sooner. So a request that failed before any output, with 429, a 5xx
-or a broken connection, is sent again after 2 and after 10 seconds. One that failed for a lasting reason, such as a
-wrong key, isn't. The main agent could use the same later.
+**Trying again.** A busy or unreachable service is asked again as in the thread itself ([retries.md](retries.md)). The row
+says so meanwhile.
 
 **Follow-ups** (step 6). `agent` with `continue: 3` and a `prompt` goes on with the same conversation, kind and model,
 and gets its limits anew. It works after a restart and after any of the ends above. While 3 still runs the call fails.

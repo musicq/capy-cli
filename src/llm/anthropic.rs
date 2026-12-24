@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::Provider;
 use super::http;
 use super::model::{Api, Model};
+use super::retry::Kind;
 use super::sse::SseParser;
 use super::stream::{EventSender, EventStream, StreamEvent};
 use super::types::{
@@ -28,7 +29,7 @@ const API_VERSION: &str = "2026-10-21";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
 pub static PROVIDER: LazyLock<AnthropicMessages> = LazyLock::new(|| AnthropicMessages {
-    http: reqwest::Client::new(),
+    http: http::client(),
 });
 
 pub struct AnthropicMessages {
@@ -59,20 +60,25 @@ async fn run(
     let request = authorize(request, model).await?;
     let mut response = http::send(request, model).await?;
 
+    let is_stream = http::is_stream(&response);
+
     let mut sse = SseParser::default();
     let mut partial = Partial::default();
     while let Some(bytes) = response
         .chunk()
         .await
-        .context("connection lost while reading the reply")?
+        .map_err(|e| http::network(model, "connection lost while reading the reply", e))?
     {
         for data in sse.push(&bytes) {
             let event: Value = serde_json::from_str(&data)
                 .with_context(|| format!("could not understand this part of the reply: {data}"))?;
-            for event in partial.apply(&event)? {
+            for event in partial.apply(model, &event)? {
                 tx.send(event).await?;
             }
         }
+    }
+    if is_stream && partial.blocks.is_empty() && partial.stop_reason.is_none() {
+        return Err(http::no_reply(model));
     }
     tx.send(StreamEvent::Done(partial.finish())).await
 }
@@ -341,7 +347,7 @@ impl Partial {
     }
 
     /// The JSON of the events varies a lot, so fields are read directly instead of defining a struct per event
-    fn apply(&mut self, event: &Value) -> anyhow::Result<Vec<StreamEvent>> {
+    fn apply(&mut self, model: &Model, event: &Value) -> anyhow::Result<Vec<StreamEvent>> {
         let mut events = Vec::new();
         let index = event["index"].as_u64().unwrap_or(0) as usize;
         match event["type"].as_str().unwrap_or("") {
@@ -415,12 +421,14 @@ impl Partial {
                     .as_str()
                     .unwrap_or("unknown error");
                 let text = format!("Anthropic returned an error: {message}");
-                return Err(match event["error"]["type"].as_str() {
-                    Some("overloaded_error" | "api_error" | "rate_limit_error") => {
-                        http::unavailable(text)
-                    }
-                    _ => anyhow!(text),
-                });
+                let kind = match event["error"]["type"].as_str() {
+                    Some("overloaded_error") => Kind::Overloaded,
+                    Some("rate_limit_error") => Kind::RateLimit,
+                    Some("timeout_error") => Kind::Slow,
+                    Some("api_error") => Kind::Server(None),
+                    _ => return Err(anyhow!(text)),
+                };
+                return Err(http::reported(model, kind, text, message));
             }
             // content_block_stop, message_stop, ping: nothing to do
             _ => {}
@@ -481,6 +489,7 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::retry;
     use crate::llm::types::shared;
     use crate::llm::{ToolResult, find};
 
@@ -571,7 +580,7 @@ mod tests {
         for bytes in sse_text.as_bytes().chunks(7) {
             for data in parser.push(bytes) {
                 let event: Value = serde_json::from_str(&data).unwrap();
-                events.extend(partial.apply(&event).unwrap());
+                events.extend(partial.apply(claude(), &event).unwrap());
             }
         }
         (events, partial.finish())
@@ -787,11 +796,14 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
     fn error_event() {
         let mut partial = Partial::default();
         let event = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
-        let error = partial.apply(&event).unwrap_err();
-        assert!(http::may_pass(&error), "{error}");
+        let error = partial.apply(claude(), &event).unwrap_err();
+        let trouble = retry::trouble(&error).unwrap();
+        assert_eq!(trouble.reason(), "Claude is overloaded");
+        assert_eq!(error.to_string(), "Anthropic returned an error: Overloaded");
         let event =
             json!({"type": "error", "error": {"type": "invalid_request_error", "message": "No"}});
-        assert!(!http::may_pass(&partial.apply(&event).unwrap_err()));
+        let error = partial.apply(claude(), &event).unwrap_err();
+        assert!(retry::trouble(&error).is_none());
     }
 
     #[test]

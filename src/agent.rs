@@ -8,7 +8,6 @@
 //! (AgentEvent) through a channel
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use tokio::sync::mpsc::UnboundedSender;
@@ -16,10 +15,9 @@ use tokio::sync::oneshot;
 
 use crate::compact::{self, NoSummary, Plan};
 use crate::llm::{
-    self, AssistantMessage, Context, Message, Model, Provider, Refusal, StopReason, StreamEvent,
-    ToolCall, ToolResult,
+    self, AssistantMessage, Context, Message, Model, Provider, Refusal, RetryInfo, StopReason,
+    StreamEvent, ToolCall, ToolResult, Tries, Until,
 };
-use crate::subagent;
 use crate::tools::{self, Host};
 
 /// Where the agent's events go: the session folds them into the history and tells its clients.
@@ -60,8 +58,11 @@ pub enum AgentEvent {
         call: ToolCall,
         reply: oneshot::Sender<Result<String, String>>,
     },
-    /// The request failed before anything came back, and is sent once more
-    Again,
+    /// The request failed before anything came back. After this wait it is sent once more, following another `Step` if it
+    /// isn't the one for a summary
+    Retry(RetryInfo),
+    /// Something of the summary arrived. Of other replies `Stream` says it
+    Answered,
     /// This call runs now: it needs no approval, or has it
     ToolStart(String),
     /// A successful, billable DeepSeek search or fetch, independent of the chat model.
@@ -70,6 +71,8 @@ pub enum AgentEvent {
     ToolResult(ToolResult),
     /// Something went wrong; the turn ends early
     Error(String),
+    /// The same, after the last try of a request that could have worked in a moment
+    GaveUp(String),
     /// The turn is over
     Done,
 }
@@ -108,7 +111,11 @@ pub async fn run_turn(
 
     if let Err(e) = turn(model, ctx, &host, &events).await {
         // {:#} prints the whole cause chain of an anyhow error
-        let _ = events.send(AgentEvent::Error(format!("{e:#}")));
+        let text = format!("{e:#}");
+        let _ = events.send(match e.is::<llm::GaveUp>() {
+            true => AgentEvent::GaveUp(text),
+            false => AgentEvent::Error(text),
+        });
     }
     let _ = events.send(AgentEvent::Done);
 }
@@ -122,8 +129,7 @@ async fn turn(
     let provider = llm::provider_for(&model.api);
     let mut recoveries = 0;
     let mut forgot = false;
-    // Waits before a failed request is sent again. Only for sub-agents: a thread has a user who can decide that
-    let mut waits = waits(host);
+    let mut tries = Tries::default();
     loop {
         let Some(step) = next_step(provider, model, &mut ctx, events).await? else {
             return Ok(());
@@ -132,13 +138,8 @@ async fn turn(
         let mut begun = false;
         let reply = match request(provider, model, &ctx, events, &mut begun).await {
             Ok(reply) => reply,
-            Err(e) if !begun && llm::may_pass(&e) => {
-                let Some(wait) = waits.next() else {
-                    return Err(e);
-                };
-                tracing::warn!("asking again in {wait:?}: {e:#}");
-                emit(events, AgentEvent::Again)?;
-                tokio::time::sleep(wait).await;
+            Err(e) if !begun && llm::trouble(&e).is_some() => {
+                wait(&mut tries, e, events).await?;
                 continue;
             }
             Err(e) => match llm::refusal(&e) {
@@ -159,16 +160,28 @@ async fn turn(
             },
         };
         forgot = false;
-        waits = self::waits(host);
+        tries = Tries::default();
         if !handle_reply(reply, host, events, &mut recoveries, step.closing).await? {
             return Ok(());
         }
     }
 }
 
-fn waits(host: &Host) -> impl Iterator<Item = Duration> + use<> {
-    let waits = host.agent.as_ref().map(|_| subagent::RETRY_AFTER);
-    waits.into_iter().flatten()
+/// Wait until a request that failed may be sent again. The error is why it isn't
+async fn wait(tries: &mut Tries, error: anyhow::Error, events: &Events) -> anyhow::Result<()> {
+    let Some(trouble) = llm::trouble(&error) else {
+        return Err(error);
+    };
+    let retry = tries.next(trouble).inspect_err(|_| {
+        tracing::warn!("giving up: {error:#}");
+    })?;
+    let time = retry.wait();
+    let (attempt, of) = (retry.attempt, retry.of);
+    tracing::warn!("asking again in {time:?} ({attempt} of {of}): {error:#}");
+    let until = Until::after(time);
+    emit(events, AgentEvent::Retry(retry))?;
+    until.reached().await;
+    Ok(())
 }
 
 /// What the session said about the next request, besides the conversation
@@ -289,9 +302,19 @@ async fn ask_for_summary(
     ctx: &Context,
     events: &Events,
 ) -> Result<String, Failure> {
+    let closed = |e: anyhow::Error| Failure::Other(e.to_string());
+    let mut tries = Tries::default();
     let mut stream = provider.stream(model, ctx);
+    let mut begun = false;
     loop {
-        match stream.next().await {
+        let event = stream.next().await;
+        if let Some(Ok(event)) = &event
+            && !matches!(event, StreamEvent::Usage(_))
+            && !std::mem::replace(&mut begun, true)
+        {
+            emit(events, AgentEvent::Answered).map_err(closed)?;
+        }
+        match event {
             Some(Ok(StreamEvent::Done(reply))) => {
                 return compact::summary(&reply).map_err(|why| match why {
                     NoSummary::SomethingElse => Failure::SomethingElse,
@@ -300,15 +323,20 @@ async fn ask_for_summary(
                     NoSummary::Failed(reason) => Failure::Other(reason.into()),
                 });
             }
-            Some(Ok(event @ StreamEvent::Usage(_))) => emit(events, AgentEvent::Stream(event))
-                .map_err(|e| Failure::Other(e.to_string()))?,
+            Some(Ok(event @ StreamEvent::Usage(_))) => {
+                emit(events, AgentEvent::Stream(event)).map_err(closed)?
+            }
             Some(Ok(_)) => {}
+            Some(Err(e)) if !begun && llm::trouble(&e).is_some() => {
+                wait(&mut tries, e, events).await.map_err(closed)?;
+                stream = provider.stream(model, ctx);
+            }
             Some(Err(e)) => {
                 tracing::warn!("the summary request failed: {e:#}");
                 return Err(match llm::refusal(&e) {
                     Some(Refusal::OldThinking) => Failure::OldThinking,
                     Some(Refusal::TooLong) => Failure::NoRoom,
-                    Some(Refusal::Unavailable) | None => Failure::Other(llm::short_reason(&e)),
+                    None => Failure::Other(llm::short_reason(&e)),
                 });
             }
             None => {
@@ -863,7 +891,9 @@ mod tests {
                 | AgentEvent::ToolStart(_)
                 | AgentEvent::WebRequest
                 | AgentEvent::StartAgent { .. }
-                | AgentEvent::Again
+                | AgentEvent::Retry(_)
+                | AgentEvent::Answered
+                | AgentEvent::GaveUp(_)
                 | AgentEvent::Compacted(_)
                 | AgentEvent::ForgetThinking
                 | AgentEvent::TooLong => {}

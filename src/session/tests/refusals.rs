@@ -139,3 +139,35 @@ fn a_second_refusal_ends_the_turn() {
     assert_eq!(outcome, Outcome::Failed);
     assert!(error.unwrap().contains("bound to a different conversation"));
 }
+
+#[test]
+fn an_answer_that_never_begins_is_asked_for_again() {
+    let busy =
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
+    let server = Server::new(vec![
+        // The connection closes before anything came
+        (200, String::new()),
+        (529, busy.to_string()),
+        // The same in a stream that began well
+        (200, format!("data: {busy}\n\n")),
+        reply("one"),
+    ]);
+    let mut h = server.harness();
+    h.send("first").unwrap();
+    let events = h.turn();
+    assert_eq!(ended(&events), (Outcome::Completed, None));
+    let reasons = events.iter().filter_map(|event| match event {
+        Event::Retry { retry } => Some(retry.as_ref()?.reason.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        reasons.collect::<Vec<_>>(),
+        [
+            "The connection to Claude was lost",
+            "Claude is overloaded",
+            "Claude is overloaded"
+        ]
+    );
+    let requests = server.requests.lock().unwrap();
+    assert!(requests.iter().all(|request| *request == requests[0]));
+}

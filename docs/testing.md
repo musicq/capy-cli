@@ -58,7 +58,7 @@ A line has these fields, all optional:
 | --- | --- |
 | `events` | What the request streams, in order (below). |
 | `stop` | The reply's stop reason: `end_turn`, `tool_use`, `max_tokens`, `model_context_window_exceeded`, `refusal`, or any other string (kept as is). Default: `tool_use` if the reply has tool calls, else `end_turn`. |
-| `error` | End the request with an error instead of a reply, after the events: `{"status": 529, "message": "overloaded"}`. With `status` the error reads like a server's (`test returned 529 <unknown status code>: overloaded`). Without it, `message` is the error as is, like a connection that fails mid-stream. Not together with `stop`. |
+| `error` | End the request with an error instead of a reply, after the events: `{"status": 529, "message": "overloaded"}`. With `status` the error is treated like a server's: one that may pass (529, 429, 5xx) is asked again, so the next line answers the same request ([retries.md](design/retries.md)), and others end the turn (`test returned 403 Forbidden: …`). `retry_after` adds the server's wait in seconds. Without it, `message` is the error as is, like a connection that fails mid-stream. Not together with `stop`. |
 | `agent` | The title of the sub-agent this request belongs to. Without it the line is for the thread itself. |
 | `expect` | Checks on the request capy sends (below). A failed check ends the request with an error that says what differed. |
 
@@ -114,6 +114,10 @@ in `capy -p`):
 `CAPY_TEST_LLM_WINDOW=20000` gives the model a context window of that many
 tokens. Without it the size is unknown, as for a custom model without
 `context_window`.
+
+`CAPY_TEST_LLM_RETRY_MS=50` makes every wait before another try 50 milliseconds
+long, unless the script's `retry_after` is longer. Without it the waits are the
+real ones. It only works together with `CAPY_TEST_LLM_SCRIPT`.
 
 The position in the script is kept in memory, per process. A second process
 (another `capy -p`, a restarted daemon) starts again at the first line, so

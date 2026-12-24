@@ -35,7 +35,7 @@ use crate::client::{self, Client, Down, Update};
 use crate::compact::Trigger;
 use crate::daemon::host;
 use crate::daemon::spawn::{self, Outdated};
-use crate::llm::{Model, Usage};
+use crate::llm::{Model, RetryInfo, Usage, in_words};
 use crate::prompt::SessionPrompt;
 use crate::proto::Hello;
 use crate::session::{
@@ -215,6 +215,21 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             } => {
                 let text = text.trim_start_matches('⚠').trim();
                 let _ = writeln!(self.err, "capy: warning: {text}");
+            }
+            // Told to everybody: a run that seems to hang is worse than a line too many
+            session::Event::Retry { retry: Some(retry) } => {
+                self.stream(&Event::Retry(retry));
+                let RetryInfo {
+                    reason,
+                    attempt,
+                    of,
+                    ..
+                } = retry;
+                let wait = in_words(retry.wait());
+                let _ = writeln!(
+                    self.err,
+                    "capy: {reason}; next try in {wait} ({attempt} of {of})"
+                );
             }
             session::Event::RequestStarted { request, .. } => {
                 self.request = *request;
@@ -450,6 +465,8 @@ enum Event<'a> {
         is_error: bool,
         summary: Option<&'a str>,
     },
+    /// `reason`, `wait_ms`, `attempt`, `of`
+    Retry(&'a RetryInfo),
     Compaction {
         trigger: Trigger,
         tokens_before: u64,

@@ -27,11 +27,6 @@ use crate::thread::journal;
 pub const MAX_RUNNING: usize = 4;
 /// Sub-agents that may be started without a word from the user. One that keeps starting more would cost money for ever
 pub const MAX_UNASKED: u32 = if cfg!(test) { 6 } else { 20 };
-/// Waits before a request that failed for a passing reason is sent again
-pub const RETRY_AFTER: [Duration; 2] = match cfg!(test) {
-    true => [Duration::from_millis(5), Duration::from_millis(10)],
-    false => [Duration::from_secs(2), Duration::from_secs(10)],
-};
 /// So many more requests may follow the one that is asked for the report: some models call another tool first
 pub const LAST_REQUESTS: u32 = 2;
 /// The longest report that goes to the model by itself. `task` has all of it
@@ -525,6 +520,11 @@ impl Watcher {
             }
             Event::TextDelta { .. } => Some("writing".to_string()),
             Event::CompactionStarted { .. } => Some("compacting".to_string()),
+            // The try after it is a request like any other: what it does replaces this
+            Event::Retry { retry: Some(retry) } => {
+                self.thinking = None;
+                Some(format!("waiting: {}", retry.reason))
+            }
             Event::ToolStarted { call_id } => {
                 let title = self.titles.iter().find(|(id, _)| id == call_id);
                 title.map(|(_, title)| title.clone())

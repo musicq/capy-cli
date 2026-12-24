@@ -206,6 +206,7 @@ fn a_client_that_attaches_shows_the_time_so_far() {
             trigger: Trigger::Manual,
             elapsed_ms: 8_100,
         }),
+        retry: None,
     };
     let turn = Some(Box::new(progress));
     event(&mut app, SessionEvent::Synced { turn });
@@ -237,6 +238,7 @@ fn a_client_that_attaches_sees_what_the_request_does() {
             pending_approval: None,
             tool: None,
             compacting: None,
+            retry: None,
         };
         let turn = Some(Box::new(progress));
         event(&mut app, SessionEvent::Synced { turn });

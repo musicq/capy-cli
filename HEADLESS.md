@@ -115,7 +115,9 @@ you need to run yourself. After 8 denials the run stops with an error.
 | 2 | Usage error: bad flags, unknown model or effort, empty prompt, `-C` not a directory |
 | 130 | Interrupted with Ctrl+C. The running turn is cancelled and a running bash command is killed, as with Esc in the TUI. |
 
-Errors and config warnings go to stderr as `capy: …`. In text mode, stdout
+Errors and config warnings go to stderr as `capy: …`, and so does each wait for
+a busy or unreachable provider:
+`capy: Claude is overloaded; next try in 10 s (3 of 10)`. In text mode, stdout
 holds only the final answer, and nothing on failure.
 
 ## Output formats
@@ -180,6 +182,7 @@ result object above.
 | `approval` | `id`, `name`, `reason`, `decision` (`allowed` or `denied`) | A call needed approval |
 | `tool_result` | `id`, `name`, `is_error`, `summary` (the TUI's one-line summary, e.g. `12 lines`, `✗ <first error line>`) | A call finished, failed or was skipped |
 | `compaction` | `trigger` (`auto`, or `overflow` when the service said that the conversation is too long), `tokens_before`, `tokens_after` (an estimate) | The conversation was replaced by a summary to make room. `--max-turns` doesn't count it, `usage` and `cost_usd` do |
+| `retry` | `reason` (e.g. `Claude is overloaded`), `wait_ms`, `attempt`, `of` | The provider is busy or can't be reached, and capy asks again after the wait. It is the same request: no new `request` follows |
 | `result` | as in `json` | Once, last |
 
 The full tool output goes to the model but not to the stream. New event types

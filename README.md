@@ -93,6 +93,11 @@ uses the thread's model unless you ask for another one, in the chat or in
 chosen. Its tokens and cost count towards the thread's; point at the cost to see
 its share. `capy -p` doesn't use sub-agents yet.
 
+When the provider is overloaded, limits the rate or can't be reached, capy waits
+and tries again by itself, for about 13 minutes. A line above the input box
+counts down; Esc stops it. After that your message is still in the thread, and
+"continue" picks it up.
+
 When a thread gets long, capy replaces what the model has of it with a summary,
 by itself when the model's context window is nearly full or on `/compact`.
 Everything stays on screen.

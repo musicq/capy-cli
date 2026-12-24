@@ -9,10 +9,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::messages::{MessageList, Role};
+use super::retry::{self, Retry};
 use super::tasks::clock;
 use super::usage_meter::format_short;
 use crate::compact::Trigger;
-use crate::llm::StopReason;
+use crate::llm::{RetryInfo, StopReason};
 use crate::session::{CallInfo, EndReason, InProgress, Outcome};
 
 /// What the turn does now, for the input box's top border
@@ -37,6 +38,8 @@ pub struct TurnView {
     phase: Option<(Phase, Instant)>,
     /// The conversation is being summarized: since when
     compacting_since: Option<Instant>,
+    /// The provider was busy or out of reach, and the request is sent again
+    retry: Option<Retry>,
     /// Reply text being streamed: (message index, text received)
     text: Option<(usize, String)>,
     /// Tool calls already started in this request: message index and tool name, in order.
@@ -55,6 +58,19 @@ impl TurnView {
         self.compacting_since = None;
         self.text = None;
         self.started_tools.clear();
+    }
+
+    /// The last request failed, and capy waits before the next one; or None: that is over
+    pub fn retry(&mut self, retry: Option<RetryInfo>) {
+        if retry.is_some() {
+            // The line about it says more
+            self.phase = None;
+        }
+        self.retry = retry.map(Retry::new);
+    }
+
+    pub fn retry_shown(&self) -> Option<retry::Shown> {
+        self.retry.as_ref().map(Retry::shown)
     }
 
     /// The model thinks in this request
@@ -80,6 +96,7 @@ impl TurnView {
         self.compacting_since = progress.compacting.as_ref().and_then(|compacting| {
             Instant::now().checked_sub(Duration::from_millis(compacting.elapsed_ms))
         });
+        self.retry(progress.retry.clone());
         if progress.request.is_none() {
             return;
         }
@@ -158,8 +175,12 @@ impl TurnView {
         let command = self.command.as_ref().map(|(_, since, _)| *since);
         let phase = self.phase.as_ref().map(|(_, since)| *since);
         let waiting = self.compacting_since.or(phase);
-        let elapsed = waiting.or(command)?.elapsed();
-        Some(Duration::from_secs(elapsed.as_secs() + 1) - elapsed)
+        let status = waiting.or(command).map(|since| {
+            let elapsed = since.elapsed();
+            Duration::from_secs(elapsed.as_secs() + 1) - elapsed
+        });
+        let retry = self.retry.as_ref().and_then(Retry::next_second);
+        status.into_iter().chain(retry).min()
     }
 
     /// A piece of reply text. The thinking isn't shown (it's too long, and the session doesn't send it); the
@@ -348,15 +369,23 @@ impl TurnView {
     pub fn error(&mut self, messages: &mut MessageList, error: &str, reason: Option<EndReason>) {
         self.phase = None;
         self.compacting_since = None;
-        if reason == Some(EndReason::ContextFull) {
-            // It says what to do, in whole sentences
-            let mut chars = error.chars();
-            let first = chars.next().into_iter().flat_map(char::to_uppercase);
-            let text = format!("⚠ {}{}", first.collect::<String>(), chars.as_str());
-            messages.push(Role::Error, text);
-            return;
-        }
-        messages.push(Role::Assistant, format!("⚠ request failed: {error}"));
+        self.retry = None;
+        // Both kinds say it themselves, in whole sentences
+        let text = match reason {
+            Some(EndReason::ContextFull) => {
+                let mut chars = error.chars();
+                let first = chars.next().into_iter().flat_map(char::to_uppercase);
+                format!("⚠ {}{}", first.collect::<String>(), chars.as_str())
+            }
+            Some(EndReason::Unavailable) => format!(
+                "⚠ {error}. Your message is still in the thread: send “continue” to try again."
+            ),
+            Some(EndReason::Other) | None => {
+                messages.push(Role::Assistant, format!("⚠ request failed: {error}"));
+                return;
+            }
+        };
+        messages.push(Role::Error, text);
     }
 
     /// The turn is over (after an error too: the session always ends a turn with turn_ended).

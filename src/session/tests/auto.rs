@@ -32,7 +32,7 @@ fn refused() -> serde_json::Value {
 }
 
 fn failed() -> serde_json::Value {
-    json!({"error": {"status": 529, "message": "overloaded"}})
+    json!({"error": {"status": 403, "message": "not allowed"}})
 }
 
 fn start(lines: &[serde_json::Value], window: Option<u64>, config_: CompactionConfig) -> Harness {
@@ -242,11 +242,11 @@ fn a_failure_is_told_and_tried_again_later() {
     let first = notices(&events);
     assert_eq!(first.len(), 1);
     assert!(
-        first[0].starts_with("⚠ Couldn't compact: test returned 529"),
+        first[0].starts_with("⚠ Couldn't compact: test returned 403"),
         "{first:?}"
     );
     assert!(
-        first[0].ends_with("overloaded. Going on without it."),
+        first[0].ends_with("not allowed. Going on without it."),
         "{first:?}"
     );
     assert_eq!(at(&events), Some(80));
@@ -281,7 +281,7 @@ fn a_failure_in_a_full_window_ends_the_turn() {
         "{error}"
     );
     assert!(
-        error.contains("compacting it failed: test returned 529"),
+        error.contains("compacting it failed: test returned 403"),
         "{error}"
     );
     assert!(

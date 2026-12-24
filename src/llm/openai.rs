@@ -20,7 +20,7 @@ use super::types::{
 
 /// One adapter shared by the whole program. LazyLock: created on first use, reused after that
 pub static PROVIDER: LazyLock<OpenAiCompletions> = LazyLock::new(|| OpenAiCompletions {
-    http: reqwest::Client::new(),
+    http: http::client(),
 });
 
 pub struct OpenAiCompletions {
@@ -58,25 +58,33 @@ async fn run(
         .json(body);
     let mut response = http::send(request, model).await?;
 
+    let is_stream = http::is_stream(&response);
+
     let mut sse = SseParser::default();
     let mut partial = Partial::default();
+    let mut any = false;
     // chunk() gives one chunk of received bytes at a time, which may be half an event or several events; SseParser splits them
     while let Some(bytes) = response
         .chunk()
         .await
-        .context("connection lost while reading the reply")?
+        .map_err(|e| http::network(model, "connection lost while reading the reply", e))?
     {
         for data in sse.push(&bytes) {
             // The last event of the stream, nothing follows
             if data == "[DONE]" {
+                any = true;
                 continue;
             }
+            any = true;
             let chunk: Chunk = serde_json::from_str(&data)
                 .with_context(|| format!("could not understand this part of the reply: {data}"))?;
             for event in partial.apply(model, chunk) {
                 tx.send(event).await?;
             }
         }
+    }
+    if is_stream && !any {
+        return Err(http::no_reply(model));
     }
     tx.send(StreamEvent::Done(partial.finish())).await
 }

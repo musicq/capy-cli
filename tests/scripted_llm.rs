@@ -194,14 +194,14 @@ fn a_request_that_is_made_again_counts_once() {
     let sandbox = Sandbox::new(&format!(
         "{call}\n{refused}\n{}\n{}\n",
         r#"{"expect":{"messages":1},"events":[{"text":"no summary"}]}"#,
-        r#"{"expect":{"messages":1},"error":{"status":529,"message":"overloaded"}}"#,
+        r#"{"expect":{"messages":1},"error":{"status":403,"message":"not allowed"}}"#,
     ));
     let (output, result) = sandbox.run_json("go");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(result["turns"], 2);
     let error = result["error"].as_str().unwrap();
     assert!(
-        error.starts_with("This conversation is too long for scripted's context window, and compacting it failed: test returned 529"),
+        error.starts_with("This conversation is too long for scripted's context window, and compacting it failed: test returned 403"),
         "{error}"
     );
 }
@@ -233,15 +233,58 @@ fn a_failed_expectation_or_an_exhausted_script_fails_the_run() {
 }
 
 #[test]
+fn a_busy_server_is_asked_again_and_stderr_says_so() {
+    let busy = r#"{"error":{"status":529,"message":"Overloaded"}}"#;
+    let sandbox = Sandbox::new(&format!(
+        "{busy}\n{busy}\n{}",
+        r#"{"events":[{"text":"hi"}]}"#
+    ));
+    let output = sandbox
+        .capy(&["hi", "--output-format", "stream-json"])
+        .env("CAPY_TEST_LLM_RETRY_MS", "1200")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "capy: test is overloaded; next try in 2 s (1 of 10)\n\
+         capy: test is overloaded; next try in 2 s (2 of 10)\n"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let types: Vec<_> = lines.iter().map(|line| line["type"].as_str()).collect();
+    let expected = ["start", "request", "retry", "retry", "assistant", "result"];
+    assert_eq!(types, expected.map(Some));
+    let retry = serde_json::json!({"type": "retry", "reason": "test is overloaded",
+                                   "wait_ms": 1200, "attempt": 2, "of": 10});
+    assert_eq!(lines[3], retry);
+    assert_eq!(lines[5]["turns"], 1);
+
+    let sandbox = Sandbox::new(&[busy; 11].join("\n"));
+    let output = sandbox
+        .capy(&["hi"])
+        .env("CAPY_TEST_LLM_RETRY_MS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let last = "capy: test is overloaded, and 10 more tries didn't help (529: Overloaded)";
+    assert_eq!(stderr.lines().last(), Some(last), "{stderr}");
+}
+
+#[test]
 fn an_error_line_fails_the_request() {
-    let sandbox = Sandbox::new(r#"{"error":{"status":529,"message":"overloaded"}}"#);
+    let sandbox = Sandbox::new(r#"{"error":{"status":403,"message":"not allowed"}}"#);
     let (output, result) = sandbox.run_json("hi");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(result["is_error"], true);
     assert_eq!(result["turns"], 1);
     let error = result["error"].as_str().unwrap();
     // Shown like http::send shows a real server's status
-    assert_eq!(error, "test returned 529 <unknown status code>: overloaded");
+    assert_eq!(error, "test returned 403 Forbidden: not allowed");
 
     // Mid-stream: text arrives, then the connection fails
     let sandbox = Sandbox::new(
