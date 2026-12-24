@@ -3318,8 +3318,9 @@ mod tests {
         assert!(on_bar(&mut app).contains("‹ max ›"));
         let rows = screen(&mut app, 80, 24);
         assert!(rows[usize::from(row_of(&rows, "claude-haiku-5-5"))].contains(" low "));
-        key(&mut app, KeyCode::Down);
-        key(&mut app, KeyCode::Down);
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Down);
+        }
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.id, "claude-haiku-5-5");
         assert_eq!(app.model.effort, Some("low"));
@@ -3400,7 +3401,7 @@ mod tests {
         assert_eq!(app.model.name(), "deepseek/deepseek-flash");
         // A pick on the page: Sonnet at xhigh
         open_with_keys(&mut app);
-        app.on_paste("sonnet".into());
+        app.on_paste("sonnet-5-5".into());
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.model.effort, Some("xhigh"));
@@ -3436,6 +3437,7 @@ mod tests {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
         app.on_paste("claude".into());
+        key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Right);
         let bar = on_bar(&mut app);
@@ -3585,8 +3587,9 @@ mod tests {
         typed(&mut app, "OPUS");
         let shown = modal(&mut app);
         assert_eq!(shown[1], "> OPUS");
-        assert!(shown[3].starts_with("anthropic   claude-opus-5-5"));
-        assert_eq!(shown[4], "");
+        assert!(shown[3].starts_with("anthropic   claude-opus-5-6"));
+        assert!(shown[4].starts_with("claude-opus-5-5"), "{shown:#?}");
+        assert_eq!(shown[5], "");
         // The filter is the page's own: the input box keeps what was typed for the command list
         assert_eq!(draft(&app), "/model");
         typed(&mut app, "zz");
@@ -3599,13 +3602,13 @@ mod tests {
         key(&mut app, KeyCode::Backspace);
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Enter);
-        assert_eq!(app.model.name(), "anthropic/claude-opus-5-5");
-        assert_eq!(app.model.effort, Some("xhigh"));
+        assert_eq!(app.model.name(), "anthropic/claude-opus-5-6");
+        assert_eq!(app.model.effort, Some("high"));
         assert!(
             app.toast
                 .text()
                 .unwrap()
-                .starts_with("Switched to anthropic/claude-opus-5-5 · xhigh")
+                .starts_with("Switched to anthropic/claude-opus-5-6 · high")
         );
     }
 

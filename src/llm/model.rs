@@ -24,7 +24,7 @@ pub enum Api {
 
 /// Keep vendor differences out of the adapters. A compatible endpoint may reject
 /// extra fields, so custom models start with all extensions off.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Compat {
     /// Where to read and replay assistant thinking. DeepSeek expects it back in reasoning_content.
     pub reasoning_field: Option<&'static str>,
@@ -50,7 +50,9 @@ pub struct Price {
     /// Prompt tokens written to the cache (5-minute TTL on Anthropic)
     pub cache_write: Option<f64>,
 }
+
 /// Everything an adapter needs after applying the config. Avoid Debug because a model can hold a key.
+#[derive(Clone)]
 pub struct Model {
     /// Groups models that share settings and distinguishes the same id on different services.
     pub provider: String,
@@ -184,7 +186,7 @@ pub(super) fn builtins() -> Vec<Model> {
         ..Model::new("deepseek", id, Api::OpenAiCompletions)
     };
 
-    // All four: vision, 128K standard output, adaptive thinking and five effort levels.
+    // All six: vision, 1M context, 128K standard output, adaptive thinking and five effort levels.
     // https://platform.claude.com/docs/en/models/overview
     // https://platform.claude.com/docs/en/build-with-claude/thinking/adaptive
     // https://platform.claude.com/docs/en/build-with-claude/extended-thinking
@@ -224,10 +226,15 @@ pub(super) fn builtins() -> Vec<Model> {
         deepseek("deepseek-v4-pro", false, 1.32, 3.96, 0.044),
         // $8 input, $40 output, $0.20 cache read (0.025x), $10 5m cache write.
         claude("claude-fable-5-2", "high", true, 8.0, 40.0, 0.20, 10.0),
+        // The 5.6 models start at medium, which is their default and what Anthropic says to start with.
+        // https://platform.claude.com/docs/en/build-with-claude/effort
+        // $4 input, $20 output, $0.20 cache read (0.05x), $5 5m cache write.
+        claude("claude-opus-5-6", "medium", true, 4.0, 20.0, 0.20, 5.0),
         // Opus defaults to medium. Use high to give it more room to reason about code.
         // $4 input, $20 output, $0.20 cache read (0.05x), $5 5m cache write.
         claude("claude-opus-5-5", "high", true, 4.0, 20.0, 0.20, 5.0),
-        // $2 input, $10 output, $0.10 cache read (0.05x), $2.50 5m cache write.
+        // Both Sonnets: $2 input, $10 output, $0.10 cache read (0.05x), $2.50 5m cache write.
+        claude("claude-sonnet-5-6", "medium", true, 2.0, 10.0, 0.10, 2.50),
         claude("claude-sonnet-5-5", "high", true, 2.0, 10.0, 0.10, 2.50),
         // Simplification: uses the <=100K prompt tier ($0.10/$0.50/$0.01/$0.125);
         // prompts over 100K tokens are billed at 5x ($0.50/$2.50/$0.05/$0.625).

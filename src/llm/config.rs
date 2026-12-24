@@ -9,8 +9,9 @@ use std::sync::LazyLock;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
+use super::entries::{self, Entry};
 use super::http::WebApi;
-use super::model::{self, Api, DEFAULT_MODEL, Model, Price};
+use super::model::{self, Api, DEFAULT_MODEL, Model};
 use crate::info::{BREAK, code};
 use crate::paths::Home;
 use toml_edit::DocumentMut;
@@ -163,40 +164,13 @@ impl Default for SkillsConfig {
 /// One `[providers.NAME]` table can also redirect built-ins without redefining their capabilities.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Provider {
+pub(super) struct Provider {
     /// Override the built-in endpoint or give new models a common URL.
-    base_url: Option<String>,
+    pub(super) base_url: Option<String>,
     /// Use this literal key first when the user chooses to store it in the file.
-    api_key: Option<String>,
+    pub(super) api_key: Option<String>,
     /// Look here before the built-in variables so the key itself can stay outside the file.
-    api_key_env: Option<String>,
-}
-
-/// Each `[[models]]` entry defines a complete model. Replacements start fresh
-/// because a different endpoint may reject a built-in model's extensions.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    /// Select shared settings and supply the first part of the name used by `/model`.
-    provider: String,
-    /// Keep the service's exact model name, including any slashes it uses for routing.
-    id: String,
-    /// Choose the wire protocol explicitly since a provider name doesn't tell us which API it speaks.
-    api: Api,
-    /// Route just this model elsewhere when it needs a different endpoint.
-    base_url: Option<String>,
-    /// Override the provider's variable for this model. An inline provider key still wins.
-    api_key_env: Option<String>,
-    /// Cap the reply if the service needs a different limit from the adapter's default.
-    max_tokens: Option<u32>,
-    /// How many tokens fit, prompt and reply together. Without it capy shows no percentage and doesn't compact by itself.
-    context_window: Option<u64>,
-    /// Opt into the Messages effort control with this initial level.
-    effort: Option<String>,
-    /// Require an explicit opt-in before sending images to an unfamiliar model.
-    vision: Option<bool>,
-    /// Optional list prices in USD per million tokens, for the session cost estimate.
-    price: Option<Price>,
+    pub(super) api_key_env: Option<String>,
 }
 
 struct BuiltConfig {
@@ -560,17 +534,6 @@ fn deepseek(models: &mut [Model]) -> &mut Model {
 }
 
 impl Config {
-    /// Apply shared settings first so individual entries can override the URL and variable.
-    fn apply_provider(providers: &BTreeMap<String, Provider>, model: &mut Model) {
-        if let Some(provider) = providers.get(&model.provider) {
-            model.api_key = provider.api_key.clone();
-            model.api_key_env = provider.api_key_env.clone();
-            if let Some(url) = &provider.base_url {
-                model.base_url = url.clone();
-            }
-        }
-    }
-
     /// Merge entries before checking the startup name so a custom model can be the default.
     fn build(self) -> Result<BuiltConfig> {
         ensure!(
@@ -579,63 +542,14 @@ impl Config {
         );
         let mut models = model::builtins();
         for model in &mut models {
-            Self::apply_provider(&self.providers, model);
+            entries::apply_provider(&self.providers, model);
         }
         // A [[models]] override is for chat only. Never redirect the shared web
         // credential to an individual model's endpoint.
         let provider = deepseek(&mut models);
         validate(provider)?;
         let web = WebApi::resolve(provider);
-        for entry in self.models {
-            ensure!(
-                !entry.provider.is_empty()
-                    && !entry.provider.contains('/')
-                    && !entry.id.is_empty()
-                    && !entry
-                        .provider
-                        .chars()
-                        .chain(entry.id.chars())
-                        .any(|c| c.is_whitespace() || c.is_control()),
-                "invalid model provider or id"
-            );
-            let mut model = Model::new(&entry.provider, &entry.id, entry.api);
-            if let Some(level) = entry.effort {
-                ensure!(
-                    model.api == Api::AnthropicMessages,
-                    "omit effort from custom models with api = \"openai\""
-                );
-                model.efforts = model::CLAUDE_EFFORTS;
-                model.effort = model.efforts.iter().copied().find(|&value| value == level);
-                ensure!(
-                    model.effort.is_some(),
-                    "expected effort to be one of {}",
-                    model.efforts.join(", ")
-                );
-            }
-            model.max_tokens = entry.max_tokens;
-            ensure!(
-                entry.context_window.is_none_or(|window| window >= 1_000),
-                "context_window is in tokens and must be at least 1000"
-            );
-            model.context_window = entry.context_window;
-            model.vision = entry.vision.unwrap_or_default();
-            model.price = entry.price.unwrap_or_default();
-            Self::apply_provider(&self.providers, &mut model);
-            if entry.api_key_env.is_some() {
-                model.api_key_env = entry.api_key_env;
-            }
-            if let Some(url) = entry.base_url {
-                model.base_url = url;
-            }
-            if let Some(i) = models
-                .iter()
-                .position(|m| m.provider == model.provider && m.id == model.id)
-            {
-                models[i] = model;
-            } else {
-                models.push(model);
-            }
-        }
+        entries::add(&mut models, self.models, &self.providers)?;
         for model in &mut models {
             validate(model)?;
         }
@@ -718,8 +632,14 @@ fn validate(model: &mut Model) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::llm::Price;
+
+    /// All the models with this config
+    pub(in crate::llm) fn build(text: &str) -> Result<Vec<Model>> {
+        Ok(parse(text)?.build()?.models)
+    }
 
     #[test]
     fn missing_file_keeps_defaults_without_creating_anything() {
@@ -814,7 +734,7 @@ mod tests {
         .unwrap();
         let registry = Registry::load(Some(&path));
         assert!(registry.warning.is_none());
-        assert_eq!(registry.models.len(), 7);
+        assert_eq!(registry.models.len(), 9);
         let custom = registry.startup();
         assert_eq!(custom.id, "team/model");
         assert_eq!(custom.api, Api::OpenAiCompletions);
@@ -870,7 +790,7 @@ mod tests {
             fs::write(&path, bad).unwrap();
             let registry = Registry::load(Some(&path));
             assert_eq!(registry.startup().name(), DEFAULT_MODEL);
-            assert_eq!(registry.models.len(), 6);
+            assert_eq!(registry.models.len(), 8);
             assert!(registry.describe().contains("exists, not loaded"));
             let warning = registry.warning.unwrap();
             assert!(warning.contains("config.toml"));

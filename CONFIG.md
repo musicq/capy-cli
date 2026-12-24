@@ -85,16 +85,52 @@ another request. The session cost estimate includes these charges.
 
 ## Custom models
 
-Each `[[models]]` entry requires `provider`, `id` and `api`. Set `api` to
+A `[[models]]` entry adds a model, or replaces the one with the same provider
+and ID.
+
+### A new model of a provider Capy knows
+
+When a new model comes out, say which one it is like. It works at once, without
+a new version of Capy:
+
+```toml
+[[models]]
+id = "claude-opus-5-7"
+like = "claude-opus-5-6"
+```
+
+It takes everything Capy knows about the other model: provider, protocol,
+endpoint and key, prompt cache, thinking, effort levels, server-side refusal
+fallback, images, limits, context window and prices. Every field the entry has
+wins over that; of `price`, each of the four numbers does. So check the new
+model's prices and limits, and add what differs.
+
+`like` is the ID of a built-in model or of another entry, wherever that stands,
+or `provider/id` if two providers have the ID. `provider` and `api` can be left
+out. An entry that is like its own ID changes a built-in model: `id` and `like`
+are the same, and the other fields say what is different.
+
+The other model must be of the same provider. For another service that offers
+the same models, change `base_url` under `[providers.NAME]`, or describe the
+model in full, as below. A `like` that names no model, one of another provider,
+or models that are like each other in a circle are errors.
+
+### Any other model
+
+Without `like` an entry requires `provider`, `id` and `api`. Set `api` to
 `"openai"` for Chat Completions (Capy appends `/chat/completions`) or
 `"anthropic"` for Messages (Capy appends `/v1/messages`). A new provider
 needs a `base_url` and a key source. You can share settings under
 `[providers.NAME]`. An entry's `base_url` and `api_key_env` override the
 corresponding provider settings.
 
-A matching provider and ID replaces the entire model definition. Custom
-entries default to text only, with no reasoning extensions or server-side
-fallbacks. If `max_tokens` is omitted, Capy uses the Chat Completions
+Capy then knows only what the entry says: text only, no thinking, no effort
+levels, no server-side fallbacks, no prices. There is one exception. With
+`provider = "anthropic"`, `api = "anthropic"` and no `base_url` in the entry,
+Capy asks for the prompt cache, because every Claude model has it and a thread
+costs several times as much without it. For thinking and the rest, use `like`.
+
+If `max_tokens` is omitted, Capy uses the Chat Completions
 server default or sends 16,000 for Messages, which requires a limit.
 `context_window` is how many tokens fit into the model's context, prompt and
 reply together. The built-in models have theirs.
@@ -118,26 +154,36 @@ restarts the Anthropic prompt cache once.
 
 Both built-in DeepSeek models offer [`none`, `low`, `high` and `max`](https://api-docs.deepseek.com/api/create-chat-completion/).
 They start at `high`. Use `/effort none` to turn thinking off. Custom
-`[[models]]` entries with `api = "openai"` must omit `effort`.
+`[[models]]` entries with `api = "openai"` and without `like` must omit `effort`.
 
 The built-in Claude models support `low`, `medium`, `high`, `xhigh` and `max`.
-Custom `[[models]]` entries with `api = "anthropic"` can opt into these five
+Entries with `like` have the other model's levels, and `effort` sets where they
+start. Other `[[models]]` entries with `api = "anthropic"` can opt into these five
 levels by setting a default, for example `effort = "medium"`. Omit it for
 endpoints that do not support effort.
 
 ## Built-in Claude models
 
-All four support [vision and 128,000 output tokens](https://platform.claude.com/docs/en/models/overview).
+All six support [vision and 128,000 output tokens](https://platform.claude.com/docs/en/models/overview).
 Capy uses [adaptive thinking](https://platform.claude.com/docs/en/build-with-claude/thinking/adaptive)
 without a [fixed thinking budget](https://platform.claude.com/docs/en/build-with-claude/extended-thinking).
-All four accept [effort](https://platform.claude.com/docs/en/build-with-claude/effort).
-Capy retains high effort for Opus coding tasks and follows the documented
-defaults for the others.
+All six accept [effort](https://platform.claude.com/docs/en/build-with-claude/effort).
+Capy retains high effort for coding with Opus 5.5 and follows the documented
+defaults for the others. The 5.6 models start at medium, as Anthropic
+recommends. [Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/overview)
+needs an Anthropic organization with 30 days of data retention.
+
+The 5.6 models check that nothing before a thinking block has changed. Capy only
+ever adds to a conversation, but the system prompt names the model, so the first
+request after a switch can be refused; Capy then sends it again without the
+earlier thinking, and you notice nothing.
 
 | Anthropic model ID | Capy effort | [Server-side refusal fallback](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback) |
 | --- | --- | --- |
 | `claude-fable-5-2` | high | default |
+| `claude-opus-5-6` | medium | default |
 | `claude-opus-5-5` | high | default |
+| `claude-sonnet-5-6` | medium | default |
 | `claude-sonnet-5-5` | high | default |
 | `claude-haiku-5-5` | medium | unsupported |
 

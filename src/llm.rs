@@ -7,6 +7,7 @@
 
 mod anthropic;
 mod config;
+mod entries;
 mod http;
 mod model;
 mod openai;

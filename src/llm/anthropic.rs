@@ -502,7 +502,9 @@ mod tests {
         let client = reqwest::Client::new();
         for (id, effort, fallback) in [
             ("claude-fable-5-2", "high", true),
+            ("claude-opus-5-6", "medium", true),
             ("claude-opus-5-5", "high", true),
+            ("claude-sonnet-5-6", "medium", true),
             ("claude-sonnet-5-5", "high", true),
             ("claude-haiku-5-5", "medium", false),
         ] {
