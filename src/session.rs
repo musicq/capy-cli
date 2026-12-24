@@ -2199,7 +2199,7 @@ impl Session {
 
     /// Start an agent run of the current turn with the history so far
     fn start_run(&mut self) {
-        let system = self.prompt.render(self.running_model());
+        let system = self.system();
         let root = self.prompt.workspace_root().to_path_buf();
         let tasks = self.background.tasks.clone();
         let kit = self.kit();
@@ -2883,7 +2883,7 @@ impl Session {
                 let _ = reply.send(history.collect());
             }
             TestOp::System(reply) => {
-                let _ = reply.send(self.prompt.render(self.model));
+                let _ = reply.send(self.system());
             }
             TestOp::Usage(reply) => {
                 let _ = reply.send((self.usage.clone(), self.web_requests));

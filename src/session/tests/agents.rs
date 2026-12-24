@@ -564,6 +564,11 @@ fn a_run_without_a_user_has_no_agents() {
     h.send("go").unwrap();
     assert_eq!(ended(&h.turn()), (Outcome::Completed, None));
     assert!(h.tasks().is_empty());
+    // Nor does it read about them
+    let guide = crate::tools::AGENT_GUIDE;
+    assert!(!h.client.system_prompt().contains(guide));
+    let (h, _) = Harness::scripted("{}");
+    assert!(h.client.system_prompt().ends_with(guide));
 }
 
 #[test]

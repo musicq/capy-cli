@@ -46,6 +46,15 @@ impl Session {
         }
     }
 
+    /// The running turn's system prompt
+    pub(super) fn system(&self) -> String {
+        let mut system = self.prompt.render(self.running_model());
+        if matches!(self.kit(), Kit::Full(..)) {
+            system.push_str(tools::AGENT_GUIDE);
+        }
+        system
+    }
+
     /// The model calls `agent`. The answer is the call's result
     pub(super) fn start_agent(&mut self, call: &ToolCall) -> Result<String, String> {
         // It isn't offered otherwise. Nothing may get here another way

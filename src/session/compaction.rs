@@ -493,7 +493,7 @@ impl Session {
     fn fixed_tokens(&self) -> u64 {
         let web = crate::llm::REGISTRY.web.is_some();
         let tools = tools::specs(web, self.kit());
-        compact::estimate_fixed(&self.prompt.render(self.running_model()), &tools)
+        compact::estimate_fixed(&self.system(), &tools)
     }
 
     /// A reply is complete and in the history: the provider said how much there is now

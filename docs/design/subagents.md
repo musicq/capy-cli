@@ -32,6 +32,10 @@ The tool's description says this in capy's own words, and also that:
 - the main agent must not do the same work itself meanwhile, nor ask how far it is;
 - when only the report is missing, it says so in one sentence and ends its reply. The report starts the next turn.
 
+The description alone wasn't enough: no model that was tried started one (section 13). They are told to look before they
+act, so they begin to search, and then it is too late. So the system prompt ends with a short section, "Sub-agents", that
+makes them decide who reads before the first search. It is there only when the tool is.
+
 `explore` may be used whenever this fits. `general` only when the user, `AGENTS.md` or a skill asks for a sub-agent.
 
 - *Rejected: never without being asked*, as [Codex][cx-spec] does. Reading can't break anything, and users who don't
@@ -374,7 +378,23 @@ Calculated from list prices, not measured. The task: 12 requests that read 40,00
 | 150,000 tokens | Sonnet 5.5 | $0.37 | $0.26 | $0.50 | $0.27 |
 | 10,000 tokens, a small task (4 requests, 5,000 tokens) | Sonnet 5.5 | $0.036 | $0.067 | $0.055 | $0.075 |
 
-So one sub-agent for a real search costs about the same at once, and less later. For a small task it costs nearly
+**Measured** on 2026-12-24 with real keys, on Flask's source (9,600 lines), in a thread that had just begun. "Three" is
+one message with three questions, so three sub-agents.
+
+| Question | Model | In the main thread | With sub-agents |
+| --- | --- | --- | --- |
+| One, across five files | DeepSeek Flash | $0.008 to $0.015, 17 to 31 s | $0.026, 31 s |
+| | Haiku 5.5 | $0.004 to $0.005, 17 to 21 s | $0.007 to $0.009, 31 to 36 s |
+| Three | DeepSeek Flash | $0.014 to $0.024, 24 to 52 s | $0.044 to $0.046, 39 to 56 s |
+| | Haiku 5.5 | $0.005 to $0.006, 27 to 29 s | $0.015, 38 to 39 s |
+| | Sonnet 5.5 | $0.056, 19 s | $0.22, 41 s |
+
+A sub-agent made 3 to 10 requests, fewer than the table above assumes, and cost about $0.01 with Flash, $0.005 with
+Haiku and $0.055 with Sonnet. In a fresh thread and a project of this size, sub-agents cost two to four times as much,
+and they aren't faster: models read several files in one reply anyway. What was calculated for a long thread wasn't
+measured. The gain is what stays out of the thread.
+
+So by calculation one sub-agent for a real search costs about the same at once, and less later. For a small task it costs nearly
 double. With Haiku as `explore`, the second row is $0.05. The danger is number, not size: Anthropic's systems with
 several agents used [about 15 times the tokens of a chat][a-multi].
 
@@ -443,8 +463,23 @@ Each works on its own. The first release is after step 3, the second after step 
 | 7 | The user's own, and `/agents` | Order of places; each field; a limit that can't be kept leaves the tool or the file out; missing key |
 | 8 | A page that looks like a thread, with `task.watch` | Attach in the middle; a slow client; the end while it is open |
 
-After step 2, and before the first release, the wording of the tool and of the prompt has to be tried on real threads:
-does the model use it when it should, and not for one `grep`? Scripts can't show that.
+**The wording was tried with real models** on 2026-12-24, on a copy of Flask's source. With the tool's description alone,
+no model started one for a broad question (0 of 9, in two versions). With the section in the system prompt:
+
+| Asked for | Expected | DeepSeek Flash | Haiku 5.5 | Sonnet 5.5 |
+| --- | --- | --- | --- | --- |
+| Three broad questions in one message | One for each | 3 of 3 | 2 of 2 | 1 of 1 |
+| One broad question | One | 1 of 4 | 3 of 3 | 0 of 1 (it read one file and was done) |
+| One name, one known file, a small change | None | 8 of 8 | 4 of 4 | 2 of 2 |
+| "Keep it cheap and quick" | `model` not set | 2 of 2 | 1 of 1 | |
+| "Use Haiku", "on deepseek-v4-pro", a line in `AGENTS.md` | That model | 4 of 4 | 2 of 2 | |
+| "Use a cheaper model" | A cheaper one | 2 of 2 | | 1 of 1 |
+| A name that doesn't exist | Nothing starts, the user is asked | 2 of 2 | 1 of 1 | 1 of 1 |
+
+Before the last change of the wording the wrong name was handled worse twice: the model said that it doesn't exist, and
+then went on with the thread's model, or searched itself. All waited by ending their reply, and none asked how far it is.
+Most then read again one to three files that matter, to check the report. Once Haiku named its own model without being
+asked, which changes nothing, and stopped a sub-agent after five seconds to start it again.
 
 Later, if there is a need: worktrees, talking to a sub-agent directly, a limit in dollars.
 

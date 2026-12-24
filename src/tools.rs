@@ -30,7 +30,9 @@ use serde_json::Value;
 use crate::llm::{Model, REGISTRY, Registry, ToolCall, ToolResult, ToolSpec};
 use crate::mcp;
 use crate::tasks::Tasks;
-pub use agent::{NAME as AGENT, parse as parse_agent, started as agent_started};
+pub use agent::{
+    GUIDE as AGENT_GUIDE, NAME as AGENT, parse as parse_agent, started as agent_started,
+};
 pub use bash::in_background;
 pub use risk::risk;
 
