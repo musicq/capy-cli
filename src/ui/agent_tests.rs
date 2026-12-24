@@ -345,9 +345,12 @@ fn a_fifth_is_refused_and_quitting_asks() {
     send(&mut app, "go");
     sees(&mut app, "Four run.");
     finish_turn(&mut app);
+    // Each has made its calls, which are looked for at the end
     until(&mut app, "all of them", |app| {
         round(app);
-        app.tasks.len() == 5
+        let agents = app.tasks.iter().filter_map(|task| task.agent.as_ref());
+        let writing = agents.filter(|agent| agent.doing.as_deref() == Some("writing"));
+        app.tasks.len() == 5 && writing.count() == 4
     });
     // Not started: it stays a call that failed, and folds with the one after it
     assert!(text(&mut app).contains("2 tool calls · agent, bash · 1 failed"));

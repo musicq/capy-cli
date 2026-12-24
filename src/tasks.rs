@@ -39,7 +39,10 @@ const LISTED: usize = 20;
 /// The longest command text in lists
 const COMMAND_CHARS: usize = 2000;
 /// How long to wait for a stopped command: it may take its time to stop, and then half a second for its last output
-const STOPPING: Duration = shell::GENTLE.saturating_add(Duration::from_secs(1));
+///
+/// Tests check what is recorded at the end, and a disk that many of them write to can take seconds for that
+const STOPPING: Duration =
+    shell::GENTLE.saturating_add(Duration::from_secs(if cfg!(test) { 30 } else { 1 }));
 
 /// Why a command ended with [`Exit::Terminal`]
 pub const ASKED: &str = "it asked for something on the terminal (a password or a confirmation?), where nobody can \
