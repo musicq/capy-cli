@@ -19,6 +19,7 @@ pub mod host;
 mod log;
 pub mod spawn;
 pub mod stop;
+mod token;
 pub mod upgrade;
 
 use std::io::Write;
@@ -172,12 +173,19 @@ struct Ready {
     config: session::Config,
     home: Home,
     lock: Arc<ThreadLock>,
-    listener: StdListener,
+    door: Door,
     files: RunFiles,
     times: Times,
     /// Switch to a newer version without being told
     follow: bool,
     resumed: Resumed,
+}
+
+/// Where clients come in
+struct Door {
+    listener: StdListener,
+    /// What they have to show
+    token: Option<String>,
 }
 
 /// Everything that can fail before the daemon is up. None: another process has the thread
@@ -258,6 +266,7 @@ fn prepare(args: &DaemonArgs) -> Result<Option<Ready>, String> {
         ..config
     }
     .sandboxed();
+    let token = token::required(&home).map_err(|e| e.to_string())?;
     let listener = match listener {
         Some(listener) => listener,
         None => files
@@ -268,7 +277,7 @@ fn prepare(args: &DaemonArgs) -> Result<Option<Ready>, String> {
         config,
         home,
         lock,
-        listener,
+        door: Door { listener, token },
         files,
         times: Times::from_env(args.exit_when_done),
         // One started for a single `capy -p` is gone before it matters
@@ -291,7 +300,7 @@ impl Ready {
             mut config,
             home,
             lock,
-            listener,
+            door,
             mut files,
             times,
             follow,
@@ -305,7 +314,7 @@ impl Ready {
             let mut connections = JoinSet::new();
             let upgrader = Upgrader::new(home, lock.clone(), follow, resumed.floor.take(), &times);
             let end = supervise(
-                listener,
+                door,
                 &session,
                 &mut files,
                 times,
@@ -343,7 +352,7 @@ impl Ready {
 /// Accept clients and keep the run file up to date until there is a reason to stop. The session has ended when this
 /// returns
 async fn supervise(
-    listener: StdListener,
+    Door { listener, token }: Door,
     session: &Handle,
     files: &mut RunFiles,
     times: Times,
@@ -407,7 +416,7 @@ async fn supervise(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => if is_ours(&stream) {
                     let upgrades = Some(upgrader.upgrades().clone());
-                    let options = conn::Options::socket(times.write, upgrades);
+                    let options = conn::Options::socket(times.write, upgrades, token.clone());
                     connections.spawn(conn::serve(stream, session.clone(), options));
                 },
                 Err(e) => {

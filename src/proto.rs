@@ -72,6 +72,9 @@ pub struct Hello {
     /// False: replay nothing. `capy -p` only wants what its own turn does
     #[serde(default = "yes")]
     pub replay: bool,
+    /// From a file that commands can't read. Only some systems need it (daemon/token.rs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 fn yes() -> bool {
@@ -106,6 +109,7 @@ impl Hello {
             capabilities: Vec::new(),
             resume_after: None,
             replay: true,
+            token: None,
         }
     }
 
@@ -205,6 +209,19 @@ impl Incompatible {
             busy,
             will_upgrade,
             message,
+        }
+    }
+
+    /// The client didn't show the token
+    pub fn without_token(ours: Range, busy: bool) -> Self {
+        Self {
+            protocol: ours,
+            daemon: DaemonInfo::this(),
+            busy,
+            will_upgrade: false,
+            message: "This client didn't show the token that capy keeps in its own folder. If it is an older capy, \
+                      restart it. A command in the sandbox isn't let in."
+                .to_string(),
         }
     }
 }

@@ -19,15 +19,19 @@ pub enum Group {
 }
 
 /// Those the user can name
-pub const GROUPS: &[Group] = &[
-    Group::Ssh,
-    Group::Gpg,
-    Group::Keychain,
-    Group::Gh,
-    Group::Docker,
-    Group::Clipboard,
-    Group::Apps,
-];
+pub const GROUPS: &[Group] = if cfg!(target_os = "macos") {
+    &[
+        Group::Ssh,
+        Group::Gpg,
+        Group::Keychain,
+        Group::Gh,
+        Group::Docker,
+        Group::Clipboard,
+        Group::Apps,
+    ]
+} else {
+    &[Group::Ssh, Group::Gpg, Group::Gh, Group::Docker]
+};
 
 /// What a group opens
 #[derive(Debug, Default)]
@@ -69,7 +73,7 @@ impl Group {
     /// Groups that come with it
     pub fn with(self) -> &'static [Group] {
         match self {
-            Self::Gh => &[Group::Keychain],
+            Self::Gh if cfg!(target_os = "macos") => &[Group::Keychain],
             _ => &[],
         }
     }
@@ -108,6 +112,10 @@ impl Group {
                 let host = host.and_then(|host| host.strip_prefix("unix://"));
                 opened.sockets.extend(host.map(PathBuf::from));
                 opened.sockets.push("/var/run/docker.sock".into());
+                if let Some(runtime) = &facts.runtime {
+                    opened.sockets.push(runtime.join("docker.sock"));
+                    opened.sockets.push(runtime.join("podman/podman.sock"));
+                }
                 for dir in [".docker/run", ".orbstack/run", ".colima", ".rd", ".lima"] {
                     opened.sockets.push(home.join(dir));
                 }
@@ -203,6 +211,12 @@ fn gpg(home: &Path, facts: &Facts, opened: &mut Opened) {
         opened.starts = found.rfind(|program| program.is_file());
     }
     opened.sockets.push(dir);
+    // Where Linux has the agent's socket. A program looks whether the folder is there
+    if let Some(runtime) = &facts.runtime {
+        let dir = runtime.join("gnupg");
+        opened.rules.push(Rule::open(&dir, false));
+        opened.sockets.push(dir);
+    }
 }
 
 /// Where the system has these programs, and where `PATH` finds them if a command can't replace them there

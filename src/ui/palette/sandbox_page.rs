@@ -144,7 +144,9 @@ impl SandboxPage {
             State::OffForGood => ("Off for good (~/.capy/sandbox.toml)", FILES.into()),
             State::Unavailable => {
                 let reason = info.reason.as_deref().unwrap_or("unknown reason");
-                ("Not available here", format!("{reason}. So {FILES}"))
+                let help = info.help.as_ref().map(|help| format!(". {help}"));
+                let help = help.unwrap_or_default();
+                ("Not available here", format!("{reason}. So {FILES}{help}"))
             }
         }
     }
@@ -200,6 +202,9 @@ impl SandboxPage {
                 n => format!("Not covered: the network, MCP servers ({n})"),
             },
         );
+        if let Some(help) = &self.info.help {
+            add(&mut below, help);
+        }
         (above, below)
     }
 

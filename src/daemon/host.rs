@@ -10,7 +10,7 @@ use tokio::net::UnixListener;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::files::RunFiles;
-use super::{FLUSH, Times, conn, is_ours};
+use super::{FLUSH, Times, conn, is_ours, token};
 use crate::paths::Home;
 use crate::session::Handle;
 use crate::thread::ThreadLock;
@@ -20,6 +20,7 @@ pub struct Hosted(JoinHandle<()>);
 
 /// Listen for clients of `session`, whose thread this process has locked. Inside a runtime only
 pub fn host(home: &Home, lock: Arc<ThreadLock>, session: Handle) -> io::Result<Hosted> {
+    let token = token::required(home)?;
     let mut files = RunFiles::claim(home, lock.id())?;
     let listener = files.listen()?;
     listener.set_nonblocking(true)?;
@@ -39,7 +40,7 @@ pub fn host(home: &Home, lock: Arc<ThreadLock>, session: Handle) -> io::Result<H
                 Ok(()) = changes.changed() => {}
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) if is_ours(&stream) => {
-                        let options = conn::Options::socket(write, None);
+                        let options = conn::Options::socket(write, None, token.clone());
                         connections.spawn(conn::serve(stream, session.clone(), options));
                     }
                     Ok(_) => {}

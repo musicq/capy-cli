@@ -800,7 +800,8 @@ exec "$real" "$@"
         let socket = self.info(id).unwrap()["socket"].clone();
         let mut stream = UnixStream::connect(socket.as_str().unwrap()).unwrap();
         let hello = json!({"capy": "hello", "protocol": {"min": 1, "max": 1},
-            "client": {"kind": "tui", "version": NEXT, "exe": exe}, "capabilities": []});
+            "client": {"kind": "tui", "version": NEXT, "exe": exe}, "capabilities": [],
+            "token": fs::read_to_string(self.home.join("run/token")).ok()});
         writeln!(stream, "{hello}").unwrap();
         stream
     }
@@ -836,7 +837,9 @@ fn a_tui_stays_while_its_daemon_is_upgraded() {
     for once in ["first", "One.", "second", "Two."] {
         assert_eq!(text.matches(once).count(), 1, "{once}: {text}");
     }
-    assert!(!text.contains("⚠"), "{text}");
+    // But for what a system without a sandbox says
+    let warned = text.replace("⚠ No sandbox", "");
+    assert!(!warned.contains("⚠"), "{text}");
     assert!(tui.quit().ends_with(&sandbox.command(&id)));
 }
 

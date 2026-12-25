@@ -40,7 +40,7 @@ impl Dial for Phone {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let (ours, theirs) = tokio::io::duplex(1 << 16);
-            let options = conn::Options::socket(Duration::from_secs(60), None);
+            let options = conn::Options::socket(Duration::from_secs(60), None, None);
             let session = self.0.session.lock().unwrap().clone();
             let serving = self.0.runtime.spawn(conn::serve(theirs, session, options));
             self.0.connections.lock().unwrap().push(serving);

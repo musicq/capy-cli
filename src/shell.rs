@@ -122,8 +122,10 @@ impl Shell {
         bash.current_dir(dir)
             .stdin(Stdio::null())
             .stdout(writer.try_clone().context("could not start bash")?)
-            .stderr(writer)
-            .process_group(0);
+            .stderr(writer);
+        if !command.plan.is_session() {
+            bash.process_group(0);
+        }
         let child = bash.spawn().context("could not start bash")?;
         // The command still has our copies of the writing end
         drop(bash);

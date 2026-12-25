@@ -123,6 +123,11 @@ impl Home {
         nested.unwrap_or_else(|| self.root.join("run"))
     }
 
+    /// What clients show to a thread's process where commands can reach its socket (daemon/token.rs)
+    pub fn token_file(&self) -> PathBuf {
+        self.root.join("run").join("token")
+    }
+
     /// Held with an exclusive lock by the thread's live owner (section 1.3)
     pub fn lock_file(&self, id: impl Display) -> PathBuf {
         self.run_dir().join(format!("{id}.lock"))

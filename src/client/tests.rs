@@ -84,7 +84,7 @@ async fn pump(
 fn pipe(session: &Handle, budget: Budget) -> DuplexStream {
     let (ours, near) = tokio::io::duplex(1 << 16);
     let (far, theirs) = tokio::io::duplex(1 << 16);
-    let options = conn::Options::socket(SOON, None);
+    let options = conn::Options::socket(SOON, None, None);
     tokio::spawn(conn::serve(theirs, session.clone(), options));
     tokio::spawn(async move {
         let (from_client, to_client) = tokio::io::split(near);

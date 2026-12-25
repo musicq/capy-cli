@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::hooks::Watch;
 use super::rules::Why;
@@ -229,6 +229,13 @@ pub fn about(plan: &Plan, command: &str, output: &str, failed: bool) -> Vec<Stri
             lines.push(closed_line(&closed));
         }
         lines.extend(own);
+        lines.extend(split(plan, output));
+        if output.contains("snap-confine") {
+            lines.push(format!(
+                "{START}programs that were installed with snap can't start in the sandbox. Use one that was installed \
+                 another way, or give the user the command to run in their own terminal.]"
+            ));
+        }
         if output
             .lines()
             .any(|line| line.contains("kill: ") && line.contains("Operation not permitted"))
@@ -275,7 +282,13 @@ const REFUSED: &[&str] = &[
     "eperm",
     "eacces",
     "os error 1)",
+    "os error 13)",
+    "read-only file system",
+    "erofs",
+    "os error 30)",
 ];
+/// And when closed files are missing for a command ([`Plan::hides_files`])
+const NOT_THERE: &[&str] = &["no such file or directory", "enoent", "os error 2)"];
 
 /// `guess`: when the errors name nothing, look at what the command names
 fn refused(plan: &Plan, command: &str, output: &str, guess: bool) -> Vec<Closed> {
@@ -292,6 +305,22 @@ fn refused(plan: &Plan, command: &str, output: &str, guess: bool) -> Vec<Closed>
             continue;
         }
         let lower = line.to_lowercase();
+        if plan.hides_files() && NOT_THERE.iter().any(|text| lower.contains(text)) {
+            // Only what is really there, or a place for something new
+            for path in paths_in(line) {
+                let new = WRITES.iter().any(|word| lower.contains(word)) || lower.contains("sh: ");
+                let real = plan
+                    .cwd
+                    .join(plan.under_home(&path).unwrap_or(path.clone()));
+                let is_there = |path: &Path| path.symlink_metadata().is_ok();
+                if !is_there(&real) && !(new && real.parent().is_some_and(is_there)) {
+                    continue;
+                }
+                let closed = closed_path(plan, &path, new);
+                found.extend(closed.filter(|closed| seen.insert(closed.shown.clone())));
+            }
+            continue;
+        }
         if !REFUSED.iter().any(|text| lower.contains(text)) {
             continue;
         }
@@ -335,6 +364,30 @@ fn refused(plan: &Plan, command: &str, output: &str, guess: bool) -> Vec<Closed>
     });
     found.truncate(NAMED);
     found
+}
+
+/// On Linux a folder with something closed in it isn't open as a whole ([`Plan::is_split`])
+fn split(plan: &Plan, output: &str) -> Option<String> {
+    if output.contains(".gnupg/.#lk") && plan.groups.contains(&Group::Gpg) {
+        return Some(format!(
+            "{START}gpg can't make its lock files on this system. `gpg --lock-never` works; for git, tell the user to \
+             put lock-never into ~/.gnupg/gpg.conf.]"
+        ));
+    }
+    let refused = |line: &&str| line.to_lowercase().contains("permission denied");
+    let mut paths = output.lines().filter(refused).flat_map(paths_in);
+    paths.find_map(|path| {
+        let path = plan.cwd.join(plan.under_home(&path).unwrap_or(path));
+        let is_new = path.symlink_metadata().is_err();
+        let dir = if is_new { path.parent()? } else { &path };
+        plan.is_split(dir, is_new).then(|| {
+            format!(
+                "{START}something in {} is closed, so on this system it can't be listed, and nothing new can be made \
+                 directly in it. Name what you need in it, or use a folder in it.]",
+                super::tilde(dir, plan.home.as_deref())
+            )
+        })
+    })
 }
 
 fn group_closed(plan: &Plan, group: Group) -> Closed {
@@ -437,6 +490,8 @@ fn closed_path(plan: &Plan, path: &str, writes: bool) -> Option<Closed> {
             && !plan.sockets.iter().any(|open| real.starts_with(open))
     };
     match plan.check(&path, true) {
+        // It was to be listed
+        Err(_) if !writes && plan.is_split(&real, false) => None,
         Err(closed) => (!real.starts_with("/dev")).then_some(closed),
         // Anyone may write there, but it leads to another program
         Ok(_) if is_socket() => Some(Closed {
@@ -493,6 +548,11 @@ fn own_sandbox(command: &str, output: &str) -> Option<String> {
     let refused = output.contains("sandbox_apply: Operation not permitted")
         || output.contains("sandbox initialization failed: Operation not permitted")
         || output.contains("sandbox_init") && output.contains("Operation not permitted");
+    // Chromium, and bubblewrap
+    let refused = refused
+        || output.contains("No usable sandbox!")
+        || output.contains("Failed to move to new namespace")
+        || output.contains("bwrap: ");
     if !refused {
         return None;
     }

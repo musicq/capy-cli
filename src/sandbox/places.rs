@@ -11,7 +11,15 @@ use super::{Facts, Group, project::Project};
 const OTHERS: &[&str] = if cfg!(target_os = "macos") {
     &["/Users", "/Volumes"]
 } else {
-    &["/home", "/root", "/media", "/mnt", "/run/media"]
+    // The last has the sockets of the user's other programs, one of which starts programs outside
+    &[
+        "/home",
+        "/root",
+        "/media",
+        "/mnt",
+        "/run/media",
+        "/run/user",
+    ]
 };
 
 /// In the home folder, for reading and writing. Links aren't followed: a command could have put one there
@@ -40,6 +48,65 @@ const CACHES: &[&str] = &[
     ".nuget/packages",
     ".pub-cache",
 ];
+
+/// Those of [`CACHES`] and in them that a tool makes when it is first used, by the program that is there then. In
+/// Linux only what exists can be opened, so capy makes them. The last ones are files
+#[cfg(target_os = "linux")]
+const MADE: &[(&str, &[&str])] = &[
+    ("sh", &[".cache"]),
+    ("cargo", &[".cargo/registry", ".cargo/git"]),
+    ("npm", &[".npm"]),
+    ("yarn", &[".yarn/berry"]),
+    ("pnpm", &[".local/share/pnpm/store"]),
+    ("bun", &[".bun/install/cache"]),
+    ("go", &["go/pkg", "go/bin"]),
+    ("mvn", &[".m2/repository"]),
+    (
+        "gradle",
+        &[
+            ".gradle/caches",
+            ".gradle/wrapper",
+            ".gradle/daemon",
+            ".gradle/native",
+        ],
+    ),
+    ("dotnet", &[".nuget/packages"]),
+    ("dart", &[".pub-cache"]),
+];
+#[cfg(target_os = "linux")]
+const MADE_FILES: &[(&str, &[&str])] = &[(
+    "cargo",
+    &[
+        ".cargo/.package-cache",
+        ".cargo/.package-cache-mutate",
+        ".cargo/.global-cache",
+    ],
+)];
+
+/// Make the caches of the tools that are installed
+#[cfg(target_os = "linux")]
+pub fn make_caches(facts: &Facts) {
+    let Some(home) = facts.homes.first().filter(|home| home.is_dir()) else {
+        return;
+    };
+    let is_there = |program: &str| facts.path.iter().any(|dir| dir.join(program).is_file());
+    for (_, dirs) in MADE.iter().filter(|(program, _)| is_there(program)) {
+        for dir in *dirs {
+            let dir = home.join(dir);
+            // As the tools make them. Through a link that a command put there it would be made elsewhere
+            let real = real(&dir).is_some_and(|real| real == dir);
+            if real && let Err(e) = std::fs::create_dir_all(&dir) {
+                tracing::debug!("no {}: {e}", dir.display());
+            }
+        }
+    }
+    for (_, files) in MADE_FILES.iter().filter(|(program, _)| is_there(program)) {
+        for file in *files {
+            // Fails when it is there, or a link
+            let _ = std::fs::File::create_new(home.join(file));
+        }
+    }
+}
 
 /// In a cache, but not one
 const CLOSED_IN_CACHES: &[&str] = &[
@@ -93,6 +160,11 @@ const TOOLS: &[&str] = &[
     ".elan",
     ".juliaup",
     ".dotnet",
+    ".nix-profile",
+    ".local/state/nix",
+    ".fonts",
+    ".local/share/fonts",
+    ".config/fontconfig",
     ".gitconfig",
     ".config/git",
     ".terminfo",
@@ -218,6 +290,11 @@ impl Places {
             tools.extend([".agents/skills", ".claude/skills"].map(|dir| home.join(dir)));
         }
         tools.extend(facts.tools.iter().cloned());
+        if cfg!(target_os = "linux") {
+            tools.push("/home/linuxbrew/.linuxbrew".into());
+            // On WSL it leads to a folder below `/mnt`
+            tools.extend(Path::new("/etc/resolv.conf").canonicalize());
+        }
         let mut installs = Vec::new();
         for dir in &facts.path {
             let Some(real) = real_unless_planted(dir, &writable) else {

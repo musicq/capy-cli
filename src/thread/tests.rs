@@ -1082,7 +1082,8 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             collect_files(&path, out);
-        } else {
+        // Empty, and nobody can read it: bubblewrap puts it over closed files
+        } else if !path.ends_with("run/closed") {
             out.push(path);
         }
     }

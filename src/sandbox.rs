@@ -6,12 +6,16 @@
 //!
 //! [`Sandbox`] is a session's handle. For each call it makes a [`Plan`], which holds the rules as they are at that
 //! moment. The file tools ask the plan ([`Plan::check`], files.rs), and a command runs in the system's sandbox, whose
-//! profile is made from the same rules (macos.rs). Linux has none yet: there everything is as if it were switched off.
+//! profile is made from the same rules (macos.rs, linux.rs). Where the system has none, only the file tools and the
+//! environment follow them.
 
 pub mod env;
 pub mod files;
 pub mod groups;
 pub mod hooks;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
 pub mod macos;
 pub mod notes;
 pub mod places;
@@ -82,6 +86,9 @@ pub struct Info {
     /// Why there is none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What isn't covered on this system, or what would help
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
     /// The project's folder. None: there is no project
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -120,6 +127,8 @@ pub struct Facts {
     /// `$DOCKER_HOST`
     pub docker: Option<String>,
     pub ssh_agent: Option<PathBuf>,
+    /// `$XDG_RUNTIME_DIR`, where programs of Linux have their sockets
+    pub runtime: Option<PathBuf>,
     /// More folders of tools: `$RUSTUP_HOME`, and the user's skills
     pub tools: Vec<PathBuf>,
     /// The variables with the keys that capy itself uses
@@ -154,6 +163,7 @@ impl Facts {
             gnupg: path("GNUPGHOME"),
             docker: std::env::var("DOCKER_HOST").ok(),
             ssh_agent: path(env::SSH_AGENT),
+            runtime: path("XDG_RUNTIME_DIR"),
             tools: path("RUSTUP_HOME").into_iter().collect(),
             own_keys,
         }
@@ -174,17 +184,70 @@ fn account_home() -> Option<PathBuf> {
 /// Whether the system can close anything
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum System {
-    Works,
+    Works(Way),
     /// capy runs in a sandbox itself, and there can't be one in another. The file tools and the environment still
     /// follow the rules
     Inside,
-    /// Everything is as without a sandbox
-    None(&'static str),
+    /// The same, but commands reach everything
+    None {
+        reason: &'static str,
+        help: Option<&'static str>,
+    },
 }
 
-const NOT_YET: &str = "capy has none for this system yet";
-const FAILED: &str = "sandbox-exec, which capy needs for it, doesn't work on this system";
+/// How the system holds commands
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    #[cfg(target_os = "macos")]
+    Seatbelt,
+    #[cfg(target_os = "linux")]
+    Linux(linux::Way),
+    /// Not at all, but everything says that it does
+    #[cfg(test)]
+    Pretended,
+}
+
 const INSIDE: &str = "capy already runs inside one";
+/// Sockets of other programs stay open
+#[cfg(target_os = "linux")]
+const WEAK: &str = "Not covered: sockets of other programs, such as Docker's. Linux closes them from version 7.1 on, and \
+                    bubblewrap does on any";
+
+/// What this system has
+fn system() -> System {
+    #[cfg(target_os = "macos")]
+    return match macos::works() {
+        Ok(()) => System::Works(Way::Seatbelt),
+        Err(macos::Broken::Inside) => System::Inside,
+        Err(macos::Broken::Failed) => System::None {
+            reason: "sandbox-exec, which capy needs for it, doesn't work on this system",
+            help: None,
+        },
+    };
+    #[cfg(target_os = "linux")]
+    return match linux::find() {
+        Ok(way) => System::Works(Way::Linux(way)),
+        Err(missing) => System::None {
+            reason: missing.reason,
+            help: Some(missing.help),
+        },
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    System::None {
+        reason: "capy has none for this system",
+        help: None,
+    }
+}
+
+/// Whether commands may be able to connect to capy's sockets, so that whoever does has to show that it can read capy's
+/// files. Also with bubblewrap: a thread that started before it was installed may still be there without it
+pub fn needs_token() -> bool {
+    #[cfg(target_os = "linux")]
+    return linux::find()
+        .is_ok_and(|way| !matches!(way, linux::Way::Landlock(_)) || !way.covers_sockets());
+    #[cfg(not(target_os = "linux"))]
+    false
+}
 
 /// A session's sandbox. Clones share what is open
 #[derive(Clone)]
@@ -238,15 +301,21 @@ impl Sandbox {
 
     /// The sandbox for a thread in `cwd`, as far as this system has one
     pub fn new(cwd: &Path, facts: Facts) -> Self {
-        let system = match cfg!(target_os = "macos") {
-            false => System::None(NOT_YET),
-            true => match macos::works() {
-                Ok(()) => System::Works,
-                Err(macos::Broken::Inside) => System::Inside,
-                Err(macos::Broken::Failed) => System::None(FAILED),
-            },
-        };
-        Self::with_system(cwd, facts, system)
+        Self::with_system(cwd, facts, system())
+    }
+
+    /// Held in this way, which has to work here
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn by(way: linux::Way, cwd: &Path, facts: Facts) -> Self {
+        Self::with_system(cwd, facts, System::Works(Way::Linux(way)))
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn way(&self) -> Option<linux::Way> {
+        match self.inner.as_ref()?.system {
+            System::Works(Way::Linux(way)) => Some(way),
+            _ => None,
+        }
     }
 
     /// The rules without the system's part, on every system
@@ -258,11 +327,15 @@ impl Sandbox {
     /// As one that works, on every system. Nothing may be run in it
     #[cfg(test)]
     pub fn pretended(cwd: &Path, facts: Facts) -> Self {
-        Self::with_system(cwd, facts, System::Works)
+        Self::with_system(cwd, facts, System::Works(Way::Pretended))
     }
 
     fn with_system(cwd: &Path, facts: Facts, system: System) -> Self {
         let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        #[cfg(target_os = "linux")]
+        if matches!(system, System::Works(_)) {
+            places::make_caches(&facts);
+        }
         let project = project::find(&cwd, &facts.homes);
         let places = Places::new(&facts, project.as_ref());
         Self {
@@ -321,10 +394,9 @@ impl Sandbox {
             return Mode::Off;
         };
         match inner.system {
-            System::None(_) => Mode::Off,
             _ if state.off_once || !state.on.unwrap_or(settings.enabled) => Mode::Off,
-            System::Inside => Mode::Rules,
-            System::Works => Mode::Full,
+            System::Inside | System::None { .. } => Mode::Rules,
+            System::Works(_) => Mode::Full,
         }
     }
 
@@ -336,17 +408,24 @@ impl Sandbox {
             ((state.off_once, state.on), state.openings.clone())
         };
         let (state, reason) = match inner.system {
-            System::None(why) => (State::Unavailable, Some(why.to_string())),
+            System::None { reason, .. } => (State::Unavailable, Some(reason.to_string())),
             _ if off_once || on == Some(false) => (State::Off, None),
             _ if on.is_none() && !settings.enabled => (State::OffForGood, None),
             System::Inside => (State::Unavailable, Some(INSIDE.to_string())),
-            System::Works => (State::On, None),
+            System::Works(_) => (State::On, None),
+        };
+        let help = match inner.system {
+            System::None { help, .. } => help,
+            #[cfg(target_os = "linux")]
+            System::Works(Way::Linux(way)) if !way.covers_sockets() => Some(WEAK),
+            _ => None,
         };
         let mut all = open;
         all.extend(self.lasting(&settings));
         Some(Info {
             state,
             reason,
+            help: help.map(str::to_string),
             project: inner.project.as_ref().map(|p| self.shown(&p.root)),
             open: all,
             problem: settings.problem,
@@ -514,6 +593,21 @@ impl Sandbox {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// Something that a command is to make. Linux can only open what is there. The error says what to do
+    pub fn must_exist(&self, what: &What) -> Result<(), String> {
+        let What::Path(path) = what else {
+            return Ok(());
+        };
+        if !cfg!(target_os = "linux") || !self.is_on() || path.symlink_metadata().is_ok() {
+            return Ok(());
+        }
+        Err(format!(
+            "there is no {} yet, and on Linux only what exists can be opened for commands. Open the folder it goes into, \
+             or make it first",
+            self.shown(path)
+        ))
     }
 
     /// The home folder would be open, and everything in it but keys
@@ -690,21 +784,16 @@ impl Sandbox {
     /// A command of capy's own that looks at the project, such as `git status`: `.git/config` can name programs that it
     /// starts
     pub fn quiet_command(cwd: &Path, program: &str) -> std::process::Command {
-        let plain = || std::process::Command::new(program);
         // Where nothing is closed, nothing has to be found out
-        if !cfg!(target_os = "macos") || macos::works().is_err() {
-            return plain();
+        if !matches!(system(), System::Works(_)) {
+            return std::process::Command::new(program);
         }
-        let Some(home) = crate::paths::Home::from_env() else {
-            return plain();
-        };
-        let sandbox = Self::new(cwd, Facts::from_env(&home, Vec::new()));
-        let Some(profile) = sandbox.plan().profile() else {
-            return plain();
-        };
-        let mut command = std::process::Command::new(macos::PROGRAM);
-        command.arg("-p").arg(profile).arg(program);
-        command
+        match crate::paths::Home::from_env() {
+            Some(home) => Self::new(cwd, Facts::from_env(&home, Vec::new()))
+                .plan()
+                .command(program),
+            None => std::process::Command::new(program),
+        }
     }
 }
 
@@ -751,11 +840,14 @@ enum Mode {
 #[derive(Debug, Clone)]
 pub struct Plan {
     mode: Mode,
+    way: Option<Way>,
     rules: Vec<Rule>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     keys: Vec<Keys>,
     sockets: Vec<PathBuf>,
     no_sockets: Vec<PathBuf>,
     pinned: Vec<PathBuf>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     above: Vec<PathBuf>,
     groups: Vec<Group>,
     /// `gpgconf`, when commands may use gpg
@@ -786,6 +878,7 @@ impl Plan {
     pub fn none() -> Self {
         Self {
             mode: Mode::Off,
+            way: None,
             rules: Vec::new(),
             keys: Vec::new(),
             sockets: Vec::new(),
@@ -915,6 +1008,10 @@ impl Plan {
         pinned.dedup();
         Self {
             mode,
+            way: match inner.system {
+                System::Works(way) if mode == Mode::Full => Some(way),
+                _ => None,
+            },
             rules,
             keys,
             sockets,
@@ -1004,20 +1101,81 @@ impl Plan {
             && self.decide(path, true).is_ok()
     }
 
-    /// The profile for the system's sandbox. None: commands run as they are
-    pub fn profile(&self) -> Option<String> {
-        self.is_on().then(|| {
-            let profile = macos::Profile {
-                rules: &self.rules,
-                sockets: &self.sockets,
-                no_sockets: &self.no_sockets,
-                keys: &self.keys,
-                pinned: &self.pinned,
-                above: &self.above,
-                groups: &self.groups,
-            };
-            profile.text()
-        })
+    /// The profile for the sandbox of macOS
+    #[cfg(target_os = "macos")]
+    fn profile(&self) -> String {
+        let profile = macos::Profile {
+            rules: &self.rules,
+            sockets: &self.sockets,
+            no_sockets: &self.no_sockets,
+            keys: &self.keys,
+            pinned: &self.pinned,
+            above: &self.above,
+            groups: &self.groups,
+        };
+        profile.text()
+    }
+
+    /// `program`, in the system's sandbox if there is one
+    pub fn command(&self, program: &str) -> std::process::Command {
+        match self.way {
+            None => std::process::Command::new(program),
+            #[cfg(test)]
+            Some(Way::Pretended) => std::process::Command::new(program),
+            #[cfg(target_os = "macos")]
+            Some(Way::Seatbelt) => {
+                let mut command = std::process::Command::new(macos::PROGRAM);
+                command.arg("-p").arg(self.profile()).arg(program);
+                command
+            }
+            #[cfg(target_os = "linux")]
+            Some(Way::Linux(way)) => {
+                // Landlock needs none
+                let capy = self
+                    .no_sockets
+                    .first()
+                    .filter(|_| way == linux::Way::Bubblewrap);
+                let closed_file = capy.and_then(|capy| linux::closed_file(capy));
+                let reach = linux::Reach {
+                    rules: &self.rules,
+                    sockets: &self.sockets,
+                    no_sockets: &self.no_sockets,
+                    pinned: &self.pinned,
+                    temps: &self.temps,
+                    closed_file: closed_file.as_deref(),
+                };
+                way.command(&reach, program.as_ref())
+            }
+        }
+    }
+
+    /// Closed files are missing for commands, and not refused
+    pub fn hides_files(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return matches!(self.way, Some(Way::Linux(linux::Way::Bubblewrap)));
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// Whether this folder is open by the rules, but for commands only what is in it: with Landlock, when something in it
+    /// is closed
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn is_split(&self, dir: &Path, write: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        return match self.way {
+            Some(Way::Linux(way)) => dir.is_dir() && linux::is_split(way, &self.rules, dir, write),
+            _ => false,
+        };
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// Commands get a session of their own, which is a process group too
+    pub fn is_session(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return matches!(self.way, Some(Way::Linux(_)));
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// Before a command that may sign: start gpg's agent if it doesn't run. It holds the keys, and outside the sandbox
@@ -1035,14 +1193,7 @@ impl Plan {
 
     /// `bash -c command`, in the sandbox if there is one
     pub fn bash(&self, command: &str) -> tokio::process::Command {
-        let mut bash = match self.profile() {
-            Some(profile) => {
-                let mut bash = tokio::process::Command::new(macos::PROGRAM);
-                bash.arg("-p").arg(profile).arg("bash");
-                bash
-            }
-            None => tokio::process::Command::new("bash"),
-        };
+        let mut bash = tokio::process::Command::from(self.command("bash"));
         bash.arg("-c").arg(command);
         for name in &self.hidden {
             bash.env_remove(name);

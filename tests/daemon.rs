@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "daemon/sandboxed.rs"]
 mod sandboxed;
 #[path = "daemon/upgrade.rs"]
@@ -107,13 +107,18 @@ impl Sandbox {
         serde_json::from_slice(&fs::read(self.run_file(id, "json")).ok()?).ok()
     }
 
+    /// What clients have to show on some systems
+    fn token(&self) -> Option<String> {
+        fs::read_to_string(self.home.join("run/token")).ok()
+    }
+
     fn connect(&self, id: &str) -> Raw {
         let socket = wait_for("the daemon's socket", || {
             let info = self.info(id)?;
             let socket = info["socket"].as_str().unwrap().to_string();
             UnixStream::connect(socket).ok()
         });
-        Raw::new(socket)
+        Raw::new(socket, self.token())
     }
 
     /// Connect and read up to `synced`
@@ -227,16 +232,19 @@ struct Raw {
     next_id: u64,
     /// Events that came before the reply to a request, still to be read
     early: VecDeque<Value>,
+    /// From capy's folder, if this system needs one
+    token: Option<String>,
 }
 
 impl Raw {
-    fn new(socket: UnixStream) -> Self {
+    fn new(socket: UnixStream, token: Option<String>) -> Self {
         socket.set_read_timeout(Some(SOON)).unwrap();
         socket.set_write_timeout(Some(SOON)).unwrap();
         Self {
             reader: BufReader::new(socket),
             next_id: 1,
             early: VecDeque::new(),
+            token,
         }
     }
 
@@ -280,7 +288,7 @@ impl Raw {
 
     fn hello(&mut self, more: Value) -> Value {
         let mut hello = json!({"capy": "hello", "protocol": {"min": 1, "max": 1},
-            "client": {"kind": "tui", "version": "0.1.0"}, "capabilities": ["approvals"]});
+            "client": {"kind": "tui", "version": "0.1.0"}, "capabilities": ["approvals"], "token": self.token});
         for (key, value) in more.as_object().unwrap() {
             hello[key] = value.clone();
         }
@@ -934,7 +942,9 @@ fn print_mode_says_the_same_with_and_without_a_daemon() {
     for file in files {
         let path = file.unwrap().path();
         assert!(
-            path.extension().is_some_and(|ext| ext == "lock"),
+            // The last two are for the sandbox of some systems
+            path.extension().is_some_and(|ext| ext == "lock")
+                || ["token", "closed"].iter().any(|name| path.ends_with(name)),
             "{path:?}"
         );
     }

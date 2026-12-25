@@ -246,8 +246,14 @@ fn a_busy_server_is_asked_again_and_stderr_says_so() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
+    let said = String::from_utf8(output.stderr).unwrap();
+    // On a system without a sandbox that comes first
+    let said: String = said
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("capy: warning: No sandbox"))
+        .collect();
     assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
+        said,
         "capy: test is overloaded; next try in 2 s (1 of 10)\n\
          capy: test is overloaded; next try in 2 s (2 of 10)\n"
     );
@@ -506,5 +512,13 @@ fn persist_false_keeps_no_thread() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(result.get("thread_id").is_none(), "{result}");
     assert!(!sandbox.home.join(".capy/threads").exists());
-    assert!(!sandbox.home.join(".capy/run").exists());
+    // Nothing of the thread: at most what the sandbox of some systems needs
+    let run = std::fs::read_dir(sandbox.home.join(".capy/run"));
+    for file in run.into_iter().flatten().flatten() {
+        assert!(
+            ["token", "closed"]
+                .iter()
+                .any(|name| file.file_name() == *name)
+        );
+    }
 }

@@ -18,6 +18,7 @@ use tokio::time::Instant;
 
 use super::EXIT_TAKEN;
 use super::files::RunInfo;
+use super::token;
 use crate::client::{self, Client, ConnectError, Connection, Dial, Dialling};
 use crate::paths::Home;
 use crate::proto::Hello;
@@ -314,7 +315,11 @@ async fn attempt(home: &Home, id: ThreadId, hello: &Hello) -> Result<Option<Conn
         // Already closed again
         Err(_) => return Ok(None),
     }
-    match client::handshake(stream, hello).await {
+    let hello = Hello {
+        token: token::read(home),
+        ..hello.clone()
+    };
+    match client::handshake(stream, &hello).await {
         Ok(connection) => Ok(Some(connection)),
         Err(ConnectError::Closed) => Ok(None),
         Err(ConnectError::Incompatible {

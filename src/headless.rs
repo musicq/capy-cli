@@ -231,9 +231,9 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             opening.what = shown(&opening.what);
         }
         self.stream(&Event::Sandbox { state, open: &open });
-        // Why there is none on this system is among the warnings, and on one that never had any it is no news
+        // Why there is none on this system is among the warnings
         let is_off = matches!(state, State::Off | State::OffForGood);
-        if is_off || (info.is_none() && cfg!(target_os = "macos")) {
+        if is_off || info.is_none() {
             let _ = writeln!(
                 self.err,
                 "capy: warning: no sandbox, commands can reach all your files"

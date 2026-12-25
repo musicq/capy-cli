@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::error::TryRecvError;
 
+use super::token;
 use super::upgrade::{self, Upgrades};
 use crate::proto::{
     self, CAPABILITIES, DaemonInfo, FrameReader, FromClient, FromDaemon, Hello, Incompatible,
@@ -40,6 +41,8 @@ pub struct Options {
     pub write_timeout: Option<Duration>,
     /// Where a daemon hears which versions its clients have. None: this process can't be upgraded
     pub upgrades: Option<Upgrades>,
+    /// What the client has to show (token.rs)
+    pub token: Option<String>,
 }
 
 impl Options {
@@ -50,16 +53,22 @@ impl Options {
             queue: tokio::sync::Semaphore::MAX_PERMITS,
             write_timeout: None,
             upgrades: None,
+            token: None,
         }
     }
 
     /// A client on a socket
-    pub fn socket(write_timeout: Duration, upgrades: Option<Upgrades>) -> Self {
+    pub fn socket(
+        write_timeout: Duration,
+        upgrades: Option<Upgrades>,
+        token: Option<String>,
+    ) -> Self {
         Self {
             protocol: PROTOCOL,
             queue: QUEUE,
             write_timeout: Some(write_timeout),
             upgrades,
+            token,
         }
     }
 }
@@ -91,6 +100,17 @@ where
         clean(&hello.client.kind),
         clean(&hello.client.version)
     );
+    // Before anything a client can cause: a daemon would also become the version of one that is refused
+    if let Some(token) = &options.token
+        && !token::is_right(token, hello.token.as_deref())
+    {
+        tracing::warn!("{who}: without the token");
+        let busy = session.status().borrow().state != State::Idle;
+        let refusal = Incompatible::without_token(options.protocol, busy);
+        out.push(proto::encode(&FromDaemon::Incompatible(refusal)));
+        let _ = out.flush().await;
+        return;
+    }
     let Some(protocol) = options.protocol.common(hello.protocol) else {
         tracing::warn!("{who}: no common protocol version ({:?})", hello.protocol);
         let busy = session.status().borrow().state != State::Idle;

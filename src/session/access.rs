@@ -90,10 +90,12 @@ impl Session {
             State::Unavailable if self.sandbox.is_inside_another() => {
                 warnings.push("No sandbox of its own: capy already runs inside one".to_string());
             }
-            State::Unavailable if cfg!(target_os = "macos") => {
+            State::Unavailable => {
                 let reason = info.reason.unwrap_or_default();
+                let help = info.help.map(|help| format!(". {help}"));
                 warnings.push(format!(
-                    "⚠ No sandbox: {reason}. Commands can reach all your files"
+                    "⚠ No sandbox: {reason}. Commands can reach all your files{}",
+                    help.unwrap_or_default()
                 ));
             }
             _ => {}
@@ -200,6 +202,12 @@ impl Session {
             // If the agent has gone, nobody needs the answer
             Err(answer) => return drop(reply.send(answer)),
         };
+        // The file tools can make a file themselves
+        if call.name == tools::ACCESS
+            && let Err(why) = self.sandbox.must_exist(&what)
+        {
+            return drop(reply.send(Err(why)));
+        }
         self.next_approval += 1;
         let shown = self.sandbox.show(&what);
         let write = request.write && matches!(what, What::Path(_));
@@ -331,6 +339,7 @@ impl Session {
             What::Path(path) if path.symlink_metadata().is_err() && !write => {
                 return Err(refuse(format!("There is no {shown}")));
             }
+            What::Path(_) if write => self.sandbox.must_exist(&what).map_err(refuse)?,
             What::Variable(name) if std::env::var_os(name).is_none() => {
                 return Err(refuse(format!(
                     "{shown} isn't set in the environment that capy was started in"
@@ -437,6 +446,7 @@ impl Session {
             self.sandbox
                 .may_open(&what, opening.write)
                 .map_err(refuse)?;
+            self.sandbox.must_exist(&what).map_err(refuse)?;
             all.push((what, opening.write));
         }
         if no_sandbox {

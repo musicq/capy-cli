@@ -445,7 +445,8 @@ async fn the_other_requests_answer_as_documented() {
         json!({"reason": "shutdown", "reconnect": false})
     );
     assert_eq!(raw.next().await, None);
-    assert!(session.is_closed());
+    // The connection may be gone a moment earlier
+    tokio::time::timeout(SOON, session.ended()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -790,4 +791,27 @@ async fn an_unattended_session_ends_only_when_nobody_is_there() {
         "client": {"kind": "tui", "version": "0"}}))
         .await;
     assert_eq!(raw.next().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_the_token_learns_and_changes_nothing() {
+    let session = session(&[]);
+    let options = || Options {
+        token: Some("right".to_string()),
+        ..Options::embedded()
+    };
+    for more in [json!({}), json!({"token": "wrong"}), json!({"token": ""})] {
+        let mut raw = Raw::open(&session, options(), 1 << 20);
+        let answer = raw.hello(more).await;
+        assert_eq!(answer["capy"], "incompatible", "{answer}");
+        assert_eq!(answer["will_upgrade"], false);
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains("restart it"), "{message}");
+        assert_eq!(answer["thread"], Value::Null);
+        assert_eq!(raw.next().await, None);
+    }
+    assert_eq!(session.status().borrow().clients, 0);
+    let mut raw = Raw::open(&session, options(), 1 << 20);
+    let answer = raw.hello(json!({"token": "right"})).await;
+    assert_eq!(answer["capy"], "welcome", "{answer}");
 }

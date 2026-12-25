@@ -182,8 +182,8 @@ fn an_idle_daemon_becomes_the_version_of_its_client_in_the_same_process() {
 #[test]
 fn a_running_turn_finishes_before_the_switch() {
     let sandbox = Sandbox::new(&[]);
-    let [streaming, sleeping] = [sandbox.path("streaming"), sandbox.path("sleeping")];
-    let done = sandbox.path("slept");
+    let streaming = sandbox.path("streaming");
+    let [sleeping, done] = ["sleeping", "slept"].map(|name| sandbox.work.join(name));
     let command = format!(
         "touch {}; sleep 1; echo slept | tee {}",
         sleeping.display(),
@@ -304,9 +304,10 @@ fn messages_sent_around_switches_arrive_once() {
     let socket = sandbox.run_file(&id, "sock");
     // Connecting is never refused, whatever the daemon is doing
     let connect = || {
-        let mut raw = Raw::new(UnixStream::connect(&socket).unwrap());
+        let mut raw = Raw::new(UnixStream::connect(&socket).unwrap(), sandbox.token());
         raw.line(json!({"capy": "hello", "protocol": {"min": 1, "max": 1},
-            "client": {"kind": "tui", "version": NOW}, "capabilities": ["approvals"]}));
+            "client": {"kind": "tui", "version": NOW}, "capabilities": ["approvals"],
+            "token": sandbox.token()}));
         raw
     };
     let mut raw = connect();
@@ -543,7 +544,7 @@ fn a_failed_exec_leaves_the_daemon_serving() {
     for _ in 0..20 {
         let mut gone = sandbox.connect(&id);
         gone.line(json!({"capy": "hello", "protocol": {"min": 1, "max": 1},
-            "client": {"kind": "tui", "version": NOW}}));
+            "client": {"kind": "tui", "version": NOW}, "token": sandbox.token()}));
     }
     raw.call("ping", json!({}));
 }
