@@ -21,6 +21,7 @@ mod tasks;
 mod thread;
 mod tools;
 mod ui;
+mod undo;
 mod update;
 
 use std::io::{self, IsTerminal};

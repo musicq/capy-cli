@@ -31,6 +31,7 @@ use crate::sandbox::Opening;
 use crate::session::EndReason;
 use crate::skills::{Skill, SkillSource};
 use crate::tasks::TaskInfo;
+use crate::undo::{Change, FileStep};
 
 /// The journal format this capy writes and the highest it reads
 pub const FORMAT: u32 = 1;
@@ -148,7 +149,13 @@ pub enum RecordBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
     },
-    /// The user took back this turn and what came after it (docs/design/undo.md)
+    /// What a file tool or a command did to files (docs/design/undo.md)
+    FileStep(FileStep),
+    /// An undo is about to bring these files back
+    UndoStarted(UndoFiles),
+    /// It didn't get to its end. This is as far as it came
+    UndoStopped(UndoFiles),
+    /// The user took back this turn and what came after it
     TurnsUndone(TurnsUndone),
     /// And put it back
     TurnsRedone(TurnsRedone),
@@ -170,7 +177,10 @@ impl RecordBody {
             RecordBody::UserMessage(m) => Some(m.turn),
             RecordBody::ToolResult(r) => Some(r.turn),
             RecordBody::Compaction(c) => Some(c.turn),
+            RecordBody::FileStep(step) => Some(step.turn),
             RecordBody::ThreadStarted(_)
+            | RecordBody::UndoStarted(_)
+            | RecordBody::UndoStopped(_)
             | RecordBody::TurnsUndone(_)
             | RecordBody::TurnsRedone(_)
             | RecordBody::ModelChanged { .. }
@@ -292,6 +302,15 @@ pub struct TurnsUndone {
     pub token: String,
     #[serde(flatten)]
     pub did: Did,
+    /// What it did to them, as a step like others
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Change>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UndoFiles {
+    #[serde(default)]
+    pub files: Vec<Change>,
 }
 
 /// `undone`: the seq of the `turns_undone` that doesn't count any more
@@ -302,6 +321,8 @@ pub struct TurnsRedone {
     pub shown: String,
     #[serde(flatten)]
     pub did: Did,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Change>,
 }
 
 /// What an undo did to the files
@@ -1059,7 +1080,9 @@ impl Journal {
             RecordBody::ModelChanged { .. } => {
                 let _ = self.write_meta();
             }
-            RecordBody::TurnsUndone(_) | RecordBody::TurnsRedone(_) => self.sync()?,
+            RecordBody::UndoStarted(_)
+            | RecordBody::TurnsUndone(_)
+            | RecordBody::TurnsRedone(_) => self.sync()?,
             RecordBody::UserMessage(_) if first_message => {
                 let _ = self.write_meta();
             }

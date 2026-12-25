@@ -113,6 +113,11 @@ impl Home {
         self.thread_dir(id).join("tasks")
     }
 
+    /// What `/undo` needs to bring files back
+    pub fn undo_dir(&self, id: impl Display) -> PathBuf {
+        self.thread_dir(id).join("undo")
+    }
+
     /// The thread's sub-agents, each in a folder with its number
     pub fn agents_dir(&self, id: impl Display) -> PathBuf {
         self.thread_dir(id).join("agents")

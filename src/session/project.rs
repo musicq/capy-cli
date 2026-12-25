@@ -169,6 +169,10 @@ impl Projector {
             RecordBody::TaskEnded(task) => Event::TaskEnded { task: task.clone() },
             RecordBody::AgentStarted(task) => Event::TaskStarted { task: task.clone() },
             RecordBody::AgentEnded { task, .. } => Event::TaskEnded { task: task.clone() },
+            // What /undo needs. Clients hear of it when they ask
+            RecordBody::FileStep(_) | RecordBody::UndoStarted(_) | RecordBody::UndoStopped(_) => {
+                return None;
+            }
             RecordBody::TurnsUndone(undone) => Event::TurnsUndone {
                 turn: undone.turn,
                 shown: undone.shown.clone(),

@@ -33,6 +33,7 @@ use crate::llm::{Model, REGISTRY, Registry, ToolCall, ToolResult, ToolSpec};
 use crate::mcp;
 use crate::sandbox::{Closed, Plan, Sandbox, hooks, notes};
 use crate::tasks::Tasks;
+use crate::undo::recorder::Steps;
 pub use access::{
     Request as AccessRequest, TOOL as ACCESS, for_file, parse as parse_access,
     reason as access_reason,
@@ -56,6 +57,8 @@ pub struct Host {
     pub agent: Option<String>,
     /// What the tools can reach
     pub sandbox: Sandbox,
+    /// Who records what the tools do to files, for `/undo`. None: nobody
+    pub steps: Option<Steps>,
 }
 
 /// Which tools a conversation has. Only these are offered, and only these run
@@ -98,6 +101,7 @@ impl Host {
             kit: Kit::Full(&REGISTRY, REGISTRY.startup()),
             agent: None,
             sandbox: Sandbox::none(),
+            steps: None,
         };
         (host, news)
     }
@@ -201,19 +205,7 @@ pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
         "ls" => ls::run(&call.arguments, plan).await,
         "glob" => glob::run(&call.arguments, plan).await,
         "grep" => grep::run(&call.arguments, plan).await,
-        "edit_file" | "write_file" => {
-            let hooks = hooks::Watch::new(plan);
-            let done = match call.name.as_str() {
-                "edit_file" => edit_file::run(&call.arguments, plan).await,
-                _ => write_file::run(&call.arguments, plan).await,
-            };
-            let notes = notes::changed(&hooks);
-            done.map(|done| {
-                notes
-                    .iter()
-                    .fold(done, |text, note| notes::added(text, note))
-            })
-        }
+        "edit_file" | "write_file" => change_file(call, host, plan).await,
         "bash" => bash::run(call, host, plan).await,
         "task" => task::run(&call.arguments, host).await,
         "web_search" | "web_fetch" => match &REGISTRY.web {
@@ -255,6 +247,35 @@ fn from_home<'a>(call: &'a ToolCall, plan: &Plan) -> Cow<'a, ToolCall> {
     let mut call = call.clone();
     call.arguments["path"] = path.into();
     Cow::Owned(call)
+}
+
+/// Run a tool that changes a file, and record that. The user may stop the agent at any moment: once the step has begun it
+/// goes on to its end, as writing can't be stopped in the middle anyway
+async fn change_file(call: &ToolCall, host: &Host, plan: &Plan) -> anyhow::Result<String> {
+    let step = match (&host.steps, call.arguments.get("path")) {
+        // What is closed isn't read for the record either: the tool will refuse it
+        (Some(steps), Some(Value::String(path))) if plan.check(Path::new(path), true).is_ok() => {
+            steps.begin_file(&call.id, path).await
+        }
+        _ => None,
+    };
+    let (name, arguments) = (call.name.clone(), call.arguments.clone());
+    let plan = plan.clone();
+    let change = tokio::spawn(async move {
+        let hooks = hooks::Watch::new(&plan);
+        let done = match name.as_str() {
+            "edit_file" => edit_file::run(&arguments, &plan).await,
+            _ => write_file::run(&arguments, &plan).await,
+        };
+        drop(step);
+        let notes = notes::changed(&hooks);
+        done.map(|done| {
+            notes
+                .iter()
+                .fold(done, |text, note| notes::added(text, note))
+        })
+    });
+    change.await?
 }
 
 /// Empty searches and failed requests are free.

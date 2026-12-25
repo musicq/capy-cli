@@ -29,7 +29,7 @@ impl Harness {
         assert_eq!(redone, Ok(Response::Empty {}));
     }
 
-    fn say(&mut self, text: &str) -> Vec<Event> {
+    pub(super) fn say(&mut self, text: &str) -> Vec<Event> {
         self.send(text).unwrap();
         let events = self.turn();
         assert_eq!(ended(&events).0, Outcome::Completed, "{events:?}");

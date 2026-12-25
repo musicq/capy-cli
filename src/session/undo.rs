@@ -8,6 +8,9 @@
 //! The question comes first: `undo.preview` says what would happen, with a token. `undo.apply` only does it when the
 //! same question would still have the same answer.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -19,10 +22,13 @@ use super::{
 use crate::llm::ToolCall;
 use crate::tasks::{StoppedBy, TaskInfo, TaskState};
 use crate::thread::journal::{
-    self, Did, Stays, TurnsRedone, TurnsUndone, Undone, UserMessage, UserPart,
+    self, Did, Stays, TurnsRedone, TurnsUndone, UndoFiles, Undone, UserMessage, UserPart,
 };
 use crate::thread::{self, Record, RecordBody};
 use crate::tools;
+use crate::undo::recorder::{Done, News, Recorder, Records};
+use crate::undo::rule::{Back, Plan};
+use crate::undo::{Change, FilePath, Step, Why};
 
 /// What `/undo` would do: the reply to `undo.preview`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +195,30 @@ impl Past {
             .collect()
     }
 
+    /// What was done to files since this turn began. An undo is a step like others, so none is ever left out
+    fn steps_since(&self, turn: u64) -> Vec<Step> {
+        let start = self.records.iter().position(
+            |record| matches!(record.body, RecordBody::TurnStarted { turn: of, .. } if of == turn),
+        );
+        steps(&self.records[start.unwrap_or(self.records.len())..])
+    }
+
+    /// What this undo did, and one before it that capy didn't live to finish, and all since
+    fn steps_of_undo(&self, seq: u64) -> Vec<Step> {
+        let at = self.records.iter().position(|record| record.seq == seq);
+        let mut first = at.unwrap_or(self.records.len());
+        for (before, record) in self.records[..first].iter().enumerate().rev() {
+            match &record.body {
+                RecordBody::UndoStopped(_) => first = before,
+                RecordBody::TurnStarted { .. }
+                | RecordBody::TurnsUndone(_)
+                | RecordBody::TurnsRedone(_) => break,
+                _ => {}
+            }
+        }
+        steps(&self.records[first..])
+    }
+
     /// The tasks and sub-agents that were started in this turn or later
     fn tasks(&self, turn: u64) -> Vec<u64> {
         let started = self.since(turn).filter_map(|record| match &record.body {
@@ -197,6 +227,92 @@ impl Past {
         });
         started.collect()
     }
+}
+
+fn steps(records: &[Record]) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    let mut calls: HashMap<(u64, &str), usize> = HashMap::new();
+    for record in records {
+        let files = match &record.body {
+            RecordBody::FileStep(step) => {
+                let call = (step.turn, step.call_id.as_str());
+                let of = Step {
+                    files: step.files.clone(),
+                    open: !step.done,
+                    ran: None,
+                };
+                // Where it began, also when its end was recorded later
+                match calls.get(&call) {
+                    Some(&at) => steps[at] = of,
+                    None => {
+                        calls.insert(call, steps.len());
+                        steps.push(of);
+                    }
+                }
+                continue;
+            }
+            RecordBody::UndoStopped(stopped) => &stopped.files,
+            RecordBody::TurnsUndone(undone) => &undone.files,
+            RecordBody::TurnsRedone(redone) => &redone.files,
+            _ => continue,
+        };
+        if !files.is_empty() {
+            steps.push(Step {
+                files: files.clone(),
+                ..Step::default()
+            });
+        }
+    }
+    steps
+}
+
+/// What `/undo` would do, with what it takes to do it
+struct Look {
+    preview: UndoPreview,
+    steps: Vec<Step>,
+    plan: Plan,
+}
+
+fn file(back: &Back, root: &Path) -> UndoFile {
+    UndoFile {
+        path: back.path.shown(root),
+        how: match (&back.from, &back.to) {
+            (_, None) => How::Gone,
+            (None, _) => How::Returns,
+            _ => How::Back,
+        },
+        ran: back.ran.clone(),
+    }
+}
+
+fn stays(plan: &Plan, root: &Path) -> Vec<Stays> {
+    let stay = plan.stay.iter();
+    stay.map(|(path, why)| Stays {
+        path: path.shown(root),
+        why: why.text(root),
+    })
+    .collect()
+}
+
+fn all_stay(steps: &[Step], why: &str) -> Vec<(FilePath, Why)> {
+    let paths = steps.iter().flat_map(|step| &step.files);
+    let paths: BTreeSet<&FilePath> = paths.map(|change| &change.path).collect();
+    let stay = |path: &FilePath| (path.clone(), Why::Failed(why.into()));
+    paths.into_iter().map(stay).collect()
+}
+
+/// The next record of a step. Never, if there is nobody who makes them
+pub(super) async fn next_step(steps: &mut Option<(Recorder, Records)>) -> News {
+    if let Some((_, news)) = steps
+        && let Some(news) = news.recv().await
+    {
+        return news;
+    }
+    std::future::pending().await
+}
+
+fn no_answer() -> CommandError {
+    CommandError::new(ErrorCode::Other, "Couldn't look at the files")
 }
 
 fn stale(message: &str) -> CommandError {
@@ -214,17 +330,85 @@ impl Session {
         Ok(Past::new(records.map_err(problem)?))
     }
 
+    /// Who records what the tools do. None: this thread isn't on the disk, so nothing of it may be
+    pub(super) fn recorder(&mut self) -> Option<Recorder> {
+        if self.child.is_some() || !self.projector.saved {
+            return None;
+        }
+        if self.steps.is_none() {
+            let store = self.thread.store.as_ref()?;
+            let dir = store.home().undo_dir(self.thread.id);
+            self.steps = Some(Recorder::new(&dir, self.prompt.workspace_root()));
+        }
+        self.steps.as_ref().map(|(recorder, _)| recorder.clone())
+    }
+
+    pub(super) fn on_step(&mut self, news: News) {
+        self.record(RecordBody::FileStep(news.step));
+        if let Some(written) = news.written {
+            let _ = written.send(());
+        }
+    }
+
+    /// The agent stopped, or is about to be forgotten: record what its last step did
+    pub(super) async fn settle_steps(&mut self) {
+        let Some((recorder, _)) = &self.steps else {
+            return;
+        };
+        recorder.clone().settle().await;
+        while let Some(news) = self
+            .steps
+            .as_mut()
+            .and_then(|(_, news)| news.try_recv().ok())
+        {
+            self.on_step(news);
+        }
+    }
+
+    /// capy stopped in the middle of an undo: record how far it came. The next `/undo` does the rest
+    pub(super) async fn finish_undo(&mut self) {
+        let Ok(past) = self.past() else {
+            return;
+        };
+        let last = past.records.iter().rev().find(|record| {
+            matches!(
+                record.body,
+                RecordBody::UndoStarted(_)
+                    | RecordBody::UndoStopped(_)
+                    | RecordBody::TurnsUndone(_)
+                    | RecordBody::TurnsRedone(_)
+            )
+        });
+        let Some(RecordBody::UndoStarted(planned)) = last.map(|record| &record.body) else {
+            return;
+        };
+        let Some(recorder) = self.recorder() else {
+            return;
+        };
+        let of = planned.files.len();
+        let Some(files) = recorder.finish(planned.files.clone()).await else {
+            return;
+        };
+        self.warnings.push(format!(
+            "⚠ capy stopped in the middle of an undo: {} of {of} files were done. Use /undo again for the rest",
+            files.len()
+        ));
+        self.record(RecordBody::UndoStopped(UndoFiles { files }));
+    }
+
     /// undo.preview
-    pub(super) fn preview_undo(&mut self, turn: Option<u64>) -> CommandResult {
+    pub(super) async fn preview_undo(&mut self, turn: Option<u64>) -> CommandResult {
         if self.running.is_some() {
             return Err(CommandError::new(ErrorCode::Busy, STILL_WORKING));
         }
         self.drain_tasks();
+        self.settle_steps().await;
         let past = self.past()?;
-        Ok(Response::Undo(Box::new(self.look(&past, turn)?)))
+        let look = self.look(&past, turn).await?;
+        Ok(Response::Undo(Box::new(look.preview)))
     }
 
-    fn look(&mut self, past: &Past, turn: Option<u64>) -> Result<UndoPreview, CommandError> {
+    async fn look(&mut self, past: &Past, turn: Option<u64>) -> Result<Look, CommandError> {
         let nothing = || CommandError::new(ErrorCode::NothingToUndo, "Nothing to take back");
         let turn = turn.or_else(|| past.last_turn()).ok_or_else(nothing)?;
         // Not one that is gone already
@@ -232,13 +416,29 @@ impl Session {
         if !past.counting().any(counts) {
             return Err(nothing());
         }
+        let steps = past.steps_since(turn);
+        let mut plan = Plan::default();
+        let mut name = String::new();
+        if !steps.is_empty() {
+            match self.recorder() {
+                Some(recorder) => {
+                    let found = recorder.plan(steps.clone()).await;
+                    (plan, name) = found.ok_or_else(no_answer)?;
+                }
+                // Writing it failed since
+                None => plan.stay = all_stay(&steps, NOT_SAVED),
+            }
+        }
+        let root = self.root();
         let calls = past.calls(turn);
         let ran = calls.iter().filter(|call| call.name == "bash").count();
+        let mut stays: Vec<Stays> = stays(&plan, &root);
+        self.unrecorded_files(past, turn, &calls, &mut stays);
         let mut preview = UndoPreview {
             turn,
             shown: past.title(turn),
-            files: Vec::new(),
-            stays: self.changed_files(&calls),
+            files: plan.back.iter().map(|back| file(back, &root)).collect(),
+            stays,
             ignored: Vec::new(),
             commands: self.approved(past, turn, &calls),
             commits: Vec::new(),
@@ -249,27 +449,45 @@ impl Session {
             }),
             tasks: self.tasks_to_stop(past, turn),
             unchecked: ran > 0,
-            token: String::new(),
+            // The plan knows more than what is shown
+            token: name,
         };
         preview.token = token(&preview);
-        Ok(preview)
+        Ok(Look {
+            preview,
+            steps,
+            plan,
+        })
     }
 
-    fn changed_files(&self, calls: &[ToolCall]) -> Vec<Stays> {
-        let mut stays: Vec<Stays> = Vec::new();
+    fn root(&self) -> PathBuf {
+        let root = self.prompt.workspace_root();
+        root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+    }
+
+    /// Files of tools whose step isn't there: an older capy ran them, or the thread isn't saved
+    fn unrecorded_files(&self, past: &Past, turn: u64, calls: &[ToolCall], stays: &mut Vec<Stays>) {
+        let steps = past.since(turn).filter_map(|record| match &record.body {
+            RecordBody::FileStep(step) => Some(step.call_id.as_str()),
+            _ => None,
+        });
+        let known: HashSet<&str> = steps.collect();
+        let why = match self.projector.saved {
+            true => "capy has no copy of it",
+            false => NOT_SAVED,
+        };
         for call in calls {
             let path = call.arguments.get("path").and_then(|p| p.as_str());
             let (Some(path), "edit_file" | "write_file") = (path, call.name.as_str()) else {
                 continue;
             };
-            if stays.iter().all(|known| known.path != path) {
+            if !known.contains(call.id.as_str()) && stays.iter().all(|known| known.path != path) {
                 stays.push(Stays {
                     path: path.to_string(),
-                    why: "capy has no copy of it".into(),
+                    why: why.into(),
                 });
             }
         }
-        stays
     }
 
     /// What the user allowed. A file tool's own changes are listed as files
@@ -316,6 +534,7 @@ impl Session {
             return Err(CommandError::new(ErrorCode::Busy, STILL_WORKING));
         }
         self.drain_tasks();
+        self.settle_steps().await;
         let past = self.past()?;
         // Sent again after a reconnect: it was done
         let done = past.records.iter().rev().find_map(|r| match &r.body {
@@ -325,9 +544,14 @@ impl Session {
         if let Some((_, turn)) = done.filter(|(seq, _)| self.undone.last() == Some(*seq)) {
             return Ok(self.text_of(&past, turn));
         }
-        let preview = self.look(&past, Some(turn));
-        let preview = preview.ok().filter(|preview| preview.token == token);
-        let Some(preview) = preview else {
+        let look = self.look(&past, Some(turn)).await.ok();
+        let look = look.filter(|look| look.preview.token == token);
+        let Some(Look {
+            preview,
+            steps,
+            plan,
+        }) = look
+        else {
             return Err(stale("Something changed in the meantime"));
         };
         for task in &preview.tasks {
@@ -335,10 +559,13 @@ impl Session {
             tasks.stop_and_wait(task.id, StoppedBy::User).await;
         }
         self.drain_tasks();
-        let did = Did {
-            stays: preview.stays,
-            ..Did::default()
-        };
+        let done = self.bring_back(steps, plan).await?;
+        let mut did = self.did(&done);
+        for file in preview.stays {
+            if did.stays.iter().all(|known| known.path != file.path) {
+                did.stays.push(file);
+            }
+        }
         let text = self.text_of(&past, turn);
         self.record_all(vec![
             RecordBody::UserMessage(note(turn, &preview.shown)),
@@ -347,17 +574,65 @@ impl Session {
                 shown: preview.shown,
                 token,
                 did,
+                files: done.files,
             }),
         ]);
         self.conversation_changed();
         Ok(text)
     }
 
+    /// Bring these files back, as far as they are still as they were in the plan
+    async fn bring_back(&mut self, steps: Vec<Step>, agreed: Plan) -> Result<Done, CommandError> {
+        let Some(recorder) = self.recorder().filter(|_| !steps.is_empty()) else {
+            return Ok(Done::default());
+        };
+        let prepared = recorder.prepare(steps.clone(), agreed.back).await;
+        let plan = prepared.ok_or_else(no_answer)?;
+        if plan.back.is_empty() {
+            return Ok(Done {
+                stay: plan.stay,
+                ..Done::default()
+            });
+        }
+        // If capy dies from here on, the next one knows what was about to happen
+        let files = plan.back.iter().map(|back| Change {
+            path: back.path.clone(),
+            before: back.from.clone(),
+            after: back.to.clone(),
+            mode: back.mode,
+        });
+        let files = files.collect();
+        self.record(RecordBody::UndoStarted(UndoFiles { files }));
+        if !self.projector.saved {
+            // That record isn't on the disk, so nothing else may happen there
+            return Err(CommandError::new(
+                ErrorCode::Other,
+                "Nothing was taken back: this thread can't be saved",
+            ));
+        }
+        recorder.carry_out(steps, plan).await.ok_or_else(no_answer)
+    }
+
+    fn did(&self, done: &Done) -> Did {
+        let gone = done.files.iter().filter(|file| file.after.is_none());
+        let gone = gone.count();
+        let plan = Plan {
+            back: Vec::new(),
+            stay: done.stay.clone(),
+        };
+        Did {
+            back: done.files.len() - gone,
+            gone,
+            stays: stays(&plan, &self.root()),
+        }
+    }
+
     /// undo.redo. `undone`: the seq of the event that the client saw
-    pub(super) fn redo(&mut self, undone: Option<u64>) -> CommandResult {
+    pub(super) async fn redo(&mut self, undone: Option<u64>) -> CommandResult {
         if self.running.is_some() {
             return Err(CommandError::new(ErrorCode::Busy, STILL_WORKING));
         }
+        self.settle_steps().await;
         let past = self.past()?;
         let mut redone = past.records.iter().filter_map(|r| match &r.body {
             RecordBody::TurnsRedone(redone) => Some(redone.undone),
@@ -384,10 +659,21 @@ impl Session {
             _ => None,
         });
         let shown = of.map(|undone| undone.shown.clone()).unwrap_or_default();
+        // The undo was a step like any other. This takes it back
+        let steps = past.steps_of_undo(last);
+        let mut done = Done::default();
+        if !steps.is_empty()
+            && let Some(recorder) = self.recorder()
+        {
+            let plan = recorder.plan(steps.clone()).await;
+            let (plan, _) = plan.ok_or_else(no_answer)?;
+            done = self.bring_back(steps, plan).await?;
+        }
         self.record_all(vec![RecordBody::TurnsRedone(TurnsRedone {
             undone: last,
             shown,
-            did: Did::default(),
+            did: self.did(&done),
+            files: done.files,
         })]);
         self.conversation_changed();
         Ok(Response::Empty {})
@@ -504,6 +790,8 @@ pub(super) fn untold(past: &Past) -> Vec<u64> {
 
 /// For the user, when a turn runs
 pub const STILL_WORKING: &str = "capy is still working. Esc stops it, then /undo";
+
+const NOT_SAVED: &str = "this thread isn't saved";
 
 /// The same answer to the same question gives the same token
 fn token(preview: &UndoPreview) -> String {

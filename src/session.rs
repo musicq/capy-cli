@@ -61,6 +61,7 @@ use crate::thread::{
     journal::{Did, StoredToolResult, Undone},
 };
 use crate::tools;
+use crate::undo::recorder::{News, Recorder, Records, Steps};
 use access::Access;
 use agents::Child;
 use background::Background;
@@ -1376,6 +1377,8 @@ pub struct Session {
     log: Vec<Arc<Envelope>>,
     /// What was taken back
     undone: Undone,
+    /// Who records what happens to files, once the thread is saved
+    steps: Option<(Recorder, Records)>,
     /// The turn each client_msg_id started
     sent: HashMap<String, u64>,
     waiting: Waiting,
@@ -1584,6 +1587,7 @@ impl Session {
                     next_subscriber: 0,
                     log: Vec::new(),
                     undone: Undone::default(),
+                    steps: None,
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(),
@@ -1653,6 +1657,7 @@ impl Session {
                     next_subscriber: 0,
                     log: Vec::new(),
                     undone: Undone::of(&records),
+                    steps: None,
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(),
@@ -1905,14 +1910,18 @@ impl Session {
         enum Next {
             Task(Change),
             Wake,
+            Step(News),
             Agent(Option<AgentEvent>),
             Inbox(Option<Inbox>),
         }
+        self.finish_undo().await;
         loop {
             let next = tokio::select! {
                 // The agent's events first, so a burst is folded in before the next command. Tasks before them: a
                 // task has started before the result of the call that says so
                 biased;
+                // Whoever runs a tool waits for this
+                step = undo::next_step(&mut self.steps) => Next::Step(step),
                 change = self.background.news.next() => Next::Task(change),
                 event = next_agent_event(&mut self.running) => Next::Agent(event),
                 message = inbox.recv() => Next::Inbox(message),
@@ -1922,6 +1931,7 @@ impl Session {
             match next {
                 Next::Task(change) => self.on_task(change),
                 Next::Wake => self.wake(),
+                Next::Step(step) => self.on_step(step),
                 Next::Agent(event) => self.on_agent(event).await,
                 // Every handle is gone: nobody will see the rest of the turn
                 Next::Inbox(None) => break,
@@ -1976,6 +1986,7 @@ impl Session {
             }
         }
         self.finish_tasks().await;
+        self.settle_steps().await;
         if let Some(journal) = &mut self.thread.journal
             && let Err(e) = journal.sync()
         {
@@ -2128,9 +2139,9 @@ impl Session {
                 self.shutdown = true;
                 Ok(Response::Empty {})
             }
-            Command::UndoPreview { turn } => self.preview_undo(turn),
+            Command::UndoPreview { turn } => self.preview_undo(turn).await,
             Command::UndoApply { turn, token } => self.undo(turn, token).await,
-            Command::UndoRedo { undone } => self.redo(undone),
+            Command::UndoRedo { undone } => self.redo(undone).await,
             Command::Ping => Ok(Response::Empty {}),
         }
     }
@@ -2461,6 +2472,7 @@ impl Session {
         let tasks = self.background.tasks.clone();
         let kit = self.kit();
         let agent = self.child.as_ref().map(|child| child.role.title.clone());
+        let recorder = self.recorder();
         #[cfg(test)]
         let manual = self.manual.clone();
         let Some(running) = &mut self.running else {
@@ -2476,6 +2488,10 @@ impl Session {
             kit,
             agent,
             sandbox,
+            steps: recorder.map(|recorder| Steps {
+                recorder,
+                turn: running.turn,
+            }),
         };
         let (tx, events) = mpsc::unbounded_channel();
         running.events = events;
@@ -2906,6 +2922,7 @@ impl Session {
             handle.abort();
             let _ = handle.await;
         }
+        self.settle_steps().await;
         let Some(running) = &mut self.running else {
             return;
         };
