@@ -52,8 +52,9 @@ uuid = { version = "1.29.3", features = ["v7", "serde"] }
 # geteuid for the owner checks on ~/.capy, setsid and replacing stdout in the daemon (docs/design/daemon.md)
 [target.'cfg(unix)'.dependencies]
 # execv for a daemon that becomes its next version (daemon/upgrade.rs). rmcp has it anyway
-nix = { version = "0.32", default-features = false, features = ["process"] }
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "stdio"] }
+# and the account's home folder (sandbox.rs)
+nix = { version = "0.32", default-features = false, features = ["process", "user"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "stdio"] }
 
 [dev-dependencies]
 minisign = "0.11"

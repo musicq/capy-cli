@@ -211,6 +211,20 @@ impl Home {
     }
 }
 
+/// Where [`fallback_socket_dir`] may be, for this process and for others with another environment
+pub fn fallback_socket_dirs() -> Vec<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
+    let temp = std::env::temp_dir();
+    [
+        runtime.map(|runtime| PathBuf::from(runtime).join("capy")),
+        Some(temp.join(format!("capy-{}", effective_uid()))),
+        Some(Path::new("/tmp").join(format!("capy-{}", effective_uid()))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// The directory for sockets whose path under the root would be too long. Created `0700` when missing.
 pub fn fallback_socket_dir(xdg_runtime_dir: Option<OsString>) -> io::Result<PathBuf> {
     let dir = match xdg_runtime_dir.filter(|value| !value.is_empty()) {

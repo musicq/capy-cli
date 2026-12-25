@@ -1,0 +1,369 @@
+//! The folders that are open or closed for every project (docs/design/sandbox.md, section 2).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use super::rules::{Rule, Why, real, real_unless_planted};
+use super::{Facts, Group, project::Project};
+
+/// Where people and disks have their folders
+const OTHERS: &[&str] = if cfg!(target_os = "macos") {
+    &["/Users", "/Volumes"]
+} else {
+    &["/home", "/root", "/media", "/mnt", "/run/media"]
+};
+
+/// In the home folder, for reading and writing. Links aren't followed: a command could have put one there
+const CACHES: &[&str] = &[
+    ".cache",
+    "Library/Caches",
+    ".cargo/registry",
+    ".cargo/git",
+    ".cargo/.package-cache",
+    ".cargo/.package-cache-mutate",
+    ".cargo/.global-cache",
+    ".npm",
+    ".yarn/berry",
+    ".pnpm-store",
+    "Library/pnpm/store",
+    "Library/pnpm/package-manager-store",
+    ".local/share/pnpm/store",
+    ".local/share/pnpm/package-manager-store",
+    ".bun/install/cache",
+    "go",
+    ".m2/repository",
+    ".gradle/caches",
+    ".gradle/wrapper",
+    ".gradle/daemon",
+    ".gradle/native",
+    ".nuget/packages",
+    ".pub-cache",
+];
+
+/// In a cache, but not one
+const CLOSED_IN_CACHES: &[&str] = &[
+    ".cache/huggingface/token",
+    ".cache/huggingface/stored_tokens",
+    "Library/Caches/Google",
+    "Library/Caches/Firefox",
+    "Library/Caches/Mozilla",
+    "Library/Caches/com.apple.Safari",
+    "Library/Caches/BraveSoftware",
+    "Library/Caches/Microsoft Edge",
+    "Library/Caches/com.microsoft.edgemac",
+    "Library/Caches/company.thebrowser.Browser",
+];
+
+/// In a cache, for reading: often in `PATH`, where a program would run outside later
+const PROGRAMS_IN_CACHES: &[&str] = &["go/bin"];
+
+/// In the home folder, for reading: where tools are installed, and settings without which they stop
+const TOOLS: &[&str] = &[
+    ".rustup",
+    ".cargo/bin",
+    ".cargo/env",
+    ".cargo/config.toml",
+    ".cargo/config",
+    ".local/bin",
+    ".local/lib",
+    ".local/pipx",
+    ".local/share/pipx",
+    ".local/share/uv/tools",
+    ".local/share/uv/python",
+    ".local/share/mise",
+    ".local/share/pnpm",
+    ".local/share/fnm",
+    ".local/share/virtualenvs",
+    ".local/state/fnm_multishells",
+    "Library/pnpm",
+    "Library/Python",
+    "Library/Application Support/fnm",
+    "Library/Application Support/go",
+    ".nvm",
+    ".volta",
+    ".asdf",
+    ".rbenv",
+    ".pyenv",
+    ".sdkman",
+    ".bun",
+    ".deno",
+    ".ghcup",
+    ".opam",
+    ".elan",
+    ".juliaup",
+    ".dotnet",
+    ".gitconfig",
+    ".config/git",
+    ".terminfo",
+    ".CFUserTextEncoding",
+];
+
+/// A `bin` in one of these says nothing about the folder: only the `bin` itself opens
+const NOT_A_TOOL: &[&str] = &[
+    ".local",
+    ".config",
+    ".cargo",
+    ".docker",
+    ".aws",
+    ".kube",
+    ".ssh",
+    ".gnupg",
+    ".capy",
+    "Library",
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Public",
+    "Applications",
+    "Dropbox",
+];
+
+/// Everything but the project and what the user opens, made once for a session
+#[derive(Debug, Clone)]
+pub struct Places {
+    /// Before the project and what is opened
+    pub first: Vec<Rule>,
+    /// Folders that commands can write and that a link must not replace
+    pub roots: Vec<PathBuf>,
+    pub temps: Vec<PathBuf>,
+    /// Closed folders that caches are in. Commands may make them if they aren't there, and nothing else in them
+    pub above: Vec<PathBuf>,
+}
+
+/// The user's temporary and cache folder. macOS has them per user, and programs ask the system for them
+fn system_temps() -> &'static [PathBuf] {
+    static TEMPS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    TEMPS.get_or_init(|| {
+        let mut temps: Vec<PathBuf> = ["/tmp", "/var/tmp"]
+            .iter()
+            .filter_map(|dir| Path::new(dir).canonicalize().ok())
+            .collect();
+        if cfg!(target_os = "macos") {
+            for name in ["DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"] {
+                let output = Command::new("/usr/bin/getconf").arg(name).output();
+                let dir = output.ok().filter(|output| output.status.success());
+                let dir = dir.map(|output| String::from_utf8_lossy(&output.stdout).trim().into());
+                temps.extend(dir.and_then(|dir: PathBuf| dir.canonicalize().ok()));
+            }
+        }
+        temps
+    })
+}
+
+impl Places {
+    pub fn new(facts: &Facts, project: Option<&Project>) -> Self {
+        let homes = &facts.homes;
+        let holds_home = |dir: &Path| homes.iter().any(|home| home.starts_with(dir));
+        let mut temps = system_temps().to_vec();
+        if let Some(own) = &facts.temp
+            && let Some(own) = real_unless_planted(own, &temps)
+            && !holds_home(&own)
+            && !temps.iter().any(|dir| own.starts_with(dir))
+        {
+            temps.push(own);
+        }
+        let home = homes.first();
+        let caches: Vec<PathBuf> = home
+            .iter()
+            .flat_map(|home| CACHES.iter().map(|cache| home.join(cache)))
+            .collect();
+        let mut above: Vec<PathBuf> = caches
+            .iter()
+            .flat_map(|cache| cache.ancestors().skip(1))
+            .filter(|dir| home.is_some_and(|home| dir.starts_with(home) && *dir != home))
+            .map(Path::to_path_buf)
+            .collect();
+        above.sort_unstable();
+        above.dedup();
+        let project_dirs = project.iter().flat_map(|p| p.dirs());
+        let mut roots: Vec<PathBuf> = caches.clone();
+        roots.extend(project_dirs.map(Path::to_path_buf));
+        let mut writable = roots.clone();
+        writable.extend(temps.iter().cloned());
+
+        let mut first: Vec<Rule> = temps.iter().map(|dir| Rule::open(dir, true)).collect();
+        let others = OTHERS.iter().map(PathBuf::from);
+        let closed: Vec<PathBuf> = others.chain(homes.iter().cloned()).collect();
+        first.extend(closed.iter().map(|dir| Rule::closed(dir, Why::Outside)));
+        // System folders are readable anyway
+        let needs_rule = |path: &Path| closed.iter().any(|dir| path.starts_with(dir));
+
+        let mut tools: Vec<PathBuf> = Vec::new();
+        for home in homes {
+            tools.extend(TOOLS.iter().map(|tool| home.join(tool)));
+            tools.extend(git_includes(&home.join(".gitconfig"), home, 0));
+            tools.extend([".agents/skills", ".claude/skills"].map(|dir| home.join(dir)));
+        }
+        tools.extend(facts.tools.iter().cloned());
+        for dir in &facts.path {
+            let Some(real) = real_unless_planted(dir, &writable) else {
+                continue;
+            };
+            if holds_home(&real) || writable.iter().any(|open| real.starts_with(open)) {
+                continue;
+            }
+            tools.extend(install_root(&real, homes));
+            tools.push(real);
+        }
+        for tool in tools {
+            // The link itself, if it is one, and what it leads to
+            let real = real_unless_planted(&tool, &writable);
+            for path in [Some(tool), real].into_iter().flatten() {
+                let twice = first.iter().any(|rule| rule.path == path);
+                if needs_rule(&path) && !twice && !holds_home(&path) {
+                    first.push(Rule::read_only(path));
+                }
+            }
+        }
+        first.extend(caches.iter().map(|dir| Rule::open(dir, true)));
+        if let Some(home) = home {
+            let closed = CLOSED_IN_CACHES.iter().map(|path| home.join(path));
+            first.extend(closed.map(|path| Rule::closed(path, Why::Outside)));
+            let programs = PROGRAMS_IN_CACHES.iter().map(|path| home.join(path));
+            first.extend(programs.map(Rule::read_only));
+        }
+        Self {
+            first,
+            roots,
+            temps,
+            above,
+        }
+    }
+}
+
+/// The folder a tool is installed in: what holds its `bin`
+fn install_root(bin: &Path, homes: &[PathBuf]) -> Option<PathBuf> {
+    let name = bin.file_name()?.to_str()?;
+    let root = bin.parent()?;
+    let home = homes.iter().find(|home| root.starts_with(home))?;
+    let inside = root.strip_prefix(home).ok()?;
+    let too_much = inside.as_os_str().is_empty()
+        || NOT_A_TOOL.iter().any(|dir| Path::new(dir) == inside)
+        // Somebody's project with a `bin`, not an installed tool
+        || root.join(".git").exists();
+    (matches!(name, "bin" | "sbin" | "shims") && !too_much).then(|| root.to_path_buf())
+}
+
+/// Other files that `~/.gitconfig` names. git stops when it can't read one
+fn git_includes(file: &Path, home: &Path, depth: usize) -> Vec<PathBuf> {
+    const KEYS: &[&str] = &[
+        "path",
+        "excludesfile",
+        "attributesfile",
+        "hookspath",
+        "template",
+        "allowedsignersfile",
+    ];
+    let mut found = Vec::new();
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return found;
+    };
+    for line in text.lines() {
+        // Also `[include] path = x` in one line
+        let line = line.rsplit_once(']').map_or(line, |(_, rest)| rest);
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if !KEYS.contains(&name.as_str()) {
+            continue;
+        }
+        let value = value.trim().trim_matches('"');
+        let path = match value.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => file.parent().unwrap_or(home).join(value),
+        };
+        let holds_home = home.starts_with(&path);
+        if value.is_empty() || holds_home || path.is_dir() && name != "hookspath" {
+            continue;
+        }
+        if name == "path" && depth < 3 {
+            found.extend(git_includes(&path, home, depth + 1));
+        }
+        found.push(path);
+    }
+    found
+}
+
+/// What stays closed whatever is opened: keys and capy's own files. After everything else
+pub fn last(facts: &Facts) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    let mut close = |path: PathBuf, why| {
+        let real = real(&path).filter(|real| *real != path);
+        for path in [Some(path), real].into_iter().flatten() {
+            rules.push(Rule::closed(path, why));
+        }
+    };
+    for home in &facts.homes {
+        close(home.join(".ssh"), Why::Keys(Group::Ssh));
+        close(home.join(".gnupg"), Why::Keys(Group::Gpg));
+        close(home.join("Library/Keychains"), Why::Keys(Group::Keychain));
+        close(home.join(".capy"), Why::Capy);
+    }
+    if let Some(gnupg) = &facts.gnupg {
+        close(gnupg.clone(), Why::Keys(Group::Gpg));
+    }
+    for capy in &facts.capy {
+        close(capy.clone(), Why::Capy);
+    }
+    let skills = |home: &Path| Rule::read_only(home.join("skills"));
+    let mut open: Vec<Rule> = facts
+        .homes
+        .iter()
+        .map(|h| skills(&h.join(".capy")))
+        .collect();
+    if let Some(capy) = facts.capy.first() {
+        open.push(skills(capy));
+    }
+    rules.extend(open);
+    rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_of_a_tool_is_never_a_folder_with_other_things() {
+        let homes = [PathBuf::from("/h/me")];
+        let root = |bin: &str| install_root(Path::new(bin), &homes);
+        assert_eq!(root("/h/me/.volta/bin"), Some("/h/me/.volta".into()));
+        let node = "/h/me/Library/x/v24/bin";
+        assert_eq!(root(node), Some("/h/me/Library/x/v24".into()));
+        for bin in [
+            "/h/me/bin",
+            "/h/me/.local/bin",
+            "/h/me/.cargo/bin",
+            "/h/me/.docker/bin",
+            "/h/me/Documents/bin",
+            "/h/me/x/scripts",
+            "/usr/local/bin",
+        ] {
+            assert_eq!(root(bin), None, "{bin}");
+        }
+    }
+
+    #[test]
+    fn finds_the_files_that_a_gitconfig_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let text = "[user]\n\tname = x\n[core]\n\texcludesFile = ~/.ignore\n[include] path = \"more\"\n\
+                    [includeIf \"gitdir:~/w/\"]\n\tpath = ~/w/config\n[include]\n\tpath = ~/\n";
+        std::fs::write(home.join(".gitconfig"), text).unwrap();
+        std::fs::write(home.join("more"), "[commit]\ntemplate = /t\n").unwrap();
+        let mut found = git_includes(&home.join(".gitconfig"), home, 0);
+        found.sort_unstable();
+        let mut expected = [
+            PathBuf::from("/t"),
+            home.join(".ignore"),
+            home.join("more"),
+            home.join("w/config"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+    }
+}
