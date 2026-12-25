@@ -51,7 +51,7 @@ use crate::llm::{
     ToolCall, ToolResult, Until, Usage, UserContent,
 };
 use crate::prompt::SessionPrompt;
-use crate::sandbox::{Facts, Info, Opening, Sandbox, Until as OpenUntil};
+use crate::sandbox::{Facts, Info, Opening, Sandbox, Until as OpenUntil, What};
 use crate::skills::{self, SkillCatalog, SkillSource};
 use crate::subagent::{Limits, Role, Step};
 use crate::tasks::{Change, StoppedBy, TaskInfo};
@@ -131,7 +131,13 @@ pub enum Command {
     TurnCancel,
     /// Answer the pending approval. Error `stale` if it was already answered or the turn ended
     #[serde(rename = "approval.answer")]
-    ApprovalAnswer { approval_id: u64, allow: bool },
+    ApprovalAnswer {
+        approval_id: u64,
+        allow: bool,
+        /// How long to open what was asked for. None, from an older client: until the reply ends
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<OpenUntil>,
+    },
     /// Open something for commands and file tools: a path, a group or `$NAME`. Works during a turn. Error `unsure`: ask
     /// the user once more, and send it with `sure`
     #[serde(rename = "access.allow")]
@@ -656,6 +662,27 @@ pub struct ApprovalInfo {
     pub title: String,
     pub reason: String,
     pub preview: String,
+    /// What is open to the command besides if the user agrees
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opens: Vec<String>,
+    /// It is a request to open something, not to run something. The answer may have a `scope`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessAsk>,
+}
+
+/// What the model wants the user to open
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessAsk {
+    /// As people write it
+    pub what: String,
+    #[serde(default)]
+    pub write: bool,
+    /// The model's words, on one line
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// It can be opened for the project: there is one
+    #[serde(default)]
+    pub project: bool,
 }
 
 /// What the next request takes of the model's context window
@@ -1424,7 +1451,17 @@ impl Running {
 
 struct PendingApproval {
     info: ApprovalInfo,
-    reply: oneshot::Sender<bool>,
+    reply: Reply,
+}
+
+/// What waits for the user's answer
+enum Reply {
+    Run(oneshot::Sender<bool>),
+    Access {
+        what: What,
+        write: bool,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
 }
 
 impl Session {
@@ -1979,7 +2016,11 @@ impl Session {
                 self.cancel_turn().await;
                 Ok(Response::Empty {})
             }
-            Command::ApprovalAnswer { approval_id, allow } => self.answer(approval_id, allow),
+            Command::ApprovalAnswer {
+                approval_id,
+                allow,
+                scope,
+            } => self.answer(approval_id, allow, scope),
             Command::AccessAllow {
                 what,
                 write,
@@ -2527,8 +2568,14 @@ impl Session {
             AgentEvent::Approve {
                 call,
                 reason,
+                opens,
                 reply,
-            } => self.approve(call, reason, reply),
+            } => self.approve(call, reason, opens, reply),
+            AgentEvent::Access {
+                call,
+                request,
+                reply,
+            } => self.ask_access(call, request, reply),
             AgentEvent::Retry(retry) => {
                 // The one for a summary doesn't count as a request
                 if running.request.is_some() {
@@ -2626,7 +2673,13 @@ impl Session {
     }
 
     /// A call needs approval. Ask the clients, or let the policy decide at once
-    fn approve(&mut self, call: ToolCall, reason: &'static str, reply: oneshot::Sender<bool>) {
+    fn approve(
+        &mut self,
+        call: ToolCall,
+        reason: &'static str,
+        opens: Vec<Opening>,
+        reply: oneshot::Sender<bool>,
+    ) {
         self.next_approval += 1;
         let approval_id = self.next_approval;
         let info = ApprovalInfo {
@@ -2635,6 +2688,11 @@ impl Session {
             title: tools::describe(&call),
             reason: reason.to_string(),
             preview: tools::preview(&call),
+            opens: opens
+                .iter()
+                .map(|opening| self.sandbox.show_text(&opening.what))
+                .collect(),
+            access: None,
         };
         self.emit(Event::ApprovalRequested(info.clone()));
         let Some(running) = &mut self.running else {
@@ -2642,6 +2700,7 @@ impl Session {
         };
         let allowed = match running.policy {
             ApprovalPolicy::Ask => {
+                let reply = Reply::Run(reply);
                 running.approval = Some(PendingApproval { info, reply });
                 return;
             }
@@ -2670,14 +2729,23 @@ impl Session {
     }
 
     /// approval.answer from a client. The first answer wins; a later one gets `stale`
-    fn answer(&mut self, approval_id: u64, allow: bool) -> CommandResult {
-        if self.resolve(approval_id, allow, ApprovalBy::Client) {
-            return Ok(Response::Empty {});
+    fn answer(&mut self, approval_id: u64, allow: bool, scope: Option<OpenUntil>) -> CommandResult {
+        let until = scope.unwrap_or(OpenUntil::Once);
+        // A key pressed in a hurry shouldn't last for ever: that takes `/allow`
+        if until == OpenUntil::Always {
+            return Err(CommandError::new(
+                ErrorCode::InvalidParams,
+                "for good, in all projects, only /allow opens something",
+            ));
         }
-        Err(CommandError::new(
-            ErrorCode::Stale,
-            "this approval was already answered",
-        ))
+        match self.resolve(approval_id, allow.then_some(until), ApprovalBy::Client) {
+            Ok(true) => Ok(Response::Empty {}),
+            Ok(false) => Err(CommandError::new(
+                ErrorCode::Stale,
+                "this approval was already answered",
+            )),
+            Err(problem) => Err(CommandError::new(ErrorCode::InvalidParams, problem)),
+        }
     }
 
     /// Nobody was there to answer for `waited`: deny it, which ends the turn
@@ -2694,7 +2762,7 @@ impl Session {
         let Some(call_id) = call_id else {
             return;
         };
-        if self.resolve(approval_id, false, ApprovalBy::Policy)
+        if self.resolve(approval_id, None, ApprovalBy::Policy) == Ok(true)
             && let Some(running) = &mut self.running
         {
             tracing::warn!("denied an approval that nobody answered");
@@ -2702,23 +2770,44 @@ impl Session {
         }
     }
 
-    /// Answer the pending approval if it is this one. False when it was answered already or the turn is over
-    fn resolve(&mut self, approval_id: u64, allow: bool, by: ApprovalBy) -> bool {
+    /// Answer the pending approval if it is this one. None is a no. False when it was answered already or the turn is
+    /// over. An error: it couldn't be opened, and the question stays
+    fn resolve(
+        &mut self,
+        approval_id: u64,
+        until: Option<OpenUntil>,
+        by: ApprovalBy,
+    ) -> Result<bool, String> {
+        let allow = until.is_some();
         let Some(running) = &mut self.running else {
-            return false;
+            return Ok(false);
         };
         let pending = running
             .approval
             .take_if(|approval| approval.info.approval_id == approval_id);
         let Some(PendingApproval { info, reply }) = pending else {
-            return false;
+            return Ok(false);
         };
-        if !allow {
-            running.refused = Some(info.call_id.clone());
-        }
         let turn = running.turn;
         // If the agent is already gone (it ended with an error), sending fails; ignore it
-        let _ = reply.send(allow);
+        match reply {
+            Reply::Run(reply) => {
+                if !allow {
+                    running.refused = Some(info.call_id.clone());
+                }
+                let _ = reply.send(allow);
+            }
+            Reply::Access { what, write, reply } => match self.answer_access(&what, write, until) {
+                Ok(result) => drop(reply.send(result)),
+                Err(problem) => {
+                    if let Some(running) = &mut self.running {
+                        let reply = Reply::Access { what, write, reply };
+                        running.approval = Some(PendingApproval { info, reply });
+                    }
+                    return Err(problem);
+                }
+            },
+        }
         self.record(RecordBody::Approval {
             turn,
             approval_id: Some(approval_id),
@@ -2727,7 +2816,7 @@ impl Session {
             allowed: allow,
             by,
         });
-        true
+        Ok(true)
     }
 
     /// Stop the running turn early: abort the agent, give unfinished calls a result so the next request is

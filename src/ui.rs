@@ -93,7 +93,8 @@ const ANSWER: Duration = Duration::from_secs(5);
 const FRAME: Duration = Duration::from_millis(40);
 /// A connection that is back sooner than this was not worth a word
 const RECONNECT_QUIET: Duration = Duration::from_millis(300);
-
+/// A key so soon after the one before belongs to what is being typed
+const TYPING: Duration = Duration::from_millis(700);
 /// What a request gets that can't wait for the connection to come back
 const RECONNECTING: &str = "Reconnecting to this thread. Try again in a moment";
 
@@ -515,6 +516,8 @@ struct App {
     sandbox: Option<crate::sandbox::Info>,
     /// What `/allow` was given when it asked back. The same once more is a yes
     unsure: Option<String>,
+    /// When something was typed last: a panel that comes up under the user's fingers doesn't take their keys
+    typed: Option<Instant>,
     /// Those the user stopped here, until they have ended
     stopping: Vec<u64>,
     /// The part of `usage` that is the sub-agents'
@@ -847,6 +850,7 @@ impl App {
             tasks: Vec::new(),
             sandbox: None,
             unsure: None,
+            typed: None,
             stopping: Vec::new(),
             agents_usage: Vec::new(),
             queue: Vec::new(),
@@ -1175,6 +1179,10 @@ impl App {
     fn on_key(&mut self, key: KeyEvent) {
         // Any key ends the splash, and is then handled as usual: a typed character still lands in the input box
         self.splash.skip();
+        // Sent: a panel that comes up now is answered, not typed over
+        if key.code == KeyCode::Enter && !self.is_asking() {
+            self.typed = None;
+        }
         match key.code {
             // In raw mode the terminal doesn't turn Ctrl+C into an interrupt signal; it's an ordinary key: c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit(),
@@ -1182,6 +1190,13 @@ impl App {
                 if let Some(question) = &mut self.quitting {
                     let action = question.handle_key(key);
                     self.answer_quit(action);
+                }
+            }
+            // The panel came up while the user was typing: what they type isn't an answer
+            _ if self.is_asking() && self.is_typing() => {
+                if matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
+                    self.typed = Some(Instant::now());
+                    self.input.handle_key(key);
                 }
             }
             // While the agent waits for approval, keys go to the approval panel, not the input box
@@ -1239,11 +1254,19 @@ impl App {
                     true => self.input.handle_filter_key(key),
                     false => self.input.handle_key(key),
                 };
+                if matches!(key.code, KeyCode::Char(_)) {
+                    self.typed = Some(Instant::now());
+                }
                 if let Some(submission) = submission {
                     self.submit(submission, WaitMode::Steer);
                 }
             }
         }
+    }
+
+    /// The last key was a moment ago
+    fn is_typing(&self) -> bool {
+        self.typed.is_some_and(|at| at.elapsed() < TYPING)
     }
 
     /// Send what the input box gave up. Recorded when sent, even if send then refuses it: it was typed and sent
@@ -2253,8 +2276,8 @@ impl App {
         if let Some(running) = &mut self.running {
             running.approval = Some(Approval {
                 id: approval.approval_id,
-                prompt: ApprovalPrompt::new(approval.title, &approval.reason, &approval.preview),
-                call_id: approval.call_id,
+                call_id: approval.call_id.clone(),
+                prompt: ApprovalPrompt::new(approval),
             });
         }
     }
@@ -2293,6 +2316,7 @@ impl App {
         let command = Command::ApprovalAnswer {
             approval_id,
             allow: allowed,
+            scope: choice.scope(),
         };
         let sent = Sent::Answer {
             approval_id,
@@ -2322,7 +2346,7 @@ impl App {
         self.input.cover(open && palette::fits(screen), filtering);
         let max_height = screen.height.saturating_sub(3);
         let bottom_height = match self.running.as_ref().and_then(|r| r.approval.as_ref()) {
-            Some(approval) => approval.prompt.height().min(max_height),
+            Some(approval) => approval.prompt.height(screen.width).min(max_height),
             None => self.input.height(screen.width, max_height),
         };
         // What waits is listed above the input box, as far as there is room
@@ -2758,6 +2782,7 @@ mod tests {
         tx.send(AgentEvent::Approve {
             call,
             reason,
+            opens: Vec::new(),
             reply,
         })
         .unwrap();
@@ -2776,7 +2801,7 @@ mod tests {
         assert!(text.contains("◆ bash  git push origin main"), "{text}");
         assert!(text.contains("asks because: pushes to a remote"), "{text}");
         assert!(
-            text.contains("1. Allow  y") && text.contains("2. Deny  n"),
+            text.contains("› Allow (y)") && text.contains("  Deny (n)"),
             "{text}"
         );
         assert!(

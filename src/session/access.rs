@@ -1,12 +1,21 @@
-//! The session's part in the sandbox (sandbox.rs, docs/design/sandbox.md): only the user opens something, with `/allow`. What is open in a thread is in its journal, so it is open again after a
+//! The session's part in the sandbox (sandbox.rs, docs/design/sandbox.md): only the user opens something, with the panel
+//! ([`Session::ask_access`]) or with `/allow`. What is open in a thread is in its journal, so it is open again after a
 //! resume. The model hears of what the user opens or closes meanwhile with its next request.
 
-use super::{ApprovalPolicy, CommandError, CommandResult, ErrorCode, Event, Response, Session};
-use crate::llm::UserContent;
+use tokio::sync::oneshot;
+
+use super::{
+    AccessAsk, ApprovalInfo, ApprovalPolicy, CommandError, CommandResult, ErrorCode, Event,
+    PendingApproval, Reply, Response, Session,
+};
+use crate::llm::{ToolCall, UserContent};
 use crate::sandbox::{Ask, Opening, State, Until, What};
 use crate::thread::journal::UserMessage;
 use crate::thread::{Record, RecordBody};
+use crate::tools::{self, AccessRequest};
 
+const NO: &str = "Not opened. The user said no. Don't ask for it again, and don't look for another way to it: go on \
+                  without it, or say what you can't do.";
 const NEW: &str = "New: commands now stay inside this project. /sandbox shows what is open";
 const NO_PROJECT: &str = "No project here, so your files are closed. Start capy in a project folder, or open one with \
                           /allow";
@@ -16,6 +25,8 @@ const NO_PROJECT: &str = "No project here, so your files are closed. Start capy 
 pub(super) struct Access {
     /// What the model hasn't heard of yet
     pub news: Vec<String>,
+    /// What the user refused in this turn
+    refused: Vec<(What, bool)>,
     /// An older capy wrote this thread, and the user hasn't been told what is new
     pub is_new: bool,
 }
@@ -147,6 +158,7 @@ impl Session {
 
     /// The turn is over, and with it what was open for it. A sub-agent shares its thread's
     pub(super) fn access_ended(&mut self) {
+        self.access.refused.clear();
         if self.child.is_none() && self.sandbox.end_turn() {
             self.sandbox_changed();
         }
@@ -174,6 +186,125 @@ impl Session {
             };
             self.add_message(message, vec![UserContent::Text(text)]);
         }
+    }
+
+    /// The model wants something opened. The answer is the call's result
+    pub(super) fn ask_access(
+        &mut self,
+        call: ToolCall,
+        request: AccessRequest,
+        reply: oneshot::Sender<Result<String, String>>,
+    ) {
+        let what = match self.can_ask(&request) {
+            Ok(what) => what,
+            // If the agent has gone, nobody needs the answer
+            Err(answer) => return drop(reply.send(answer)),
+        };
+        self.next_approval += 1;
+        let shown = self.sandbox.show(&what);
+        let write = request.write && matches!(what, What::Path(_));
+        let verb = match (&what, write) {
+            (What::Path(_), true) => "Write",
+            (What::Path(_), false) => "Read",
+            _ => "Use",
+        };
+        // One line: it must not look like more of the panel
+        let reason = request.reason.map(|reason| tools::access_reason(&reason));
+        let says = reason
+            .as_ref()
+            .map(|reason| format!("\ncapy says: {reason}"));
+        let preview = match call.name == tools::ACCESS {
+            true => format!("{verb} {shown}{}", says.unwrap_or_default()),
+            false => tools::preview(&call),
+        };
+        let info = ApprovalInfo {
+            approval_id: self.next_approval,
+            call_id: call.id.clone(),
+            title: tools::describe(&call),
+            // What a client that doesn't know `access` shows
+            reason: format!("{shown} is outside this project"),
+            preview,
+            opens: Vec::new(),
+            access: Some(AccessAsk {
+                what: shown,
+                write,
+                reason,
+                project: !self.sandbox.has_no_project(),
+            }),
+        };
+        self.emit(Event::ApprovalRequested(info.clone()));
+        if let Some(running) = &mut self.running {
+            let reply = Reply::Access { what, write, reply };
+            running.approval = Some(PendingApproval { info, reply });
+        }
+    }
+
+    /// Whether the user has to be asked. The error is the answer without that
+    fn can_ask(&self, request: &AccessRequest) -> Result<What, Result<String, String>> {
+        let refuse = |text: String| Err(Err(text));
+        if !self.sandbox.has_rules() {
+            return Err(Ok("Nothing is closed.".into()));
+        }
+        let policy = self.running.as_ref().map(|running| running.policy);
+        if policy != Some(ApprovalPolicy::Ask) || self.child.is_some() {
+            return refuse("nobody is there to ask".into());
+        }
+        let what = self.sandbox.parse(&request.what).map_err(Err)?;
+        let shown = self.sandbox.show(&what);
+        if self.sandbox.is_open(&what, request.write) {
+            let missing = matches!(&what, What::Variable(name) if std::env::var_os(name).is_none());
+            return match missing {
+                true => refuse(format!("{shown} isn't set in capy's environment")),
+                false => Err(Ok(format!("{shown} is open already."))),
+            };
+        }
+        self.sandbox.may_open(&what, request.write).map_err(Err)?;
+        if self.sandbox.is_whole_home(&what) {
+            return refuse(
+                "that is all of the user's files. Name the file or folder you need".into(),
+            );
+        }
+        if let What::Path(path) = &what {
+            if !request.write && path.symlink_metadata().is_err() {
+                return refuse(format!("there is no {shown}"));
+            }
+            // Within something that was refused, too
+            let covers = |(refused, write): &(What, bool)| {
+                let inside = matches!(refused, What::Path(dir) if path.starts_with(dir));
+                inside && (request.write || !write)
+            };
+            if self.access.refused.iter().any(covers) {
+                return refuse(NO.into());
+            }
+        } else if self
+            .access
+            .refused
+            .iter()
+            .any(|(refused, _)| *refused == what)
+        {
+            return refuse(NO.into());
+        }
+        Ok(what)
+    }
+
+    /// The user's answer to that: the result of the call. The error is for the user, and the question stays
+    pub(super) fn answer_access(
+        &mut self,
+        what: &What,
+        write: bool,
+        until: Option<Until>,
+    ) -> Result<Result<String, String>, String> {
+        let Some(until) = until else {
+            self.access.refused.push((what.clone(), write));
+            return Ok(Err(NO.into()));
+        };
+        let opening = self.sandbox.open(what, write, until)?;
+        self.opened(&opening);
+        let next = match what {
+            What::Path(_) => "",
+            _ => " It counts for commands that start from now on.",
+        };
+        Ok(Ok(format!("Open {}.{next}", how(&opening))))
     }
 
     fn opened(&mut self, opening: &Opening) {
@@ -220,6 +351,7 @@ impl Session {
         self.opened(&opening);
         let news = format!("The user opened {shown} {}.", how(&opening));
         self.access.news.push(news);
+        self.access.refused.clear();
         self.sandbox_reply(Some(opening))
     }
 

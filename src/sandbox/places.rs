@@ -99,6 +99,23 @@ const TOOLS: &[&str] = &[
     ".CFUserTextEncoding",
 ];
 
+/// What a global install writes, besides the folders of [`TOOLS`] and those in `PATH`
+const INSTALLS: &[&str] = &["/usr/local", "/opt/homebrew", "/home/linuxbrew"];
+const INSTALLS_HOME: &[&str] = &[
+    ".cargo/bin",
+    ".cargo/.crates.toml",
+    ".cargo/.crates2.json",
+    "go/bin",
+    ".local/bin",
+    ".local/lib",
+    ".local/pipx",
+    ".local/share/pipx",
+    ".local/share/uv/tools",
+    ".local/share/pnpm",
+    "Library/pnpm",
+    "Library/Logs/Homebrew",
+];
+
 /// A `bin` in one of these says nothing about the folder: only the `bin` itself opens
 const NOT_A_TOOL: &[&str] = &[
     ".local",
@@ -127,6 +144,8 @@ const NOT_A_TOOL: &[&str] = &[
 pub struct Places {
     /// Before the project and what is opened
     pub first: Vec<Rule>,
+    /// Folders of tools, which a global install may change
+    pub installs: Vec<PathBuf>,
     /// Folders that commands can write and that a link must not replace
     pub roots: Vec<PathBuf>,
     pub temps: Vec<PathBuf>,
@@ -199,6 +218,7 @@ impl Places {
             tools.extend([".agents/skills", ".claude/skills"].map(|dir| home.join(dir)));
         }
         tools.extend(facts.tools.iter().cloned());
+        let mut installs = Vec::new();
         for dir in &facts.path {
             let Some(real) = real_unless_planted(dir, &writable) else {
                 continue;
@@ -206,8 +226,12 @@ impl Places {
             if holds_home(&real) || writable.iter().any(|open| real.starts_with(open)) {
                 continue;
             }
-            tools.extend(install_root(&real, homes));
+            let root = install_root(&real, homes);
             tools.push(real);
+            if let Some(root) = root {
+                installs.push(root.clone());
+                tools.push(root);
+            }
         }
         for tool in tools {
             // The link itself, if it is one, and what it leads to
@@ -225,9 +249,12 @@ impl Places {
             first.extend(closed.map(|path| Rule::closed(path, Why::Outside)));
             let programs = PROGRAMS_IN_CACHES.iter().map(|path| home.join(path));
             first.extend(programs.map(Rule::read_only));
+            installs.extend(INSTALLS_HOME.iter().map(|dir| home.join(dir)));
         }
+        installs.extend(INSTALLS.iter().map(PathBuf::from));
         Self {
             first,
+            installs,
             roots,
             temps,
             above,

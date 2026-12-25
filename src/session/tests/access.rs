@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use super::*;
 use crate::sandbox::{Facts, Opening, Sandbox, State as SandboxState, Until};
 
+const NO_START: &str = "Not opened. The user said no.";
+
 /// A made-up home folder with a project and a file next to it
 struct World {
     dir: tempfile::TempDir,
@@ -91,6 +93,23 @@ fn sees(id: &str, text: &str, then: serde_json::Value) -> serde_json::Value {
 }
 
 impl Harness {
+    fn question(&mut self) -> ApprovalInfo {
+        let events = self
+            .until(|event| matches!(event, Event::ApprovalRequested(_) | Event::TurnEnded { .. }));
+        match events.last() {
+            Some(Event::ApprovalRequested(info)) => info.clone(),
+            other => panic!("no question: {other:?}"),
+        }
+    }
+
+    fn reply(&self, question: &ApprovalInfo, scope: Option<Until>, allow: bool) -> CommandResult {
+        self.client.blocking(Command::ApprovalAnswer {
+            approval_id: question.approval_id,
+            allow,
+            scope,
+        })
+    }
+
     fn sandbox(&self) -> crate::sandbox::Info {
         match self.client.blocking(Command::SandboxGet) {
             Ok(Response::Sandbox { sandbox, .. }) => sandbox,
@@ -98,11 +117,210 @@ impl Harness {
         }
     }
 
+    fn open_now(&self) -> Vec<Opening> {
+        self.sandbox().open
+    }
+
     fn completes(&mut self) -> Vec<Event> {
         let events = self.turn();
         assert_eq!(ended(&events), (Outcome::Completed, None), "{events:?}");
         events
     }
+}
+
+#[test]
+fn the_user_opens_a_file_until_the_reply_ends() {
+    let world = World::new();
+    let read = |id| json!({"events": [world.read(id)]});
+    let (mut h, _) = world.start(&[
+        json!({"expect": {"tools": ["request_access"]}, "events": [world.read("r1")]}),
+        sees(
+            "r1",
+            "[capy: ~/other/token is closed: outside this project",
+            asks("a1", "~/other/token"),
+        ),
+        sees("a1", "Open for reading until this reply ends", read("r2")),
+        sees("r2", "planted", says("done")),
+        read("r3"),
+        sees("r3", "is closed", says("closed again")),
+    ]);
+    h.send("go").unwrap();
+    let question = h.question();
+    assert_eq!(h.client.state(), State::Approval);
+    let ask = question.access.clone().unwrap();
+    assert_eq!((ask.what.as_str(), ask.write), ("~/other/token", false));
+    // On one line, whatever the model wrote
+    assert_eq!(ask.reason.as_deref(), Some("the tests need it"));
+    assert!(ask.project);
+    // A client that knows nothing of it shows these, and answers without a scope
+    assert_eq!(question.reason, "~/other/token is outside this project");
+    assert_eq!(
+        question.preview,
+        "Read ~/other/token\ncapy says: the tests need it"
+    );
+    h.reply(&question, None, true).unwrap();
+    h.completes();
+    assert!(h.open_now().is_empty());
+    h.send("again").unwrap();
+    h.completes();
+}
+
+#[test]
+fn what_is_open_in_the_thread_stays_open_after_a_resume() {
+    let world = World::new();
+    let read = |id| json!({"events": [world.read(id)]});
+    let (mut h, model) = world.start(&[
+        asks("a1", "~/other"),
+        sees("a1", "Open for reading in this thread", says("ok")),
+        read("r1"),
+        sees("r1", "planted", says("ok")),
+        read("r2"),
+        sees("r2", "planted", says("ok")),
+        read("r3"),
+        sees("r3", "is closed", says("ok")),
+        read("r4"),
+        sees("r4", "is closed", says("ok")),
+    ]);
+    h.send("go").unwrap();
+    let question = h.question();
+    h.reply(&question, Some(Until::Thread), true).unwrap();
+    h.completes();
+    h.send("read").unwrap();
+    h.completes();
+    let id = h.client.snapshot_now().thread_id.unwrap();
+    h.close();
+
+    let mut h = world.reopen(model, id);
+    let open = h.open_now();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].until, Until::Thread);
+    h.send("read").unwrap();
+    h.completes();
+    // Closed on the page: also for the next one who opens the thread
+    let close = Command::AccessClose {
+        what: open[0].what.clone(),
+        until: Until::Thread,
+    };
+    h.client.blocking(close.clone()).unwrap();
+    assert_eq!(h.client.blocking(close).unwrap_err().code, ErrorCode::Stale);
+    h.send("read").unwrap();
+    h.completes();
+    h.close();
+    let mut h = world.reopen(model, id);
+    assert!(h.open_now().is_empty());
+    h.send("read").unwrap();
+    h.completes();
+    let journal = std::fs::read_to_string(world.store.home().journal_file(id)).unwrap();
+    let access: Vec<bool> = journal
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["type"] == "access")
+        .map(|record| record["closed"] == true)
+        .collect();
+    assert_eq!(access, [false, true]);
+}
+
+#[test]
+fn open_in_the_project_is_open_in_its_other_threads() {
+    let world = World::new();
+    let (mut h, _) = world.start(&[
+        asks("a1", "~/other/token"),
+        sees("a1", "Open for reading in this project", says("ok")),
+    ]);
+    h.send("go").unwrap();
+    let question = h.question();
+    h.reply(&question, Some(Until::Project), true).unwrap();
+    h.completes();
+    let (mut other, _) = world.start(&[
+        json!({"expect": {"last_user_contains": "Open to you besides this project: ~/other/token."},
+               "events": [world.read("r1")]}),
+        sees("r1", "planted", says("ok")),
+    ]);
+    other.send("read").unwrap();
+    other.completes();
+}
+
+#[test]
+fn a_no_leaves_the_turn_running_and_isnt_asked_again() {
+    let world = World::new();
+    let (mut h, model) = world.start(&[
+        asks("a1", "~/other"),
+        sees("a1", NO_START, asks("a2", "~/other/token")),
+        // No second question, also not for a part of it
+        sees("a2", NO_START, says("I go on without it")),
+        asks("a3", "~/other"),
+        sees("a3", NO_START, says("ok")),
+    ]);
+    h.send("go").unwrap();
+    let question = h.question();
+    h.reply(&question, None, false).unwrap();
+    let events = h.completes();
+    assert!(!names(&events).contains(&"approval_requested".to_string()));
+    assert_eq!(scripted::consumed(model), 3);
+    // A new message, a new question
+    h.send("try again").unwrap();
+    let question = h.question();
+    h.reply(&question, None, false).unwrap();
+    h.completes();
+}
+
+#[test]
+fn a_file_outside_the_project_is_asked_for_by_the_call_that_changes_it() {
+    let world = World::new();
+    let write = |id| {
+        let arguments = json!({"path": "~/other/new", "content": "made"});
+        json!({"events": [call(id, "write_file", arguments)]})
+    };
+    let (mut h, _) = world.start(&[
+        write("w1"),
+        sees("w1", NO_START, says("ok")),
+        write("w2"),
+        sees("w2", "Wrote 1 lines", says("ok")),
+    ]);
+    h.send("go").unwrap();
+    let question = h.question();
+    let ask = question.access.clone().unwrap();
+    assert_eq!((ask.what.as_str(), ask.write), ("~/other/new", true));
+    assert_eq!(ask.reason, None);
+    h.reply(&question, None, false).unwrap();
+    h.completes();
+    assert!(!world.at("other/new").exists());
+    h.send("do").unwrap();
+    let question = h.question();
+    h.reply(&question, Some(Until::Once), true).unwrap();
+    h.completes();
+    assert_eq!(
+        std::fs::read_to_string(world.at("other/new")).unwrap(),
+        "made"
+    );
+    assert!(h.open_now().is_empty());
+}
+
+#[test]
+fn what_can_never_be_opened_is_refused_without_a_question() {
+    let world = World::new();
+    std::fs::create_dir_all(world.at(".ssh")).unwrap();
+    std::fs::write(world.at(".ssh/id"), "planted").unwrap();
+    let refused = [
+        ("~/.ssh/id", "keys can't be opened"),
+        ("~/.capy", "capy's own folder can't be opened"),
+        ("~", "that is all of the user's files"),
+        ("~/other/none", "there is no ~/other/none"),
+        ("~/p/x", "open already"),
+        ("$CAPY_NOT_SET_ANYWHERE", "isn't set"),
+    ];
+    let mut lines = vec![asks("a0", refused[0].0)];
+    for (n, (_, answer)) in refused.iter().enumerate() {
+        let next = match refused.get(n + 1) {
+            Some((what, _)) => asks(&format!("a{}", n + 1), what),
+            None => says("ok"),
+        };
+        lines.push(sees(&format!("a{n}"), answer, next));
+    }
+    let (mut h, _) = world.start(&lines);
+    h.send("go").unwrap();
+    let events = h.completes();
+    assert!(!names(&events).contains(&"approval_requested".to_string()));
 }
 
 #[test]

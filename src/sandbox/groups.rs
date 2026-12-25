@@ -11,6 +11,8 @@ pub enum Group {
     Gpg,
     Keychain,
     Gh,
+    /// The folders that tools are installed in, for writing. Only for a command the user approved
+    Tools,
 }
 
 /// Those the user can name
@@ -41,6 +43,7 @@ impl Group {
             Self::Gpg => "gpg",
             Self::Keychain => "keychain",
             Self::Gh => "gh",
+            Self::Tools => "tool folders",
         }
     }
 
@@ -68,7 +71,7 @@ impl Group {
         }
     }
 
-    pub fn opens(self, facts: &Facts) -> Opened {
+    pub fn opens(self, facts: &Facts, installs: &[PathBuf]) -> Opened {
         let mut opened = Opened::default();
         let Some(home) = facts.homes.first() else {
             return opened;
@@ -84,6 +87,10 @@ impl Group {
                 for dir in [".config/gh", ".local/state/gh", ".local/share/gh"] {
                     opened.rules.push(Rule::open(home.join(dir), true));
                 }
+            }
+            Self::Tools => {
+                let rules = installs.iter().map(|dir| Rule::open(dir, true));
+                opened.rules.extend(rules);
             }
         }
         // Some are links to where they are
@@ -187,4 +194,30 @@ fn programs(facts: &Facts, names: &[&str], system: &str) -> Vec<PathBuf> {
     programs.sort_unstable();
     programs.dedup();
     programs
+}
+
+/// What an approved command gets besides: the credentials of the tool it runs (section 6)
+pub fn for_approval(reason: &str) -> &'static [&'static str] {
+    match reason {
+        "pushes to a remote"
+        | "creates a release"
+        | "merges a pull request"
+        | "deletes a repository" => &["ssh", "gpg", "gh", "keychain"],
+        "publishes a package" => &["~/.npmrc", "$NPM_TOKEN", "$NODE_AUTH_TOKEN"],
+        "publishes a crate" => &["~/.cargo/credentials.toml", "$CARGO_REGISTRY_TOKEN"],
+        "pushes an image to a registry" => &["keychain"],
+        "changes a Kubernetes cluster" => &["~/.kube", "~/.aws", "~/.config/gcloud"],
+        "changes infrastructure" => &[
+            "~/.terraform.d",
+            "~/.aws",
+            "~/.config/gcloud",
+            "$AWS_ACCESS_KEY_ID",
+            "$AWS_SECRET_ACCESS_KEY",
+            "$AWS_SESSION_TOKEN",
+        ],
+        "installs a program globally"
+        | "installs packages globally"
+        | "changes Homebrew packages" => &["tool folders"],
+        _ => &[],
+    }
 }

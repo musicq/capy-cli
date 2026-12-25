@@ -187,13 +187,15 @@ const INSIDE: &str = "capy already runs inside one";
 pub struct Sandbox {
     /// None: there is none, and nobody asks for one (tests)
     inner: Option<Arc<Inner>>,
+    /// Open for one call besides
+    extra: Vec<Opening>,
     ask: Ask,
 }
 
 /// Whom a closed thing is a matter for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask {
-    /// The user can open it with `/allow`
+    /// The model may ask the user with `request_access`
     User,
     /// It is a sub-agent
     Report,
@@ -225,6 +227,7 @@ impl Sandbox {
     pub fn none() -> Self {
         Self {
             inner: None,
+            extra: Vec::new(),
             ask: Ask::User,
         }
     }
@@ -268,6 +271,14 @@ impl Sandbox {
                 state: Mutex::default(),
             })),
             ..Self::none()
+        }
+    }
+
+    /// The same one, for a call that gets something besides
+    pub fn with(&self, extra: Vec<Opening>) -> Self {
+        Self {
+            extra,
+            ..self.clone()
         }
     }
 
@@ -375,6 +386,13 @@ impl Sandbox {
             Some(rules::real_unless_planted(path, &writable).unwrap_or_else(|| path.to_path_buf()))
         };
         self.parse_by(&entry.what, unplanted).ok()
+    }
+
+    /// Without a project everything but temporary folders and caches is closed
+    pub fn has_no_project(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.project.is_none())
     }
 
     pub fn is_inside_another(&self) -> bool {
@@ -503,6 +521,15 @@ impl Sandbox {
         homes.is_some_and(|homes| homes.iter().any(|home| home.starts_with(path)))
     }
 
+    pub fn is_open(&self, what: &What, write: bool) -> bool {
+        let plan = self.plan();
+        match what {
+            What::Path(path) => plan.decide(path, write).is_ok(),
+            What::Group(group) => plan.groups.contains(group),
+            What::Variable(name) => !plan.hidden.contains(name),
+        }
+    }
+
     /// Open something. The error is for people
     pub fn open(&self, what: &What, write: bool, until: Until) -> Result<Opening, String> {
         self.may_open(what, write)?;
@@ -613,6 +640,32 @@ impl Sandbox {
         self.state()?.on
     }
 
+    /// What a command that the user approves for this reason gets besides
+    pub fn for_approval(&self, reason: &str) -> Vec<Opening> {
+        if !self.is_on() {
+            return Vec::new();
+        }
+        let set = |name: &str| std::env::var_os(name).is_some();
+        let needed = groups::for_approval(reason).iter().filter_map(|&name| {
+            if name == Group::Tools.name() {
+                return Some(What::Group(Group::Tools));
+            }
+            let what = self.parse(name).ok()?;
+            let there = match &what {
+                What::Path(path) => path.exists(),
+                What::Variable(name) => set(name),
+                What::Group(_) => true,
+            };
+            (there && !self.is_open(&what, false)).then_some(what)
+        });
+        let opening = |what: What| Opening {
+            what: what.text(),
+            write: false,
+            until: Until::Once,
+        };
+        needed.map(opening).collect()
+    }
+
     /// The rules as they are now
     pub fn plan(&self) -> Plan {
         let settings = self.settings();
@@ -625,6 +678,7 @@ impl Sandbox {
             None => return Plan::none(),
         };
         openings.extend(self.lasting(&settings));
+        openings.extend(self.extra.iter().cloned());
         let temp = temp.filter(|dir| mode == Mode::Full && files::own_folder(dir));
         Plan::new(inner, mode, &openings, temp, self.ask)
     }
@@ -780,7 +834,9 @@ impl Plan {
                 variables.push(name.to_string());
             } else if opening.what.starts_with('/') {
                 paths.push(Rule::open(&opening.what, opening.write));
-            } else if let Some(group) = Group::find(&opening.what) {
+            } else if let Some(group) = Group::find(&opening.what)
+                .or((opening.what == Group::Tools.name()).then_some(Group::Tools))
+            {
                 groups.push(group);
                 groups.extend(group.with());
             }
@@ -820,7 +876,7 @@ impl Plan {
         );
         let (mut keys, mut gpg) = (Vec::new(), None);
         for group in &groups {
-            let opened: Opened = group.opens(facts);
+            let opened: Opened = group.opens(facts, &places.installs);
             rules.extend(opened.rules);
             sockets.extend(opened.sockets);
             keys.extend(opened.keys);

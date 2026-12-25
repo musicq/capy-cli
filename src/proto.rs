@@ -150,7 +150,7 @@ pub struct Welcome {
 
 /// What this daemon can do beyond the bare protocol
 /// `tasks`: `task.list`, `task.output` and `task.stop`. `waiting`: `turn.steer`, `turn.queue`, `queue.list` and `queue.take`.
-/// `sandbox`: `access.allow`, `access.close`, `sandbox.get` and `sandbox.set`
+/// `sandbox`: `access.allow`, `access.close`, `sandbox.get`, `sandbox.set`, and a `scope` in `approval.answer`
 pub const CAPABILITIES: &[&str] = &[
     "images", "skills", "mcp", "tasks", "waiting", "compact", "agents", "sandbox",
 ];
@@ -433,6 +433,7 @@ mod tests {
             Command::ApprovalAnswer {
                 approval_id: 3,
                 allow: true,
+                scope: Some(Until::Thread),
             },
             Command::AccessAllow {
                 what: "~/.taskly".into(),

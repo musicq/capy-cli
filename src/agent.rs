@@ -18,7 +18,8 @@ use crate::llm::{
     self, AssistantMessage, Context, Message, Model, Provider, Refusal, RetryInfo, StopReason,
     StreamEvent, ToolCall, ToolResult, Tries, Until,
 };
-use crate::tools::{self, Host};
+use crate::sandbox::Opening;
+use crate::tools::{self, AccessRequest, Host, Kit};
 
 /// Where the agent's events go: the session folds them into the history and tells its clients.
 /// Unbounded, so the agent never waits for anyone
@@ -50,7 +51,16 @@ pub enum AgentEvent {
     Approve {
         call: ToolCall,
         reason: &'static str,
+        /// What is open to the command if the user agrees, besides what is open anyway
+        opens: Vec<Opening>,
         reply: oneshot::Sender<bool>,
+    },
+    /// A call needs something that the sandbox closes. The session asks the user to open it, and does so. The answer is
+    /// for the model: what is open now, or that it isn't
+    Access {
+        call: ToolCall,
+        request: AccessRequest,
+        reply: oneshot::Sender<Result<String, String>>,
     },
     /// Start a sub-agent. The session does it, so that nothing starts for a turn that is over. The answer is the
     /// call's result
@@ -104,7 +114,11 @@ pub async fn run_turn(
         system,
         effort,
         messages: Vec::new(),
-        tools: tools::specs(llm::REGISTRY.web.is_some(), host.kit),
+        tools: tools::specs(
+            llm::REGISTRY.web.is_some(),
+            host.kit,
+            host.sandbox.has_rules(),
+        ),
         max_tokens: None,
         agent: host.agent.clone(),
     };
@@ -450,6 +464,24 @@ async fn run_calls(calls: &[ToolCall], host: &Host, events: &Events) -> anyhow::
             emit(events, AgentEvent::ToolResult(result))?;
             continue;
         }
+        if call.name == tools::ACCESS {
+            let result = match tools::parse_access(&call.arguments) {
+                Ok(request) => access(call, request, events).await?,
+                Err(e) => answered(call, Err(format!("{e:#}"))),
+            };
+            emit(events, AgentEvent::ToolResult(result))?;
+            continue;
+        }
+        // A file outside the project. `capy -p` has nobody to ask: the call says that it is closed
+        if matches!(host.kit, Kit::Full(..))
+            && let Some(request) = tools::for_file(call, &host.sandbox.plan())
+        {
+            let result = access(call, request, events).await?;
+            if result.is_error {
+                emit(events, AgentEvent::ToolResult(result))?;
+                continue;
+            }
+        }
         let plan = host.sandbox.plan();
         // Dry-run before approval so the user isn't prompted for an edit that is doomed to fail.
         if let Some(result) = tools::check(call, &plan).await {
@@ -458,8 +490,11 @@ async fn run_calls(calls: &[ToolCall], host: &Host, events: &Events) -> anyhow::
         }
         let blocked = tools::by_sandbox(call, &plan).is_some();
         let risk = tools::risk_in_sandbox(call, &host.root, &plan).filter(|_| !blocked);
+        let opens = risk
+            .map(|risk| host.sandbox.for_approval(risk.reason))
+            .unwrap_or_default();
         if let Some(risk) = risk
-            && !ask(events, call, risk.reason).await?
+            && !ask(events, call, risk.reason, opens.clone()).await?
         {
             // The user denied: don't run this one or the rest, end the turn and wait for the user to say what next.
             // Every tool call must have a result or the next API request fails, so the skipped ones get one too
@@ -481,7 +516,16 @@ async fn run_calls(calls: &[ToolCall], host: &Host, events: &Events) -> anyhow::
         }
         let last_task = host.tasks.last_id();
         emit(events, AgentEvent::ToolStart(call.id.clone()))?;
-        let result = tools::run(call, host).await;
+        let result = match opens.is_empty() {
+            true => tools::run(call, host).await,
+            false => {
+                let host = Host {
+                    sandbox: host.sandbox.with(opens),
+                    ..host.clone()
+                };
+                tools::run(call, &host).await
+            }
+        };
         if tools::billed_web_call(call, &result) {
             emit(events, AgentEvent::WebRequest)?;
         }
@@ -518,6 +562,23 @@ async fn start_agent(call: &ToolCall, events: &Events) -> anyhow::Result<ToolRes
     Ok(answered(call, answer))
 }
 
+/// Ask the user to open something. An error is that it stays closed
+async fn access(
+    call: &ToolCall,
+    request: AccessRequest,
+    events: &Events,
+) -> anyhow::Result<ToolResult> {
+    let (reply, answer) = oneshot::channel();
+    let asked = AgentEvent::Access {
+        call: call.clone(),
+        request,
+        reply,
+    };
+    emit(events, asked)?;
+    let answer = answer.await.map_err(|_| anyhow!("the session is closed"))?;
+    Ok(answered(call, answer))
+}
+
 fn answered(call: &ToolCall, answer: Result<String, String>) -> ToolResult {
     ToolResult {
         call_id: call.id.clone(),
@@ -528,13 +589,19 @@ fn answered(call: &ToolCall, answer: Result<String, String>) -> ToolResult {
 }
 
 /// Ask the user whether to run this tool call. If the UI closes without answering, treat it as denied
-async fn ask(events: &Events, call: &ToolCall, reason: &'static str) -> anyhow::Result<bool> {
+async fn ask(
+    events: &Events,
+    call: &ToolCall,
+    reason: &'static str,
+    opens: Vec<Opening>,
+) -> anyhow::Result<bool> {
     let (reply, answer) = oneshot::channel();
     emit(
         events,
         AgentEvent::Approve {
             call: call.clone(),
             reason,
+            opens,
             reply,
         },
     )?;
@@ -802,6 +869,7 @@ mod tests {
                     call,
                     reason,
                     reply,
+                    ..
                 }) => break (call, reason, reply),
                 Ok(_) => panic!("the risky call should ask first"),
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
@@ -902,6 +970,7 @@ mod tests {
                 | AgentEvent::Retry(_)
                 | AgentEvent::Answered
                 | AgentEvent::GaveUp(_)
+                | AgentEvent::Access { .. }
                 | AgentEvent::Compacted(_)
                 | AgentEvent::ForgetThinking
                 | AgentEvent::TooLong => {}

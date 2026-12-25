@@ -15,6 +15,7 @@ use super::markdown;
 use super::{Message, Role};
 use crate::sandbox::notes::{self, is_row};
 use crate::subagent::Step;
+use crate::tools::ACCESS_ROW;
 use crate::ui::highlight::{self, Palette};
 use crate::ui::tasks::{AgentText, TaskText};
 use crate::ui::theme::{
@@ -499,7 +500,8 @@ fn render_tool(builder: &mut MessageBuilder, msg: &Message, nested: bool) {
     }
     // What the sandbox did says how to go on, so it gets a line of its own
     let is_note = msg.done && is_row(status);
-    if !status.is_empty() && !is_note {
+    let below = is_note || (msg.done && !failed && name == ACCESS_ROW);
+    if !status.is_empty() && !below {
         let status_color = match (msg.done, failed) {
             (_, true) => ERROR,
             // Not final yet: running…, waiting for you
@@ -533,7 +535,7 @@ fn render_tool(builder: &mut MessageBuilder, msg: &Message, nested: bool) {
         builder.next_marker = Some((marker, marker_style));
         builder.paragraph(&runs, &[], &[]);
     }
-    if is_note {
+    if below && !status.is_empty() {
         let quiet = Style::new().fg(TOOL_DIM);
         let indent = if nested { "  " } else { "" };
         let part = |text: &str| [Part::Decor(format!("{indent}{text}"), quiet)];
@@ -1026,6 +1028,12 @@ pub(crate) mod tests {
 
     #[test]
     fn what_the_sandbox_did_has_a_line_of_its_own() {
+        let msg = tool("access  ~/a\nOpen for reading in this thread", true);
+        let doc = Document::build(&[msg], 60);
+        assert_eq!(
+            text(&doc),
+            ["◆ access  ~/a", "  └ Open for reading in this thread", ""]
+        );
         let closed = "Closed: ~/a is outside this project · /allow ~/a";
         let doc = Document::build(&[tool(&format!("bash  ls ~/a\n{closed}"), true)], 60);
         assert_eq!(text(&doc)[1], format!("  └ {closed}"));

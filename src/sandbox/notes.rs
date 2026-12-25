@@ -61,7 +61,7 @@ fn closed_line(closed: &[Closed]) -> String {
     let next = match (first.why, first.ask) {
         (Why::Keys(_) | Why::Capy, _) => "Go on without it.",
         (_, Ask::User) => {
-            "If the task can't be done without it, say so: the user can open it with /allow. Otherwise go on without it."
+            "If the task can't be done without it, call request_access; otherwise go on without it."
         }
         (_, Ask::Report) => {
             "If your task can't be done without it, say so in your report; otherwise go on without it."
@@ -78,9 +78,7 @@ fn closed_line(closed: &[Closed]) -> String {
 fn hidden_line(name: &str, ask: Ask) -> String {
     let next = match ask {
         Ask::User => {
-            format!(
-                "If the task can't be done without it, say so: the user can open it with /allow ${name}"
-            )
+            format!("If the task can't be done without it, call request_access with ${name}")
         }
         Ask::Report => "If your task can't be done without it, say so in your report".into(),
         Ask::Nobody => format!(
@@ -468,7 +466,7 @@ mod tests {
         assert_eq!(
             token.to_string(),
             "[capy: ~/.taskly/token is closed: outside this project. Don't look for another way to it. If the task \
-             can't be done without it, say so: the user can open it with /allow. Otherwise go on without it.]"
+             can't be done without it, call request_access; otherwise go on without it.]"
         );
         assert_eq!(
             row(std::slice::from_ref(&token), false),

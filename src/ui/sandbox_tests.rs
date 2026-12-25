@@ -1,13 +1,19 @@
 //! The sandbox on the screen: the question for access, the page, the border, `/allow`
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 use super::tests::*;
 use super::*;
-use crate::sandbox::{Facts, Sandbox};
+use crate::agent::AgentEvent;
+use crate::llm::ToolCall;
+use crate::sandbox::{Facts, Sandbox, Until};
+use crate::tools::AccessRequest;
 use ratatui::crossterm::event::KeyCode;
 
 thread_local! {
@@ -21,6 +27,7 @@ pub(super) fn sandbox() -> Sandbox {
 
 struct World {
     app: App,
+    home: PathBuf,
     dir: tempfile::TempDir,
 }
 
@@ -49,13 +56,137 @@ fn world_in(project: &str) -> World {
     SANDBOX.set(Sandbox::pretended(&home.join(project), facts));
     let app = App::new().unwrap();
     SANDBOX.set(Sandbox::none());
-    World { app, dir }
+    World { app, home, dir }
+}
+
+type Answer = oneshot::Receiver<Result<String, String>>;
+
+fn ask_for(app: &mut App, tx: &UnboundedSender<AgentEvent>, what: &str, write: bool) -> Answer {
+    let reason = "The tests in tests/live need it.";
+    let (reply, answer) = oneshot::channel();
+    tx.send(AgentEvent::Access {
+        call: ToolCall {
+            id: "a1".into(),
+            name: "request_access".into(),
+            arguments: serde_json::json!({"what": what, "reason": reason}),
+        },
+        request: AccessRequest {
+            what: what.into(),
+            write,
+            reason: Some(reason.into()),
+        },
+        reply,
+    })
+    .unwrap();
+    pump(app);
+    answer
 }
 
 fn line(app: &mut App, text: &str) {
     typed(app, text);
     key(app, KeyCode::Enter);
     pump(app);
+}
+
+#[test]
+fn the_panel_asks_and_its_answers_open_for_so_long() {
+    for (code, until) in [
+        ('y', Some(Until::Once)),
+        ('t', Some(Until::Thread)),
+        ('p', Some(Until::Project)),
+        ('n', None),
+    ] {
+        let World {
+            mut app, dir: _dir, ..
+        } = world();
+        let tx = start_turn(&mut app);
+        let mut answer = ask_for(&mut app, &tx, "~/.taskly/token", false);
+        let text = screen(&mut app, 80, 24).join("\n");
+        for shown in [
+            " capy asks for access ",
+            "◆ Read ~/.taskly/token",
+            "capy says: The tests in tests/live need it.",
+            "› Once, until this reply ends (y)",
+            "  In this thread (t)",
+            "  In this project (p)",
+            "  No (n)",
+            "↑↓ choose · Enter confirm · n / Esc no",
+        ] {
+            assert_eq!(text.matches(shown).count(), 1, "{shown}: {text}");
+        }
+        // Not one of the answers
+        key(&mut app, KeyCode::Char('a'));
+        assert!(answer.try_recv().is_err() && app.is_asking());
+        key(&mut app, KeyCode::Char(code));
+        pump(&mut app);
+        let result = answer.try_recv().unwrap();
+        assert_eq!(result.is_ok(), until.is_some(), "{result:?}");
+        assert!(!app.is_asking());
+        // The reply goes on, also after a no
+        assert!(app.running.is_some());
+        let open = app
+            .sandbox
+            .clone()
+            .map(|info| info.open)
+            .unwrap_or_default();
+        assert_eq!(open.first().map(|opening| opening.until), until);
+    }
+}
+
+#[test]
+fn without_a_project_there_is_nothing_to_open_for_it() {
+    let World {
+        mut app, dir: _dir, ..
+    } = world_in("");
+    let text = screen(&mut app, 80, 24).join(" ");
+    assert!(text.contains("No project here"), "{text}");
+    let tx = start_turn(&mut app);
+    let _answer = ask_for(&mut app, &tx, "~/.taskly/token", true);
+    let text = screen(&mut app, 80, 24).join("\n");
+    assert!(text.contains("◆ Write ~/.taskly/token"), "{text}");
+    assert!(!text.contains("In this project"), "{text}");
+}
+
+/// A panel that comes up while somebody writes gets none of their keys
+#[test]
+fn what_is_being_typed_is_no_answer() {
+    let World {
+        mut app, dir: _dir, ..
+    } = world();
+    let tx = start_turn(&mut app);
+    typed(&mut app, "wh");
+    let mut answer = ask_for(&mut app, &tx, "~/.taskly/token", false);
+    typed(&mut app, "y not");
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Esc);
+    assert!(answer.try_recv().is_err() && app.is_asking());
+    assert_eq!(draft(&app), "why not");
+    // A moment later it is an answer
+    app.typed = Instant::now().checked_sub(TYPING);
+    key(&mut app, KeyCode::Char('y'));
+    pump(&mut app);
+    assert!(answer.try_recv().unwrap().is_ok());
+    assert_eq!(draft(&app), "why not");
+    // The same for a risky command
+    typed(&mut app, "s");
+    let mut answer = ask(&mut app, &tx, "bash");
+    typed(&mut app, "ny");
+    assert!(answer.try_recv().is_err() && app.is_asking());
+}
+
+#[test]
+fn a_long_path_is_told_in_full() {
+    let World {
+        mut app,
+        home,
+        dir: _dir,
+    } = world();
+    let long = home.join("a very/long path/to some/folder");
+    let tx = start_turn(&mut app);
+    let _answer = ask_for(&mut app, &tx, long.to_str().unwrap(), false);
+    let text = screen(&mut app, 34, 24).join("\n");
+    assert!(text.contains("◆ Read") && text.contains("folder"), "{text}");
+    assert!(text.contains("No (n)"), "{text}");
 }
 
 #[test]
@@ -197,7 +328,7 @@ fn ctrl_u(app: &mut App) {
 
 /// At every size there is an answer to see, and nothing panics
 #[test]
-fn the_page_fits_any_screen() {
+fn the_panel_and_the_page_fit_any_screen() {
     let World {
         mut app, dir: _dir, ..
     } = world();
@@ -217,4 +348,17 @@ fn the_page_fits_any_screen() {
         }
     }
     assert!(draw(&mut app, 58, 24).contains("O turn off · Esc back"));
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Esc);
+    let tx = start_turn(&mut app);
+    let _answer = ask_for(&mut app, &tx, "~/.taskly/token", false);
+    for width in [34, 50, 80, 120] {
+        for height in [10, 14, 24, 50] {
+            let text = draw(&mut app, width, height);
+            assert!(
+                text.contains("Once") && text.contains("No (n)"),
+                "{width}x{height}"
+            );
+        }
+    }
 }

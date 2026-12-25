@@ -358,6 +358,7 @@ fn cancel_gives_unfinished_calls_a_result() {
         .blocking(Command::ApprovalAnswer {
             approval_id,
             allow: true,
+            scope: None,
         })
         .unwrap_err();
     assert_eq!(stale.code, ErrorCode::Stale);
@@ -398,12 +399,14 @@ fn a_denied_call_ends_the_turn_and_an_allowed_one_runs() {
     let wrong = Command::ApprovalAnswer {
         approval_id: approval_id + 1,
         allow: true,
+        scope: None,
     };
     assert_eq!(h.client.blocking(wrong).unwrap_err().code, ErrorCode::Stale);
     h.client
         .blocking(Command::ApprovalAnswer {
             approval_id,
             allow: false,
+            scope: None,
         })
         .unwrap();
     let events = h.turn();
@@ -439,6 +442,7 @@ fn a_denied_call_ends_the_turn_and_an_allowed_one_runs() {
         .blocking(Command::ApprovalAnswer {
             approval_id: *approval_id,
             allow: true,
+            scope: None,
         })
         .unwrap();
     let events = h.turn();
@@ -906,6 +910,7 @@ fn commands_and_events_have_the_protocol_shape() {
         Command::ApprovalAnswer {
             approval_id: 3,
             allow: true,
+            scope: None,
         }
     );
     assert_eq!(

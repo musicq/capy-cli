@@ -6,6 +6,7 @@
 //! Dispatch here is a match on the name rather than trait + dyn: there are only a few tools,
 //! so you can see them all at a glance; and run is an async fn, which would hit the "async fn can't be dyn" problem in a dyn trait
 
+mod access;
 mod agent;
 mod bash;
 mod edit_file;
@@ -32,6 +33,10 @@ use crate::llm::{Model, REGISTRY, Registry, ToolCall, ToolResult, ToolSpec};
 use crate::mcp;
 use crate::sandbox::{Closed, Plan, Sandbox, notes};
 use crate::tasks::Tasks;
+pub use access::{
+    Request as AccessRequest, TOOL as ACCESS, for_file, parse as parse_access,
+    reason as access_reason,
+};
 pub use agent::{
     GUIDE as AGENT_GUIDE, NAME as AGENT, parse as parse_agent, started as agent_started,
 };
@@ -72,7 +77,7 @@ impl Kit {
     pub fn has(self, name: &str) -> bool {
         match self {
             Kit::Explore => EXPLORE.contains(&name),
-            Kit::Print => name != AGENT,
+            Kit::Print => name != AGENT && name != ACCESS,
             Kit::Full(..) => true,
         }
     }
@@ -102,8 +107,8 @@ impl Host {
 pub const WORKSPACE_DIR: &str = ".";
 
 /// The tool list sent to the model: the built-in tools, the web tools (with a DeepSeek key), then the tools of
-/// the connected MCP servers. A sub-agent has fewer.
-pub fn specs(web_enabled: bool, kit: Kit) -> Vec<ToolSpec> {
+/// the connected MCP servers. A sub-agent has fewer. `closed`: there is something that the user could open
+pub fn specs(web_enabled: bool, kit: Kit, closed: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         read_file::spec(),
         ls::spec(),
@@ -116,6 +121,9 @@ pub fn specs(web_enabled: bool, kit: Kit) -> Vec<ToolSpec> {
     if let Kit::Full(registry, model) = kit {
         tools.push(task::spec(true));
         tools.push(agent::spec(registry, model));
+        if closed {
+            tools.push(access::spec());
+        }
     }
     if web_enabled {
         tools.extend([web_search::spec(), web_fetch::spec()]);
@@ -173,6 +181,9 @@ pub fn preview(call: &ToolCall) -> String {
         _ => String::new(),
     }
 }
+
+/// The first word in the row of a `request_access`
+pub const ACCESS_ROW: &str = "access";
 
 /// Run one tool call. Errors aren't returned upwards; they become an is_error result for the model, so it can adjust
 pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
@@ -296,6 +307,7 @@ pub fn describe(call: &ToolCall) -> String {
         }
         "task" => task::describe(&call.arguments),
         AGENT => format!("agent  {}", agent::one_line(arg("title"))),
+        ACCESS => format!("{ACCESS_ROW}  {}", agent::one_line(arg("what"))),
         name if mcp::is_mcp(name) => mcp::describe(call),
         other => other.to_string(),
     }
@@ -355,6 +367,7 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
             1 => "1 line".to_string(),
             n => format!("{n} lines"),
         },
+        ACCESS => access::summarize(&result.content),
         AGENT => match agent::number(&result.content) {
             Some(id) => format!("started · agent {id}"),
             None => String::new(),
@@ -747,12 +760,12 @@ mod tests {
     fn web_tools_require_a_key_and_only_results_cost_money() {
         // In capy -p nobody would hear of a background task's end
         let full = Kit::Full(&REGISTRY, REGISTRY.startup());
-        let print = specs(false, Kit::Print);
+        let print = specs(false, Kit::Print, true);
         assert!(!print.iter().any(|s| s.name == "task" || s.name == AGENT));
         let bash = print.iter().find(|s| s.name == "bash").unwrap();
         assert!(!bash.parameters.to_string().contains("background"));
         assert!(
-            !specs(false, full)
+            !specs(false, full, false)
                 .iter()
                 .any(|s| s.name.starts_with("web_"))
         );
@@ -764,7 +777,7 @@ mod tests {
                 "web_fetch  https://example.org",
             ),
         ] {
-            assert!(specs(true, full).iter().any(|s| s.name == name));
+            assert!(specs(true, full, true).iter().any(|s| s.name == name));
             let call = ToolCall {
                 id: "c".into(),
                 name: name.into(),
@@ -859,7 +872,7 @@ mod tests {
     #[test]
     fn a_sub_agent_that_explores_has_only_tools_that_read() {
         let names = |web| -> Vec<String> {
-            let specs = specs(web, Kit::Explore);
+            let specs = specs(web, Kit::Explore, true);
             specs.into_iter().map(|spec| spec.name).collect()
         };
         assert_eq!(names(false), ["read_file", "ls", "glob", "grep"]);
@@ -915,7 +928,7 @@ mod tests {
     async fn each_kit_offers_what_it_runs_and_nothing_else() {
         let model = REGISTRY.startup();
         let names = |kit| -> Vec<String> {
-            let specs = specs(true, kit);
+            let specs = specs(true, kit, false);
             specs.into_iter().map(|spec| spec.name).collect()
         };
         let mut explore = names(Kit::Explore);

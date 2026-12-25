@@ -1265,6 +1265,7 @@ mod tests {
             AgentEvent::Approve {
                 call: call("r1", "git push"),
                 reason: "pushes to a remote",
+                opens: Vec::new(),
                 reply: answer,
             },
         ]

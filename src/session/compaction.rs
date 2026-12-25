@@ -499,7 +499,7 @@ impl Session {
     /// The system prompt and the tools
     fn fixed_tokens(&self) -> u64 {
         let web = crate::llm::REGISTRY.web.is_some();
-        let tools = tools::specs(web, self.kit());
+        let tools = tools::specs(web, self.kit(), self.sandbox.has_rules());
         compact::estimate_fixed(&self.system(), &tools)
     }
 

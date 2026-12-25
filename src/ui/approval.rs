@@ -7,26 +7,41 @@
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget};
 
-use super::theme::{ACCENT, MUTED, TOOL};
+use super::messages::wrap;
+use super::theme::{ACCENT, MUTED, ON_ACCENT, TOOL};
+use crate::sandbox::Until;
+use crate::session::ApprovalInfo;
 
 /// Show at most this many preview lines, more are elided
 const MAX_PREVIEW_LINES: usize = 12;
+/// A long path takes at most so many lines. Its middle is left out then: where it starts and ends matters
+const MAX_TITLE_LINES: usize = 3;
+
 /// The user's choice
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
     /// Run this call
     Allow,
-    /// Don't run it, nor the rest of the reply's calls
+    /// Open what it asks for, for so long
+    Open(Until),
+    /// Don't run it, nor the rest of the reply's calls. Or: don't open it
     Deny,
 }
 
 impl Choice {
     pub fn allowed(self) -> bool {
-        self == Choice::Allow
+        self != Choice::Deny
+    }
+
+    pub fn scope(self) -> Option<Until> {
+        match self {
+            Choice::Open(until) => Some(until),
+            _ => None,
+        }
     }
 }
 
@@ -50,10 +65,14 @@ impl OptionRow {
 }
 
 pub struct ApprovalPrompt {
-    /// First line: which tool, on what
+    /// On the border
+    heading: &'static str,
+    shortcuts: &'static str,
+    /// First line: which tool, on what. Or: `Read `, and what the model wants to read
+    verb: &'static str,
     title: String,
-    /// Second line: why this call stops for approval, e.g. "pushes to a remote"
-    reason: String,
+    /// Below it: why this call stops for approval, e.g. "pushes to a remote"
+    about: Vec<(&'static str, String, Style)>,
     /// The preview below: content to write, lines to change, the full command
     preview: Vec<String>,
     options: Vec<OptionRow>,
@@ -65,15 +84,63 @@ pub struct ApprovalPrompt {
 
 impl ApprovalPrompt {
     /// title and preview are the session's (tools::describe and tools::preview of the call)
-    pub fn new(title: String, reason: &str, preview: &str) -> Self {
-        let options = vec![
-            OptionRow::new(Choice::Allow, "Allow", 'y'),
-            OptionRow::new(Choice::Deny, "Deny", 'n'),
+    pub fn new(info: ApprovalInfo) -> Self {
+        let preview = |text: &str| text.lines().map(str::to_string).collect();
+        let quiet = Style::new().fg(MUTED);
+        let Some(access) = info.access else {
+            let mut about = vec![("asks because: ", info.reason, Style::new().fg(TOOL))];
+            if !info.opens.is_empty() {
+                about.push(("opens for this command: ", info.opens.join(", "), quiet));
+            }
+            return ApprovalPrompt {
+                heading: " Approval needed ",
+                shortcuts: " ↑↓ choose · Enter confirm · y allow · n / Esc deny ",
+                verb: "",
+                title: info.title,
+                about,
+                preview: preview(&info.preview),
+                options: vec![
+                    OptionRow::new(Choice::Allow, "Allow", 'y'),
+                    OptionRow::new(Choice::Deny, "Deny", 'n'),
+                ],
+                selected: 0,
+                area: Rect::default(),
+            };
+        };
+        let mut about = Vec::new();
+        if let Some(reason) = access.reason {
+            about.push(("capy says: ", reason, quiet));
+        }
+        let mut options = vec![
+            OptionRow::new(
+                Choice::Open(Until::Once),
+                "Once, until this reply ends",
+                'y',
+            ),
+            OptionRow::new(Choice::Open(Until::Thread), "In this thread", 't'),
         ];
+        if access.project {
+            let project = Choice::Open(Until::Project);
+            options.push(OptionRow::new(project, "In this project", 'p'));
+        }
+        options.push(OptionRow::new(Choice::Deny, "No", 'n'));
+        // A call that names the file itself shows what it writes
+        let is_call = info.title.split(' ').next() != Some(crate::tools::ACCESS_ROW);
         ApprovalPrompt {
-            title,
-            reason: reason.to_string(),
-            preview: preview.lines().map(str::to_string).collect(),
+            heading: " capy asks for access ",
+            shortcuts: " ↑↓ choose · Enter confirm · n / Esc no ",
+            verb: match (access.what.starts_with(['/', '~']), access.write) {
+                (false, _) => "Use ",
+                (true, false) => "Read ",
+                (true, true) => "Write ",
+            },
+            title: access.what,
+            about,
+            preview: if is_call {
+                preview(&info.preview)
+            } else {
+                Vec::new()
+            },
             options,
             selected: 0,
             area: Rect::default(),
@@ -89,12 +156,6 @@ impl ApprovalPrompt {
             KeyCode::Tab => self.selected = (self.selected + 1) % self.options.len(),
             KeyCode::Enter => return Some(self.options[self.selected].choice),
             KeyCode::Esc => return Some(Choice::Deny),
-            KeyCode::Char(c @ '1'..='9') => {
-                return self
-                    .options
-                    .get(c as usize - '1' as usize)
-                    .map(|row| row.choice);
-            }
             KeyCode::Char(c) => {
                 return self
                     .options
@@ -123,10 +184,50 @@ impl ApprovalPrompt {
         self.area.contains(pos)
     }
 
-    /// Height of the panel: 2 border rows + 1 title row + 1 reason row + preview + 1 empty row + 1 row per option
-    pub fn height(&self) -> u16 {
-        let preview = self.preview_lines().len() as u16;
-        2 + 2 + preview + 1 + self.options.len() as u16
+    /// Height of the panel at this width: 2 border rows, the text, 1 empty row and 1 row per option
+    pub fn height(&self, width: u16) -> u16 {
+        let text = self.text(width.saturating_sub(4)).len() as u16;
+        2 + text + 1 + self.options.len() as u16
+    }
+
+    /// What is asked: everything above the options. What the user has to judge wraps, so nothing of it is cut off
+    fn text(&self, width: u16) -> Vec<Line<'static>> {
+        let width = usize::from(width).saturating_sub(2).max(8);
+        let mut lines = Vec::new();
+        let mut title = format!("{}{}", self.verb, self.title);
+        let most = width * MAX_TITLE_LINES - 2;
+        let chars: Vec<char> = title.chars().collect();
+        if wrap(&title, width).len() > MAX_TITLE_LINES && chars.len() > most {
+            let start: String = chars[..most / 2].iter().collect();
+            let end: String = chars[chars.len() - most / 2..].iter().collect();
+            title = format!("{start}…{end}");
+        }
+        for (i, row) in wrap(&title, width).into_iter().enumerate() {
+            let bold = self.verb.len().clamp(row.start, row.end);
+            lines.push(Line::from(vec![
+                Span::styled(if i == 0 { "◆ " } else { "  " }, Style::new().fg(TOOL)),
+                Span::raw(title[row.start..bold].to_string()),
+                Span::styled(title[bold..row.end].to_string(), Style::new().bold()),
+            ]));
+        }
+        for (label, text, style) in &self.about {
+            let all = format!("{label}{text}");
+            for row in wrap(&all, width) {
+                let split = label.len().clamp(row.start, row.end);
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(all[row.start..split].to_string(), Style::new().fg(MUTED)),
+                    Span::styled(all[split..row.end].to_string(), *style),
+                ]));
+            }
+        }
+        for line in self.preview_lines() {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(line.to_string(), preview_style(line)),
+            ]));
+        }
+        lines
     }
 
     /// The preview lines to show: long previews are cut, with a final "…" line
@@ -147,56 +248,37 @@ impl ApprovalPrompt {
 /// &mut: drawing also records where the options are, for the mouse
 impl Widget for &mut ApprovalPrompt {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let shortcuts = " ↑↓ choose · Enter confirm · y allow · n / Esc deny ";
+        let tint = Style::new().fg(ACCENT);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(TOOL))
-            .title(Span::styled(
-                " Approval needed ",
-                Style::new().fg(TOOL).bold(),
-            ))
-            .title_bottom(Span::styled(shortcuts, Style::new().fg(MUTED)))
+            .border_style(tint)
+            .title(Span::styled(self.heading, tint.bold()))
+            .title_bottom(Span::styled(self.shortcuts, Style::new().fg(MUTED)))
             .padding(Padding::horizontal(1));
         let inner = block.inner(area);
         self.area = area;
+        block.render(area, buf);
 
-        let mut lines = vec![Line::from(vec![
-            Span::styled("◆ ", Style::new().fg(TOOL)),
-            Span::styled(self.title.clone(), Style::new().bold()),
-        ])];
-        lines.push(Line::from(vec![
-            Span::styled("  asks because: ", Style::new().fg(MUTED)),
-            Span::styled(self.reason.clone(), Style::new().fg(TOOL)),
-        ]));
-        for line in self.preview_lines() {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(line.to_string(), preview_style(line)),
-            ]));
-        }
+        // On a small screen the options stay, and the text gives way
+        let options = (self.options.len() as u16).min(inner.height);
+        let mut lines = self.text(inner.width);
         lines.push(Line::default());
-
-        // The row where options start (relative to the panel's inside)
-        let first_option = lines.len() as u16;
+        lines.truncate((inner.height - options).into());
+        let top = inner.y + lines.len() as u16;
+        Paragraph::new(lines).render(inner, buf);
         for (i, row) in self.options.iter_mut().enumerate() {
-            let selected = i == self.selected;
-            let (marker, style) = if selected {
-                ("› ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
-            } else {
-                ("  ", Style::new())
+            row.area = Rect::new(inner.x, top + i as u16, inner.width, 1).intersection(inner);
+            if row.area.is_empty() {
+                continue;
+            }
+            let (marker, style) = match i == self.selected {
+                true => ("› ", Style::new().fg(ON_ACCENT).bg(ACCENT)),
+                false => ("  ", Style::new()),
             };
-            lines.push(Line::from(vec![
-                Span::styled(marker, style),
-                Span::styled(format!("{}. {}", i + 1, row.label), style),
-                Span::styled(format!("  {}", row.key), Style::new().fg(MUTED)),
-            ]));
-            // The whole row counts as a click on this option
-            row.area = Rect::new(inner.x, inner.y + first_option + i as u16, inner.width, 1)
-                .intersection(inner);
+            buf.set_style(row.area, style);
+            let text = format!("{marker}{} ({})", row.label, row.key);
+            buf.set_stringn(row.area.x, row.area.y, text, row.area.width.into(), style);
         }
-
-        // No wrapping: long lines are cut, so the panel height can be computed exactly
-        Paragraph::new(lines).block(block).render(area, buf);
     }
 }
 
@@ -221,7 +303,12 @@ mod tests {
 
     /// The panel for a call, with the session's title and preview
     fn for_call(call: &ToolCall, reason: &str) -> ApprovalPrompt {
-        ApprovalPrompt::new(tools::describe(call), reason, &tools::preview(call))
+        ApprovalPrompt::new(ApprovalInfo {
+            title: tools::describe(call),
+            reason: reason.into(),
+            preview: tools::preview(call),
+            ..ApprovalInfo::default()
+        })
     }
 
     fn prompt() -> ApprovalPrompt {
@@ -251,21 +338,21 @@ mod tests {
         // Tab cycles back to the first one
         p.handle_key(key(KeyCode::Tab));
         assert_eq!(p.handle_key(key(KeyCode::Enter)), Some(Choice::Allow));
-        for c in ['y', 'Y', '1'] {
+        for c in ['y', 'Y'] {
             assert_eq!(p.handle_key(key(KeyCode::Char(c))), Some(Choice::Allow));
         }
-        for c in ['n', 'N', '2'] {
+        for c in ['n', 'N'] {
             assert_eq!(p.handle_key(key(KeyCode::Char(c))), Some(Choice::Deny));
         }
         assert_eq!(p.handle_key(key(KeyCode::Esc)), Some(Choice::Deny));
         // The old shortcuts are gone
-        for c in ['t', 'a', '3', 'x'] {
+        for c in ['t', 'a', '1', 'x'] {
             assert_eq!(p.handle_key(key(KeyCode::Char(c))), None);
         }
     }
 
     fn draw(p: &mut ApprovalPrompt) -> Vec<String> {
-        let area = Rect::new(0, 10, 80, p.height());
+        let area = Rect::new(0, 10, 80, p.height(80));
         let mut buf = Buffer::empty(area);
         p.render(area, &mut buf);
         (area.y..area.bottom())
@@ -286,7 +373,7 @@ mod tests {
     fn shows_the_reason_and_only_allow_or_deny() {
         let mut p = prompt();
         // Borders + title + reason + empty line + 2 options (a short command has no preview)
-        assert_eq!(p.height(), 7);
+        assert_eq!(p.height(80), 7);
         let rows = draw(&mut p);
         assert!(
             rows[1].contains("◆ bash  git push origin main"),
@@ -296,8 +383,8 @@ mod tests {
             rows[2].contains("  asks because: pushes to a remote"),
             "{rows:#?}"
         );
-        assert!(rows[4].contains("› 1. Allow  y"), "{rows:#?}");
-        assert!(rows[5].contains("  2. Deny  n"), "{rows:#?}");
+        assert!(rows[4].contains("› Allow (y)"), "{rows:#?}");
+        assert!(rows[5].contains("  Deny (n)"), "{rows:#?}");
         assert!(rows[6].contains("↑↓ choose · Enter confirm · y allow · n / Esc deny"));
         let text = rows.join("\n");
         assert!(!text.contains("this turn") && !text.contains("full access"));
