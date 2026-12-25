@@ -297,6 +297,10 @@ impl Commands {
         contents: &mut Contents,
         news: &UnboundedSender<News>,
     ) -> Result<HashMap<String, Vec<(FilePath, State)>>, String> {
+        if self.is_open {
+            // Its end needs the look from before it
+            return Err("a command has no end yet".into());
+        }
         if matches!(self.folder, Folder::Unknown) {
             self.get_ready(contents);
         }

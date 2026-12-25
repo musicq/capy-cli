@@ -150,6 +150,7 @@ in `src/undo/`, run many:
 ```sh
 CAPY_UNDO_THREADS=400000 cargo test --release --bin capy undo::rule   # in memory
 CAPY_UNDO_DISK=300 cargo test --release --bin capy undo::recorder     # real files, real git
+CAPY_UNDO_DISK=411..412 cargo test --bin capy undo::recorder          # one of them that failed
 ```
 
 `random_threads_do_lose_lines_without_the_check` shows that the first one finds

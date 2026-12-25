@@ -398,10 +398,12 @@ The trial's rule was a small Python program with the real git.
 | Today's capy on a thread with these records | Opens it. Without the note it sends the turn as if nothing had happened, with it the model is told |
 
 The first version of the rule passed 101 threads and was still wrong. That is why the test in step 2 has to be large.
+It was right about the code as well: 24 threads on the disk passed, and among the first 1,200 were a copy of a file that
+the user had deleted (section 2), and three cases where a file stayed or wasn't named for a wrong reason.
 
-**Only a real model can answer:** whether the cache of the beginning is still warm after a long turn, since the turn's
-own requests read a longer entry; and that Opus 5.6 takes the thinking after going back, which its documentation
-promises.
+**With the real model** (Opus 5.6, low effort, one thread, about $0.10): a turn with signed thinking, a turn with thinking
+and tools that was taken back, and one more. The request after the undo was accepted with the thinking of the first turn,
+and it read 12,336 tokens from the cache, which is all up to the end of that turn; 196 were written.
 
 ## 12. Steps
 
