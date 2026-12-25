@@ -602,12 +602,22 @@ mod tests {
         in_each(|git| {
             let dir = tempfile::tempdir().unwrap();
             let mut slow = git(dir.path(), Some(dir.path()));
-            slow.args(["-c", "alias.x=!touch began; sleep 5; touch ended #", "x"]);
-            let until = Until::within(Duration::from_secs(2));
-            let since = Instant::now();
-            assert_eq!(output(slow, None, &until), Err(Problem::Slow));
+            let wait = "touch began; until [ -e go ]; do sleep 0.01; done; touch ended #";
+            slow.args(["-c", &format!("alias.x=!{wait}"), "x"]);
+            let until = Until::within(Duration::from_secs(60));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !dir.path().join("began").exists() && !until.is_over() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    until.given_up.store(true, Ordering::Relaxed);
+                });
+                assert_eq!(output(slow, None, &until), Err(Problem::Slow));
+            });
             assert!(dir.path().join("began").exists());
-            std::thread::sleep(Duration::from_secs(6).saturating_sub(since.elapsed()));
+            // If it still ran, it would end now
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
             assert!(!dir.path().join("ended").exists());
         });
     }

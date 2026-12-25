@@ -310,11 +310,17 @@ mod with_the_system {
             ];
             let mut h = start(&p, &lines);
             h.say("go");
-            // Until it has ended
-            let mut last = None;
-            while last != p.text("log") {
-                last = p.text("log");
-                std::thread::sleep(std::time::Duration::from_millis(500));
+            // Until it has written all, or writes no more as it was ended
+            let mut last = p.text("log");
+            let mut since = Instant::now();
+            while last.as_ref().unwrap().lines().count() < 40
+                && since.elapsed() < Duration::from_secs(3)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+                if last != p.text("log") {
+                    last = p.text("log");
+                    since = Instant::now();
+                }
             }
             let preview = h.preview();
             assert!(files(&preview).contains(&("b", How::Gone)), "{preview:?}");

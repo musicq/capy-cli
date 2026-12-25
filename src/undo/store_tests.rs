@@ -35,6 +35,7 @@ fn try_git(at: &Path, args: &[&str]) -> (bool, String) {
         "commit.gpgSign=false",
         "core.hooksPath=/dev/null",
         "core.autocrlf=false",
+        "core.fsmonitor=false",
     ] {
         git.args(["-c", setting]);
     }

@@ -57,6 +57,7 @@ fn the_message_goes_and_comes_back() {
     assert!(shown.contains("No files changed"), "{shown}");
     assert!(shown.contains(" Enter take back · Esc leave "), "{shown}");
     // The Enter that sent it may come twice
+    app.undo.panel.as_mut().unwrap().unsettle();
     key(&mut app, KeyCode::Enter);
     assert!(app.undo.panel.is_some());
     key(&mut app, KeyCode::Esc);

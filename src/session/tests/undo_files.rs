@@ -441,6 +441,10 @@ impl Project {
     pub fn with_git() -> Self {
         let p = Self::new();
         p.git(&["init", "-q"]);
+        // Commands run git with this machine's settings
+        for setting in ["core.autocrlf", "core.fsmonitor"] {
+            p.git(&["config", setting, "false"]);
+        }
         p.put("a", "a\n");
         p.put(".gitignore", ".env\ntarget/\n");
         p.git(&["add", "-A"]);
@@ -609,7 +613,7 @@ fn what_a_background_task_changed_stays_and_is_named() {
     let mut h = Harness::new(config);
     h.say("go");
     gate.open();
-    crate::shell::tests::eventually("it wrote", || p.text("new").is_some());
+    crate::shell::tests::eventually("it wrote", || p.text("new").as_deref() == Some("task\n"));
     let preview = h.preview();
     assert_eq!(files(&preview), []);
     let expected = [

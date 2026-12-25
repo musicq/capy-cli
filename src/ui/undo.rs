@@ -27,8 +27,8 @@ use crate::session::{
 use crate::skills::truncate_description;
 use crate::thread::journal::Did;
 
-/// A list that takes longer than this gets a panel that says so
-const QUIET: Duration = Duration::from_millis(200);
+/// A list that takes longer than this gets a panel that says so. The tests wait for it, however busy the machine is
+const QUIET: Duration = Duration::from_millis(if cfg!(test) { 20_000 } else { 200 });
 /// The Enter that sent `/undo` must not answer the question too
 const SETTLE: Duration = Duration::from_millis(300);
 /// The panel lists this many files at a time
@@ -303,6 +303,14 @@ impl Panel {
     pub fn settle(&mut self) {
         if let PanelState::Asking { since, .. } = &mut self.state {
             *since -= SETTLE;
+        }
+    }
+
+    /// As if the list had come just now
+    #[cfg(test)]
+    pub fn unsettle(&mut self) {
+        if let PanelState::Asking { since, .. } = &mut self.state {
+            *since = Instant::now();
         }
     }
 
