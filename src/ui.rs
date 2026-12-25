@@ -3572,8 +3572,9 @@ mod tests {
 
     #[test]
     fn deepseek_models_offer_four_levels() {
-        let mut app = App::new().unwrap();
         for id in ["deepseek-v4-pro", "deepseek-flash"] {
+            // A new one each time: the note about a switch covers the row for a while
+            let mut app = App::new().unwrap();
             open_with_keys(&mut app);
             app.on_paste(id.into());
             let row = on_bar;
