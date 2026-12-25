@@ -124,6 +124,9 @@ capy: hidden from commands: $STRIPE_TEST_KEY (use --allow '$STRIPE_TEST_KEY')
 capy: warning: no sandbox, commands can reach all your files
 ```
 
+On Linux without Landlock and bubblewrap the last line gives the reason and what
+helps: `capy: warning: No sandbox: …`.
+
 The exit code doesn't change: a run that got by without it has succeeded.
 
 ## Exit codes

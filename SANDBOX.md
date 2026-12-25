@@ -1,15 +1,15 @@
 # The sandbox
 
-On macOS, the commands and file tools of capy reach your project and little
-else. The rest of your home folder, your keys and other projects are closed
-until you open them. It is on by default.
+On macOS and Linux, the commands and file tools of capy reach your project and
+little else. The rest of your home folder, your keys and other projects are
+closed until you open them. It is on by default.
 
 It is a fence, not a prison. It stops accidents, curious commands and most bad
 scripts. Read [what it doesn't protect from](#what-it-doesnt-protect-from)
 before you rely on it.
 
-On Linux there is no sandbox yet: everything works as before, with all your
-rights, and the border of the input box says `no sandbox`.
+macOS brings what it needs. On Linux it depends on the system: see
+[Linux](#linux).
 
 ## What is open
 
@@ -52,12 +52,12 @@ You can also open things yourself, even while capy works:
 
 | Name | What it opens |
 | --- | --- |
-| `ssh` | git over ssh: the agent, your ssh config, and the key files for the ssh programs only |
+| `ssh` | git over ssh: an agent and your ssh config, [not the key files](#ssh) |
 | `gpg` | Signing commits |
-| `keychain` | The macOS keychain. macOS may still ask you |
+| `keychain` | The macOS keychain, on macOS only. macOS may still ask you |
 | `gh` | GitHub's command line, with its login |
 | `docker` | Docker. A container can reach every file on your computer |
-| `clipboard`, `apps` | The clipboard; opening and controlling apps |
+| `clipboard`, `apps` | The clipboard; opening and controlling apps. macOS only |
 
 Commands that need your approval anyway, such as `git push`, open what they need
 for that one command. The question lists it.
@@ -81,13 +81,63 @@ what = "~/code/shared"
 write = true
 ```
 
+### ssh
+
+A program that may read a key file can be made to give the key away. So
+commands never read yours: they use an agent, which signs with a key and keeps
+it. The question for `ssh` says which keys that means.
+
+- **Your agent has keys**: commands use that agent.
+- **It has none, or there is none**: capy starts an agent of its own with your
+  keys that have no password: the usual names in `~/.ssh` and those your ssh
+  config names. It ends with capy.
+- **Your keys have a password**: run `ssh-add` first. On macOS, where ssh can
+  take the password from the keychain, the ssh programs can read these files as
+  long as no agent has a key. What a command can get that way is of no use
+  without the password.
+
+With an open agent a command can log in wherever your keys let you, for as long
+as `ssh` is open.
+
 For `capy -p` see [HEADLESS.md](HEADLESS.md#the-sandbox).
+
+## Linux
+
+capy uses the first of these that works. `/sandbox` says if something is left
+open.
+
+| What your system has | What you get |
+| --- | --- |
+| Linux 7.1 or later | Everything on this page. Nothing to install |
+| [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) | Everything on this page. Closed files look as if they weren't there |
+| Linux 6.2 or later, without bubblewrap | Files and variables. **Sockets of other programs stay open**: Docker's, your ssh agent's, and those of your desktop and of systemd, through which a command can start a program outside the sandbox |
+| None of these | No sandbox for commands. capy says so at the start, and the border says `no sandbox`. The file tools still keep to the rules, and commands still don't see your secret variables |
+
+So on most systems of today, installing bubblewrap is worth it:
+`sudo apt install bubblewrap`, for example. Ubuntu 24.04 and later don't let it
+start without an AppArmor profile that allows it; capy then goes on to the next
+row. In a Docker container bubblewrap usually can't start either, and Landlock,
+which the other two rows use, does.
+
+What else is different from macOS:
+
+- **Without bubblewrap**, a folder with something closed in it can't be listed,
+  and nothing new can be made directly in it. If you `/allow ~ write`, for
+  example, commands can write into the folders in your home folder, but
+  `touch ~/x` fails.
+- **What isn't there can't be opened for writing.** Make the folder first.
+- **Signing with gpg without bubblewrap** needs the line `lock-never` in
+  `~/.gnupg/gpg.conf`, since gpg can't make its lock files.
+- **With bubblewrap**, what a command leaves running ends with the command. Use
+  a background command.
+- **Programs installed with snap**, and those that need more rights than you
+  have (`ping` on some systems), don't start.
 
 ## When a tool doesn't work
 
 - **`swift build`, Bazel, Chrome in browser tests**: they start a sandbox of
-  their own, and that can't start inside this one. The result tells capy which
-  option switches theirs off, for example `swift build --disable-sandbox`.
+  their own, and that can't start inside this one, except with bubblewrap. The
+  result tells capy which option switches theirs off, for example `swift build --disable-sandbox`.
 - **Debuggers** (`lldb`), `sudo`, `ps` and `crontab` don't run in it. Run them in your
   own terminal.
 - **`git worktree add ../x`**, or anything else next to the project, needs
@@ -102,10 +152,8 @@ For `capy -p` see [HEADLESS.md](HEADLESS.md#the-sandbox).
 
 - **Sending your project away.** The network is open, so a command can send
   whatever it can read, and that includes a `.env` in the project.
-- **Your ssh key, once `ssh` is open.** Ordinary commands can't read the key
-  files then, but `ssh` itself can be made to print them. Open `ssh` only where
-  you would trust the commands with the key. If the key has a passphrase, it is
-  still encrypted in what they get.
+- **Use of your ssh keys, once `ssh` is open.** A command can't take a key with
+  it, but it can log in with it.
 - **Docker, once it is open**, and what you open with `apps`: both can reach
   everything.
 - **What runs outside later.** A command can change a `Makefile`, a
@@ -114,10 +162,14 @@ For `capy -p` see [HEADLESS.md](HEADLESS.md#the-sandbox).
   hooks, and nothing else of this.
 - **Services on your computer** that listen on a port, such as a database
   without a password.
-- **Other programs' environment.** A command can read the environment of
-  programs you started yourself, and with it a key that you `export`ed in the
+- **Other programs' environment, on macOS.** A command can read the environment
+  of programs you started yourself, and with it a key that you `export`ed in the
   terminal. capy hides its own, not that of others.
 - **MCP servers.** They come from your own config and run outside the sandbox.
 - **Names.** A command can find out whether a closed file exists, and which apps
   are running.
-- **Faults in macOS's sandbox**, or in capy.
+- **On Linux without bubblewrap:** your other open terminals, whose text a
+  command can read and write; the times and permissions of closed files, which
+  it can change; and before Linux 6.12, other programs of yours, which it can
+  stop.
+- **Faults in the system's sandbox**, or in capy.

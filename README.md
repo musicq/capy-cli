@@ -98,12 +98,12 @@ and tries again by itself, for about 13 minutes. A line above the input box
 counts down; Esc stops it. After that your message is still in the thread, and
 "continue" picks it up.
 
-On macOS, commands and file tools stay inside your project: the rest of your
-home folder, your keys and other projects are closed until you open them, when
-capy asks or with `/allow`. `/sandbox` shows what is open. The network isn't
-closed, so this doesn't stop a command from sending your project away;
-[SANDBOX.md](SANDBOX.md) says what else it doesn't protect from. Linux has no
-sandbox yet.
+Commands and file tools stay inside your project: the rest of your home folder,
+your keys and other projects are closed until you open them, when capy asks or
+with `/allow`. `/sandbox` shows what is open. The network isn't closed, so this
+doesn't stop a command from sending your project away; [SANDBOX.md](SANDBOX.md)
+says what else it doesn't protect from. On Linux before 7.1 it is only complete
+with bubblewrap installed.
 
 When a thread gets long, capy replaces what the model has of it with a summary,
 by itself when the model's context window is nearly full or on `/compact`.

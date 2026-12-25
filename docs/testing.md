@@ -240,10 +240,29 @@ cargo test --locked
 scripts/test-upgrade.sh
 ```
 
-The sandbox is only on macOS so far, and so are its tests: `tests/sandbox.rs`,
-`tests/daemon/sandboxed.rs` and part of `src/sandbox/tests.rs`. None can start
-inside another sandbox. The tests then print `not tested: no sandbox can start
-here` and pass, so look for that line (`-- --nocapture`) before you trust a run.
+The sandbox is tested in `tests/sandbox.rs`, `tests/daemon/sandboxed.rs` and
+`src/sandbox/tests.rs`. None can start inside another sandbox. The tests then
+print `not tested` and pass, so look for that (`-- --nocapture`) before you trust
+a run.
+
+On Linux these tests run once with each way that works on the machine. The real
+binary takes the one that `CAPY_TEST_SANDBOX` names, only together with a
+scripted model: `landlock` (from Linux 7.1 on), `old-landlock`, `bubblewrap` or
+`none`. A container shows the four cases, with bubblewrap installed in it:
+
+| Docker | What works |
+| --- | --- |
+| as it is | Landlock, if the host's kernel has it |
+| `--security-opt seccomp=unconfined --security-opt systempaths=unconfined` | all |
+| the same, with a seccomp profile that refuses the system calls 444 to 446 | bubblewrap |
+| Docker's own profile without these three | none |
+
+It has the kernel of its host, so it doesn't show an older one, nor Ubuntu's
+AppArmor rule against bubblewrap. Run the tests as a user with `umask 022`: capy
+refuses a home that others can write to.
+
+The tests with ssh keys make their own keys and agents. They must never meet the
+agent of whoever runs them, so facts and environment in them name only theirs.
 
 A test of the sandbox must be harmless **if the sandbox fails**. Never let one do
 something that could open a window of the system or ask for a password: attach a

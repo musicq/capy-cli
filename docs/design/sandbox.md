@@ -2,9 +2,8 @@
 
 Goal: what capy runs can't read or change the user's things outside the project, unless the user opens them.
 
-Built so far: everything for macOS (steps 1 to 4 of section 15, and step 6 except its trial with other models). Linux
-(step 5) isn't, and works as before. The numbers in sections 9 and 13 come from trials before that, with a sandbox
-profile and a rebuilt copy of capy's loop. For users: [SANDBOX.md](../../SANDBOX.md).
+Built: all steps of section 15 except the trial of step 6 with other models. The numbers in section 13 come from trials
+before that, with a sandbox profile and a rebuilt copy of capy's loop. For users: [SANDBOX.md](../../SANDBOX.md).
 
 ## 1. What it is for
 
@@ -102,9 +101,18 @@ One function decides for all of them, and the system's rules are written from th
 
 ## 5. Secrets
 
-**Files.** ssh is special, since many use it daily. When `ssh` is open on macOS, only the ssh programs themselves can
-read the key files, and `cat ~/.ssh/id_ed25519` still fails (tried). On Linux the sandbox can't tell programs apart, so
-there only the agent's socket opens, and the files only if there is no agent.
+**Files.** ssh is special, since many use it daily. The first version opened the key files to the ssh programs only.
+That holds nobody up: `ssh-add` gives a key to whoever listens where the agent should be, so ten lines of Perl got it
+(tried), and `ssh -F <key file>` prints its lines as errors. So commands get an agent, which signs and never gives a key
+away (`src/sandbox/ssh.rs`):
+
+1. The user's, if it has a key. capy asks it over its socket, at most once a minute if it has.
+2. Otherwise one that capy starts with the keys that have no password. It is in `~/.capy/run`, where no command can put
+   another socket in its place, loads no libraries, and ends with capy, however that ends.
+3. Keys with a password are never given to a program, which could ask for it. On macOS ssh takes the password from the
+   keychain by itself, so as long as no agent has a key the ssh programs can read these files.
+
+- *Rejected: opening the files when no agent has keys.* That is the common case on Linux, and the one with the hole.
 
 **Environment.** Commands get the user's environment without:
 
@@ -129,7 +137,7 @@ somewhere else in its memory and to blank the original, which is where the syste
 
 | Name | Opens |
 | --- | --- |
-| `ssh` | The agent, `known_hosts` and config; key files for ssh only. `ssh -F <key file>` still prints the lines of a key as an error, so whoever may use ssh can get the key |
+| `ssh` | An agent, `known_hosts` and config, no key files (above). The question says which keys |
 | `gpg` | The agent and public keys. Needed by those who sign commits. capy starts the agent if none runs: one started in the sandbox couldn't read the keys |
 | `keychain` | The macOS keychain. macOS still asks for entries of other apps |
 | `gh` | `~/.config/gh` (also for writing), `GH_TOKEN`, and the keychain on macOS |
@@ -329,6 +337,12 @@ the kernel no longer asks `taskgated` isn't tested, since a failure would stop t
 source (`task_for_pid` in `kern_proc.c`) asks the sandbox before the service. The price: no debugger works in the
 sandbox, not even on a program of one's own.
 
+**Time.** `true` took 50 ms in the sandbox and 4 ms without, on a busy Mac (median of 60, taken in turns).
+`sandbox-exec` alone, with an empty profile, takes 17.5. The rest grows with the number of rules about paths: grouping
+them saves nothing, leaving them out does. So the profile leaves out rules that make no difference to the ones before
+them, and those that open for reading what isn't there: 28 ms. A test compares made-up lists of rules with and without,
+path by path. What is left can't go without another way to start the sandbox: Apple has none that is documented.
+
 ### Linux
 
 | | Landlock | bubblewrap |
@@ -338,15 +352,41 @@ sandbox, not even on a program of one's own.
 | Refused access | "Permission denied" | "No such file or directory", and a write into a temporary home looks as if it worked |
 | Unix sockets | Only from [Linux 7.1][ll-71] on | Hidden with the folder they are in |
 | Programs with a sandbox of their own | Fail | Work |
-| Time for each command | Nothing measurable | 2.5 ms |
+| Time for each command, with capy's rules | 4 ms | 9 ms |
 
 capy takes the first that works, checked once at the start by trying it:
 
 1. Landlock, if it covers sockets.
 2. bubblewrap, with an empty home folder that is read-only, so that a write fails loudly.
-3. An older Landlock. Sockets stay reachable, so Docker's and others are open. capy's own is protected by a token: from
-   then on a client that answers approvals has to present one from a file in `~/.capy`, which commands can't read.
-4. None.
+3. An older Landlock, from Linux 6.2 on (before that a command can empty closed files). Sockets stay reachable, so
+   Docker's and others are open. capy's own is protected by a token.
+4. None. The rules of the file tools and the hidden variables stay.
+
+**The token** is in `~/.capy/run/token`, which commands can't read. A client sends it in its `hello`. Without it, the
+thread's process answers `incompatible` and nothing else: a client that only watches sees the thread too, and could
+switch the process to another program with `daemon.upgrade`. It is wanted in cases 2 and 3: a thread that started before
+bubblewrap was installed may run beside one that started after. An older capy that is still open has to be restarted
+then, and hears that.
+
+**Landlock can only open.** A folder with something closed in it is opened by what is in it. That has a price: the
+folder can't be listed and nothing new can be made directly in it, and what isn't there can't be opened. So capy makes
+the usual folders for caches of installed tools itself, and a result says when a folder was refused for this reason. gpg
+can't make its lock files in `~/.gnupg`, and works with `lock-never`.
+
+**bubblewrap** shows `/` for reading and puts empty folders over what is closed. They can't be listed or written, so
+nothing seems to work that doesn't. It has its own `/run`, processes and terminals. capy adds what Landlock knows of
+sockets without a file, such as those of X11 (Linux 6.12).
+
+**What stays open** with an older Landlock: sockets of other programs, among them that of systemd, which starts programs
+outside (`systemd-run --user`). Forbidding commands to make Unix sockets at all would close it, and would break test
+servers, `docker` and agents also where the user opened them. With any Landlock: other terminals of the user in
+`/dev/pts`, and times and permissions of closed files. Before Linux 6.12: signals to other programs.
+
+**Tried** in containers on Linux 7.2: all of capy's tests for each of the four cases, with Landlock as of 7.1, held back
+to 7.0 and to 6.8, on Debian 12, Ubuntu 22.04 and 24.04; and git, npm, pnpm, cargo, go, pip, `multiprocessing`,
+Chromium, gpg, and a push to a real sshd. **Not tried**, since containers share the kernel of their host: a real older
+kernel, Ubuntu's AppArmor rule against bubblewrap (only that capy goes on when bubblewrap can't start), a desktop with
+D-Bus and Wayland, snap, graphics cards.
 
 - *Rejected: bubblewrap first*, as [Codex][cx-linux] does. It ships a copy of the program and still needs a
   profile on some systems. Errors that say "closed" are worth more than Chromium.
@@ -359,10 +399,10 @@ says so; it doesn't refuse to work.
 | Where | Text |
 | --- | --- |
 | Border | ` no sandbox ` |
-| Start of the thread | `No sandbox: this system has neither Landlock nor bubblewrap. Commands can reach all your files. Installing bubblewrap fixes it` |
+| Start of the thread | `No sandbox: this system has neither Landlock (Linux 6.2 or later) nor bubblewrap. Commands can reach all your files. Installing bubblewrap fixes it` |
 | Inside another sandbox | `No sandbox of its own: capy already runs inside one` |
 | `/sandbox` | `Not available here`, the reason, and what would help |
-| `capy -p` | `capy: warning: no sandbox: this system has neither Landlock nor bubblewrap` |
+| `capy -p` | The same, after `capy: warning: ` |
 
 The file tools keep the rules and the environment stays filtered: neither needs the system.
 
@@ -416,7 +456,8 @@ Protocol, additive: capability `sandbox`; the snapshot has `sandbox: {state, rea
 - **The environment of other processes on macOS.** Any program can read it with one system call, for which macOS doesn't
   ask the sandbox. capy hides its own (section 5). A key exported in a terminal can still be found in other programs that
   were started there; Apple's own programs, zsh among them, don't show theirs.
-- **The ssh key, once `ssh` is open** (section 5).
+- **Use of the ssh keys, once `ssh` is open** (section 5). The keys themselves stay where they are.
+- **On Linux**, what section 9 lists.
 - **A process that leaves its group** (`setsid`) outlives a command that is stopped. It stays in the sandbox.
 - **MCP servers**, and **Docker once it is open**.
 - **Names.** On macOS a command can find out whether a closed file exists, and which apps run.
@@ -485,9 +526,6 @@ Each is useful on its own. The first release with the word "sandbox" is after st
 | 4 | `request_access`, the four answers, and approvals that open what they need | Scripted model: each answer, resume, sub-agent, older client; typing isn't taken as an answer; no leaves the turn running; `git push` over ssh to a server of the test |
 | 5 | Linux: Landlock, bubblewrap, the token, "not available" | The tests of step 3 four times: Landlock, Landlock with its newer rights left out, bubblewrap, neither |
 | 6 | The other groups; hints for tools with their own sandbox; the row for changed hooks | One test for each; the trial of section 13 again, also with DeepSeek and Sonnet |
-
-Until step 5 Linux shows ` no sandbox `. The hole in capy's socket closes with step 3 on macOS and step 5 on Linux: a
-token alone wouldn't help while commands can read `~/.capy`.
 
 Later, if there is a need: hosts, a stricter mode without network, rules for MCP servers.
 

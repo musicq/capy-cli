@@ -510,6 +510,7 @@ with no common protocol can still tell each other so.
 → {"capy":"hello","protocol":{"min":1,"max":1},
    "client":{"kind":"tui","version":"0.4.0","exe":"/Users/me/.capy/versions/0.4.0/capy"},
    "capabilities":["approvals"],"resume_after":null}
+   (and "token", where commands could reach the socket: see sandbox.md, section 9)
 
 ← {"capy":"welcome","protocol":1,
    "daemon":{"version":"0.4.0","pid":4242},
