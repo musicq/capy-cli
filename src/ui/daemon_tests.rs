@@ -117,6 +117,15 @@ impl Shared {
         self.session().status().borrow().state
     }
 
+    /// The session answers a command first, and says how it is a moment later
+    fn waits_until_idle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.state() != State::Idle {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Break every connection, and let nobody back in until mend()
     pub(super) fn cut(&self) {
         self.line.cut.store(true, Ordering::SeqCst);
@@ -283,7 +292,7 @@ fn quitting_cancels_a_turn_nobody_could_come_back_to() {
     send(&mut app, "tell me");
     shows(&mut app, "Half of it");
     assert_eq!(app.leave(), None);
-    assert_eq!(shared.state(), State::Idle);
+    shared.waits_until_idle();
 }
 
 #[test]
@@ -346,11 +355,7 @@ fn the_screen_stays_while_the_connection_is_away_and_catches_up() {
     shared.cut();
     until(&mut app, "the cut", |app| app.link != LinkState::Up);
     std::fs::write(&gate, "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while shared.state() != State::Idle {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    shared.waits_until_idle();
     shared.mend();
     finish_turn(&mut app);
     let done = text(&mut app);
