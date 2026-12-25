@@ -69,9 +69,10 @@ impl Problem {
     }
 }
 
-/// git, without anything from capy's environment that would send it somewhere else
-fn plain() -> Command {
-    let mut git = Command::new("git");
+/// git, without anything from capy's environment that would send it somewhere else. `write`: the only folder that it may
+/// change
+fn plain(write: Option<&Path>) -> Command {
+    let mut git = closed_in(write);
     for (name, _) in std::env::vars_os() {
         if name.as_bytes().starts_with(b"GIT_") {
             git.env_remove(name);
@@ -92,10 +93,75 @@ fn plain() -> Command {
     git
 }
 
+/// It runs in a sandbox of its own, where the system has one, also when commands don't. The settings above are the first
+/// wall against whatever a project makes git do, and this is the second
+#[cfg(target_os = "macos")]
+fn closed_in(write: Option<&Path>) -> Command {
+    use crate::sandbox::{macos, rules::Rule};
+    if macos::works().is_err() {
+        return Command::new("git");
+    }
+    let real = write.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    let rules: Vec<Rule> = real.iter().map(|dir| Rule::open(dir, true)).collect();
+    let profile = macos::Profile {
+        rules: &rules,
+        sockets: &[],
+        no_sockets: &[],
+        keys: &[],
+        pinned: &[],
+        groups: &[],
+        above: &[],
+    };
+    let mut git = Command::new(macos::PROGRAM);
+    git.arg("-p")
+        .arg(profile.text() + "(deny network*)\n")
+        .arg("git");
+    git
+}
+
+#[cfg(not(target_os = "macos"))]
+fn closed_in(_write: Option<&Path>) -> Command {
+    Command::new("git")
+}
+
+/// On a Mac without the developer tools `/usr/bin/git` is there, but all it does is open a window that offers them
+#[cfg(target_os = "macos")]
+fn is_only_an_offer() -> bool {
+    static IS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = std::env::split_paths(&path);
+        let first = dirs.find(|dir| dir.join("git").exists());
+        first.is_some_and(|dir| dir == Path::new("/usr/bin")) && {
+            let mut tools = Command::new("/usr/bin/xcode-select");
+            tools.arg("-p").stdin(Stdio::null());
+            !tools.output().is_ok_and(|output| output.status.success())
+        }
+    });
+    *IS
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_only_an_offer() -> bool {
+    false
+}
+
 /// git as the project has it, for questions only
 pub fn in_project(dir: &Path) -> Command {
-    let mut git = plain();
+    let mut git = plain(None);
     git.current_dir(dir);
+    git
+}
+
+/// A new git folder of capy's own
+pub fn init(dir: &Path) -> Command {
+    let mut git = plain(Some(dir));
+    git.current_dir(dir).env("GIT_DEFAULT_HASH", "sha1").args([
+        "init",
+        "-q",
+        "--bare",
+        "--template=",
+        ".",
+    ]);
     git
 }
 
@@ -109,6 +175,8 @@ pub struct Project {
     /// The log of HEAD
     pub log: PathBuf,
     pub exclude: PathBuf,
+    /// Programs that git runs. None: the folder is a link to somewhere else
+    pub hooks: Option<PathBuf>,
     /// Its own setting of `core.excludesFile`
     pub excludes_file: Option<OsString>,
 }
@@ -116,6 +184,9 @@ pub struct Project {
 impl Project {
     /// None: there is no repository, or none that git wants to work with
     pub fn find(root: &Path, until: &Until) -> Result<Option<Self>, Problem> {
+        if is_only_an_offer() {
+            return Err(Problem::NotInstalled);
+        }
         let mut ask = in_project(root);
         ask.args(["rev-parse", "--show-toplevel", "--git-common-dir"]);
         for path in ["index", "logs/HEAD", "info/exclude"] {
@@ -140,6 +211,8 @@ impl Project {
             return Ok(None);
         };
         let path = |bytes: &[u8]| root.join(OsString::from_vec(bytes.to_vec()));
+        let common = path(common);
+        let hooks = common.canonicalize().ok().map(|dir| dir.join("hooks"));
         let mut ask = in_project(root);
         ask.args(["config", "--type=path", "--get", "core.excludesFile"]);
         let excludes_file = output(ask, None, until).ok();
@@ -147,10 +220,11 @@ impl Project {
         Ok(Some(Self {
             top: path(top),
             // An older git doesn't know the question, nor the other format
-            objects: (format != b"sha256").then(|| path(common).join("objects")),
+            objects: (format != b"sha256").then(|| common.join("objects")),
             index: path(index),
             log: path(log),
             exclude: path(exclude),
+            hooks: hooks.filter(|dir| !dir.is_symlink()),
             excludes_file: excludes_file
                 .filter(|name| !name.is_empty())
                 .map(OsString::from_vec),
@@ -159,7 +233,7 @@ impl Project {
 }
 
 fn version() -> Command {
-    let mut git = plain();
+    let mut git = plain(None);
     git.arg("version");
     git
 }
@@ -174,7 +248,7 @@ pub struct Own {
 
 impl Own {
     pub fn git(&self) -> Command {
-        let mut git = plain();
+        let mut git = plain(Some(&self.dir));
         git.current_dir(&self.top)
             .env("GIT_DIR", &self.dir)
             .env("GIT_WORK_TREE", &self.top)
@@ -414,6 +488,36 @@ mod tests {
     fn a_path_in_a_list_is_quoted_when_it_has_to_be() {
         assert_eq!(quoted(Path::new("/a b/c")), "/a b/c");
         assert_eq!(quoted(Path::new("/a:b\"c")), "\"/a:b\\\"c\"");
+    }
+
+    /// Whatever a project gets git to do: it changes nothing outside the record, and reaches nobody
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn it_can_write_only_into_the_record() {
+        if crate::sandbox::macos::works().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (own, other) = (dir.path().join("own"), dir.path().join("other"));
+        std::fs::create_dir(&own).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let until = &Until::within(READ);
+        let run = |write: Option<&Path>, script: &str| {
+            let mut git = plain(write);
+            git.current_dir(dir.path())
+                .args(["-c", &format!("alias.x=!{script}"), "x"]);
+            output(git, None, until)
+        };
+        assert!(run(Some(&own), "echo a > own/a").is_ok());
+        assert_eq!(std::fs::read(own.join("a")).unwrap(), b"a\n");
+        assert!(run(Some(&own), "echo a > other/a").is_err());
+        assert!(run(None, "echo a > own/b").is_err());
+        assert!(run(Some(&own), "echo a > a").is_err());
+        assert!(!other.join("a").exists() && !own.join("b").exists());
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let call = format!("bash -c 'echo > /dev/tcp/127.0.0.1/{port}'");
+        assert!(run(None, &call).is_err());
     }
 
     #[test]

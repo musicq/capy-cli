@@ -441,12 +441,9 @@ Protocol, additive: capability `sandbox`; the snapshot has `sandbox: {state, rea
 
 ## 11. Where it meets `/undo`
 
-`/undo` has a design of its own (`docs/design/undo.md`). These points are for it to decide:
-
-- What it stores in `~/.capy` is safe from commands.
-- Commands can change caches, temp folders and whatever was opened for writing. Is that part of an undo?
-- Its own git calls belong in the sandbox too (section 2).
-- If it can bring back files that `rm -rf` deleted in the project, that question could go as well.
+`/undo` has a design of its own; its section 9 (`docs/design/undo.md`) says how the two work together. In short: its
+record is in `~/.capy`, where commands can't reach it, and capy's own git calls for it run in a sandbox. It takes back a
+changed git hook. It leaves what commands changed outside the project, also in folders that were opened.
 
 ## 12. What it doesn't stop
 

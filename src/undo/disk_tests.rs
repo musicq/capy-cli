@@ -1,3 +1,5 @@
+use std::os::unix::fs::symlink;
+
 use super::*;
 
 struct Place {
@@ -116,14 +118,44 @@ fn a_file_saved_in_the_same_moment_is_given_back() {
         content: b"back",
         mode: None,
     };
-    let temp = Temp::write(&place.root, &target, None).unwrap();
-    assert_eq!(temp.change_places(&file, &old), Err(Why::Changed));
+    let folder = Folder::open(&place.root).unwrap().unwrap();
+    let name = OsStr::new("a");
+    let temp = || Temp::write(&folder, &place.root, &target, None).unwrap();
+    assert_eq!(temp().change_places(name, &old), Err(Why::Changed));
     assert_eq!(fs::read_to_string(&file).unwrap(), "saved just now");
-    assert_eq!(remove(&file, &old), Err(Why::Changed));
+    let removed = remove(&folder, name, &old, &place.root);
+    assert_eq!(removed, Err(Why::Changed));
     assert_eq!(fs::read_to_string(&file).unwrap(), "saved just now");
-    let temp = Temp::write(&place.root, &target, None).unwrap();
-    assert_eq!(temp.take_free_place(&file), Err(Why::InTheWay));
+    assert_eq!(temp().take_free_place(name), Err(Why::InTheWay));
     assert_eq!(place.names(), ["a"]);
+}
+
+/// A command that still runs can put a link in the place of a folder at any moment
+#[test]
+fn a_link_in_the_same_moment_leads_nowhere() {
+    let place = Place::new();
+    place.write("dir/a", "old");
+    let closed = place.write("closed/b", "secret");
+    let dir = place.root.join("dir");
+    let folder = Folder::open(&dir).unwrap().unwrap();
+    fs::rename(&dir, place.root.join("moved")).unwrap();
+    symlink("closed", &dir).unwrap();
+    let to = text("back");
+    let target = Target {
+        state: &to,
+        content: b"back",
+        mode: None,
+    };
+    let temp = Temp::write(&folder, &dir, &target, None).unwrap();
+    temp.take_free_place(OsStr::new("new")).unwrap();
+    remove(&folder, OsStr::new("a"), &text("old"), &dir).unwrap();
+    let closed = closed.parent().unwrap();
+    assert_eq!(fs::read_dir(closed).unwrap().count(), 1);
+    assert!(place.root.join("moved/new").exists() && !place.root.join("moved/a").exists());
+    assert!(matches!(
+        Folder::make(&dir.join("deeper")),
+        Err(Why::InTheWay)
+    ));
 }
 
 #[test]

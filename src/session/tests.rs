@@ -20,6 +20,7 @@ mod refusals;
 mod retry;
 mod undo;
 mod undo_files;
+mod undo_sandbox;
 mod waiting;
 
 /// A session on its own runtime, and helpers to wait for what it emits

@@ -126,12 +126,13 @@ back.
 Not everything can be taken back:
 
 - What went out: a push, a published package, a message, a request to a server.
-- Commits, and a switched branch. The files go back, but git stays where it is.
+- Commits, a switched branch, and settings in `.git/config`. The files go back, but
+  git stays where it is. A git hook that a command changed goes back.
 - Files that git ignores, such as `.env` or `target`, when a command changed them.
   capy names single files that changed, but has no copy. What capy's own file
   tools changed goes back there too.
-- Other folders, databases and containers that a command changed, and anything
-  that an MCP tool did.
+- Other folders, databases and containers that a command changed, also in folders
+  that you opened with `/allow`, and anything that an MCP tool did.
 - Files over 10 MB, and commands in a very large folder or your home folder. capy
   says so when that is the reason.
 - What a background task wrote while it ran. `/undo` stops the task and names the

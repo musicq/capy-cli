@@ -18,8 +18,8 @@ use rustix::fs::{Access, access};
 use sha2::{Digest as _, Sha256};
 
 use super::contents::Contents;
-use super::disk::time;
-use super::git::{Own, Problem, Project, Until, in_project, output};
+use super::disk::{self, Found, time};
+use super::git::{Own, Problem, Project, Until, in_project, init, output};
 use super::sha1::blob_id;
 use super::{Change, Commit, FilePath, GitMove, MAX_FILE, NoCopy, State};
 use crate::paths;
@@ -31,6 +31,8 @@ const MAX_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_INNER: usize = 200;
 /// Ignored files that are watched by their size and time
 const MAX_IGNORED: usize = 1_000;
+/// More hooks than git knows
+const MAX_HOOKS: usize = 200;
 /// Contents that are read once more to find out whether git converted them
 const MAX_CONVERTED: usize = 200;
 
@@ -56,6 +58,8 @@ pub struct Snapshot {
     /// Those that capy has no copy of
     others: Arc<BTreeMap<Name, State>>,
     ignored: Arc<HashMap<Name, (u64, i64)>>,
+    /// Git's own folder isn't in the tree, but what is in here runs. By the whole path
+    hooks: Arc<BTreeMap<Name, Found>>,
     head: Option<Head>,
     began: SystemTime,
 }
@@ -116,10 +120,7 @@ impl Store {
     pub fn open(own: Own, until: &Until) -> Result<Self, Problem> {
         if !own.dir.join("HEAD").exists() {
             paths::create_private_dir_all(&own.dir).map_err(|e| failed(&e))?;
-            let mut init = in_project(&own.dir);
-            init.env("GIT_DEFAULT_HASH", "sha1")
-                .args(["init", "-q", "--bare", "--template=", "."]);
-            output(init, None, until)?;
+            output(init(&own.dir), None, until)?;
         }
         // Whatever the project's attributes say, the bytes stay as they are
         let raw = "* -text -eol -filter -ident -working-tree-encoding\n";
@@ -421,9 +422,30 @@ impl Store {
             tree: tree.into(),
             others: Arc::new(others),
             ignored: Arc::new(self.sizes_of(names(&ignored))),
+            hooks: Arc::new(self.hooks()),
             head,
             began,
         })
+    }
+
+    fn hooks(&mut self) -> BTreeMap<Name, Found> {
+        let project = self.own.project.as_ref();
+        let dir = project.and_then(|project| project.hooks.clone());
+        let entries = dir.and_then(|dir| fs::read_dir(dir).ok());
+        let paths = entries.into_iter().flatten().flatten().map(|e| e.path());
+        // git's examples don't run
+        let paths = paths.filter(|path| path.extension() != Some(OsStr::new("sample")));
+        let mut hooks = BTreeMap::new();
+        for path in paths.take(MAX_HOOKS) {
+            if let Some(found) = disk::look(&path) {
+                let name = path.as_os_str().as_bytes();
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    self.note_rights(name, &meta);
+                }
+                hooks.insert(name.to_vec(), found);
+            }
+        }
+        hooks
     }
 
     fn sizes_of<'a>(&self, names: impl Iterator<Item = &'a [u8]>) -> HashMap<Name, (u64, i64)> {
@@ -540,6 +562,21 @@ impl Store {
                     *state = Some(other.clone());
                 }
             }
+        }
+        for name in before.hooks.keys().chain(after.hooks.keys()) {
+            let (was, is) = (before.hooks.get(name), after.hooks.get(name));
+            let state = |found: Option<&Found>| found.map(|found| found.state.clone());
+            if state(was) == state(is) {
+                continue;
+            }
+            for found in [was, is].into_iter().flatten() {
+                if found.state.id().is_some()
+                    && let Err(e) = contents.keep(&found.content)
+                {
+                    tracing::warn!("couldn't keep a hook for /undo: {e}");
+                }
+            }
+            files.insert(name.clone(), (state(was), state(is)));
         }
         let git = self.moved(before, after, until)?;
         let (git, moved) = git.map_or((None, HashMap::new()), |(git, moved)| (Some(git), moved));

@@ -4,22 +4,30 @@
 //! step of the file system. Then capy looks what it got: if that isn't what it expected, because somebody saved the
 //! file in the same moment, it changes them back.
 
-use std::fs::{self, Permissions};
-use std::io::{self, ErrorKind, Write as _};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, Permissions};
+use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, Stat, mkdirat, openat, readlinkat, renameat,
+    renameat_with, statat, symlinkat, unlinkat,
+};
+use rustix::io::Errno;
 
 use super::sha1::blob_id;
 use super::{FilePath, MAX_FILE, NoCopy, State, Why};
+use crate::sandbox::files::path_of;
 
 /// The beginning of the names of files that are about to take their place
 pub const TEMP: &str = ".capy-undo-";
 
 /// A file as it is now
+#[derive(Debug)]
 pub struct Found {
     pub state: State,
     /// Unless the state says that there is no copy
@@ -29,8 +37,12 @@ pub struct Found {
 
 /// What is at this path. None: nothing, or a folder
 pub fn look(path: &Path) -> Option<Found> {
-    let no_copy = |why, meta: Option<&fs::Metadata>| {
-        let (size, time) = meta.map_or((0, 0), |meta| (meta.len(), time(meta)));
+    look_in(CWD, path)
+}
+
+fn look_in(dir: BorrowedFd, name: &Path) -> Option<Found> {
+    let no_copy = |why, stat: Option<&Stat>| {
+        let (size, time) = stat.map_or((0, 0), |stat| (stat.st_size as u64, stat_time(stat)));
         let state = State::Other { why, size, time };
         Some(Found {
             state,
@@ -38,39 +50,49 @@ pub fn look(path: &Path) -> Option<Found> {
             mode: None,
         })
     };
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return None;
-        }
+    let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(Errno::NOENT | Errno::NOTDIR) => return None,
         Err(_) => return no_copy(NoCopy::Unreadable, None),
     };
-    let kind = meta.file_type();
-    if kind.is_dir() {
-        return None;
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => return None,
+        FileType::Symlink => {
+            let Ok(target) = readlinkat(dir, name, Vec::new()) else {
+                return no_copy(NoCopy::Unreadable, Some(&stat));
+            };
+            let content = target.into_bytes();
+            let id = blob_id(&content);
+            return Some(Found {
+                state: State::Link { id },
+                content,
+                mode: None,
+            });
+        }
+        FileType::RegularFile => {}
+        _ => return no_copy(NoCopy::Special, Some(&stat)),
     }
-    if kind.is_symlink() {
-        let Ok(target) = fs::read_link(path) else {
-            return no_copy(NoCopy::Unreadable, Some(&meta));
-        };
-        let content = target.into_os_string().into_vec();
-        let id = blob_id(&content);
-        return Some(Found {
-            state: State::Link { id },
-            content,
-            mode: None,
+    if stat.st_size as u64 > MAX_FILE {
+        return no_copy(NoCopy::Large, Some(&stat));
+    }
+    // It may be something else by now: a pipe would never end
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let content = openat(dir, name, flags, Mode::empty())
+        .map_err(io::Error::from)
+        .and_then(|file| {
+            let mut content = Vec::new();
+            File::from(file)
+                .take(MAX_FILE + 1)
+                .read_to_end(&mut content)?;
+            Ok(content)
         });
-    }
-    if !kind.is_file() {
-        return no_copy(NoCopy::Special, Some(&meta));
-    }
-    if meta.len() > MAX_FILE {
-        return no_copy(NoCopy::Large, Some(&meta));
-    }
-    let Ok(content) = fs::read(path) else {
-        return no_copy(NoCopy::Unreadable, Some(&meta));
+    let Ok(content) = content else {
+        return no_copy(NoCopy::Unreadable, Some(&stat));
     };
-    let mode = meta.permissions().mode() & 0o7777;
+    if content.len() as u64 > MAX_FILE {
+        return no_copy(NoCopy::Large, Some(&stat));
+    }
+    let mode = Mode::from_raw_mode(stat.st_mode).bits() as u32;
     let state = State::File {
         id: blob_id(&content),
         x: mode & 0o100 != 0,
@@ -91,6 +113,14 @@ pub fn time(meta: &fs::Metadata) -> i64 {
     meta.mtime()
         .saturating_mul(1_000_000_000)
         .saturating_add(meta.mtime_nsec())
+}
+
+/// The same
+#[allow(clippy::unnecessary_cast)] // The types are others on other systems
+fn stat_time(stat: &Stat) -> i64 {
+    (stat.st_mtime as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(stat.st_mtime_nsec as i64)
 }
 
 /// The file that a program means which writes to `path`: absolute, and through links. None if nobody can say
@@ -136,15 +166,63 @@ fn plain(path: &Path) -> Option<PathBuf> {
     Some(found.join(name))
 }
 
-/// Whether the folders of this path are what they were: no link among them, and no file. What isn't there can be made
-fn folders_are_plain(path: &Path) -> bool {
-    let above = path.ancestors().skip(1);
-    let first = above
-        .into_iter()
-        .find(|dir| fs::symlink_metadata(dir).is_ok());
-    first.is_some_and(|dir| {
-        dir.is_dir() && dir.canonicalize().is_ok_and(|canonical| canonical == dir)
-    })
+/// A folder that is held open. A command that still runs could put a link in its place at any moment, to somewhere that is
+/// closed to it. So everything is done in the folder that was looked at, and not by its path
+struct Folder(File);
+
+impl Folder {
+    /// None: it isn't there. It has to be what it was: no link on the way, and no file
+    fn open(path: &Path) -> Result<Option<Self>, Why> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let folder = match rustix::fs::open(path, flags, Mode::empty()) {
+            Ok(folder) => File::from(folder),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::NOTDIR | Errno::LOOP) => return Err(Why::InTheWay),
+            Err(e) => return Err(Why::Failed(reason(&e.into()))),
+        };
+        let real = path_of(&folder).map_err(|e| Why::Failed(reason(&e)))?;
+        match real == path {
+            true => Ok(Some(Self(folder))),
+            false => Err(Why::InTheWay),
+        }
+    }
+
+    /// Make it, and those above it that are missing
+    fn make(path: &Path) -> Result<Self, Why> {
+        if let Some(folder) = Self::open(path)? {
+            return Ok(folder);
+        }
+        let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Why::InTheWay);
+        };
+        let above = Self::make(above)?;
+        match mkdirat(&above.0, name, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(Why::Failed(reason(&e.into()))),
+        }
+        Self::open(path)?.ok_or(Why::InTheWay)
+    }
+
+    fn look(&self, name: &OsStr) -> Option<Found> {
+        look_in(self.0.as_fd(), Path::new(name))
+    }
+
+    fn rename(&self, from: &OsStr, to: &OsStr, way: Way) -> io::Result<()> {
+        let flags = match way {
+            Way::Free => RenameFlags::NOREPLACE,
+            Way::Exchange => RenameFlags::EXCHANGE,
+        };
+        let renamed = renameat_with(&self.0, from, &self.0, to, flags).map_err(io::Error::from);
+        match renamed {
+            Err(e) if way == Way::Free && cannot(&e) => {
+                if statat(&self.0, to, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                Ok(renameat(&self.0, from, &self.0, to)?)
+            }
+            renamed => renamed,
+        }
+    }
 }
 
 /// A file that will be at `to` afterwards, or nothing
@@ -158,47 +236,55 @@ pub struct Target<'a> {
 /// Bring `path` from the state `from` to another one, or don't touch it. The content that goes has to be safe already.
 /// Returns the rights of the file that was there
 pub fn put(path: &Path, from: Option<&State>, to: Option<&Target>) -> Result<Option<u32>, Why> {
-    let failed = |e: io::Error| Why::Failed(reason(&e));
-    if !folders_are_plain(path) {
+    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(Why::InTheWay);
-    }
-    let now = look(path);
+    };
+    let folder = Folder::open(above)?;
+    let now = folder.as_ref().and_then(|folder| folder.look(name));
     if now.as_ref().map(|now| &now.state) != from {
         return Err(Why::Changed);
     }
     let had = now.and_then(|now| now.mode);
     let Some(to) = to else {
-        return match from {
-            Some(from) => remove(path, from).map(|()| had),
-            None => Ok(None),
+        return match (from, folder) {
+            (Some(from), Some(folder)) => remove(&folder, name, from, above).map(|()| had),
+            _ => Ok(None),
         };
     };
-    let dir = path.parent().ok_or(Why::InTheWay)?;
-    fs::create_dir_all(dir).map_err(failed)?;
+    let folder = match folder {
+        Some(folder) => folder,
+        None => Folder::make(above)?,
+    };
     if from.is_none() {
         // Folders without a file in them are in no record
         remove_empty(path);
-        if fs::symlink_metadata(path).is_ok() {
+        if statat(&folder.0, name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
             return Err(Why::InTheWay);
         }
     }
-    let temp = Temp::write(dir, to, had.or(to.mode)).map_err(failed)?;
+    let temp =
+        Temp::write(&folder, above, to, had.or(to.mode)).map_err(|e| Why::Failed(reason(&e)))?;
     match from {
-        None => temp.take_free_place(path)?,
-        Some(from) => temp.change_places(path, from)?,
+        None => temp.take_free_place(name)?,
+        Some(from) => temp.change_places(name, from)?,
     }
     Ok(had)
 }
 
-fn remove(path: &Path, from: &State) -> Result<(), Why> {
-    let dir = path.parent().ok_or(Why::InTheWay)?;
+fn remove(folder: &Folder, name: &OsStr, from: &State, shown: &Path) -> Result<(), Why> {
     // Out of the way first: then nobody writes to it by its name any more
-    let aside = Temp(temp_name(dir));
-    rename(path, &aside.0, Way::Free).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => Why::Changed,
-        _ => Why::Failed(reason(&e)),
-    })?;
-    aside.check(path, from, false)
+    let aside = Temp {
+        folder,
+        name: temp_name(),
+        shown,
+    };
+    folder
+        .rename(name, &aside.name, Way::Free)
+        .map_err(|e| match e.kind() {
+            ErrorKind::NotFound => Why::Changed,
+            _ => Why::Failed(reason(&e)),
+        })?;
+    aside.check(name, from, false)
 }
 
 /// Folders in this one that hold nothing, and itself
@@ -227,28 +313,43 @@ pub fn remove_empty_above(path: &Path, root: &Path) {
 }
 
 /// A file with a name of capy's own. It goes when this does
-struct Temp(PathBuf);
+struct Temp<'a> {
+    folder: &'a Folder,
+    name: OsString,
+    /// The folder, for the user
+    shown: &'a Path,
+}
 
-impl Drop for Temp {
+impl Drop for Temp<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = unlinkat(&self.folder.0, &self.name, AtFlags::empty());
     }
 }
 
-fn temp_name(dir: &Path) -> PathBuf {
+fn temp_name() -> OsString {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let now = crate::thread::now_ms();
-    dir.join(format!("{TEMP}{}-{now:x}-{n}", std::process::id()))
+    format!("{TEMP}{}-{now:x}-{n}", std::process::id()).into()
 }
 
-impl Temp {
-    fn write(dir: &Path, to: &Target, mode: Option<u32>) -> io::Result<Self> {
-        let path = temp_name(dir);
+impl<'a> Temp<'a> {
+    fn write(
+        folder: &'a Folder,
+        shown: &'a Path,
+        to: &Target,
+        mode: Option<u32>,
+    ) -> io::Result<Self> {
+        let name = temp_name();
+        let temp = |name| Self {
+            folder,
+            name,
+            shown,
+        };
         match to.state {
             State::Link { .. } => {
-                symlink(std::ffi::OsStr::from_bytes(to.content), &path)?;
-                Ok(Self(path))
+                symlinkat(OsStr::from_bytes(to.content), &folder.0, &name)?;
+                Ok(temp(name))
             }
             State::Other { .. } => Err(io::Error::other("there is no copy of it")),
             State::File { x, .. } => {
@@ -257,13 +358,14 @@ impl Temp {
                     true => mode | 0o100 | ((mode & 0o044) >> 2),
                     false => mode & !0o111,
                 };
-                let mut options = fs::OpenOptions::new();
-                let mut file = options
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)?;
-                let temp = Self(path);
+                let flags = OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::EXCL
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC;
+                let file = openat(&folder.0, &name, flags, Mode::from_raw_mode(0o600))?;
+                let mut file = File::from(file);
+                let temp = temp(name);
                 file.write_all(to.content)?;
                 file.set_permissions(Permissions::from_mode(mode))?;
                 rustix::fs::fsync(&file)?;
@@ -272,19 +374,22 @@ impl Temp {
         }
     }
 
-    fn take_free_place(self, path: &Path) -> Result<(), Why> {
-        rename(&self.0, path, Way::Free).map_err(|e| match e.kind() {
+    fn take_free_place(self, name: &OsStr) -> Result<(), Why> {
+        let renamed = self.folder.rename(&self.name, name, Way::Free);
+        renamed.map_err(|e| match e.kind() {
             ErrorKind::AlreadyExists => Why::InTheWay,
             _ => Why::Failed(reason(&e)),
         })
     }
 
-    fn change_places(self, path: &Path, from: &State) -> Result<(), Why> {
-        match rename(&self.0, path, Way::Exchange) {
-            Ok(()) => self.check(path, from, true),
+    fn change_places(self, name: &OsStr, from: &State) -> Result<(), Why> {
+        let folder = self.folder;
+        match folder.rename(&self.name, name, Way::Exchange) {
+            Ok(()) => self.check(name, from, true),
             // This file system can't. Then there is a moment in which a change isn't noticed
-            Err(e) if cannot(&e) => match state(path).as_ref() == Some(from) {
-                true => fs::rename(&self.0, path).map_err(|e| Why::Failed(reason(&e))),
+            Err(e) if cannot(&e) => match folder.look(name).is_some_and(|now| now.state == *from) {
+                true => renameat(&folder.0, &self.name, &folder.0, name)
+                    .map_err(|e| Why::Failed(reason(&e.into()))),
                 false => Err(Why::Changed),
             },
             Err(e) if e.kind() == ErrorKind::NotFound => Err(Why::Changed),
@@ -292,15 +397,16 @@ impl Temp {
         }
     }
 
-    /// This is now what was at `path`. If it isn't what it should have been, it goes back there
-    fn check(self, path: &Path, expected: &State, exchanged: bool) -> Result<(), Why> {
-        if state(&self.0).as_ref() == Some(expected) {
+    /// This is now what was at `name`. If it isn't what it should have been, it goes back there
+    fn check(self, name: &OsStr, expected: &State, exchanged: bool) -> Result<(), Why> {
+        let found = self.folder.look(&self.name);
+        if found.is_some_and(|found| found.state == *expected) {
             return Ok(());
         }
         let way = if exchanged { Way::Exchange } else { Way::Free };
-        if rename(&self.0, path, way).is_err() {
+        if self.folder.rename(&self.name, name, way).is_err() {
             // Whatever it is, it isn't capy's. It keeps its odd name
-            let kept = self.0.display().to_string();
+            let kept = self.shown.join(&self.name).display().to_string();
             std::mem::forget(self);
             return Err(Why::Failed(format!("somebody changed it, see {kept}")));
         }
@@ -319,23 +425,6 @@ enum Way {
 fn cannot(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput)
         || e.raw_os_error() == Some(rustix::io::Errno::NOSYS.raw_os_error())
-}
-
-fn rename(from: &Path, to: &Path, way: Way) -> io::Result<()> {
-    let flags = match way {
-        Way::Free => RenameFlags::NOREPLACE,
-        Way::Exchange => RenameFlags::EXCHANGE,
-    };
-    let renamed = renameat_with(CWD, from, CWD, to, flags).map_err(io::Error::from);
-    match renamed {
-        Err(e) if way == Way::Free && cannot(&e) => {
-            if fs::symlink_metadata(to).is_ok() {
-                return Err(ErrorKind::AlreadyExists.into());
-            }
-            fs::rename(from, to)
-        }
-        renamed => renamed,
-    }
 }
 
 /// `permission denied`, without the number
