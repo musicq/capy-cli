@@ -585,6 +585,7 @@ fn view(reach: &Reach) -> Vec<OsString> {
     }
     let mut seen: Vec<(&Path, Open)> = Vec::new();
     let mut closed: Vec<&Path> = Vec::new();
+    let mut shown: Vec<&Path> = Vec::new();
     for (path, open) in tree.0.iter().map(|(path, open)| (path.as_path(), *open)) {
         while seen
             .last()
@@ -638,6 +639,9 @@ fn view(reach: &Reach) -> Vec<OsString> {
             }
             _ => cover(&mut args, reach, path),
         }
+        if open.read {
+            shown.push(path);
+        }
         seen.push((path, open));
     }
     let sockets = reach.sockets.iter().map(PathBuf::as_path);
@@ -645,8 +649,9 @@ fn view(reach: &Reach) -> Vec<OsString> {
         .filter(|path| !reach.no_sockets.iter().any(|dir| path.starts_with(dir)))
         .collect();
     for path in &sockets {
-        // Those in an open folder are there already
-        let hidden = path.starts_with("/run") || !tree.at(path).read;
+        // Those in an open folder are there already. Once more, and it would cover what covers closed files in it
+        let in_run = path.starts_with("/run") && !shown.iter().any(|dir| path.starts_with(dir));
+        let hidden = in_run || !tree.at(path).read;
         if hidden && is_real(path) {
             args.path("--bind-try", path, path);
         }
@@ -730,4 +735,42 @@ pub fn closed_file(capy: &Path) -> Option<PathBuf> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).ok()?;
     }
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A project there, on a USB disk for example, has open sockets like any other
+    #[test]
+    fn a_project_in_run_is_mounted_once() {
+        let in_run = fs::read_dir("/run").into_iter().flatten().flatten();
+        let mut in_run = in_run.filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir()));
+        let Some(dir) = in_run.next().map(|e| e.path()) else {
+            eprintln!("not tested: nothing in /run");
+            return;
+        };
+        let reach = |rules, sockets| {
+            let reach = Reach {
+                rules,
+                sockets,
+                no_sockets: &[],
+                own_agent: None,
+                pinned: &[],
+                temps: &[],
+                closed_file: None,
+                no_network: false,
+            };
+            let args = view(&reach);
+            let mounts = args
+                .windows(3)
+                .filter(|args| args[0] == "--bind-try" && args[2] == *dir);
+            mounts.count()
+        };
+        let project = std::slice::from_ref(&dir);
+        let open = [Rule::open(&dir, true)];
+        assert_eq!(reach(&open, project), 1);
+        // Only its sockets are open
+        assert_eq!(reach(&[], project), 1);
+    }
 }
