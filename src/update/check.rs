@@ -270,7 +270,8 @@ mod tests {
         let mut state = State::load(home.path());
         state.last_check = None;
         state.save(home.path()).unwrap();
-        let held = block(install::lock(home.path(), Duration::ZERO))
+        // (a program that another test starts just now may still have the last one)
+        let held = block(install::lock(home.path(), Duration::from_secs(5)))
             .unwrap()
             .unwrap();
         let hits = server.hits().len();

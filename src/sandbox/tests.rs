@@ -119,7 +119,8 @@ impl World {
         Facts {
             homes: vec![self.home.clone()],
             capy: vec![self.capy.clone()],
-            path: vec!["/usr/bin".into(), "/bin".into()],
+            // Not the system's: on Linux capy makes the caches of the tools it finds, and each computer has others
+            path: vec![self.at("tools/bin")],
             ..Facts::default()
         }
     }
@@ -357,11 +358,7 @@ fn a_cache_can_be_made_and_nothing_else_beside_it() {
         for tool in ["tools/bin/mvn", "tools/bin/gradle"] {
             world.plant(tool);
         }
-        let facts = Facts {
-            path: vec!["/usr/bin".into(), world.at("tools/bin")],
-            ..world.facts()
-        };
-        let sandbox = &like(sandbox, &world.project, facts);
+        let sandbox = &like(sandbox, &world.project, world.facts());
         let output = sh(
         world,
         sandbox,
