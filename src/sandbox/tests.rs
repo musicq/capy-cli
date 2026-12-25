@@ -385,6 +385,13 @@ fn a_command_cant_signal_or_look_at_other_programs() {
             sandbox,
             &format!("kill -0 {me} && echo reached; ps -E -p {me}; launchctl list | head -1"),
         ));
+        // An older Landlock knows nothing of signals. Before Linux 6.12 only bubblewrap holds them
+        #[cfg(target_os = "linux")]
+        if let Some(way @ linux::Way::Landlock(_)) = sandbox.way()
+            && !linux::closes_nameless_sockets(way)
+        {
+            return;
+        }
         assert!(!output.contains("reached"), "{output}");
         assert!(output.contains("kill: "), "{output}");
     });
