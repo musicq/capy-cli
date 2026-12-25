@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::Facts;
 use super::rules::{Rule, real};
+use super::ssh::{self, Ssh};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Group {
@@ -41,6 +42,7 @@ pub struct Opened {
     pub sockets: Vec<PathBuf>,
     /// Files that only these programs may read
     pub keys: Vec<Keys>,
+    pub ssh: Option<Ssh>,
     /// What has to run already: one started in the sandbox couldn't read the keys
     pub starts: Option<PathBuf>,
 }
@@ -139,10 +141,10 @@ impl Group {
     }
 }
 
-/// `known_hosts`, the config and public keys can be read. The keys only by ssh itself
+/// `known_hosts`, the config and public keys can be read. The keys only through an agent (ssh.rs)
 fn ssh(home: &Path, facts: &Facts, opened: &mut Opened) {
     let dir = home.join(".ssh");
-    let mut keys = vec![dir.clone()];
+    let mut keys: Vec<PathBuf> = ssh::NAMES.iter().map(|name| dir.join(name)).collect();
     let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
     for entry in entries {
         let name = entry.file_name();
@@ -155,6 +157,7 @@ fn ssh(home: &Path, facts: &Facts, opened: &mut Opened) {
             opened.rules.push(Rule::open(entry.path(), false));
         }
     }
+    let mut agents: Vec<PathBuf> = facts.ssh_agent.iter().cloned().collect();
     let (mut configs, mut done) = (vec![dir.join("config")], 0);
     while let Some(config) = configs.pop() {
         done += 1;
@@ -167,7 +170,10 @@ fn ssh(home: &Path, facts: &Facts, opened: &mut Opened) {
                 continue;
             };
             let value = value.trim().trim_matches('"');
-            let path = match value.strip_prefix("~/") {
+            let below_home = ["~/", "%d/", "${HOME}/"]
+                .iter()
+                .find_map(|start| value.strip_prefix(start));
+            let path = match below_home {
                 Some(rest) => home.join(rest),
                 None => dir.join(value),
             };
@@ -175,25 +181,82 @@ fn ssh(home: &Path, facts: &Facts, opened: &mut Opened) {
                 continue;
             }
             match name.to_ascii_lowercase().as_str() {
-                "include" if !value.contains('*') && done < 10 => {
-                    opened.rules.push(Rule::open(path.clone(), false));
-                    configs.push(path);
+                "include" if done < 20 => {
+                    for path in matching(&path) {
+                        opened.rules.push(Rule::open(path.clone(), false));
+                        configs.push(path);
+                    }
                 }
-                "identityfile" | "certificatefile" => keys.push(path),
-                "identityagent" => opened.sockets.push(path),
+                "identityfile" => {
+                    let public = PathBuf::from(format!("{}.pub", path.display()));
+                    opened.rules.push(Rule::open(public, false));
+                    keys.push(path);
+                }
+                "certificatefile" | "userknownhostsfile" if ssh::is_locked(&path).is_none() => {
+                    opened.rules.push(Rule::open(path, false));
+                }
+                "identityagent" => agents.push(path),
                 _ => {}
             }
         }
     }
-    opened.sockets.extend(facts.ssh_agent.clone());
-    let real: Vec<PathBuf> = keys.iter().filter_map(|path| real(path)).collect();
-    keys.extend(real);
-    keys.sort_unstable();
-    keys.dedup();
+    opened.sockets.extend(agents.iter().cloned());
+    let program = |name: &str| {
+        let mut found = programs(facts, &[name], "/usr/bin").into_iter();
+        found.rfind(|program| program.is_file()).unwrap_or_default()
+    };
+    let mut found = Ssh {
+        agents,
+        agent: program("ssh-agent"),
+        add: program("ssh-add"),
+        run: facts
+            .capy
+            .first()
+            .map(|dir| dir.join("run"))
+            .unwrap_or_default(),
+        ..Ssh::default()
+    };
+    for key in keys.iter().filter_map(|path| real(path)) {
+        let list = match ssh::is_locked(&key) {
+            Some(true) => &mut found.locked,
+            Some(false) => &mut found.plain,
+            None => continue,
+        };
+        if !list.contains(&key) {
+            list.push(key);
+        }
+    }
+    // Open to them only while there is nothing better ([`super::Plan::prepare`])
     opened.keys.push(Keys {
-        paths: keys,
+        paths: found.locked.clone(),
         programs: programs(facts, &["ssh", "ssh-keygen", "ssh-add"], "/usr/bin"),
     });
+    opened.ssh = Some(found);
+}
+
+/// The files that a path with `*` in its last part stands for
+fn matching(path: &Path) -> Vec<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let Some((start, end)) = name.split_once('*') else {
+        return vec![path.to_path_buf()];
+    };
+    let entries = path.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+    let mut found: Vec<PathBuf> = entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let fits = name.len() >= start.len() + end.len();
+            fits && !name.starts_with('.') && name.starts_with(start) && name.ends_with(end)
+        })
+        .map(|entry| entry.path())
+        .filter(|path| ssh::is_locked(path).is_none())
+        .collect();
+    found.sort_unstable();
+    found.truncate(20);
+    found
 }
 
 fn gpg(home: &Path, facts: &Facts, opened: &mut Opened) {

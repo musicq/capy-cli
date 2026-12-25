@@ -110,7 +110,7 @@ impl From<&str> for Script {
 impl Shell {
     /// Start the command in `dir`. Somebody has to [`run`](Self::run) it, or it blocks when the pipe is full
     pub fn spawn(command: impl Into<Script>, dir: &Path) -> anyhow::Result<(Arc<Self>, Pipe)> {
-        let command = command.into();
+        let mut command = command.into();
         command.plan.prepare();
         let hooks = hooks::Watch::new(&command.plan);
         // macOS can't make a pipe that is close-on-exec from the start. Another command started in that moment would

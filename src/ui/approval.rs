@@ -112,6 +112,9 @@ impl ApprovalPrompt {
         if let Some(reason) = access.reason {
             about.push(("capy says: ", reason, quiet));
         }
+        if let Some(opens) = access.opens {
+            about.push(("opens: ", opens, quiet));
+        }
         if access.what == "docker" {
             about.push(("", DOCKER.to_string(), Style::new().fg(WARNING)));
         }

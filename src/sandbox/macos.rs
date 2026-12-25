@@ -18,6 +18,8 @@ pub struct Profile<'a> {
     pub sockets: &'a [PathBuf],
     /// And where they are closed all the same
     pub no_sockets: &'a [PathBuf],
+    /// But for this one
+    pub own_agent: Option<&'a Path>,
     pub keys: &'a [Keys],
     /// Folders that must stay where they are: something else in their place would be opened by the next start
     pub pinned: &'a [PathBuf],
@@ -113,7 +115,7 @@ impl Profile<'_> {
                 }
             }
         }
-        for keys in self.keys {
+        for keys in self.keys.iter().filter(|keys| !keys.paths.is_empty()) {
             for program in &keys.programs {
                 let paths = all("subpath", &keys.paths);
                 let program = quoted(program);
@@ -156,6 +158,10 @@ impl Profile<'_> {
                 let dirs = all("subpath", dirs);
                 let _ = writeln!(out, "({word} network-outbound{dirs})");
             }
+        }
+        if let Some(agent) = self.own_agent {
+            let agent = quoted(agent);
+            let _ = writeln!(out, "(allow network-outbound (literal {agent}))");
         }
 
         for (group, names) in SERVICES {

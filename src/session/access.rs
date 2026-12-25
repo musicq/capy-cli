@@ -234,6 +234,7 @@ impl Session {
             preview,
             opens: Vec::new(),
             access: Some(AccessAsk {
+                opens: self.sandbox.explain(&what),
                 what: shown,
                 write,
                 reason,

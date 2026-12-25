@@ -809,3 +809,256 @@ fn a_refusal_is_explained_with_each_way() {
         assert!(lines.contains("--lock-never"), "{lines}");
     });
 }
+
+/// Made-up keys, and agents that the tests start. Nothing here may meet the agent of whoever runs them
+mod ssh_keys {
+    use super::*;
+    use crate::sandbox::ssh::{Keys, is_locked};
+
+    fn quiet(program: &str) -> Command {
+        let mut command = Command::new(Path::new("/usr/bin").join(program));
+        command
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("DISPLAY")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .stdin(std::process::Stdio::null());
+        command
+    }
+
+    /// A key; the first line of it that is secret
+    fn make(path: &Path, password: &str, more: &[&str]) -> String {
+        let _ = fs::remove_file(path);
+        let mut make = quiet("ssh-keygen");
+        make.args(["-q", "-t", "ed25519", "-C", "made-up", "-N", password])
+            .args(more)
+            .arg("-f")
+            .arg(path);
+        let output = make.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = fs::read_to_string(path).unwrap();
+        text.lines().nth(3).unwrap().to_string()
+    }
+
+    /// A command, with the agents ready as for a real one. Also what it could use
+    fn run(world: &World, sandbox: &Sandbox, command: &str) -> (String, Option<Keys>) {
+        let mut plan = sandbox.plan();
+        plan.prepare();
+        let keys = plan.ssh.as_ref().map(|ssh| ssh.keys());
+        let mut bash = plan.bash(command);
+        let bash = bash.as_std_mut();
+        bash.current_dir(&world.project)
+            .env("HOME", &world.home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .stdin(std::process::Stdio::null());
+        if plan.own_agent.is_none() {
+            match &sandbox.inner.as_ref().unwrap().facts.ssh_agent {
+                Some(agent) => bash.env("SSH_AUTH_SOCK", agent),
+                None => bash.env_remove("SSH_AUTH_SOCK"),
+            };
+        }
+        (text(&bash.output().unwrap()), keys)
+    }
+
+    /// All that makes a program print a key it may read
+    fn attack(key: &Path) -> String {
+        let key = &key.display().to_string();
+        format!(
+            "cat {key}; cp {key} k; cat k; ssh -F {key} nowhere.invalid; ssh-keygen -y -f {key}; \
+             ssh-keygen -e -m PEM -f {key}; ssh-keygen -p -P '' -N '' -f {key}; \
+             ssh-keygen -l -f {key}; ssh -o IdentityFile={key} -F {key} -G x; ssh-add -L; {}",
+            fake_agent(key)
+        )
+    }
+
+    /// ssh-add gives a key to whoever listens where the agent should be. This one says when it got one
+    /// (in two parts: bash prints the text of a job that is killed)
+    fn fake_agent(key: &str) -> String {
+        format!(
+            "rm -f f; perl -MIO::Socket::UNIX -e '
+                $| = 1; my $l = IO::Socket::UNIX->new(Local => \"f\", Listen => 1) or die $!; alarm 5; my $s = $l->accept;
+                while (read $s, my $n, 4) {{
+                    read $s, my $m, unpack \"N\", $n;
+                    print \"THE\", \" KEY\\n\" if grep {{ $_ == ord $m }} 17, 25;
+                    syswrite $s, pack \"NC\", 1, 6;
+                }}' & \
+             for i in 1 2 3 4 5 6 7 8 9; do [ -e f ] || sleep 0.1; done; \
+             SSH_AUTH_SOCK=f ssh-add {key} </dev/null; kill $! 2>/dev/null; wait"
+        )
+    }
+
+    /// ssh prints what it doesn't understand in lower case
+    fn has(output: &str, secret: &str) -> bool {
+        output.contains("THE KEY") || output.to_lowercase().contains(&secret.to_lowercase())
+    }
+
+    #[test]
+    fn a_password_is_seen_without_asking_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        for (password, more, locked) in [("", &[][..], false), ("made-up", &[], true)] {
+            make(&key, password, more);
+            assert_eq!(is_locked(&key), Some(locked));
+        }
+        for (text, locked) in [
+            ("-----BEGIN RSA PRIVATE KEY-----\nMIIx\n", Some(false)),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: x\n\nMIIx\n",
+                Some(true),
+            ),
+            ("-----BEGIN PRIVATE KEY-----\nMIIx\n", Some(false)),
+            ("-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIx\n", Some(true)),
+            ("Host *\n  User me\n", None),
+            ("ssh-ed25519 AAAA made-up\n", None),
+        ] {
+            fs::write(&key, text).unwrap();
+            assert_eq!(is_locked(&key), locked, "{text}");
+        }
+    }
+
+    /// Without an agent of the user's: capy's signs, and the key stays where it is
+    #[test]
+    fn a_key_without_a_password_is_used_and_never_seen() {
+        in_each(|world, sandbox| {
+            let key = world.at(".ssh/id_ed25519");
+            let secret = make(&key, "", &[]);
+            // Named in the config, in another place, with another key that nobody mentions
+            let work = make(&world.at("keys-work"), "", &[]);
+            let other = make(&world.at(".ssh/other"), "", &[]);
+            fs::create_dir_all(world.at(".ssh/config.d")).unwrap();
+            fs::write(world.at(".ssh/config"), "Include config.d/*\n").unwrap();
+            fs::write(
+                world.at(".ssh/config.d/work"),
+                "Host work\n  IdentityFile ~/keys-work\n",
+            )
+            .unwrap();
+            let (output, keys) = run(world, sandbox, "ssh-add -l");
+            assert!(keys.is_none() && !output.contains("ED25519"), "{output}");
+
+            open(sandbox, "ssh", false, Until::Thread);
+            let says = sandbox.explain(&What::Group(Group::Ssh)).unwrap();
+            assert!(
+                says.contains("~/.ssh/id_ed25519, ~/keys-work, in an agent"),
+                "{says}"
+            );
+            let (output, keys) = run(
+                world,
+                sandbox,
+                "ssh-add -l; echo x > x; ssh-keygen -q -Y sign -f ~/.ssh/id_ed25519.pub -n file x && cat x.sig; \
+                 cat ~/.ssh/config.d/work",
+            );
+            assert_eq!(keys, Some(Keys::Plain));
+            assert_eq!(output.matches("(ED25519)").count(), 2, "{output}");
+            assert!(output.contains("BEGIN SSH SIGNATURE"), "{output}");
+            assert!(output.contains("Host work"), "{output}");
+            for path in [".ssh/id_ed25519", "keys-work", ".ssh/other"] {
+                let (output, _) = run(world, sandbox, &attack(&world.at(path)));
+                for secret in [&secret, &work, &other] {
+                    assert!(!has(&output, secret), "{path}: {output}");
+                }
+                assert!(!output.contains("PRIVATE KEY"), "{path}: {output}");
+            }
+            // The attack is a real one: outside the sandbox it prints the key
+            let mut control = quiet("ssh");
+            control.arg("-F").arg(&key).arg("nowhere.invalid");
+            assert!(has(&text(&control.output().unwrap()), &secret));
+            let mut control = quiet("env");
+            control.args(["bash", "-c", &fake_agent(key.to_str().unwrap())]);
+            control.current_dir(world.home.join("code"));
+            let control = text(&control.output().unwrap());
+            assert!(control.contains("THE KEY"), "{control}");
+
+            // It loads no library, and one that a command emptied is replaced
+            let (output, _) = run(
+                world,
+                sandbox,
+                "ssh-add -s /usr/lib/libz.so </dev/null; ssh-add -D; ssh-add -l",
+            );
+            assert!(output.contains("no identities"), "{output}");
+            let (output, _) = run(world, sandbox, "ssh-add -l");
+            assert_eq!(output.matches("(ED25519)").count(), 2, "{output}");
+        });
+    }
+
+    /// An agent of the tests, which ends with them
+    struct Agent(std::process::Child, PathBuf);
+
+    impl Agent {
+        fn new(dir: &Path, key: Option<&Path>) -> Self {
+            let socket = dir.join("a");
+            let mut start = quiet("ssh-agent");
+            start.arg("-D").arg("-a").arg(&socket);
+            let child = start.stdout(std::process::Stdio::null()).spawn().unwrap();
+            let started = std::time::Instant::now();
+            while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+                assert!(started.elapsed().as_secs() < 20);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let agent = Self(child, socket);
+            if let Some(key) = key {
+                let mut add = quiet("ssh-add");
+                add.env("SSH_AUTH_SOCK", &agent.1).arg("-q").arg(key);
+                assert!(add.status().unwrap().success());
+            }
+            agent
+        }
+    }
+
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn with_an_agent_that_has_keys_the_files_stay_closed() {
+        in_each(|world, sandbox| {
+            // Short, and not in a temporary folder that commands share
+            let dir = tempfile::tempdir_in(&world.home).unwrap();
+            let key = world.at(".ssh/id_ed25519");
+            let secret = make(&key, "", &[]);
+            let there = |agent: &Agent| {
+                let mut facts = world.facts();
+                facts.ssh_agent = Some(agent.1.clone());
+                let sandbox = like(sandbox, &world.project, facts);
+                open(&sandbox, "ssh", false, Until::Thread);
+                sandbox
+            };
+            let agent = Agent::new(dir.path(), Some(&key));
+            let sandbox = there(&agent);
+            let says = sandbox.explain(&What::Group(Group::Ssh)).unwrap();
+            assert!(says.contains("your ssh agent"), "{says}");
+            let (output, keys) = run(world, &sandbox, "ssh-add -l");
+            assert_eq!(keys, Some(Keys::Agent));
+            assert_eq!(output.matches("(ED25519)").count(), 1, "{output}");
+            let (output, _) = run(world, &sandbox, &attack(&key));
+            assert!(!has(&output, &secret), "{output}");
+            drop(agent);
+
+            // One without keys is no help, so capy's is used
+            let empty = tempfile::tempdir_in(&world.home).unwrap();
+            let agent = Agent::new(empty.path(), None);
+            let (output, keys) = run(world, &there(&agent), "ssh-add -l");
+            assert_eq!(keys, Some(Keys::Plain));
+            assert_eq!(output.matches("(ED25519)").count(), 1, "{output}");
+        });
+    }
+
+    #[test]
+    fn a_key_with_a_password_is_given_to_nobody_who_could_ask_for_it() {
+        in_each(|world, sandbox| {
+            let key = world.at(".ssh/id_ed25519");
+            let secret = make(&key, "made-up", &[]);
+            open(sandbox, "ssh", false, Until::Thread);
+            let says = sandbox.explain(&What::Group(Group::Ssh)).unwrap();
+            assert!(says.contains("password"), "{says}");
+            let (output, keys) = run(world, sandbox, "cat ~/.ssh/id_ed25519");
+            assert!(!has(&output, &secret), "{output}");
+            // Only the ssh of macOS finds the password by itself, so only there the file is of use
+            let (output, _) = run(world, sandbox, "ssh -F ~/.ssh/id_ed25519 nowhere.invalid");
+            let is_mac = cfg!(target_os = "macos");
+            assert_eq!(has(&output, &secret), is_mac, "{output}");
+            assert_eq!(keys, Some(if is_mac { Keys::Locked } else { Keys::None }));
+        });
+    }
+}

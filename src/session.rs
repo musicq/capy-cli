@@ -680,6 +680,9 @@ pub struct AccessAsk {
     /// The model's words, on one line
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What it opens just now, where the name doesn't say it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opens: Option<String>,
     /// It can be opened for the project: there is one
     #[serde(default)]
     pub project: bool,

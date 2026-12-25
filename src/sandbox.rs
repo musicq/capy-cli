@@ -22,6 +22,7 @@ pub mod places;
 pub mod project;
 pub mod rules;
 pub mod settings;
+mod ssh;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,7 @@ use places::Places;
 use project::Project;
 use rules::{Rule, Why, decide, real};
 use settings::Settings;
+use ssh::Ssh;
 
 /// Something the user can open
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,6 +574,37 @@ impl Sandbox {
         }
     }
 
+    /// What opening it means just now, where that isn't clear from its name
+    pub fn explain(&self, what: &What) -> Option<String> {
+        let (What::Group(Group::Ssh), Some(inner)) = (what, &self.inner) else {
+            return None;
+        };
+        let ssh = Group::Ssh.opens(&inner.facts, &[]).ssh?;
+        let names = |keys: &[PathBuf]| {
+            let names: Vec<String> = keys.iter().map(|key| self.shown(key)).collect();
+            names.join(", ")
+        };
+        Some(match ssh.keys() {
+            ssh::Keys::Agent => "the keys in your ssh agent. The key files stay closed".to_string(),
+            ssh::Keys::Plain => format!(
+                "{}, in an agent that capy starts, since yours has no keys. The files stay closed",
+                names(&ssh.plain)
+            ),
+            ssh::Keys::Locked => format!(
+                "{}. Your agent has no keys, so ssh reads the file, and a command can make it print that. It is of no \
+                 use without its password",
+                names(&ssh.locked)
+            ),
+            ssh::Keys::None if ssh.locked.is_empty() => {
+                "no keys: no agent has any, and capy found none".to_string()
+            }
+            ssh::Keys::None => format!(
+                "no keys yet: {} needs a password. Run ssh-add first",
+                names(&ssh.locked)
+            ),
+        })
+    }
+
     pub fn show_text(&self, what: &str) -> String {
         match what.starts_with('/') {
             true => self.shown(Path::new(what)),
@@ -852,6 +885,10 @@ pub struct Plan {
     groups: Vec<Group>,
     /// `gpgconf`, when commands may use gpg
     gpg: Option<PathBuf>,
+    /// When commands may use ssh
+    ssh: Option<Ssh>,
+    /// The socket of capy's ssh agent, when commands get that
+    own_agent: Option<PathBuf>,
     /// Names of variables that commands don't get
     pub hidden: Vec<String>,
     /// Commands' own `TMPDIR`
@@ -887,6 +924,8 @@ impl Plan {
             above: Vec::new(),
             groups: Vec::new(),
             gpg: None,
+            ssh: None,
+            own_agent: None,
             hidden: Vec::new(),
             temp: None,
             project: Vec::new(),
@@ -971,13 +1010,14 @@ impl Plan {
                 .map(|r| r.path.clone())
                 .filter(|path| !holds_home(path)),
         );
-        let (mut keys, mut gpg) = (Vec::new(), None);
+        let (mut keys, mut gpg, mut ssh) = (Vec::new(), None, None);
         for group in &groups {
             let opened: Opened = group.opens(facts, &places.installs);
             rules.extend(opened.rules);
             sockets.extend(opened.sockets);
             keys.extend(opened.keys);
             gpg = gpg.or(opened.starts);
+            ssh = ssh.or(opened.ssh);
         }
 
         let open = |name: &str| {
@@ -1020,6 +1060,8 @@ impl Plan {
             above: places.above.clone(),
             groups,
             gpg,
+            ssh,
+            own_agent: None,
             hidden,
             temp,
             project,
@@ -1108,6 +1150,7 @@ impl Plan {
             rules: &self.rules,
             sockets: &self.sockets,
             no_sockets: &self.no_sockets,
+            own_agent: self.own_agent.as_deref(),
             keys: &self.keys,
             pinned: &self.pinned,
             above: &self.above,
@@ -1140,6 +1183,7 @@ impl Plan {
                     rules: &self.rules,
                     sockets: &self.sockets,
                     no_sockets: &self.no_sockets,
+                    own_agent: self.own_agent.as_deref(),
                     pinned: &self.pinned,
                     temps: &self.temps,
                     closed_file: closed_file.as_deref(),
@@ -1178,16 +1222,34 @@ impl Plan {
         false
     }
 
-    /// Before a command that may sign: start gpg's agent if it doesn't run. It holds the keys, and outside the sandbox
-    /// it can read them. A moment when it is there already
-    pub fn prepare(&self) {
-        let Some(gpgconf) = self.gpg.as_ref().filter(|_| self.is_on()) else {
+    /// Before a command: the agents that hold the keys which it may use but not read. A moment when they are there
+    /// already
+    pub fn prepare(&mut self) {
+        if !self.is_on() {
+            return;
+        }
+        // One started in the sandbox couldn't read the keys
+        if let Some(gpgconf) = &self.gpg {
+            let mut launch = std::process::Command::new(gpgconf);
+            launch.args(["--launch", "gpg-agent"]).stdin(Stdio::null());
+            if let Err(e) = launch.output() {
+                tracing::warn!("couldn't start gpg-agent: {e}");
+            }
+        }
+        let Some(ssh) = &self.ssh else {
             return;
         };
-        let mut launch = std::process::Command::new(gpgconf);
-        launch.args(["--launch", "gpg-agent"]).stdin(Stdio::null());
-        if let Err(e) = launch.output() {
-            tracing::warn!("couldn't start gpg-agent: {e}");
+        let keys = ssh.keys();
+        if keys == ssh::Keys::Plain {
+            self.own_agent = ssh.own_agent();
+            let open = self
+                .own_agent
+                .iter()
+                .map(|socket| Rule::open(socket, false));
+            self.rules.extend(open);
+        }
+        if keys != ssh::Keys::Locked {
+            self.keys.clear();
         }
     }
 
@@ -1200,6 +1262,9 @@ impl Plan {
         }
         if let Some(temp) = &self.temp {
             bash.env("TMPDIR", OsString::from(temp));
+        }
+        if let Some(agent) = &self.own_agent {
+            bash.env(env::SSH_AGENT, agent);
         }
         bash
     }

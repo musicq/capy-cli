@@ -88,6 +88,27 @@ fn line(app: &mut App, text: &str) {
     pump(app);
 }
 
+/// What a name opens isn't always the same, so the panel says it
+#[test]
+fn the_panel_says_which_keys_ssh_would_use() {
+    let World {
+        mut app,
+        home,
+        dir: _dir,
+    } = world();
+    std::fs::create_dir(home.join(".ssh")).unwrap();
+    let key = "-----BEGIN PRIVATE KEY-----\nmade-up\n";
+    std::fs::write(home.join(".ssh/id_rsa"), key).unwrap();
+    let tx = start_turn(&mut app);
+    let _answer = ask_for(&mut app, &tx, "ssh", false);
+    let text = screen(&mut app, 80, 24).join("\n");
+    assert!(text.contains("◆ Use ssh"), "{text}");
+    assert!(
+        text.contains("opens: ~/.ssh/id_rsa, in an agent that capy starts"),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_panel_asks_and_its_answers_open_for_so_long() {
     for (code, until) in [

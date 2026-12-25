@@ -115,11 +115,12 @@ pub fn ways() -> Vec<Way> {
             rules: &[],
             sockets: &[],
             no_sockets: &[],
+            own_agent: None,
             pinned: &[],
             temps: &[],
             closed_file: None,
         };
-        let mut command = way.command(&nothing, "bash".as_ref());
+        let mut command = way.command(&nothing, "/bin/sh".as_ref());
         command.args(["-c", ":"]).stdin(Stdio::null());
         match command.output() {
             Ok(output) if output.status.success() => true,
@@ -166,6 +167,8 @@ pub struct Reach<'a> {
     pub sockets: &'a [PathBuf],
     /// Folders where they are closed all the same
     pub no_sockets: &'a [PathBuf],
+    /// But for this one
+    pub own_agent: Option<&'a Path>,
     /// Folders that must stay where they are
     pub pinned: &'a [PathBuf],
     pub temps: &'a [PathBuf],
@@ -489,6 +492,9 @@ fn landlock(version: i32, reach: &Reach) -> io::Result<Option<OwnedFd>> {
             for path in without(path, reach.no_sockets) {
                 add(path, RESOLVE_UNIX);
             }
+        }
+        if let Some(agent) = reach.own_agent {
+            add(agent.to_path_buf(), RESOLVE_UNIX);
         }
     }
     for (path, rights) in allowed {

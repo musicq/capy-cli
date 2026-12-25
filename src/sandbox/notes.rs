@@ -230,6 +230,12 @@ pub fn about(plan: &Plan, command: &str, output: &str, failed: bool) -> Vec<Stri
         }
         lines.extend(own);
         lines.extend(split(plan, output));
+        if output.contains("Permission denied (publickey") && plan.groups.contains(&Group::Ssh) {
+            lines.push(format!(
+                "{START}ssh can only use keys that an agent has, or that have no password: the key files stay closed. If \
+                 another key is needed, tell the user to run ssh-add with it.]"
+            ));
+        }
         if output.contains("snap-confine") {
             lines.push(format!(
                 "{START}programs that were installed with snap can't start in the sandbox. Use one that was installed \
