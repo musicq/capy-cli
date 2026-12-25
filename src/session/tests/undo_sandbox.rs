@@ -294,8 +294,7 @@ mod with_the_system {
         });
     }
 
-    /// With bubblewrap the command isn't over before all that it started is, as bubblewrap itself holds the output open.
-    /// With the others it goes on alone, and then its file isn't touched
+    /// It goes on alone, and a file that it still writes isn't touched
     #[test]
     fn what_a_command_leaves_running() {
         in_each(|start| {
@@ -303,39 +302,24 @@ mod with_the_system {
             p.put("log", "");
             let lines = [
                 reply(&[bash(
-                    "echo b > b; (for i in $(seq 40); do echo $i >> log; sleep 0.05; done) > /dev/null 2>&1 & \
-                     until [ -s log ]; do sleep 0.01; done",
+                    "echo b > b; echo 1 >> log; \
+                     (until [ -e gate ]; do sleep 0.02; done; echo 2 >> log) > /dev/null 2>&1 &",
                 )]),
                 says("Done."),
             ];
             let mut h = start(&p, &lines);
             h.say("go");
-            // Until it has written all, or writes no more as it was ended
-            let mut last = p.text("log");
-            let mut since = Instant::now();
-            while last.as_ref().unwrap().lines().count() < 40
-                && since.elapsed() < Duration::from_secs(3)
-            {
-                std::thread::sleep(Duration::from_millis(20));
-                if last != p.text("log") {
-                    last = p.text("log");
-                    since = Instant::now();
-                }
-            }
+            assert_eq!(p.text("log").as_deref(), Some("1\n"));
+            p.put("gate", "");
+            let written = || p.text("log").as_deref() == Some("1\n2\n");
+            crate::shell::tests::eventually("it goes on", written);
             let preview = h.preview();
-            assert!(files(&preview).contains(&("b", How::Gone)), "{preview:?}");
-            let goes = files(&preview).contains(&("log", How::Back));
-            let stay = stays(&preview).iter().any(|(name, _)| *name == "log");
-            assert!(goes != stay, "{preview:?}");
+            assert_eq!(files(&preview), [("b", How::Gone)]);
+            assert!(stays(&preview).iter().any(|(name, _)| *name == "log"));
             h.undo();
-            let expected = if goes {
-                Some(String::new())
-            } else {
-                last.clone()
-            };
-            assert_eq!((p.text("b"), p.text("log")), (None, expected));
+            assert!(p.text("b").is_none() && written());
             h.redo();
-            assert_eq!((p.text("b").as_deref(), p.text("log")), (Some("b\n"), last));
+            assert!(p.text("b").as_deref() == Some("b\n") && written());
         });
     }
 

@@ -2,6 +2,11 @@ use super::*;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::shell::tests::{eventually, is_asleep, is_running, long_sleep};
+use crate::shell::{Exit, Script, Shell};
 
 /// A made-up home folder with planted files, and a repository in it
 struct World {
@@ -370,6 +375,132 @@ fn a_cache_can_be_made_and_nothing_else_beside_it() {
         for path in [".m2/settings.xml", ".m2/other", ".nuget", ".yarn", ".kube"] {
             assert!(world.at(path).symlink_metadata().is_err(), "{path}");
         }
+    });
+}
+
+/// A command as capy runs it: what it prints, and how it ends
+type Running = (Arc<Shell>, tokio::task::JoinHandle<Exit>);
+
+fn start(world: &World, sandbox: &Sandbox, command: &str) -> Running {
+    let script = Script {
+        text: command.to_string(),
+        plan: sandbox.plan(),
+    };
+    let (shell, pipe) = Shell::spawn(script, &world.project).unwrap();
+    let running = shell.clone();
+    (shell, tokio::spawn(async move { running.run(pipe).await }))
+}
+
+/// Long before anything here ends by itself
+fn end(runtime: &tokio::runtime::Runtime, run: tokio::task::JoinHandle<Exit>) -> Exit {
+    let end = async { tokio::time::timeout(Duration::from_secs(20), run).await };
+    runtime.block_on(end).expect("it isn't over").unwrap()
+}
+
+/// What nobody waits for goes on, and what still holds the output counts as running
+#[test]
+fn a_command_is_over_when_its_shell_ends_and_what_it_left_running_goes_on() {
+    in_each(|world, sandbox| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _inside = runtime.enter();
+        let at = |name: &str| world.project.join(name);
+        let (shell, run) = start(
+            world,
+            sandbox,
+            "echo out; echo err >&2
+             (until [ -e gate ]; do sleep 0.02; done; echo x > late) > /dev/null 2>&1 &
+             echo bye; exit 3",
+        );
+        assert_eq!(end(&runtime, run), Exit::Code(3));
+        assert_eq!(shell.output().text(100), "out\nerr\nbye\n");
+        // It is on its own now
+        assert!(!shell.stop());
+        drop(shell);
+        fs::write(at("gate"), "").unwrap();
+        eventually("it went on", || at("late").exists());
+
+        let (shell, run) = start(
+            world,
+            sandbox,
+            "(until [ -e gate2 ]; do sleep 0.02; done; echo last) & echo first",
+        );
+        eventually("it printed", || shell.output().text(100) == "first\n");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!run.is_finished());
+        fs::write(at("gate2"), "").unwrap();
+        assert_eq!(end(&runtime, run), Exit::Code(0));
+        assert_eq!(shell.output().text(100), "first\nlast\n");
+    });
+}
+
+#[test]
+fn stopping_a_command_ends_all_of_it() {
+    in_each(|world, sandbox| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _inside = runtime.enter();
+        for shape in [
+            "SLEEP | cat",
+            "SLEEP; echo no",
+            "(SLEEP &)",
+            "nohup SLEEP > /dev/null 2>&1 & sleep 1000",
+        ] {
+            for how in ["stop", "gently", "drop"] {
+                let sleep = long_sleep();
+                let command = format!("echo go; {}", shape.replace("SLEEP", &sleep));
+                let (shell, run) = start(world, sandbox, &command);
+                eventually("it runs", || is_asleep(&sleep));
+                match how {
+                    "stop" => assert!(shell.stop()),
+                    "gently" => assert!(shell.stop_gently()),
+                    _ => {
+                        run.abort();
+                        drop(shell);
+                        eventually(shape, || !is_running(&sleep));
+                        continue;
+                    }
+                }
+                end(&runtime, run);
+                eventually(shape, || !is_running(&sleep));
+                let printed = shell.output().text(100);
+                assert!(!printed.contains("no\n"), "{shape}, {how}: {printed}");
+            }
+        }
+        // One that finishes its file first gets the time for it
+        let (shell, run) = start(
+            world,
+            sandbox,
+            "trap 'sleep 0.3; echo ok > whole; exit' TERM; echo go; while :; do sleep 0.02; done",
+        );
+        eventually("it runs", || shell.output().text(10) == "go\n");
+        assert!(shell.stop_gently());
+        end(&runtime, run);
+        assert_eq!(
+            fs::read_to_string(world.project.join("whole")).unwrap(),
+            "ok\n"
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_bubblewrap_itself_says_is_kept_apart() {
+    use std::io::Read;
+    in_each(|world, sandbox| {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let (mut bash, trouble) = sandbox.plan().bash_into("echo hi", writer).unwrap();
+        assert_eq!(trouble.is_some(), sandbox.plan().hides_files());
+        let Some(mut trouble) = trouble else { return };
+        // Where there is no bash
+        let start = bash.as_std_mut().current_dir(&world.project);
+        let mut child = start.env("PATH", "/nowhere").spawn().unwrap();
+        assert!(!child.wait().unwrap().success());
+        // It holds the writing ends
+        drop(bash);
+        let (mut printed, mut said) = (String::new(), String::new());
+        reader.read_to_string(&mut printed).unwrap();
+        trouble.read_to_string(&mut said).unwrap();
+        assert!(said.contains("bwrap: ") && said.contains("bash"), "{said}");
+        assert_eq!(printed, "");
     });
 }
 

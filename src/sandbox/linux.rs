@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, PipeReader, PipeWriter};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -670,6 +670,31 @@ fn view(reach: &Reach) -> Vec<OsString> {
         args.0.push(path.into());
     }
     args.0
+}
+
+/// Let bash in bubblewrap, `bash` so far without arguments, print into `output`. What bubblewrap itself says comes from
+/// the pipe that is returned.
+///
+/// bubblewrap's first process in the sandbox stays for as long as anything runs there, and it keeps what it was given as
+/// stdout and stderr. With the command's pipe there, a command would last until all that it left running has ended. It
+/// closes everything else, so the pipe comes under another number, and a first bash makes it stdout and stderr for the
+/// real one, whose arguments the caller adds
+pub fn print_into(bash: &mut Command, output: PipeWriter) -> io::Result<PipeReader> {
+    let (trouble, own) = io::pipe()?;
+    bash.stdin(Stdio::null()).stdout(Stdio::null()).stderr(own);
+    let n = output.as_raw_fd();
+    // -p: the user's `$BASH_ENV` is for the real one
+    let exec = format!("exec \"$@\" >&{n} 2>&{n} {n}>&-");
+    bash.args(["-p", "-c", &exec, "bash"]);
+    // SAFETY: one system call between fork and exec
+    unsafe {
+        bash.pre_exec(move || {
+            // For the new process only: other programs that start now don't get it
+            rustix::io::fcntl_setfd(&output, rustix::io::FdFlags::empty())?;
+            Ok(())
+        });
+    }
+    Ok(trouble)
 }
 
 /// With the folders that were made

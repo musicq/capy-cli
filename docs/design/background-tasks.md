@@ -57,7 +57,7 @@ tasks would otherwise go on, and cost money, for ever. The user is told once, wi
 ## 3. Stopping
 
 Every command is the leader of its own process group, and stopping it means the group. A process that starts a session of
-its own (`setsid`, a daemon) escapes. The group only gets signals while its leader hasn't been waited for, so the id can't
+its own (`setsid`, a daemon) escapes, except in bubblewrap, where all of it ends with the first process. The group only gets signals while its leader hasn't been waited for, so the id can't
 belong to a stranger.
 
 | What | How |

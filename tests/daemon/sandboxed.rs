@@ -221,3 +221,114 @@ fn what_is_open_survives_the_switch_to_another_version() {
         raw.call("sandbox.set", json!({"on": true}));
     }
 }
+
+/// Time limits, messages while a command runs, cancelling, background tasks, updating, quitting and starting again: what
+/// ends then and what goes on is the same in each way
+#[test]
+fn what_ends_with_a_command_and_what_goes_on() {
+    let mut number = 0;
+    let mut sleep = || {
+        number += 1;
+        format!("sleep 7{:07}.{number}", std::process::id())
+    };
+    let call = |arguments: Value| json!({"events": [{"tool_call": {"id": "c1", "name": "bash", "arguments": arguments}}]});
+    let leaves = |sleep: &str| format!("nohup {sleep} > /dev/null 2>&1 & echo started");
+    for way in WAYS {
+        let [limited, cancelled, task, left, left_by_task, last] = [(); 6].map(|()| sleep());
+        let sandbox = Sandbox::new(&[]);
+        sandbox.script(&[
+            // The limit ends all of it
+            call(json!({"command": format!("{}; {limited}", leaves(&limited)), "timeout_secs": 2})),
+            says("Too long."),
+            // Not held by what it leaves running
+            call(json!({"command": leaves(&left)})),
+            says("Left."),
+            call(json!({"command": "echo begin; until [ -e gate ]; do sleep 0.02; done; echo end"})),
+            json!({"expect": {"last_user_text": "how is it going?"}, "events": [{"text": "Well."}]}),
+            json!({"expect": {"last_user_contains": "The end of its output:\nbegin\nend"},
+                   "events": [{"text": "Done."}]}),
+            call(json!({"command": format!("{cancelled} | cat")})),
+            call(json!({"command": leaves(&left_by_task), "background": true})),
+            says("It runs."),
+            json!({"expect": {"last_user_contains": "finished with exit code 0"},
+                   "events": [{"text": "It ended."}]}),
+            call(json!({"command": format!("{task} | cat"), "background": true})),
+            says("It runs."),
+        ]);
+        let vars = [("CAPY_DAEMON_PREFLIGHT_MS", "60000"), by(way)[0]];
+        let (id, mut daemon) = sandbox.new_daemon(&vars);
+        let (mut raw, welcome, _) = sandbox.attach(&id, json!({}));
+        if !is_on(&welcome) {
+            continue;
+        }
+        eprintln!("with {way}");
+        let result = |events: &[Value]| data(events, "tool_result")["detail"].to_string();
+        let gone = |sleep: &str| wait_for("its end", || (!running(sleep)).then_some(()));
+
+        let said = result(&raw.turn("wait"));
+        assert!(said.contains("timed out after 2s"), "{said}");
+        gone(&limited);
+
+        let said = result(&raw.turn("start a server"));
+        assert!(said.contains("started"), "{said}");
+        wait_for("the server", || asleep(&left).then_some(()));
+
+        raw.call("turn.send", json!({"text": "convert"}));
+        raw.event("tool_started");
+        raw.call("turn.steer", json!({"text": "how is it going?"}));
+        let said = result(&raw.event("turn_ended"));
+        assert!(said.contains("Moved to background as task 1"), "{said}");
+        fs::write(sandbox.work.join("gate"), "").unwrap();
+        let ended = raw.event("task_ended");
+        assert_eq!(data(&ended, "task_ended")["task"]["exit_code"], 0);
+        raw.event("turn_ended");
+
+        raw.call("turn.send", json!({"text": "wait"}));
+        wait_for("the command", || asleep(&cancelled).then_some(()));
+        raw.call("turn.cancel", json!({}));
+        raw.event("turn_ended");
+        gone(&cancelled);
+
+        // A task is over like any command, and its end is told
+        raw.call("turn.send", json!({"text": "in the background"}));
+        raw.event("task_ended");
+        wait_for("what it left", || asleep(&left_by_task).then_some(()));
+        wait_for("the end of it all", || {
+            let status = raw.call("daemon.status", json!({}));
+            (status["state"] == "idle" && status["tasks"] == 0).then_some(())
+        });
+
+        // The update waits for no one who was left alone, and doesn't touch them
+        let next = sandbox.path("next");
+        let real = env!("CARGO_BIN_EXE_capy");
+        fs::write(&next, format!("#!/bin/sh\nexec '{real}' \"$@\"\n")).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o755)).unwrap();
+        raw.call("daemon.upgrade", json!({"exe": next}));
+        raw.event("closing");
+        sandbox.script(&[
+            call(json!({"command": format!("{task} | cat"), "background": true})),
+            says("It runs."),
+            call(json!({"command": last})),
+        ]);
+        let (mut raw, ..) = sandbox.attach(&id, json!({}));
+        assert!(asleep(&left) && asleep(&left_by_task));
+
+        // Quitting ends what capy knows of
+        raw.turn("another");
+        raw.call("turn.send", json!({"text": "wait"}));
+        for sleep in [&task, &last] {
+            wait_for("the command", || asleep(sleep).then_some(()));
+        }
+        daemon.signal(rustix::process::Signal::TERM);
+        assert_eq!(daemon.ended(), Some(0));
+        gone(&task);
+        gone(&last);
+        let mut daemon = sandbox.daemon(&id, &[], &vars);
+        daemon.ready();
+        sandbox.attach(&id, json!({}));
+        for sleep in [&left, &left_by_task] {
+            assert!(asleep(sleep));
+            let _ = Command::new("pkill").args(["-f", sleep]).status();
+        }
+    }
+}

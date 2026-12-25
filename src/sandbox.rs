@@ -25,6 +25,7 @@ pub mod settings;
 mod ssh;
 
 use std::ffi::OsString;
+use std::io::{self, PipeReader, PipeWriter};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -1254,10 +1255,34 @@ impl Plan {
         }
     }
 
+    /// `bash -c command`, in the sandbox if there is one, that prints into `output`. If the sandbox itself is a program
+    /// that may have something to say, that comes from the second
+    pub fn bash_into(
+        &self,
+        command: &str,
+        output: PipeWriter,
+    ) -> io::Result<(tokio::process::Command, Option<PipeReader>)> {
+        #[cfg(target_os = "linux")]
+        if self.way == Some(Way::Linux(linux::Way::Bubblewrap)) {
+            let mut bash = self.shell(&[]);
+            let trouble = linux::print_into(bash.as_std_mut(), output)?;
+            bash.args(["bash", "-c", command]);
+            return Ok((bash, Some(trouble)));
+        }
+        let mut bash = self.bash(command);
+        bash.stdout(output.try_clone()?).stderr(output);
+        Ok((bash, None))
+    }
+
     /// `bash -c command`, in the sandbox if there is one
     pub fn bash(&self, command: &str) -> tokio::process::Command {
+        self.shell(&["-c", command])
+    }
+
+    /// bash with what commands get of the environment
+    fn shell(&self, args: &[&str]) -> tokio::process::Command {
         let mut bash = tokio::process::Command::from(self.command("bash"));
-        bash.arg("-c").arg(command);
+        bash.args(args);
         for name in &self.hidden {
             bash.env_remove(name);
         }

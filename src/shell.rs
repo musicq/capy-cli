@@ -19,6 +19,7 @@
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
+use std::io::{PipeReader, Read as _};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -43,6 +44,8 @@ use crate::sandbox::{Plan, hooks, notes};
 const TAIL_BYTES: usize = 128 * 1024;
 /// After the group was killed, how long a process that left the group may still hold the pipe
 const LAST_OUTPUT: Duration = Duration::from_millis(500);
+/// Bytes of what the sandbox's own program printed
+const MAX_TROUBLE: u64 = 4096;
 /// How long a command that was asked to stop may take
 pub const GENTLE: Duration = Duration::from_secs(2);
 /// How often to look whether it is gone
@@ -67,6 +70,8 @@ pub struct Shell {
     stop: watch::Sender<Stop>,
     script: Script,
     hooks: hooks::Watch,
+    /// What the sandbox's own program printed: why it couldn't start bash
+    trouble: Mutex<Option<PipeReader>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
@@ -118,11 +123,11 @@ impl Shell {
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let guard = lock(&ONE_AT_A_TIME);
         let (reader, writer) = std::io::pipe().context("could not start bash")?;
-        let mut bash = command.plan.bash(&command.text);
-        bash.current_dir(dir)
-            .stdin(Stdio::null())
-            .stdout(writer.try_clone().context("could not start bash")?)
-            .stderr(writer);
+        let (mut bash, trouble) = command
+            .plan
+            .bash_into(&command.text, writer)
+            .context("could not start bash")?;
+        bash.current_dir(dir).stdin(Stdio::null());
         if !command.plan.is_session() {
             bash.process_group(0);
         }
@@ -136,6 +141,7 @@ impl Shell {
             stop: watch::Sender::new(Stop::No),
             script: command,
             hooks,
+            trouble: Mutex::new(trouble),
         });
         let reader = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))
             .context("could not read what bash prints")?;
@@ -173,7 +179,15 @@ impl Shell {
             () = self.read(pipe) => {}
             () = given_up => {}
         }
-        self.wait().await
+        let exit = self.wait().await;
+        if let Some(trouble) = lock(&self.trouble).take() {
+            // Only what is there: the program may stay longer than the command
+            let _ = rustix::io::ioctl_fionbio(&trouble, true);
+            let mut said = Vec::new();
+            let _ = trouble.take(MAX_TROUBLE).read_to_end(&mut said);
+            self.output().push(&said);
+        }
+        exit
     }
 
     /// Resolves when the kernel has suspended the command because it used the terminal. All of its group gets that

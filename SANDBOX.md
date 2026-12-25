@@ -128,8 +128,6 @@ What else is different from macOS:
 - **What isn't there can't be opened for writing.** Make the folder first.
 - **Signing with gpg without bubblewrap** needs the line `lock-never` in
   `~/.gnupg/gpg.conf`, since gpg can't make its lock files.
-- **With bubblewrap**, a command isn't over before everything that it started is,
-  also after `nohup server > log &`. Have capy start it as a background command.
 - **Programs installed with snap**, and those that need more rights than you
   have (`ping` on some systems), don't start.
 
@@ -143,8 +141,9 @@ What else is different from macOS:
 - **`git worktree add ../x`**, or anything else next to the project, needs
   `/allow` for that folder, with `write`.
 - **`npm install` from a private registry** needs `/allow ~/.npmrc project`.
-- **A server that an earlier command started** can't be stopped with `kill` by a
-  later one. Have capy start it as a background command: it can stop those.
+- **A server that an earlier command started** (`nohup server > log &`) goes on,
+  also when capy has quit, and a later command can't stop it with `kill`. Have
+  capy start it as a background command: it can stop those.
 - **A database on this computer** is reachable through its port, not through its
   socket in `/tmp`.
 

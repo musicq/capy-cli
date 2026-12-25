@@ -377,6 +377,15 @@ can't make its lock files in `~/.gnupg`, and works with `lock-never`.
 nothing seems to work that doesn't. It has its own `/run`, processes and terminals. capy adds what Landlock knows of
 sockets without a file, such as those of X11 (Linux 6.12).
 
+A command is over when its shell is, and what it leaves running (`nohup server > log &`) goes on, as with the other ways.
+bubblewrap's first process in the sandbox stays that long and keeps its stdout and stderr open, so these mustn't be the
+command's output: capy would wait for it. It closes every other file, so the output comes under another number, and a
+first bash makes it the output of the real one. That costs about 2 ms. What bubblewrap itself says, such as why it can't
+start, comes through a pipe of its own.
+
+- *Rejected: `--die-with-parent`*, which ends what is left with the command. The other ways don't, and Linux ties it to
+  the thread of capy that started the command: a background command would end with that thread, or at an update.
+
 **What stays open** with an older Landlock: sockets of other programs, among them that of systemd, which starts programs
 outside (`systemd-run --user`). Forbidding commands to make Unix sockets at all would close it, and would break test
 servers, `docker` and agents also where the user opened them. With any Landlock: other terminals of the user in

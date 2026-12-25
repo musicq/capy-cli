@@ -367,9 +367,8 @@ What `sandbox.md` leaves to this design, and how the two work together:
   there. They can be huge, and other programs write there. The line `Not checked: …` covers them.
 - **A refused call is no step.** A file tool that the rules stop leaves no record, nor does a command that isn't
   started. One that meets something closed on its way is a step like others, with what it did change.
-- **What a command leaves running.** With Landlock and on macOS it goes on alone, and a file that it still writes stays:
-  it changed after the command. With bubblewrap the command isn't over before all of that is, so it is all in the
-  record.
+- **What a command leaves running** goes on alone, in each sandbox, and a file that it still writes stays: it changed
+  after the command.
 - **A folder with something closed in it.** With Landlock commands can't make or delete anything directly in it, only
   change the files there. capy can, and an undo needs it: it writes a new file and renames it.
 - **What the user opened stays open** after an undo. It was their decision, and `/sandbox` shows it.
