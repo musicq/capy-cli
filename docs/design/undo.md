@@ -66,6 +66,13 @@ renames it to `b.rs`: `a.rs` stays (it is gone), `b.rs` is "capy's new file" and
 capy collects the text that isn't its own, line by line: what a file held before capy's first step, and what came in
 between steps. If a line of it is on the disk now and would be nowhere afterwards, the file that has it stays.
 
+**And what a command only read?** capy runs `cp notes.md old/`, and the user deletes `notes.md` then. The copy is
+capy's new file and the last place of their text, but the step knows nothing of `notes.md`. So the step keeps the name
+of the tree of all files before it, and at `/undo` capy compares that with the folder: what was in a file that is gone
+or different by now counts as the user's text too. If that can't be found out, every file stays that has text which
+would be nowhere else. This needs one more look at the folder, and only when a file of a command's goes. For text that
+the *model* read and wrote again with `write_file` capy has no such trace: it counts as capy's.
+
 This was found by trying: in 398,530 random threads the rule without the check lost a line of the user's in 14,897, and
 with the check in none.
 
@@ -90,9 +97,11 @@ looks again: if something changed since the question, it asks again.
   somebody saved the file in that very moment, they are changed back. Where a file system can't do that, a moment
   remains.
 - A file that a command brought from another folder (`mv ../notes.md .`) is older than the command, and its text is
-  nowhere else. It stays: `it is older than the command`.
+  nowhere else. It stays: `it is older than the command`. Also when the command changed it as well, which its time of
+  birth tells.
 - What the user saves right after a command, while capy still looks at the folder, isn't the command's: the time of the
-  last change, which programs can't set, lies after its end.
+  last change, which programs can't set, lies after its end. When a later command deletes that file, there is nothing
+  that is surely the user's to bring back, but the panel names it.
 - Not kept: hard links (a file that goes back is a file of its own) and extended attributes.
 
 ## 3. What can't be taken back
@@ -103,6 +112,7 @@ looks again: if something changed since the question, it asks again.
 | A commit that capy made | It stays, the files go back. The panel says `1 commit stays: 3f2a9c1`. What was staged stays staged |
 | capy switched the branch, pulled, merged or rebased | Files that git itself moved from the old commit to the new one stay with the branch. Edits come back, also uncommitted ones that a `git reset --hard` swept away |
 | Ignored files that a command changed | They stay. A file such as `.env` is named when its size or time changed. In an ignored folder (`target`, `node_modules`) nothing is looked at |
+| A file that git ignored until this command, as the command changed `.gitignore` | It stays when it changed: `git ignored it, so capy has no copy`. It was there before, so it must not look like a new file |
 | Settings in `.git/config`, and git's own state | They stay. Hooks go back (section 9) |
 | Other folders, databases, containers, the network, MCP tools | Not seen. When a command or an MCP tool ran, the panel has the line `Not checked: …` |
 | Files over 10 MB, unreadable ones, sockets | They stay, and are named when they changed |
@@ -148,7 +158,18 @@ only its one file is recorded.
 | 5,000 files of 4 KB, no git | 4.3 s | 33 ms | 62 ms | 20 MB |
 | 65,730 files (rust-lang/rust) | 1.7 s | 0.5 s | 0.6 s, 200 files 0.9 s | 8 MB |
 
-`git status` takes 0.4 s in the last one. In a usual project a command begins about 35 ms later.
+`git status` takes 0.4 s in the last one. That was the trial. The built one, with git in its own sandbox, and for a model
+that answers at once, so that each command also waits for the look after the one before:
+
+| Each command takes, with `/undo` off → on | 50 files | 65,000 files |
+| --- | --- | --- |
+| It changes nothing, no sandbox | 5 → 83 ms | 6 → 636 ms |
+| It changes a file, no sandbox | 5 → 177 ms | 5 → 593 ms |
+| It changes nothing, sandbox | 51 → 120 ms | 63 → 674 ms |
+| It changes a file, sandbox | 51 → 239 ms | 50 → 784 ms |
+
+About half of that is the look before the command. The other half goes on while a real model thinks. On a Mac capy asks
+`xcrun` once where the real git is, as `/usr/bin/git` looks for it at every call, for 30 ms.
 
 **It must never be in the way.** Codex's version was on for everybody, [caused problems for people who didn't use
 it][cx-back], and was removed. So:
@@ -225,7 +246,7 @@ The journal stays append-only. New records, which older versions skip:
 
 | Record | Fields |
 | --- | --- |
-| `file_step` | Written twice, before the step and with `done` after it. `turn`, `call_id`, `files`: for each file the `path`, the state `before` and `after`, `mode`, and whether git changed it (`by_git`), it was there earlier (`came`) or somebody else changed it in the last moment (`theirs`). For a command also `ran`, `tree` (all files before it, for when capy doesn't live to see its end), `ignored`, `git` (how it moved, commits), `unknown` (why it isn't recorded). `tasks`: what changed between steps while these ran. Over 1,000 files are a content of their own (`more`) |
+| `file_step` | Written twice, before the step and with `done` after it. `turn`, `call_id`, `files`: for each file the `path`, the state `before` and `after`, `mode`, and whether git changed it (`by_git`), it was there earlier (`came`) or somebody else changed it in the last moment (`theirs`). For a command also `ran`, `tree` (all files before it, for when capy doesn't live to see its end, and for what the command read), `ignored`, `git` (how it moved, commits), `unknown` (why it isn't recorded). `tasks`: what changed between steps while these ran. Over 1,000 files are a content of their own (`more`) |
 | `undo_started` | The files with the state before and after, written before the first one is touched |
 | `undo_stopped` | It didn't get to its end, and this is what it did. Written when the thread is opened the next time |
 | `turns_undone` | `turn`: all records before this one that belong to this turn or a later one don't count for the conversation. `back`, `gone`, `stays` for the line. The undo itself, as a step |
@@ -271,7 +292,7 @@ approval.
 | Panel, looking | `Looking at what changed…`, when it takes over 0.2 s |
 | Panel, no file | `No files changed` |
 | Panel, a file | `goes back`, `goes away … new`, `comes back … deleted`, `stays`. For a command: `changed while … ran`, `deleted while … ran` |
-| Panel, why a file stays | `you changed it too` · `has text of yours from src/tree.rs` · `changed while task 3 ran` · `capy stopped while a command ran` · `git moved it to try-simd` · `over 10 MB` · `can't be read` · `its record is gone` · `something else is in its place` · `it is older than the command` · `it isn't an ordinary file` |
+| Panel, why a file stays | `you changed it too` · `has text of yours from src/tree.rs` · `changed while task 3 ran` · `capy stopped while a command ran` · `git moved it to try-simd` · `over 10 MB` · `can't be read` · `its record is gone` · `git ignored it, so capy has no copy` · `something else is in its place` · `it is older than the command` · `it isn't an ordinary file` |
 | Panel, an ignored file | `.env changed while … ran. capy has no copy of it` |
 | Panel, git | `1 commit stays: 3f2a9c1` · `capy switched from main to try-simd. That stays` · `capy moved main to another commit. That stays` |
 | Panel, commands not recorded | `2 commands ran, and what they changed stays: this folder is too large`, or `this is your home folder`, `git isn't installed`, `this thread isn't saved` |
@@ -329,7 +350,8 @@ What `sandbox.md` leaves to this design, and how the two work together:
   everything in there.
 - **A changed git hook goes back.** `.git` isn't in the record, but a hook runs later and outside the sandbox. So capy
   looks into the repository's `hooks` folder before and after each command. Settings in `.git/config` that name programs
-  stay; the sandbox has pointed them out under the command.
+  stay; the sandbox has pointed them out under the command. With over 200 hooks, or when the folder can't be read, they
+  aren't looked at.
 - **Caches, temp folders and folders opened with `/allow` aren't part of an undo**, only what capy's file tools do
   there. They can be huge, and other programs write there. The line `Not checked: …` covers them.
 - **A refused call is no step.** A file tool that the rules stop leaves no record, nor does a command that isn't

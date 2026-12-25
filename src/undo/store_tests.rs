@@ -1,8 +1,8 @@
 //! The store with real files and the real git
 
+use std::io::Write as _;
 use std::os::unix::fs::symlink;
 use std::process::Command;
-use std::time::Duration;
 
 use super::super::git::Blobs;
 use super::*;
@@ -593,4 +593,64 @@ fn the_log_of_head_says_what_happened() {
     assert_eq!(commits_in(b""), (Vec::new(), false));
     let stash = line("bbbbbbbbb bbbbbbbbb", "reset: moving to HEAD");
     assert_eq!(commits_in(stash.as_bytes()), (Vec::new(), true));
+}
+
+/// It was there, and nobody knows what was in it. It must not look like a new one
+#[test]
+fn a_file_that_git_stops_to_ignore_isnt_new() {
+    let p = Place::with_git();
+    p.put(".gitignore", ".env\nlocal/\n");
+    p.put(".env", "KEY=1\n");
+    p.put("quiet", "");
+    p.put("local/notes", "mine\n");
+    p.put("local/quiet", "mine\n");
+    p.put("in/.gitignore", ".env\n");
+    p.put("in/.env", "KEY=1\n");
+    git(&p.root.join("in"), &["init", "-q"]);
+    let mut store = p.store();
+    // Older than the command, by more than some disks count
+    std::thread::sleep(Duration::from_millis(2_500));
+    let difference = step(&p, &mut store, || {
+        p.put(".gitignore", "");
+        p.put("in/.gitignore", "");
+        // As `sed -i` does it
+        for name in [".env", "local/notes", "in/.env"] {
+            fs::remove_file(p.root.join(name)).unwrap();
+            p.put(name, "changed\n");
+        }
+    });
+    let mut found = shown(&p, &difference);
+    found.retain(|line| !line.starts_with(".gitignore") && !line.starts_with("in/.gitignore"));
+    assert_eq!(
+        found,
+        [
+            ".env: Ignored -> changed",
+            "in/.env: Ignored -> changed",
+            "local/notes: Ignored -> changed",
+        ]
+    );
+}
+
+/// Its text is nowhere else. A copy of a file that is here is another matter, also if it has the time of that one
+#[test]
+fn a_file_that_a_command_moves_here_and_changes_isnt_new() {
+    let p = Place::new();
+    p.put("a", "1\n");
+    let elsewhere = p.root.with_file_name("notes.txt");
+    fs::write(&elsewhere, "mine\n").unwrap();
+    let mut store = p.store();
+    std::thread::sleep(Duration::from_millis(2_500));
+    let add = |name: &str| {
+        let file = fs::File::options().append(true).open(p.root.join(name));
+        file.unwrap().write_all(b"more\n").unwrap();
+    };
+    let difference = step(&p, &mut store, || {
+        fs::rename(&elsewhere, p.root.join("notes.txt")).unwrap();
+        // A clone on a Mac
+        fs::copy(p.root.join("a"), p.root.join("copy")).unwrap();
+        add("notes.txt");
+        add("copy");
+    });
+    let expected = ["copy: - -> 1\nmore", "notes.txt: - -> mine\nmore came"];
+    assert_eq!(shown(&p, &difference), expected);
 }

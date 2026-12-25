@@ -9,6 +9,8 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::time::{Duration, Instant};
@@ -98,8 +100,9 @@ fn plain(write: Option<&Path>) -> Command {
 #[cfg(target_os = "macos")]
 fn closed_in(write: Option<&Path>) -> Command {
     use crate::sandbox::{macos, rules::Rule};
+    let program = program().unwrap_or(Path::new("git"));
     if macos::works().is_err() {
-        return Command::new("git");
+        return Command::new(program);
     }
     let real = write.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
     let rules: Vec<Rule> = real.iter().map(|dir| Rule::open(dir, true)).collect();
@@ -115,7 +118,7 @@ fn closed_in(write: Option<&Path>) -> Command {
     let mut git = Command::new(macos::PROGRAM);
     git.arg("-p")
         .arg(profile.text() + "(deny network*)\n")
-        .arg("git");
+        .arg(program);
     git
 }
 
@@ -124,25 +127,35 @@ fn closed_in(_write: Option<&Path>) -> Command {
     Command::new("git")
 }
 
-/// On a Mac without the developer tools `/usr/bin/git` is there, but all it does is open a window that offers them
+/// On a Mac `/usr/bin/git` only looks for the real one, which takes longer than most questions. And without the developer
+/// tools all it does is open a window that offers them. None: that is so here
 #[cfg(target_os = "macos")]
-fn is_only_an_offer() -> bool {
-    static IS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+fn program() -> Option<&'static Path> {
+    static REAL: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut dirs = std::env::split_paths(&path);
-        let first = dirs.find(|dir| dir.join("git").exists());
-        first.is_some_and(|dir| dir == Path::new("/usr/bin")) && {
-            let mut tools = Command::new("/usr/bin/xcode-select");
-            tools.arg("-p").stdin(Stdio::null());
-            !tools.output().is_ok_and(|output| output.status.success())
+        if dirs.find(|dir| dir.join("git").exists()) != Some("/usr/bin".into()) {
+            return Some("git".into());
         }
+        let ask = |program: &str, args: &[&str]| {
+            let mut ask = Command::new(program);
+            let answer = ask.args(args).stdin(Stdio::null()).output().ok()?;
+            answer.status.success().then_some(answer.stdout)
+        };
+        ask("/usr/bin/xcode-select", &["-p"])?;
+        let real = ask("/usr/bin/xcrun", &["-f", "git"]);
+        let real = real.map(|path| PathBuf::from(OsString::from_vec(path.trim_ascii().to_vec())));
+        Some(real.filter(|path| path.is_file()).unwrap_or("git".into()))
     });
-    *IS
+    let real = REAL.as_deref()?;
+    // The tools may have been updated meanwhile
+    let is_there = real.is_relative() || real.exists();
+    Some(if is_there { real } else { Path::new("git") })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_only_an_offer() -> bool {
-    false
+fn program() -> Option<&'static Path> {
+    Some(Path::new("git"))
 }
 
 /// git as the project has it, for questions only
@@ -184,7 +197,7 @@ pub struct Project {
 impl Project {
     /// None: there is no repository, or none that git wants to work with
     pub fn find(root: &Path, until: &Until) -> Result<Option<Self>, Problem> {
-        if is_only_an_offer() {
+        if program().is_none() {
             return Err(Problem::NotInstalled);
         }
         let mut ask = in_project(root);

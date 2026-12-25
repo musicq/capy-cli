@@ -88,7 +88,9 @@ fn the_message_goes_and_comes_back() {
     );
     redo(&mut app);
     assert_eq!(draft(&app), "");
-    assert!(text(&mut app).contains("Two."));
+    let shown = text(&mut app);
+    assert!(shown.contains("Two."));
+    assert_eq!(shown.matches("↪ Put back").count(), 1, "{shown}");
     run(&mut app, "/redo");
     assert_eq!(note_text(&app), "Nothing to put back");
 
@@ -263,14 +265,14 @@ fn the_panel_names_everything() {
         [
             "◆ \"release the parser\" and what came after it",
             "",
-            "stays      README.md     you changed it too",
-            "goes away  src/simd.rs   new",
+            "stays      README.md      you changed it too",
+            "goes away  src/simd.rs    new",
             "goes back  src/parser.rs",
-            "goes back  Cargo.toml    changed while `cargo add memchr` ran",
-            "comes back old.rs        deleted while `./setup.sh` ran",
+            "goes back  Cargo.toml     changed while `cargo add memchr` ran",
+            "comes back old.rs         deleted while `./setup.sh` ran",
             "",
             "Stops task 3   npm run dev",
-            "Can’t be taken back: `git push origin main`",
+            "Can't be taken back: `git push origin main`",
             "1 commit stays: 3f2a9c1 \"parser 0.4\"",
             "capy switched from main to try-simd. That stays",
             ".env changed while `./setup.sh` ran. capy has no copy of it",
@@ -284,6 +286,59 @@ fn the_panel_names_everything() {
             .unwrap()
             .contains(" Enter stop and take back · Esc leave ")
     );
+}
+
+/// The panel gets as many rows as it asks for, and then everything is in them
+#[test]
+fn nothing_is_left_out_when_there_is_room() {
+    let mut app = App::new().unwrap();
+    for files in [0, 1, 2, 3, 4, 13] {
+        for ignored in [true, false] {
+            let mut preview = everything();
+            preview.stays.clear();
+            preview.unrecorded = None;
+            if !ignored {
+                preview.ignored.clear();
+            }
+            preview.files = vec![preview.files[0].clone(); files];
+            app.show_again(preview);
+            let shown = panel(&mut app).unwrap();
+            assert!(shown.contains("Stops task 3   npm run dev"), "{shown}");
+            assert!(shown.contains("Not checked: "), "{shown}");
+        }
+    }
+}
+
+/// "Not checked" has two lines in a narrow window. It isn't cut to one to leave the other empty
+#[test]
+fn no_row_is_left_empty_at_the_end() {
+    let mut app = App::new().unwrap();
+    let mut preview = everything();
+    preview.stays.clear();
+    preview.unrecorded = None;
+    preview.ignored.clear();
+    preview.tasks.clear();
+    preview.commands.clear();
+    preview.commits.clear();
+    preview.branch = None;
+    let (mut cut, mut whole) = (0, 0);
+    for files in 0..5 {
+        for height in 8..30 {
+            let mut preview = preview.clone();
+            preview.files.truncate(files);
+            app.show_again(preview);
+            let rows = screen(&mut app, 52, height);
+            let end = rows.iter().position(|row| row.contains("Enter take back"));
+            let last = &rows[end.unwrap() - 1];
+            let last = last.trim_matches(['│', ' ']);
+            match last {
+                "databases, the network" => whole += 1,
+                _ if last.ends_with('…') => cut += 1,
+                _ => assert!(!last.is_empty(), "{files} files, {height} rows: {rows:#?}"),
+            }
+        }
+    }
+    assert!(cut > 0 && whole > 0, "{cut} {whole}");
 }
 
 #[test]

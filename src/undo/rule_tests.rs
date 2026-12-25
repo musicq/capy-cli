@@ -82,6 +82,8 @@ struct Thread {
     files: Lines,
     names: usize,
     steps: Vec<Step>,
+    /// The files before each step
+    before: Vec<World>,
     /// The first step of each turn, and the files at its start
     turns: Vec<(usize, World)>,
     /// What the user removed themselves
@@ -106,6 +108,7 @@ impl Thread {
             },
             names: 0,
             steps: Vec::new(),
+            before: Vec::new(),
             turns: Vec::new(),
             removed: BTreeSet::new(),
         };
@@ -180,16 +183,6 @@ impl Thread {
         let left = written_by('H', &self.files.world);
         let had = written_by('H', &before);
         self.removed.extend(had.difference(&left).cloned());
-        // Also one of several copies
-        let count = |world: &World, line: &String| {
-            let files = world.values();
-            files.filter(|lines| lines.contains(line)).count()
-        };
-        for line in had.intersection(&left) {
-            if count(&self.files.world, line) < count(&before, line) {
-                self.removed.insert(line.clone());
-            }
-        }
     }
 
     fn step(&mut self, change: impl FnOnce(&mut Self)) {
@@ -198,6 +191,7 @@ impl Thread {
         let after = self.files.world.clone();
         let step = self.compare(&before, &after);
         self.steps.push(step);
+        self.before.push(before);
     }
 
     fn compare(&mut self, before: &World, after: &World) -> Step {
@@ -220,6 +214,7 @@ impl Thread {
         }
         Step {
             files,
+            read: Some(Vec::new()),
             ..Step::default()
         }
     }
@@ -248,7 +243,18 @@ impl Thread {
 
     fn undo(&mut self, turn: usize, rule: fn(&[Step], &mut Lines) -> Plan) {
         self.know_all();
-        let steps = self.steps[self.turns[turn].0..].to_vec();
+        let first = self.turns[turn].0;
+        let mut steps = self.steps[first..].to_vec();
+        for (step, before) in steps.iter_mut().zip(&self.before[first..]) {
+            let read = { before.iter() }
+                .filter(|(name, lines)| self.files.world.get(*name) != Some(*lines));
+            let read = read.map(|(name, lines)| {
+                let content = Rc::new(contents::pieces(lines.join("\n").as_bytes()));
+                self.files.contents.insert(lines.join("+"), content);
+                (path(name), state(lines))
+            });
+            step.read = Some(read.collect());
+        }
         let plan = rule(&steps, &mut self.files);
         self.step(|thread| thread.put(&plan));
         self.turns.truncate(turn);
@@ -357,6 +363,7 @@ fn change(name: &str, before: Option<&[&str]>, after: Option<&[&str]>) -> Change
 fn step(files: &[Change]) -> Step {
     Step {
         files: files.to_vec(),
+        read: Some(Vec::new()),
         ..Step::default()
     }
 }
@@ -518,4 +525,48 @@ fn what_changed_while_a_task_ran_is_named_if_the_task_goes() {
     let steps = [edit, meanwhile];
     let after = plan(&steps, &mut files(now, &steps, &[]));
     assert_eq!(stays(&after), [("a".into(), why)]);
+}
+
+/// Made by hand in the last moment of a command, and deleted by the next one. There is nothing to put back that is
+/// sure to be the user's, but they have to know
+#[test]
+fn a_file_of_the_users_that_a_later_step_deleted_is_named() {
+    let made = Change {
+        theirs: true,
+        ..change("notes", None, Some(&["mine"]))
+    };
+    let steps = [
+        step(&[made]),
+        step(&[change("notes", Some(&["mine"]), None)]),
+    ];
+    let plan = plan(&steps, &mut files(&[], &steps, &[]));
+    assert_eq!(plan.back, []);
+    let expected = [("notes".to_string(), "you changed it too".to_string())];
+    assert_eq!(stays(&plan), expected);
+}
+
+/// A command copied a file of the user's, and they deleted theirs. Then the copy is the only one
+#[test]
+fn a_copy_of_a_file_that_is_gone_stays() {
+    let mut steps = [step(&[
+        change("copy", None, Some(&["mine"])),
+        change("new", None, Some(&["capys"])),
+    ])];
+    let mine = (path("notes"), state(&lines(&["mine"])));
+    steps[0].read = Some(vec![mine]);
+    let now: &[(&str, &[&str])] = &[("copy", &["mine"]), ("new", &["capys"])];
+    let after = plan(&steps, &mut files(now, &steps, &[]));
+    let from = (
+        "copy".to_string(),
+        "has text of yours from notes".to_string(),
+    );
+    assert_eq!(stays(&after), [from]);
+    // They only changed another line of it
+    let still: &[(&str, &[&str])] = &[now[0], now[1], ("notes", &["mine", "more"])];
+    let after = plan(&steps, &mut files(still, &steps, &[]));
+    assert_eq!((after.back.len(), after.stay.len()), (2, 0));
+    // Nobody knows what it read
+    steps[0].read = None;
+    let after = plan(&steps, &mut files(now, &steps, &[]));
+    assert_eq!((after.back.len(), after.stay.len()), (0, 2));
 }

@@ -89,6 +89,8 @@ pub enum State {
 pub enum NoCopy {
     Large,
     Special,
+    /// Git ignored it when the step began
+    Ignored,
     #[serde(other)]
     Unreadable,
 }
@@ -142,7 +144,8 @@ pub struct FileStep {
     /// The command, as it is shown
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran: Option<String>,
-    /// All files before it, as git's name for a tree. For when capy doesn't live to see its end
+    /// All files before it, as git's name for a tree. For when capy doesn't live to see its end, and for what the
+    /// command read
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
     /// Ignored files that it changed
@@ -191,6 +194,11 @@ pub struct Step {
     pub branch: Option<String>,
     /// It isn't capy's: files that changed between the steps
     pub outside: Option<Outside>,
+    /// All files before it, see [`FileStep::tree`]
+    pub tree: Option<String>,
+    /// What the command could read and nobody can any more: files that were there before it, and aren't now, or are
+    /// different. None: this can't be found out
+    pub read: Option<Vec<(FilePath, State)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -235,6 +243,7 @@ impl Why {
             Why::TextFrom(path) => format!("has text of yours from {}", path.shown(root)),
             Why::NoCopy(NoCopy::Large) => "over 10 MB".into(),
             Why::NoCopy(NoCopy::Unreadable) => "can't be read".into(),
+            Why::NoCopy(NoCopy::Ignored) => "git ignored it, so capy has no copy".into(),
             Why::NoCopy(NoCopy::Special) => "it isn't an ordinary file".into(),
             Why::Interrupted => "capy stopped while it was changed".into(),
             Why::RecordGone => "its record is gone".into(),

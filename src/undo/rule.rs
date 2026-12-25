@@ -1,7 +1,7 @@
 //! Which files go back. A function of the steps and of the files as they are now, without a disk
 //! (docs/design/undo.md, section 2)
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::contents::Piece;
@@ -40,6 +40,8 @@ struct Chain {
     last: Option<State>,
     /// Somebody else changed it in between
     broken: bool,
+    /// That was in the last moment of a step, so it is in the record as if capy had done it
+    theirs: bool,
     open: bool,
     ran: Option<String>,
     /// Git changed it for this branch, after capy
@@ -65,7 +67,7 @@ pub fn plan_without(steps: &[Step], files: &mut impl Files, stay: &[(FilePath, W
 }
 
 /// By the files' states alone: those that nobody else changed since the first step go back to before it
-fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
+pub fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
     let mut chains: BTreeMap<&FilePath, Chain> = BTreeMap::new();
     let mut outside: BTreeMap<&FilePath, (&Outside, &Option<State>)> = BTreeMap::new();
     for step in steps {
@@ -85,6 +87,7 @@ fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
                 mode: change.mode,
                 last: change.before.clone(),
                 broken: false,
+                theirs: false,
                 open: false,
                 ran: None,
                 by_git: None,
@@ -96,10 +99,11 @@ fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
                 chain.first = change.after.clone();
                 chain.last = change.after.clone();
                 (chain.mode, chain.ran) = (None, None);
-                (chain.broken, chain.came) = (false, false);
+                (chain.broken, chain.theirs, chain.came) = (false, false, false);
                 continue;
             }
             chain.broken |= chain.last != change.before || change.theirs;
+            chain.theirs |= change.theirs;
             chain.open |= step.open;
             chain.came |= change.came;
             if !step.open {
@@ -118,6 +122,9 @@ fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
             // Capy's edit is gone from here, but maybe not from the branch it was on
             if let Some(branch) = chain.by_git.filter(|_| chain.last == chain.first) {
                 plan.stay.push((path.clone(), Why::ByGit(branch)));
+            } else if chain.theirs {
+                // What the user had made of it was taken away again, by capy. It should be said
+                plan.stay.push((path.clone(), Why::Changed));
             }
             continue;
         }
@@ -180,7 +187,12 @@ fn keep_what_would_vanish(steps: &[Step], files: &mut impl Files, plan: &mut Pla
         let ends = plan.back.iter().map(|back| back.to.clone());
         let ends: Vec<Option<State>> = ends.collect();
         let stay: Vec<Option<State>> = plan.stay.iter().map(|(path, _)| files.now(path)).collect();
-        for state in ends.iter().chain(&stay).flatten() {
+        let read = steps.iter().filter_map(|step| step.read.as_ref()).flatten();
+        let read: BTreeSet<&FilePath> = read.map(|(path, _)| path).collect();
+        let goes: HashSet<&FilePath> = plan.back.iter().map(|back| &back.path).collect();
+        let read = read.into_iter().filter(|path| !goes.contains(path));
+        let read: Vec<Option<State>> = read.map(|path| files.now(path)).collect();
+        for state in ends.iter().chain(&stay).chain(&read).flatten() {
             if let Some(pieces) = state.id().and_then(|id| files.pieces(id)) {
                 have.extend(pieces.iter());
             }
@@ -192,14 +204,14 @@ fn keep_what_would_vanish(steps: &[Step], files: &mut impl Files, plan: &mut Pla
                 return true;
             };
             let gone = pieces.iter().filter(|piece| !have.contains(piece));
-            let lost = gone.filter_map(|piece| foreign.source(piece));
+            let gone: Vec<&Piece> = gone.collect();
+            let lost = gone.iter().filter_map(|piece| foreign.source(piece));
             // The same answer each time
-            let Some(source) = lost.min() else {
-                return true;
-            };
-            let why = match *source == back.path {
-                true => Why::Changed,
-                false => Why::TextFrom(source.clone()),
+            let why = match lost.min() {
+                Some(source) if *source == back.path => Why::Changed,
+                Some(source) => Why::TextFrom(source.clone()),
+                None if !gone.is_empty() && foreign.unseen.contains(&back.path) => Why::RecordGone,
+                None => return true,
             };
             stays.push((back.path.clone(), why));
             false
@@ -217,6 +229,8 @@ struct Foreign {
     pieces: HashMap<Piece, FilePath>,
     /// A content is missing or was never known, so anything could be from this file
     unknown: Option<FilePath>,
+    /// Files that a command changed of which nobody knows what it read
+    unseen: HashSet<FilePath>,
 }
 
 impl Foreign {
@@ -225,10 +239,54 @@ impl Foreign {
         let mut foreign = Foreign {
             pieces: HashMap::new(),
             unknown: None,
+            unseen: HashSet::new(),
         };
+        // What git changed is in commits
+        let changes = steps.iter().flat_map(|step| &step.files);
+        let by_git = changes.filter(|change| change.by_git);
+        let by_git: HashSet<&FilePath> = by_git.map(|change| &change.path).collect();
         let mut last: HashMap<&FilePath, &Option<State>> = HashMap::new();
         let capys = steps.iter().filter(|step| step.outside.is_none());
-        for change in capys.flat_map(|step| &step.files) {
+        for step in capys {
+            if step.read.is_none() {
+                let made = step.files.iter().map(|change| change.path.clone());
+                foreign.unseen.extend(made);
+            }
+            for (path, state) in step.read.iter().flatten() {
+                // Not what capy had made of it before
+                let known = last.get(path).copied().and_then(Option::as_ref);
+                if known == Some(state) || by_git.contains(path) {
+                    continue;
+                }
+                foreign.add_new(state, known, path, files);
+            }
+            foreign.of_step(step, &mut last, files);
+        }
+        foreign
+    }
+
+    /// The text in this state that wasn't in the one before
+    fn add_new(
+        &mut self,
+        state: &State,
+        known: Option<&State>,
+        path: &FilePath,
+        files: &mut impl Files,
+    ) {
+        let Some(pieces) = state.id().and_then(|id| files.pieces(id)) else {
+            return self.is_unknown(path);
+        };
+        let own = known.and_then(State::id).and_then(|id| files.pieces(id));
+        self.add(pieces.difference(&own.unwrap_or_default()), path);
+    }
+
+    fn of_step<'a>(
+        &mut self,
+        step: &'a Step,
+        last: &mut HashMap<&'a FilePath, &'a Option<State>>,
+        files: &mut impl Files,
+    ) {
+        for change in &step.files {
             let known = last.insert(&change.path, &change.after);
             // From a commit into a commit
             if change.by_git {
@@ -238,8 +296,8 @@ impl Foreign {
                 && let Some(id) = change.after.as_ref().and_then(State::id)
             {
                 match files.pieces(id) {
-                    Some(pieces) => foreign.add(pieces.iter(), &change.path),
-                    None => foreign.is_unknown(&change.path),
+                    Some(pieces) => self.add(pieces.iter(), &change.path),
+                    None => self.is_unknown(&change.path),
                 }
             }
             let Some(before) = &change.before else {
@@ -248,22 +306,12 @@ impl Foreign {
             if known.is_some_and(|known| known.as_ref() == Some(before)) {
                 continue;
             }
-            let Some(id) = before.id() else {
-                // It may have gone into another file, unless it is still there
-                if !still_there(before, files.now(&change.path)) {
-                    foreign.is_unknown(&change.path);
-                }
+            // It may have gone into another file, unless it is still there
+            if before.id().is_none() && still_there(before, files.now(&change.path)) {
                 continue;
-            };
-            let Some(pieces) = files.pieces(id) else {
-                foreign.is_unknown(&change.path);
-                continue;
-            };
-            let own = known.and_then(Option::as_ref).and_then(State::id);
-            let own = own.and_then(|id| files.pieces(id)).unwrap_or_default();
-            foreign.add(pieces.difference(&own), &change.path);
+            }
+            self.add_new(before, known.and_then(Option::as_ref), &change.path, files);
         }
-        foreign
     }
 
     fn add<'a>(&mut self, pieces: impl Iterator<Item = &'a Piece>, from: &FilePath) {

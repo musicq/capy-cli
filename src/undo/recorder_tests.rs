@@ -194,6 +194,7 @@ impl Thread {
             files: news.step.files,
             more: news.step.more,
             ran: news.step.ran,
+            tree: news.step.tree,
             ..Step::default()
         });
     }
@@ -310,6 +311,8 @@ impl Thread {
 
 /// One thread of capy's. Returns whether something went back
 async fn run(seed: u64) -> bool {
+    // A failure says which one it was
+    println!("thread {seed}");
     let dir = tempfile::tempdir().unwrap();
     let mut thread = Thread::new(seed, dir.path());
     for _ in 0..thread.dice.some(4) {
@@ -349,18 +352,20 @@ async fn run(seed: u64) -> bool {
     !done.files.is_empty()
 }
 
-/// `CAPY_UNDO_DISK=300` for more
+/// `CAPY_UNDO_DISK=300` for more, `CAPY_UNDO_DISK=1154..1155` for one that failed
 #[test]
 fn random_threads_on_a_real_disk() {
     let many = std::env::var("CAPY_UNDO_DISK").ok();
-    let threads: u64 = many.and_then(|many| many.parse().ok()).unwrap_or(24);
+    let many = many.as_deref().unwrap_or("24");
+    let (from, to) = many.split_once("..").unwrap_or(("0", many));
+    let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
     // Most of the time they wait for git
     let went_back = std::thread::scope(|scope| {
         let some = |first: u64| {
             move || {
                 let runtime = tokio::runtime::Builder::new_current_thread();
                 let runtime = { runtime }.enable_all().build().unwrap();
-                let seeds = (first..threads).step_by(4);
+                let seeds = (from + first..to).step_by(4);
                 seeds.filter(|seed| runtime.block_on(run(*seed))).count()
             }
         };
@@ -370,5 +375,9 @@ fn random_threads_on_a_real_disk() {
             .map(|part| part.join().unwrap())
             .sum::<usize>()
     });
-    assert!(went_back as u64 * 2 > threads, "{went_back} of {threads}");
+    let threads = to - from;
+    assert!(
+        went_back as u64 * 2 > threads || threads < 24,
+        "{went_back} of {threads}"
+    );
 }

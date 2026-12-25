@@ -130,8 +130,14 @@ impl UndoView {
         let cut = self.cuts.pop_if(|cut| cut.seq == Some(undone))?;
         let since = messages.split_off(cut.end);
         messages.split_off(cut.at);
-        messages.append(cut.messages);
-        messages.append(since);
+        // One line of these is enough
+        let is_old = |message: &Message| {
+            matches!(message.role, Role::Undo) && message.text.starts_with(PUT_BACK)
+        };
+        for mut some in [cut.messages, since] {
+            some.retain(|message| !is_old(message));
+            messages.append(some);
+        }
         messages.push(Role::Undo, line);
         self.turns.extend(cut.turns);
         cut.put
@@ -168,11 +174,13 @@ pub fn undone_line(shown: &str, did: &Did) -> String {
     with_stays(first, did)
 }
 
+const PUT_BACK: &str = "↪ Put back";
+
 /// `↪ Put back "…" · 3 files`
 pub fn redone_line(shown: &str, did: &Did) -> String {
     let first = match did.back + did.gone {
-        0 => format!("↪ Put back {}", quoted(shown)),
-        n => format!("↪ Put back {} · {}", quoted(shown), files(n)),
+        0 => format!("{PUT_BACK} {}", quoted(shown)),
+        n => format!("{PUT_BACK} {} · {}", quoted(shown), files(n)),
     };
     with_stays(first, did)
 }
@@ -331,8 +339,19 @@ impl Panel {
 
         // As a whole if there is room for some files too, else cut to a line each
         let files = file_rows(preview);
-        let some = files.len().min(3) + 2;
+        let nothing =
+            files.is_empty() && preview.ignored.is_empty() && preview.unrecorded.is_none();
+        let some = match files.len() {
+            0 => usize::from(nothing),
+            // And a row for how many more there are
+            n => n.min(3) + usize::from(n > 3),
+        };
+        // A blank line after the files, unless the tail begins with one
+        let gap_before = |tail: &[Line]| {
+            usize::from(!files.is_empty() && !tail.is_empty() && tail[0].width() > 0)
+        };
         let mut tail = tail_lines(preview, width, true);
+        let some = some + gap_before(&tail);
         if head.len() + some + tail.len() > rows {
             tail = tail_lines(preview, width, false);
             let room = rows
@@ -346,11 +365,13 @@ impl Panel {
         }
 
         let mut list = Vec::new();
-        if files.is_empty() && preview.ignored.is_empty() && preview.unrecorded.is_none() {
+        if nothing {
             list.push(Line::raw("  No files changed"));
         }
         // As many as there is room for
-        let gap = usize::from(!files.is_empty() && !tail.is_empty() && tail[0].width() > 0);
+        // Two files, or one and how many more there are
+        let least = head.len() + files.len().min(2) + tail.len();
+        let gap = gap_before(&tail).min(rows.saturating_sub(least));
         let room = rows.saturating_sub(head.len() + tail.len() + gap);
         self.listed = match files.len() {
             n if n <= MAX_FILES && n <= room => n.max(1),
@@ -432,7 +453,7 @@ fn warnings(preview: &UndoPreview) -> Vec<String> {
         lines.push(format!("Stops {what} {}   {}", task.id, task.command));
     }
     for command in &preview.commands {
-        lines.push(format!("Can’t be taken back: `{command}`"));
+        lines.push(format!("Can't be taken back: `{command}`"));
     }
     match &preview.commits[..] {
         [] => {}
@@ -531,12 +552,12 @@ fn rows_of(files: &[FileRow], width: usize) -> Vec<Line<'static>> {
         };
         let name = cut_middle(&file.path, names);
         let pad = " ".repeat(names - name.width());
-        let left = room.saturating_sub(names + 1);
+        let left = room.saturating_sub(names + 2);
         let why = truncate_description(&file.why, left);
         Line::from(vec![
             Span::styled(format!("  {:KIND_WIDTH$}", file.kind), kind),
             Span::raw(name),
-            Span::raw(format!("{pad} ")),
+            Span::raw(format!("{pad}  ")),
             Span::styled(why, Style::new().fg(TOOL_DIM)),
         ])
     };

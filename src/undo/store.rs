@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rustix::fs::{Access, access};
 use sha2::{Digest as _, Sha256};
@@ -58,8 +58,12 @@ pub struct Snapshot {
     /// Those that capy has no copy of
     others: Arc<BTreeMap<Name, State>>,
     ignored: Arc<HashMap<Name, (u64, i64)>>,
-    /// Git's own folder isn't in the tree, but what is in here runs. By the whole path
-    hooks: Arc<BTreeMap<Name, Found>>,
+    /// All that git ignores: files, and whole folders with a `/` at the end
+    hidden: Arc<HashSet<Name>>,
+    /// Repositories inside. What they ignore isn't in `hidden`
+    inner: Arc<Vec<Name>>,
+    /// Git's own folder isn't in the tree, but what is in here runs. By the whole path. None: nobody knows
+    hooks: Option<Arc<BTreeMap<Name, Found>>>,
     head: Option<Head>,
     began: SystemTime,
 }
@@ -78,6 +82,14 @@ struct Head {
     branch: String,
     /// How much of its log there was
     log: u64,
+}
+
+impl Snapshot {
+    /// Git ignored this file, or a folder that it is in. It may have been there
+    fn hid(&self, name: &[u8]) -> bool {
+        let slashes = name.iter().enumerate().filter(|(_, b)| **b == b'/');
+        self.hidden.contains(name) || { slashes }.any(|(at, _)| self.hidden.contains(&name[..=at]))
+    }
 }
 
 /// What is different between two snapshots
@@ -365,6 +377,7 @@ impl Store {
                 }
             }
         }
+        let repositories = Arc::new(inner.clone());
         if !inner.is_empty() {
             found.append(&mut self.files_of_repositories(inner, until)?);
         }
@@ -422,21 +435,32 @@ impl Store {
             tree: tree.into(),
             others: Arc::new(others),
             ignored: Arc::new(self.sizes_of(names(&ignored))),
-            hooks: Arc::new(self.hooks()),
+            inner: repositories,
+            hidden: Arc::new(names(&ignored).map(<[u8]>::to_vec).collect()),
+            hooks: self.hooks().map(Arc::new),
             head,
             began,
         })
     }
 
-    fn hooks(&mut self) -> BTreeMap<Name, Found> {
-        let project = self.own.project.as_ref();
-        let dir = project.and_then(|project| project.hooks.clone());
-        let entries = dir.and_then(|dir| fs::read_dir(dir).ok());
-        let paths = entries.into_iter().flatten().flatten().map(|e| e.path());
-        // git's examples don't run
-        let paths = paths.filter(|path| path.extension() != Some(OsStr::new("sample")));
+    /// All of them or none: one that is only missing here would look like one that a command made
+    fn hooks(&mut self) -> Option<BTreeMap<Name, Found>> {
+        let dir = self.own.project.as_ref()?.hooks.clone()?;
         let mut hooks = BTreeMap::new();
-        for path in paths.take(MAX_HOOKS) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(hooks),
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let path = entry.ok()?.path();
+            // git's examples don't run
+            if path.extension() == Some(OsStr::new("sample")) {
+                continue;
+            }
+            if hooks.len() == MAX_HOOKS {
+                return None;
+            }
             if let Some(found) = disk::look(&path) {
                 let name = path.as_os_str().as_bytes();
                 if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -445,7 +469,7 @@ impl Store {
                 hooks.insert(name.to_vec(), found);
             }
         }
-        hooks
+        Some(hooks)
     }
 
     fn sizes_of<'a>(&self, names: impl Iterator<Item = &'a [u8]>) -> HashMap<Name, (u64, i64)> {
@@ -563,8 +587,12 @@ impl Store {
                 }
             }
         }
-        for name in before.hooks.keys().chain(after.hooks.keys()) {
-            let (was, is) = (before.hooks.get(name), after.hooks.get(name));
+        let (had, has) = match (&before.hooks, &after.hooks) {
+            (Some(had), Some(has)) => (&**had, &**has),
+            _ => (&BTreeMap::new(), &BTreeMap::new()),
+        };
+        for name in had.keys().chain(has.keys()) {
+            let (was, is) = (had.get(name), has.get(name));
             let state = |found: Option<&Found>| found.map(|found| found.state.clone());
             if state(was) == state(is) {
                 continue;
@@ -585,7 +613,19 @@ impl Store {
             .values()
             .filter_map(|(before, _)| Some(before.as_ref()?.id()?.to_string()))
             .collect();
+        let nothing_went = files.values().all(|(_, after)| after.is_some());
+        // They may have ignored less since then
+        let is_rule = |(name, (was, _)): (&Name, &(Option<State>, _))| {
+            let folder = name.strip_suffix(b".gitignore").filter(|_| was.is_some());
+            folder.map(<[u8]>::to_vec)
+        };
+        let rules: Vec<Name> = files.iter().filter_map(is_rule).collect();
+        let in_repository = |name: &[u8]| {
+            let is_in = |folders: &[Name]| folders.iter().any(|folder| name.starts_with(folder));
+            is_in(&before.inner) && is_in(&rules)
+        };
         let mut everything = None;
+        let mut times = None;
         let mut changes = Vec::new();
         for (name, (was, is)) in files {
             let path = self.path(&name);
@@ -595,19 +635,58 @@ impl Store {
                     on_disk == in_git || is_converted(on_disk, in_git, contents, &mut converted)
                 })
             });
-            // A file that is older than the command and wasn't here: it was moved in from another folder
+            let meta = is.as_ref().and_then(|_| fs::symlink_metadata(&path).ok());
+            let is_older = |time: i64| {
+                let began = before.began.duration_since(SystemTime::UNIX_EPOCH);
+                let began = began.unwrap_or_default().as_nanos() as i64;
+                // Some disks only count in two seconds
+                time < began.saturating_sub(2_000_000_000)
+            };
+            let was = match was {
+                None if is.is_some() && (before.hid(&name) || in_repository(&name)) => {
+                    let changed = meta.as_ref().map(|meta| {
+                        let changed = meta.ctime().saturating_mul(1_000_000_000);
+                        changed.saturating_add(meta.ctime_nsec())
+                    });
+                    if changed.is_some_and(is_older) {
+                        // The command only made git see it
+                        continue;
+                    }
+                    Some(State::Other {
+                        why: NoCopy::Ignored,
+                        size: 0,
+                        time: 0,
+                    })
+                }
+                was => was,
+            };
+            // A file that is older than the command and wasn't here: it was moved in from another folder, or was in one
+            // that couldn't be read
             let came = is.as_ref().and_then(State::id).is_some_and(|id| {
-                let is_older = fs::symlink_metadata(&path).is_ok_and(|meta| {
-                    let began = before.began.duration_since(SystemTime::UNIX_EPOCH);
-                    let began = began.unwrap_or_default().as_nanos() as i64;
-                    // Some disks only count in two seconds
-                    time(&meta) < began.saturating_sub(2_000_000_000)
-                });
-                if by_git || !is_older || ids_before.contains(id) {
+                let born = meta.as_ref().and_then(|meta| meta.created().ok());
+                let born = born.and_then(|born| born.duration_since(SystemTime::UNIX_EPOCH).ok());
+                // When something went away, it may be that, with another name
+                let born = born.filter(|_| was.is_none() && nothing_went);
+                let born = born.filter(|born| is_older(born.as_nanos() as i64));
+                let is_old = meta.as_ref().is_some_and(|meta| is_older(time(meta)));
+                if by_git || !(is_old || born.is_some()) || ids_before.contains(id) {
                     return false;
                 }
-                let known = everything.get_or_insert_with(|| self.ids(&before.tree, until));
-                !known.contains(id)
+                let known = everything.get_or_insert_with(|| self.entries(&before.tree, until));
+                if known.iter().any(|(_, known)| known == id) {
+                    return false;
+                }
+                // On a Mac a copy can have the time of what it was made from, and another content by now. A time without
+                // fractions says nothing: all files of an archive have the same. Elsewhere copies have a time of their
+                // own, and files that were made at once can have the same
+                let born = born.filter(|born| born.subsec_nanos() > 0);
+                let is_copy = cfg!(target_os = "macos")
+                    && !is_old
+                    && born.is_some_and(|born| {
+                        let times = times.get_or_insert_with(|| self.times_of(known));
+                        times.contains(&born)
+                    });
+                !is_copy
             });
             let mode = was.as_ref().and_then(|_| self.modes.get(&name).copied());
             changes.push(Change {
@@ -655,6 +734,22 @@ impl Store {
         Ok(files.into_iter().map(change).collect())
     }
 
+    /// For each of these trees: its files that are something else now, as they were
+    pub fn changed_since(
+        &self,
+        trees: &BTreeSet<String>,
+        now: &Snapshot,
+        until: &Until,
+    ) -> Result<HashMap<String, Vec<(FilePath, State)>>, Problem> {
+        let mut all = HashMap::new();
+        for tree in trees {
+            let files = self.trees(tree, &now.tree, until)?;
+            let was = |(name, (was, _)): (Name, Pair)| Some((FilePath(self.path(&name)), was?));
+            all.insert(tree.clone(), files.into_iter().filter_map(was).collect());
+        }
+        Ok(all)
+    }
+
     fn trees(&self, a: &str, b: &str, until: &Until) -> Result<BTreeMap<Name, Pair>, Problem> {
         if a == b {
             return Ok(BTreeMap::new());
@@ -679,17 +774,28 @@ impl Store {
         Ok(files)
     }
 
-    /// The contents of a tree
-    fn ids(&self, tree: &str, until: &Until) -> HashSet<String> {
+    /// The files of a tree, each with the name of its content
+    fn entries(&self, tree: &str, until: &Until) -> Vec<(Name, String)> {
         let all = self.git_with_project(&["ls-tree", "-r", "-z", tree]);
         let Ok(all) = output(all, None, until) else {
-            return HashSet::new();
+            return Vec::new();
         };
-        let id = |entry: &[u8]| {
-            let mut words = entry.split(|b| matches!(b, b' ' | b'\t'));
-            words.nth(2).map(text)
+        let entry = |entry: &[u8]| {
+            // `100644 blob <id><tab><name>`
+            let at = entry.iter().position(|b| *b == b'\t')?;
+            let id = entry[..at].split(|b| *b == b' ').nth(2)?;
+            Some((entry[at + 1..].to_vec(), text(id)))
         };
-        names(&all).filter_map(id).collect()
+        names(&all).filter_map(entry).collect()
+    }
+
+    /// When these files were made and last written, as far as they are there
+    fn times_of(&self, files: &[(Name, String)]) -> HashSet<Duration> {
+        let metas = files.iter();
+        let metas = metas.filter_map(|(name, _)| fs::symlink_metadata(self.path(name)).ok());
+        let times = metas.flat_map(|meta| [meta.created().ok(), meta.modified().ok()]);
+        let since = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).ok();
+        times.flatten().filter_map(since).collect()
     }
 
     /// Whether the user's commits or branch changed, and the files that git itself changed for that

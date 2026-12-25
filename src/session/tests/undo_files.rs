@@ -356,7 +356,12 @@ fn files_of_an_older_capy_and_of_a_lost_record_stay() {
     h.say("two");
     let id = p.id();
     h.close();
-    fs::remove_dir_all(p.store.home().undo_dir(id).join("files")).unwrap();
+    // Both places, as the first look at the folder may have this version of `b` too
+    let dir = p.store.home().undo_dir(id);
+    while dir.exists() {
+        // The first look may still be writing there
+        let _ = fs::remove_dir_all(&dir);
+    }
     let mut h = p.reopen(model, id);
     assert_eq!(stays(&h.preview()), [("b", "its record is gone")]);
     h.undo();
@@ -668,4 +673,34 @@ fn a_folder_that_isnt_recorded_says_so() {
     h.undo();
     assert_eq!(p.text("a").as_deref(), Some("old\n"));
     assert!(p.text("new").is_some());
+}
+
+/// The copy is the user's text, though capy's command made the file. Also when capy was closed meanwhile
+#[test]
+fn a_copy_stays_when_the_user_deleted_what_it_was_made_from() {
+    for reopened in [false, true] {
+        let p = Project::with_git();
+        p.put("notes", "mine\n");
+        let (mut h, model) = p.start(&[
+            reply(&[bash(
+                "cat notes > copy; echo more >> copy; echo capys > new",
+            )]),
+            says("ok"),
+        ]);
+        h.say("copy my notes");
+        let id = p.id();
+        if reopened {
+            h.close();
+            h = p.reopen(model, id);
+        }
+        let preview = h.preview();
+        assert_eq!((files(&preview).len(), stays(&preview)), (2, vec![]));
+        fs::remove_file(p.path("notes")).unwrap();
+        let expected = [("copy", "has text of yours from notes")];
+        assert_eq!(stays(&h.preview()), expected);
+        h.undo();
+        assert_eq!(p.text("copy").as_deref(), Some("mine\nmore\n"));
+        assert_eq!(p.text("new"), None);
+        h.close();
+    }
 }

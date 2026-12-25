@@ -4,7 +4,7 @@
 //! The session gets the records through [`Records`] and writes them into the journal. Nothing here waits for the
 //! session, and nobody waits here for long: a step that can't be recorded in time runs without a record.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -79,7 +79,9 @@ pub struct Span {
 impl Span {
     /// Whether this file can have its last change from the step. For one that is gone nobody knows
     pub fn has(&self, path: &Path) -> bool {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
+        let meta = std::fs::symlink_metadata(path).ok();
+        // A folder in its place isn't the file either
+        let Some(meta) = meta.filter(|meta| !meta.is_dir()) else {
             return true;
         };
         // Not the time that a program can set
@@ -110,6 +112,7 @@ impl Recorder {
         let mut worker = Worker {
             contents: Contents::new(dir.join("files")),
             commands: Commands::new(dir, &root, capy),
+            read: HashMap::new(),
             root,
             news: news.clone(),
         };
@@ -355,6 +358,8 @@ pub struct Done {
 struct Worker {
     contents: Contents,
     commands: Commands,
+    /// By the tree before a command: what is another way now. From the last question
+    read: HashMap<String, Vec<(FilePath, State)>>,
     root: PathBuf,
     news: mpsc::UnboundedSender<News>,
 }
@@ -424,7 +429,7 @@ impl Worker {
 
     fn end_command(&mut self, step: FileStep, span: &Span) -> FileStep {
         let ended = self.commands.end(&self.contents, span);
-        let mut step = FileStep { tree: None, ..step };
+        let mut step = step;
         match ended {
             Ok(difference) => {
                 step.files = difference.files;
@@ -432,6 +437,9 @@ impl Worker {
                 step.git = difference.git;
             }
             Err(unknown) => step.unknown = Some(unknown),
+        }
+        if step.files.is_empty() {
+            step.tree = None;
         }
         step.done = true;
         self.listed(step)
@@ -463,9 +471,50 @@ impl Worker {
                 let list = list.and_then(|list| serde_json::from_slice(&list).ok());
                 step.files = list.unwrap_or_default();
             }
+            step.read = match &step.tree {
+                Some(tree) => self.read.get(tree).cloned(),
+                None => Some(Vec::new()),
+            };
             step
         });
         whole.collect()
+    }
+
+    /// Text of the user's can be in a file that a command made from one of theirs, and nowhere else since they deleted
+    /// that. So find out what the commands could read then and nobody can now
+    fn look_what_was_read(&mut self, steps: Vec<Step>) -> Vec<Step> {
+        self.read.clear();
+        let steps = self.whole(steps);
+        let plan = rule::simple(&steps, &mut self.now());
+        let backs = plan.back.iter().filter(|back| back.from.is_some());
+        let backs: HashSet<&FilePath> = backs.map(|back| &back.path).collect();
+        // Without one that goes there is no need to look
+        let trees = steps.iter().filter_map(|step| {
+            let is_in = step.files.iter().any(|file| backs.contains(&file.path));
+            step.tree.clone().filter(|_| is_in)
+        });
+        let trees: BTreeSet<String> = trees.collect();
+        if !trees.is_empty() {
+            let Worker {
+                commands,
+                contents,
+                news,
+                ..
+            } = self;
+            match commands.changed_since(&trees, contents, news) {
+                Ok(read) => self.read = read,
+                Err(why) => tracing::warn!("what commands read isn't known for /undo: {why}"),
+            }
+        }
+        let read = &self.read;
+        let steps = steps.into_iter().map(|step| match &step.tree {
+            Some(tree) => Step {
+                read: read.get(tree).cloned(),
+                ..step
+            },
+            None => step,
+        });
+        steps.collect()
     }
 
     fn look_between(&mut self) {
@@ -488,14 +537,15 @@ impl Worker {
 
     /// The plan, and a name for it that is another one as soon as anything in it is
     fn plan(&mut self, steps: Vec<Step>) -> (Plan, String) {
-        let plan = rule::plan(&self.whole(steps), &mut self.now());
+        let steps = self.look_what_was_read(steps);
+        let plan = rule::plan(&steps, &mut self.now());
         let name = Sha256::digest(format!("{plan:?}"));
         let name = name[..16].iter().map(|b| format!("{b:02x}")).collect();
         (plan, name)
     }
 
     fn prepare(&mut self, steps: Vec<Step>, agreed: &[Back]) -> Plan {
-        let steps = &self.whole(steps)[..];
+        let steps = &self.look_what_was_read(steps)[..];
         let mut now = self.now();
         let mut stay = Vec::new();
         loop {

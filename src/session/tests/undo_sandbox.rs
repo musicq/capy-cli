@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use super::background::says;
 use super::undo_files::{Project, bash, call, files, reply, stays};
 use super::*;
-use crate::sandbox::{Facts, Sandbox, Until};
+use crate::sandbox::{Facts, Sandbox};
 use crate::session::undo::How;
 use crate::thread::RecordBody;
 use crate::undo::FileStep;
@@ -126,6 +126,7 @@ fn a_refused_file_tool_leaves_no_step() {
 #[cfg(target_os = "macos")]
 mod with_the_system {
     use super::*;
+    use crate::sandbox::Until;
 
     fn start(p: &Project, lines: &[serde_json::Value]) -> Option<Harness> {
         let model = leak(scripted::model(&script(lines)).unwrap());

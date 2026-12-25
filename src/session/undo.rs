@@ -258,7 +258,8 @@ fn steps(records: &[Record], stopped: &[u64]) -> Vec<Step> {
                     ran: step.ran.clone(),
                     more: step.more.clone(),
                     branch: step.git.as_ref().map(|git| git.to.clone()),
-                    outside: None,
+                    tree: step.tree.clone(),
+                    ..Step::default()
                 };
                 if !step.tasks.is_empty() {
                     let ids: Vec<String> = step.tasks.iter().map(u64::to_string).collect();

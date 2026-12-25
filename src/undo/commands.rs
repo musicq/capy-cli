@@ -290,6 +290,39 @@ impl Commands {
         Ok(())
     }
 
+    /// The files of these trees that are something else now, as they were in them. Somebody waits for this, but knows it
+    pub fn changed_since(
+        &mut self,
+        trees: &BTreeSet<String>,
+        contents: &mut Contents,
+        news: &UnboundedSender<News>,
+    ) -> Result<HashMap<String, Vec<(FilePath, State)>>, String> {
+        if matches!(self.folder, Folder::Unknown) {
+            self.get_ready(contents);
+        }
+        let mut other = None;
+        let (store, now) = match self.store(FIRST).err() {
+            None => {
+                match self.last {
+                    Some(_) => self.between(contents, news)?,
+                    None => drop(self.look(contents)?),
+                }
+                let now = self.last.clone();
+                (self.store(Duration::ZERO)?, now)
+            }
+            // Switched off since then, as it was too slow before each command
+            Some(_) => {
+                let until = Until::within(FIRST);
+                let (store, now) = first_look(&self.git_dir(), &self.root, &self.capy, &until)?;
+                (other.insert(store), Some(now))
+            }
+        };
+        let now = now.ok_or_else(|| Problem::Slow.text().to_string())?;
+        let until = Until::within(FIRST);
+        let changed = store.changed_since(trees, &now, &until);
+        changed.map_err(|problem| problem.text().into())
+    }
+
     pub fn look_between(&mut self, contents: &Contents, news: &UnboundedSender<News>) {
         let can = matches!(self.folder, Folder::Ready(_)) && self.last.is_some();
         if can && !self.is_open && !self.ran.is_empty() {
