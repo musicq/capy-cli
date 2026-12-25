@@ -185,6 +185,15 @@ struct BuiltConfig {
 }
 
 impl Registry {
+    /// The variables that capy looks for its own keys in: commands don't get them
+    pub fn key_names(&self) -> Vec<String> {
+        let names = self.models.iter().flat_map(|model| model.env_names());
+        let mut names: Vec<String> = names.map(str::to_string).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// Start from working defaults so a missing or invalid file can't prevent startup.
     /// Accept the path here so tests can use a temporary directory or skip file access entirely.
     pub fn load(path: Option<&Path>) -> Self {

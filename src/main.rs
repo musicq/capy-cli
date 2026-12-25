@@ -12,6 +12,7 @@ mod mcp;
 mod paths;
 mod prompt;
 mod proto;
+mod sandbox;
 mod session;
 mod shell;
 mod skills;
@@ -32,6 +33,8 @@ use cli::{Cli, Launch};
 use headless::Exit;
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    sandbox::env::conceal();
     // Usage errors print clap's message and exit 2; --help and --version exit 0
     let cli = Cli::parse();
     // First, so the prompt snapshot, git detection and every tool see the new directory

@@ -362,6 +362,56 @@ fn bash(command: &str) -> Value {
 // ---------------------------------------------------------------------------------------------------------------
 // Attaching
 
+/// The environment a process was started with, as the system shows it to every other process of the user
+fn environment_of(pid: u32) -> String {
+    #[cfg(target_os = "linux")]
+    let seen = fs::read(format!("/proc/{pid}/environ")).unwrap();
+    // KERN_PROCARGS2. The sandbox of macOS doesn't hold this call back
+    #[cfg(target_os = "macos")]
+    let seen = Command::new("/usr/bin/perl")
+        .arg("-e")
+        .arg(
+            "my $mib = pack('i3', 1, 49, $ARGV[0]); my $b = \"\\0\" x 1048576; my $n = pack('Q', length $b); \
+             syscall(202, $mib, 3, $b, $n, 0, 0) == 0 or die $!; print substr($b, 0, unpack('Q', $n))",
+        )
+        .arg(pid.to_string())
+        .output()
+        .unwrap()
+        .stdout;
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+#[test]
+fn other_processes_cant_read_capys_environment() {
+    let sandbox = Sandbox::new(&[says("Done.")]);
+    let (id, daemon) = sandbox.new_daemon(&[("PLANTED_TEST_KEY", "planted-0f3a")]);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    raw.turn("hello");
+    let seen = environment_of(daemon.0.id());
+    assert!(!seen.contains("planted-0f3a"), "{seen}");
+    // The way to look works: this process doesn't hide anything
+    assert!(environment_of(std::process::id()).contains("PATH="));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn commands_dont_see_secrets_of_the_environment() {
+    let sandbox = Sandbox::new(&[
+        json!({"events": [bash("env; echo \"[$PLANTED_TEST_KEY]\"")]}),
+        json!({"expect": {"tool_result_contains": "PLANTED_PLAIN=seen-by-all"}, "events": [{"text": "Done."}]}),
+    ]);
+    let vars = [
+        ("PLANTED_TEST_KEY", "planted-0f3a"),
+        ("PLANTED_PLAIN", "seen-by-all"),
+    ];
+    let (id, _daemon) = sandbox.new_daemon(&vars);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    raw.turn("look around");
+    let journal = sandbox.home.join("threads").join(&id).join("journal.jsonl");
+    let journal = fs::read_to_string(journal).unwrap();
+    assert!(!journal.contains("planted-0f3a"), "{journal}");
+}
+
 #[test]
 fn clients_of_one_daemon_see_the_same_turn_and_a_new_daemon_replays_it() {
     let sandbox = Sandbox::new(&[

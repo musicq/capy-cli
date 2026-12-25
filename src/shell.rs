@@ -37,6 +37,8 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
+use crate::sandbox::env;
+
 /// How much of the output is kept in memory: enough for the 30,000 characters a tool result may have
 const TAIL_BYTES: usize = 128 * 1024;
 /// After the group was killed, how long a process that left the group may still hold the pipe
@@ -96,6 +98,13 @@ impl Shell {
             .stdout(writer.try_clone().context("could not start bash")?)
             .stderr(writer)
             .process_group(0);
+        // Only where the user will be able to open one again
+        if cfg!(target_os = "macos") {
+            let own = crate::llm::REGISTRY.key_names();
+            for name in env::hidden(std::env::vars_os(), &own, |_| false) {
+                bash.env_remove(name);
+            }
+        }
         let child = bash.spawn().context("could not start bash")?;
         // The command still has our copies of the writing end
         drop(bash);
