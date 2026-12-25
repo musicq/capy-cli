@@ -9,6 +9,8 @@
 use super::{ApprovalPolicy, Config, Event, Session, TaskInfo};
 use crate::agent::Next;
 use crate::llm::{ToolCall, UserContent};
+use crate::prompt;
+use crate::sandbox::Ask;
 use crate::skills::SkillCatalog;
 use crate::subagent::{self, AgentInfo, Limit, Role};
 use crate::tasks::TaskState;
@@ -51,6 +53,9 @@ impl Session {
         let mut system = self.prompt.render(self.running_model());
         if matches!(self.kit(), Kit::Full(..)) {
             system.push_str(tools::AGENT_GUIDE);
+        }
+        if self.sandbox.is_on() {
+            system = prompt::with_sandbox(system);
         }
         system
     }
@@ -118,6 +123,7 @@ impl Session {
         config.compaction = self.compaction;
         let store = self.thread.store.as_ref();
         config.store = store.zip(dir).map(|(store, dir)| store.nested(dir));
+        config.sandbox = self.sandbox.asking(Ask::Report);
         config.role = Some(Role {
             title: args.title,
             limits: self.agent_limits,
@@ -185,6 +191,7 @@ impl Session {
             content: Vec::new(),
             waiting: None,
             tasks: Vec::new(),
+            from_capy: true,
         };
         self.add_message(message, vec![UserContent::Text(text)]);
         None

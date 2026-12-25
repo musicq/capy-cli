@@ -208,6 +208,8 @@ fn headless_options(
         allow_risky: cli.allow_risky,
         max_turns: cli.max_turns,
         verbose: cli.verbose,
+        open: headless::openings(&cli.allow, &cli.allow_write),
+        no_sandbox: cli.no_sandbox,
     }
 }
 

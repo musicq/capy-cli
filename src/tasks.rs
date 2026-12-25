@@ -23,7 +23,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::llm::Usage;
-use crate::shell::{self, Exit, Shell, lock};
+use crate::sandbox::notes;
+use crate::shell::{self, Exit, Script, Shell, lock};
 use crate::subagent::{self, AgentInfo, Ending, Limit, Step, Transcript};
 use crate::thread::now_ms;
 
@@ -126,9 +127,19 @@ pub enum Change {
 /// How the wait for a command ended
 #[derive(Debug, PartialEq)]
 pub enum Waited {
-    Finished { exit: Exit, output: String },
-    TimedOut { output: String },
-    Moved { id: u64, output: String },
+    Finished {
+        exit: Exit,
+        output: String,
+        notes: Vec<String>,
+    },
+    TimedOut {
+        output: String,
+        notes: Vec<String>,
+    },
+    Moved {
+        id: u64,
+        output: String,
+    },
 }
 
 /// The commands of a thread. A clone is another handle on the same ones
@@ -292,32 +303,37 @@ impl Tasks {
     pub async fn run(
         &self,
         call_id: &str,
-        command: &str,
+        command: impl Into<Script>,
         limit: Duration,
         can_move: bool,
         max_output: usize,
     ) -> anyhow::Result<Waited> {
         let since = Instant::now();
-        let (shell, mut over) = self.spawn(command)?;
+        let command = command.into();
+        let (shell, mut over) = self.spawn(command.clone())?;
         let waiting = Waiting(Some(shell.clone()));
         let output = |shell: &Shell| shell.output().text(max_output);
         tokio::select! {
             biased;
             exit = &mut over => {
                 let exit = exit.unwrap_or(Exit::Signal);
-                return Ok(Waited::Finished { exit, output: output(&shell) });
+                let output = output(&shell);
+                let notes = shell.notes(&output, exit);
+                return Ok(Waited::Finished { exit, output: notes::unforged(output), notes });
             }
             () = self.time_to_move(since), if can_move => {}
             () = tokio::time::sleep_until(since + limit) => {
                 shell.stop();
                 let _ = over.await;
-                return Ok(Waited::TimedOut { output: output(&shell) });
+                let output = output(&shell);
+                let notes = shell.notes(&output, Exit::Signal);
+                return Ok(Waited::TimedOut { output: notes::unforged(output), notes });
             }
         }
         // Nothing here waits, so the call can't be cancelled between these
-        let id = self.add(call_id, command, since, true, &shell);
+        let id = self.add(call_id, &command.text, since, true, &shell);
         waiting.release();
-        let output = tail(&shell.output().text(TAIL_CHARS));
+        let output = notes::unforged(tail(&shell.output().text(TAIL_CHARS)));
         self.watch(id, over, None);
         Ok(Waited::Moved { id, output })
     }
@@ -326,7 +342,7 @@ impl Tasks {
     pub fn start(
         &self,
         call_id: &str,
-        command: &str,
+        command: impl Into<Script>,
         limit: Option<Duration>,
     ) -> anyhow::Result<u64> {
         if self.0.load.borrow().running >= MAX_RUNNING {
@@ -335,14 +351,15 @@ impl Tasks {
                  Stop one with `task`, or wait until one finishes"
             );
         }
-        let (shell, over) = self.spawn(command)?;
-        let id = self.add(call_id, command, Instant::now(), false, &shell);
+        let command = command.into();
+        let (shell, over) = self.spawn(command.clone())?;
+        let id = self.add(call_id, &command.text, Instant::now(), false, &shell);
         self.watch(id, over, limit);
         Ok(id)
     }
 
     /// The command, and who reads what it prints
-    fn spawn(&self, command: &str) -> anyhow::Result<(Arc<Shell>, JoinHandle<Exit>)> {
+    fn spawn(&self, command: Script) -> anyhow::Result<(Arc<Shell>, JoinHandle<Exit>)> {
         let (shell, pipe) = Shell::spawn(command, &self.0.dir)?;
         let reader = shell.clone();
         let over = tokio::spawn(async move { reader.run(pipe).await });
@@ -560,6 +577,12 @@ impl Tasks {
             shell.output().note(&format!("[capy stopped it: {ASKED}]"));
         }
         let mut info = row.info();
+        info.tail = notes::unforged(info.tail);
+        if let Some(shell) = &row.shell {
+            for note in shell.notes(&shell.output().text(TAIL_CHARS), exit) {
+                info.tail = notes::added(info.tail, &note);
+            }
+        }
         info.state = match row.stopped_by {
             Some(_) => TaskState::Stopped,
             None => TaskState::Finished,

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::{Host, parse_args};
 use crate::llm::ToolSpec;
+use crate::sandbox::notes;
 use crate::tasks::{StoppedBy, TaskInfo, TaskState};
 
 /// As much as bash returns
@@ -66,6 +67,7 @@ pub async fn run(arguments: &Value, host: &Host) -> anyhow::Result<String> {
     let (info, output) = tasks
         .output(args.id, MAX_OUTPUT_CHARS)
         .ok_or_else(unknown)?;
+    let output = &notes::unforged(output);
     let output = output.trim_end();
     let output = match args.lines {
         Some(lines) => {

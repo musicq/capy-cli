@@ -508,7 +508,7 @@ impl App {
         match &self.page.as_ref()?.page {
             Page::Picker(picker) if picker.lists_tasks() => Some(Command::TaskList),
             Page::Text(text) => text.running_task().map(|id| Command::TaskOutput { id }),
-            Page::Picker(_) => None,
+            _ => None,
         }
     }
 

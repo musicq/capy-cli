@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use super::{empty_listing, listing_walk, parse_args, with_skipped};
 use crate::llm::ToolSpec;
+use crate::sandbox::Plan;
 
 const MAX_ENTRIES: usize = 500;
 pub(super) const EMPTY: &str = "No entries found.";
@@ -35,14 +36,15 @@ struct Args {
     hidden: bool,
 }
 
-pub async fn run(arguments: &Value) -> anyhow::Result<String> {
+pub async fn run(arguments: &Value, plan: &Plan) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
-    tokio::task::spawn_blocking(move || list(&args)).await?
+    let plan = plan.clone();
+    tokio::task::spawn_blocking(move || list(&args, &plan)).await?
 }
 
-fn list(args: &Args) -> anyhow::Result<String> {
+fn list(args: &Args, plan: &Plan) -> anyhow::Result<String> {
     let root = args.path.as_deref().unwrap_or(super::WORKSPACE_DIR);
-    let mut walker = listing_walk(root, args.hidden)?;
+    let mut walker = listing_walk(root, args.hidden, plan)?;
     let mut entries = Vec::new();
     let mut skipped = 0;
     for entry in walker.max_depth(Some(1)).build() {
@@ -89,6 +91,10 @@ fn format_entries(mut entries: Vec<(String, bool)>, hidden: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn run(args: &Value) -> anyhow::Result<String> {
+        super::run(args, &Plan::none()).await
+    }
 
     #[test]
     fn sorts_by_name_and_marks_directories() {

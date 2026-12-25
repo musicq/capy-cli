@@ -176,6 +176,9 @@ fn handover(thread: ThreadId) -> Handover {
             model: Some("a/b".into()),
             efforts: [("a/b".to_string(), "high".to_string())].into(),
             last_approval: 7,
+            sandbox: Some(false),
+            open: Vec::new(),
+            news: vec!["The user opened ~/x.".into()],
             announce: None,
         },
     }

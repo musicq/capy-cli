@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::markdown;
 use super::{Message, Role};
+use crate::sandbox::notes::{self, is_row};
 use crate::subagent::Step;
 use crate::ui::highlight::{self, Palette};
 use crate::ui::tasks::{AgentText, TaskText};
@@ -496,7 +497,9 @@ fn render_tool(builder: &mut MessageBuilder, msg: &Message, nested: bool) {
     if !args.is_empty() {
         runs.push((args.to_string(), Style::new()));
     }
-    if !status.is_empty() {
+    // What the sandbox did says how to go on, so it gets a line of its own
+    let is_note = msg.done && is_row(status);
+    if !status.is_empty() && !is_note {
         let status_color = match (msg.done, failed) {
             (_, true) => ERROR,
             // Not final yet: running…, waiting for you
@@ -512,6 +515,7 @@ fn render_tool(builder: &mut MessageBuilder, msg: &Message, nested: bool) {
     let marker_style = Style::new().fg(match (msg.done, failed) {
         (false, _) => TOOL,
         (true, true) => ERROR,
+        (true, false) if is_note => WARNING,
         (true, false) => TOOL_DONE,
     });
     let marker = match (msg.detail.is_some(), msg.expanded) {
@@ -528,6 +532,13 @@ fn render_tool(builder: &mut MessageBuilder, msg: &Message, nested: bool) {
     } else {
         builder.next_marker = Some((marker, marker_style));
         builder.paragraph(&runs, &[], &[]);
+    }
+    if is_note {
+        let quiet = Style::new().fg(TOOL_DIM);
+        let indent = if nested { "  " } else { "" };
+        let part = |text: &str| [Part::Decor(format!("{indent}{text}"), quiet)];
+        let line = [(status.replace('\n', " "), quiet)];
+        builder.paragraph(&line, &part("└ "), &part("  "));
     }
     // The title may wrap into several lines; all of them are clickable
     if msg.detail.is_some() {
@@ -585,6 +596,12 @@ fn render_fold(builder: &mut MessageBuilder, run: &[Message], expanded: bool) {
     if failed > 0 {
         runs.push((" · ".to_string(), Style::new().fg(TOOL_DIM)));
         runs.push((format!("{failed} failed"), Style::new().fg(ERROR)));
+    }
+    let closed = |msg: &&Message| tool_parts(msg).1.starts_with(notes::CLOSED);
+    let closed = run.iter().filter(closed).count();
+    if closed > 0 {
+        runs.push((" · ".to_string(), Style::new().fg(TOOL_DIM)));
+        runs.push((format!("{closed} closed"), Style::new().fg(WARNING)));
     }
     let marker = if expanded { "▾ " } else { "▸ " };
     builder.next_marker = Some((marker, Style::new().fg(TOOL_DONE)));
@@ -1005,6 +1022,13 @@ pub(crate) mod tests {
         let mut msg = Message::new(Role::Tool, text);
         msg.done = done;
         msg
+    }
+
+    #[test]
+    fn what_the_sandbox_did_has_a_line_of_its_own() {
+        let closed = "Closed: ~/a is outside this project · /allow ~/a";
+        let doc = Document::build(&[tool(&format!("bash  ls ~/a\n{closed}"), true)], 60);
+        assert_eq!(text(&doc)[1], format!("  └ {closed}"));
     }
 
     #[test]

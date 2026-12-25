@@ -61,6 +61,19 @@ pub struct Cli {
     #[arg(long, requires = "print")]
     pub allow_risky: bool,
 
+    /// Open something for this run: a path for reading, $NAME (a variable that is hidden from commands), or one of
+    /// ssh, gpg, keychain, gh. Can be repeated
+    #[arg(long, value_name = "WHAT", requires = "print")]
+    pub allow: Vec<String>,
+
+    /// Open a path for reading and writing for this run. Can be repeated
+    #[arg(long, value_name = "PATH", requires = "print")]
+    pub allow_write: Vec<String>,
+
+    /// Let commands and file tools reach all your files in this run
+    #[arg(long, requires = "print")]
+    pub no_sandbox: bool,
+
     /// Stop with an error after N model requests
     #[arg(long, value_name = "N", requires = "print", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_turns: Option<u32>,
@@ -403,6 +416,9 @@ mod tests {
             &["--effort", "high"],
             &["--output-format", "json"],
             &["--allow-risky"],
+            &["--allow", "ssh"],
+            &["--allow-write", "/tmp/x"],
+            &["--no-sandbox"],
             &["--max-turns", "2"],
             &["--verbose"],
         ] {

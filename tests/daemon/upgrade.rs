@@ -260,10 +260,9 @@ fn a_background_task_holds_the_switch_up() {
 #[test]
 fn a_pending_approval_holds_the_switch_up_and_survives_a_client_restart() {
     let sandbox = Sandbox::new(&[]);
-    let precious = sandbox.path("precious");
+    let precious = sandbox.work.join("precious");
     fs::create_dir(&precious).unwrap();
-    let risky = format!("rm -rf {}", precious.display());
-    sandbox.script(&[json!({"events": [bash(&risky)]}), says("Gone.")]);
+    sandbox.script(&[json!({"events": [bash("rm -rf precious")]}), says("Gone.")]);
     let (id, daemon) = sandbox.new_daemon(&[PATIENT]);
     let (mut raw, ..) = sandbox.attach(&id, json!({}));
     raw.call("turn.send", json!({"text": "clean up"}));

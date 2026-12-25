@@ -20,7 +20,8 @@ mod web_fetch;
 mod web_search;
 mod write_file;
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use ignore::WalkBuilder;
@@ -29,12 +30,15 @@ use serde_json::Value;
 
 use crate::llm::{Model, REGISTRY, Registry, ToolCall, ToolResult, ToolSpec};
 use crate::mcp;
+use crate::sandbox::{Closed, Plan, Sandbox, notes};
 use crate::tasks::Tasks;
 pub use agent::{
     GUIDE as AGENT_GUIDE, NAME as AGENT, parse as parse_agent, started as agent_started,
 };
 pub use bash::in_background;
-pub use risk::risk;
+#[cfg(test)]
+use risk::risk;
+pub use risk::{by_sandbox, risk_in_sandbox};
 
 /// What the tools of a turn work with
 #[derive(Clone)]
@@ -45,6 +49,8 @@ pub struct Host {
     pub kit: Kit,
     /// The title of the sub-agent whose turn this is
     pub agent: Option<String>,
+    /// What the tools can reach
+    pub sandbox: Sandbox,
 }
 
 /// Which tools a conversation has. Only these are offered, and only these run
@@ -86,6 +92,7 @@ impl Host {
             tasks,
             kit: Kit::Full(&REGISTRY, REGISTRY.startup()),
             agent: None,
+            sandbox: Sandbox::none(),
         };
         (host, news)
     }
@@ -95,7 +102,7 @@ impl Host {
 pub const WORKSPACE_DIR: &str = ".";
 
 /// The tool list sent to the model: the built-in tools, the web tools (with a DeepSeek key), then the tools of
-/// the connected MCP servers. A sub-agent has fewer
+/// the connected MCP servers. A sub-agent has fewer.
 pub fn specs(web_enabled: bool, kit: Kit) -> Vec<ToolSpec> {
     let mut tools = vec![
         read_file::spec(),
@@ -133,9 +140,9 @@ const PREVIEW_LINES: usize = 8;
 
 /// Pre-flight dry run before asking the user for approval. Returns `Some(error ToolResult)` when a
 /// call is guaranteed to fail so the user isn't prompted for a broken edit.
-pub async fn check(call: &ToolCall) -> Option<ToolResult> {
+pub async fn check(call: &ToolCall, plan: &Plan) -> Option<ToolResult> {
     let result = match call.name.as_str() {
-        "edit_file" => edit_file::check(&call.arguments).await,
+        "edit_file" => edit_file::check(&from_home(call, plan).arguments, plan).await,
         _ => return None,
     };
     result.err().map(|e| ToolResult {
@@ -176,14 +183,16 @@ pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
     if mcp::is_mcp(&call.name) {
         return mcp::run(call).await;
     }
+    let plan = &host.sandbox.plan();
+    let call = &from_home(call, plan);
     let result = match call.name.as_str() {
-        "read_file" => read_file::run(&call.arguments).await,
-        "ls" => ls::run(&call.arguments).await,
-        "glob" => glob::run(&call.arguments).await,
-        "grep" => grep::run(&call.arguments).await,
-        "edit_file" => edit_file::run(&call.arguments).await,
-        "write_file" => write_file::run(&call.arguments).await,
-        "bash" => bash::run(call, host).await,
+        "read_file" => read_file::run(&call.arguments, plan).await,
+        "ls" => ls::run(&call.arguments, plan).await,
+        "glob" => glob::run(&call.arguments, plan).await,
+        "grep" => grep::run(&call.arguments, plan).await,
+        "edit_file" => edit_file::run(&call.arguments, plan).await,
+        "write_file" => write_file::run(&call.arguments, plan).await,
+        "bash" => bash::run(call, host, plan).await,
         "task" => task::run(&call.arguments, host).await,
         "web_search" | "web_fetch" => match &REGISTRY.web {
             Some(api) if call.name == "web_search" => web_search::run(api, &call.arguments).await,
@@ -206,6 +215,24 @@ pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
             images: Vec::new(),
         },
     }
+}
+
+/// The call with a path in place of `~/…`: that is how notes about closed things and the user name it
+fn from_home<'a>(call: &'a ToolCall, plan: &Plan) -> Cow<'a, ToolCall> {
+    let files = matches!(
+        call.name.as_str(),
+        "read_file" | "ls" | "glob" | "grep" | "edit_file" | "write_file"
+    );
+    let path = call.arguments.get("path").and_then(Value::as_str);
+    let Some(path) = path
+        .filter(|_| files)
+        .and_then(|path| plan.under_home(path))
+    else {
+        return Cow::Borrowed(call);
+    };
+    let mut call = call.clone();
+    call.arguments["path"] = path.into();
+    Cow::Owned(call)
 }
 
 /// Empty searches and failed requests are free.
@@ -290,8 +317,15 @@ fn display_path(path: &str, cwd: &std::path::Path) -> String {
 
 /// Result summary for the UI (the full result only goes to the model)
 pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
+    if let Some(note) = notes_of(call, result).first() {
+        return note.row(call.name != "bash");
+    }
     if result.is_error {
         let first = result.content.lines().next().unwrap_or("");
+        let text = first.strip_prefix("Error: ").unwrap_or(first);
+        if text.starts_with(notes::NOT_OPENED) {
+            return notes::NOT_OPENED.to_string();
+        }
         return format!("✗ {first}");
     }
     match call.name.as_str() {
@@ -327,6 +361,17 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
         },
         name if mcp::is_mcp(name) => mcp::summarize(result),
         _ => String::new(),
+    }
+}
+
+/// What the sandbox kept from this call
+pub fn notes_of(call: &ToolCall, result: &ToolResult) -> Vec<notes::Note> {
+    match call.name.as_str() {
+        "bash" => notes::parse(&result.content),
+        "read_file" | "ls" | "glob" | "grep" | "edit_file" | "write_file" if result.is_error => {
+            notes::parse(&result.content)
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -378,7 +423,8 @@ fn check_readable_directory(root: &str) -> anyhow::Result<()> {
 }
 
 /// The walker's entry filter doesn't apply to its root, which may itself alias a .git directory.
-fn listing_walk(root: &str, hidden: bool) -> anyhow::Result<WalkBuilder> {
+fn listing_walk(root: &str, hidden: bool, plan: &Plan) -> anyhow::Result<WalkBuilder> {
+    let real = check_open(root, plan)?;
     let metadata = std::fs::metadata(root).with_context(|| format!("cannot access {root}"))?;
     if !metadata.is_dir() {
         bail!("{root} is not a directory");
@@ -393,10 +439,51 @@ fn listing_walk(root: &str, hidden: bool) -> anyhow::Result<WalkBuilder> {
     }
     check_readable_directory(root)?;
     let mut walker = WalkBuilder::new(root);
-    walker
-        .hidden(!hidden)
-        .filter_entry(|entry| !entry.file_name().eq_ignore_ascii_case(".git"));
+    walker.hidden(!hidden);
+    only_open(&mut walker, root, real, plan, |entry| {
+        !entry.file_name().eq_ignore_ascii_case(".git")
+    });
     Ok(walker)
+}
+
+/// The real path of a folder or file to look through, if it is open
+fn check_open(root: &str, plan: &Plan) -> anyhow::Result<PathBuf> {
+    Ok(plan.check(Path::new(root), false)?)
+}
+
+/// Leave out what is closed below `root`, whose real path is `real`. The walk doesn't follow links, so below that all
+/// paths are real too
+fn only_open(
+    walker: &mut WalkBuilder,
+    root: &str,
+    real: PathBuf,
+    plan: &Plan,
+    also: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+) {
+    let (root, plan) = (PathBuf::from(root), plan.clone());
+    walker.filter_entry(move |entry| {
+        let inside = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+        also(entry) && plan.decide(&real.join(inside), false).is_ok()
+    });
+}
+
+async fn read_text(path: &str, plan: &Plan) -> anyhow::Result<String> {
+    let (path, plan) = (PathBuf::from(path), plan.clone());
+    // Doesn't block the runtime's threads
+    tokio::task::spawn_blocking(move || plan.read_text(&path)).await?
+}
+
+async fn write_file(path: &str, content: String, plan: &Plan) -> anyhow::Result<()> {
+    let (path, plan) = (PathBuf::from(path), plan.clone());
+    tokio::task::spawn_blocking(move || plan.write_file(&path, content.as_bytes())).await?
+}
+
+/// Say what failed, except when that is all the error is about
+fn unless_closed(error: anyhow::Error, what: impl Fn() -> String) -> anyhow::Error {
+    match error.is::<Closed>() {
+        true => error,
+        false => error.context(what()),
+    }
 }
 
 fn empty_listing(message: &str, hidden: bool) -> String {
@@ -510,7 +597,7 @@ mod tests {
         assert_eq!(files.lines().count(), 2);
         assert!(files.contains(".config/item") && files.contains(".gitignore"));
         let inside = tree.0.join(".git/objects");
-        assert!(listing_walk(inside.to_str().unwrap(), true).is_err());
+        assert!(listing_walk(inside.to_str().unwrap(), true, &Plan::none()).is_err());
     }
 
     #[cfg(unix)]
@@ -622,7 +709,9 @@ mod tests {
                 "edits": [{"old_string": "missing", "new_string": "x"}]
             }),
         };
-        let checked = check(&bad).await.expect("bad edit should fail dry run");
+        let checked = check(&bad, &Plan::none())
+            .await
+            .expect("bad edit should fail dry run");
         let actual = run(&bad, &Host::test(".").0).await;
         assert!(checked.is_error);
         assert_eq!(checked.content, actual.content);
@@ -639,7 +728,7 @@ mod tests {
                 ]
             }),
         };
-        assert!(check(&multi).await.is_none());
+        assert!(check(&multi, &Plan::none()).await.is_none());
         // Dry run must not modify the file.
         assert_eq!(
             fs::read_to_string(&file).unwrap(),

@@ -200,6 +200,7 @@ impl Session {
             return end;
         }
         self.tell_about_tasks();
+        self.tell_access();
         self.deliver_steers();
         Next::Go {
             closing: self.is_closing(),
@@ -220,7 +221,7 @@ impl Session {
         let keep = self.keep(trigger);
         let messages = self.history[..self.history.len() - keep].to_vec();
         let (used, _) = self.used();
-        let system = compact::tokens(self.prompt.render(model).len());
+        let system = compact::tokens(self.system().len());
         // What stays isn't in the request
         let kept = compact::estimate_all(&self.history[self.history.len() - keep..]);
         let size = used.saturating_sub(kept);
@@ -359,6 +360,7 @@ impl Session {
             again: self.checkpoint,
             tasks: self.running_tasks(),
             agents: self.agents_so_far(),
+            open: self.open_so_far(),
             images,
             // With a new message the model starts on that
             running: goes_on && keep == 0,
@@ -415,7 +417,12 @@ impl Session {
             .log
             .iter()
             .filter_map(|envelope| match &envelope.event {
-                Event::UserMessage { shown, tasks, .. } => Some((shown, tasks.is_empty())),
+                Event::UserMessage {
+                    shown,
+                    tasks,
+                    from_capy,
+                    ..
+                } => Some((shown, tasks.is_empty() && !from_capy)),
                 _ => None,
             });
         let mut messages: Vec<_> = messages.collect();

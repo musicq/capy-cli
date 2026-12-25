@@ -1,11 +1,11 @@
 //! read_file: read a text file and return it with line numbers.
 
-use anyhow::Context as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::parse_args;
 use crate::llm::ToolSpec;
+use crate::sandbox::Plan;
 
 /// Return at most this many lines at once; for longer files the model reads in chunks with offset
 const MAX_LINES: usize = 2000;
@@ -40,12 +40,11 @@ struct Args {
     limit: Option<usize>,
 }
 
-pub async fn run(arguments: &Value) -> anyhow::Result<String> {
+pub async fn run(arguments: &Value, plan: &Plan) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
-    // tokio::fs is the async version of the file operations; it doesn't block the runtime's threads
-    let text = tokio::fs::read_to_string(&args.path)
+    let text = super::read_text(&args.path, plan)
         .await
-        .with_context(|| format!("cannot read {}", args.path))?;
+        .map_err(|e| super::unless_closed(e, || format!("cannot read {}", args.path)))?;
     Ok(number_lines(&text, args.offset, args.limit))
 }
 
@@ -78,6 +77,10 @@ fn number_lines(text: &str, offset: Option<usize>, limit: Option<usize>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn run(args: &Value) -> anyhow::Result<String> {
+        super::run(args, &Plan::none()).await
+    }
 
     #[test]
     fn numbers_and_slices() {

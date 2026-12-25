@@ -7,12 +7,13 @@
 
 use std::io::ErrorKind;
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::parse_args;
 use crate::llm::ToolSpec;
+use crate::sandbox::Plan;
 
 /// Cap reported line numbers / ranges so large matches don't flood the model's context
 const MAX_REPORTED_RANGES: usize = 10;
@@ -152,39 +153,41 @@ pub fn edit_count(arguments: &Value) -> Option<usize> {
 
 /// Dry-run before asking the user for approval: validates arguments and matches against the
 /// current file on disk without writing.
-pub async fn check(arguments: &Value) -> anyhow::Result<()> {
-    prepare(arguments).await?;
+pub async fn check(arguments: &Value, plan: &Plan) -> anyhow::Result<()> {
+    prepare(arguments, plan).await?;
     Ok(())
 }
 
-pub async fn run(arguments: &Value) -> anyhow::Result<String> {
-    let (args, outcome) = prepare(arguments).await?;
-    tokio::fs::write(&args.path, &outcome.new_content)
-        .await
-        .with_context(|| format!("cannot write {}", args.path))?;
+pub async fn run(arguments: &Value, plan: &Plan) -> anyhow::Result<String> {
+    let (args, outcome) = prepare(arguments, plan).await?;
+    super::write_file(&args.path, outcome.new_content.clone(), plan).await?;
     Ok(format_success(&args.path, &outcome))
 }
 
 /// Shared by `check` and `run` so pre-approval validation produces the exact same errors as execution.
-async fn prepare(arguments: &Value) -> anyhow::Result<(Args, EditOutcome)> {
+async fn prepare(arguments: &Value, plan: &Plan) -> anyhow::Result<(Args, EditOutcome)> {
     let args = parse_edit_args(arguments)?;
-    let text = read_file_text(&args.path).await?;
+    let text = read_file_text(&args.path, plan).await?;
     let outcome = apply_edits(&text, &args.edits, &args.path)?;
     Ok((args, outcome))
 }
 
-async fn read_file_text(path: &str) -> anyhow::Result<String> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(text) => Ok(text),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+async fn read_file_text(path: &str, plan: &Plan) -> anyhow::Result<String> {
+    let error = match super::read_text(path, plan).await {
+        Ok(text) => return Ok(text),
+        Err(error) => error,
+    };
+    match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+        Some(ErrorKind::NotFound) => {
             bail!("file not found: {path}. Check the path, or use write_file to create a new file.")
         }
-        Err(err) if err.kind() == ErrorKind::InvalidData => {
+        Some(ErrorKind::InvalidData) => {
             bail!(
                 "cannot edit {path}: file is not valid UTF-8 (may be binary or another encoding)."
             )
         }
-        Err(err) => bail!("cannot read {path}: {err}"),
+        Some(_) => bail!("cannot read {path}: {error}"),
+        None => Err(error),
     }
 }
 
@@ -740,6 +743,14 @@ fn trim_common_lines<'a>(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn run(args: &Value) -> anyhow::Result<String> {
+        super::run(args, &Plan::none()).await
+    }
+
+    async fn check(args: &Value) -> anyhow::Result<()> {
+        super::check(args, &Plan::none()).await
+    }
 
     fn edit(old: &str, new: &str) -> Edit {
         Edit {

@@ -20,7 +20,7 @@
 //! process that already has the thread, or with `--detach` in a new background process ([`run_remote`]). In those two
 //! cases the model is set and the policies sent with the message, because that process may be one a TUI started.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,6 +38,8 @@ use crate::daemon::spawn::{self, Outdated};
 use crate::llm::{Model, RetryInfo, Usage, in_words};
 use crate::prompt::SessionPrompt;
 use crate::proto::Hello;
+use crate::sandbox::{Group, Info, Opening, State, Until, tilde};
+use crate::session::Refused;
 use crate::session::{
     self, ApprovalPolicy, Command, Level, ModelInfo, Outcome, Response, Resume, Show, TurnSend,
 };
@@ -98,6 +100,28 @@ pub struct Options {
     pub allow_risky: bool,
     pub max_turns: Option<u32>,
     pub verbose: bool,
+    /// `--allow` and `--allow-write`
+    pub open: Vec<Opening>,
+    pub no_sandbox: bool,
+}
+
+/// What the flags open. A path is from here, wherever the thread's folder is
+pub fn openings(read: &[String], write: &[String]) -> Vec<Opening> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let opening = |what: &String, write: bool| {
+        let named = Group::find(what).is_some() || what.starts_with(['$', '~', '/']);
+        Opening {
+            what: match named {
+                true => what.clone(),
+                false => cwd.join(what).to_string_lossy().into_owned(),
+            },
+            write,
+            until: Until::Once,
+        }
+    };
+    let read = read.iter().map(|what| opening(what, false));
+    let write = write.iter().map(|what| opening(what, true));
+    read.chain(write).collect()
 }
 
 impl Options {
@@ -145,6 +169,8 @@ pub struct Run<'a, O: Write, E: Write> {
     error: Option<String>,
     /// Tool names of the calls seen in replies, by id, to name their results
     calls: HashMap<String, String>,
+    /// The closed things that were named already
+    closed: HashSet<Refused>,
     /// Why each approval was needed, by approval id
     reasons: HashMap<u64, String>,
     /// The thread, once it exists and is saved: the result names it so it can be continued
@@ -166,6 +192,7 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             usage: Usage::default(),
             error: None,
             calls: HashMap::new(),
+            closed: HashSet::new(),
             reasons: HashMap::new(),
             thread: None,
         }
@@ -179,6 +206,88 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             cwd: cwd.display().to_string(),
             allow_risky: self.options.allow_risky,
         });
+    }
+
+    /// What commands can reach. `info`: None from a process that has no sandbox
+    fn sandbox(&mut self, info: Option<&Info>) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let shown = |what: &str| match what.starts_with('/') {
+            true => tilde(std::path::Path::new(what), home.as_deref()),
+            false => what.to_string(),
+        };
+        let state = match info.map(|info| info.state) {
+            Some(State::On) if self.options.no_sandbox => State::Off,
+            Some(state) => state,
+            None => State::Unavailable,
+        };
+        let mut open: Vec<Opening> = match state {
+            State::On => info.map(|info| info.open.clone()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if state == State::On {
+            open.extend(self.options.open.iter().cloned());
+        }
+        for opening in &mut open {
+            opening.what = shown(&opening.what);
+        }
+        self.stream(&Event::Sandbox { state, open: &open });
+        // Why there is none on this system is among the warnings, and on one that never had any it is no news
+        let is_off = matches!(state, State::Off | State::OffForGood);
+        if is_off || (info.is_none() && cfg!(target_os = "macos")) {
+            let _ = writeln!(
+                self.err,
+                "capy: warning: no sandbox, commands can reach all your files"
+            );
+        }
+        if !open.is_empty() {
+            let name = |opening: &Opening| {
+                let how = match (opening.what.starts_with(['/', '~']), opening.write) {
+                    (false, _) => "",
+                    (true, false) => " (read)",
+                    (true, true) => " (write)",
+                };
+                format!("{}{how}", opening.what)
+            };
+            let names: Vec<String> = open.iter().map(name).collect();
+            let _ = writeln!(
+                self.err,
+                "capy: open besides this project: {}",
+                names.join(", ")
+            );
+        }
+    }
+
+    /// Say once for each thing that it was closed, and how to open it
+    fn refused(&mut self, refused: &Refused) {
+        if !self.closed.insert(refused.clone()) {
+            return;
+        }
+        let Refused { what, write, never } = refused;
+        self.stream(&Event::AccessRefused {
+            what,
+            write: *write,
+        });
+        let flag = if *write { "--allow-write" } else { "--allow" };
+        // As it can be pasted into a shell
+        let plain = |c: char| c.is_alphanumeric() || "/~._-+@:,".contains(c);
+        let quoted = match what.chars().all(plain) {
+            true => what.clone(),
+            false => match what.strip_prefix("~/") {
+                Some(rest) => format!("~/'{}'", rest.replace('\'', r"'\''")),
+                None => format!("'{}'", what.replace('\'', r"'\''")),
+            },
+        };
+        let _ = match never {
+            Some(why) => writeln!(self.err, "capy: closed: {what}: {why}"),
+            None if what.starts_with('$') => writeln!(
+                self.err,
+                "capy: hidden from commands: {what} (use --allow {quoted})"
+            ),
+            None => writeln!(
+                self.err,
+                "capy: closed: {what} is outside this project (use {flag} {quoted})"
+            ),
+        };
     }
 
     /// One session event. Returns true when the turn is over and the result can be printed
@@ -311,8 +420,12 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
                 call_id,
                 is_error,
                 summary,
+                closed,
                 ..
             } => {
+                for refused in closed {
+                    self.refused(refused);
+                }
                 let summary = summary.as_deref().map(one_line);
                 let name = self.calls.get(call_id).cloned();
                 let event = Event::ToolResult {
@@ -440,6 +553,15 @@ enum Event<'a> {
         effort: Option<&'a str>,
         cwd: String,
         allow_risky: bool,
+    },
+    /// What commands and file tools can reach besides the project
+    Sandbox {
+        state: State,
+        open: &'a [Opening],
+    },
+    AccessRefused {
+        what: &'a str,
+        write: bool,
     },
     Request {
         turn: u32,
@@ -619,6 +741,7 @@ pub fn run_remote(
         let mut run = Run::new(&options, io::stdout(), io::stderr());
         run.thread = client.snapshot.thread_id;
         run.start(&client.snapshot.workspace_root);
+        run.sandbox(client.snapshot.sandbox.as_ref());
         if let Err(e) = get_ready(&client, &options).await {
             return Some(run.failed(e.message));
         }
@@ -654,6 +777,8 @@ fn task(options: &Options, prompt: &str) -> TurnSend {
         expand_skills: false,
         approval: Some(options.approval()),
         max_requests: options.max_turns,
+        open: options.open.clone(),
+        no_sandbox: options.no_sandbox,
         ..TurnSend::text(prompt)
     }
 }
@@ -734,6 +859,7 @@ fn drive(
     let home = thread.store.as_ref().map(|store| store.home().clone());
     config.store = thread.store;
     config.resume = thread.resume;
+    let config = config.sandboxed();
     // Only this run's events are printed: the hello of a print client asks for no replay
     let mut client = match client::embedded(config, Hello::print(), runtime.handle()) {
         Ok(client) => client,
@@ -748,6 +874,7 @@ fn drive(
     let mut run = Run::new(&options, io::stdout(), io::stderr());
     run.thread = client.snapshot.thread_id;
     run.start(&client.snapshot.workspace_root);
+    run.sandbox(client.snapshot.sandbox.as_ref());
     runtime.block_on(async move {
         // Without a socket (a sandbox that has none, say) the run is as good, only nobody can watch it
         let hosted = match (home, lock, client.session()) {
@@ -843,6 +970,8 @@ mod tests {
             allow_risky: false,
             max_turns: None,
             verbose: false,
+            open: Vec::new(),
+            no_sandbox: false,
         }
     }
 

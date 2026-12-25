@@ -27,6 +27,7 @@ use crate::llm::{
     UserContent,
 };
 use crate::prompt::SessionPrompt;
+use crate::sandbox::Opening;
 use crate::session::EndReason;
 use crate::skills::{Skill, SkillSource};
 use crate::tasks::TaskInfo;
@@ -135,6 +136,18 @@ pub enum RecordBody {
         #[serde(default)]
         effort: Option<String>,
     },
+    /// The user opened something in this thread, or closed it again (sandbox.rs)
+    Access {
+        #[serde(flatten)]
+        opening: Opening,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed: bool,
+    },
+    /// The user switched the sandbox in this thread. None: only that they know there is one now
+    Sandbox {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+    },
     /// A type this capy doesn't know (written by a newer one). Read and skipped; never written.
     #[serde(other)]
     Unknown,
@@ -161,6 +174,8 @@ impl RecordBody {
             | RecordBody::TaskEnded(_)
             | RecordBody::AgentStarted(_)
             | RecordBody::AgentEnded { .. }
+            | RecordBody::Access { .. }
+            | RecordBody::Sandbox { .. }
             | RecordBody::Unknown => None,
         }
     }
@@ -179,6 +194,9 @@ pub struct ThreadStarted {
     pub prompt: SessionPrompt,
     #[serde(default)]
     pub skills: Vec<SkillRecord>,
+    /// The capy that wrote it knows the sandbox. False in threads from before
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox: bool,
 }
 
 impl ThreadStarted {
@@ -191,6 +209,7 @@ impl ThreadStarted {
             project_dir: prompt.history_dir(),
             prompt: prompt.clone(),
             skills: skills.iter().map(SkillRecord::from).collect(),
+            sandbox: true,
         }
     }
 }
@@ -247,6 +266,9 @@ pub struct UserMessage {
     /// capy itself says how these tasks ended
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<u64>,
+    /// capy itself says something else, such as what the user opened
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_capy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

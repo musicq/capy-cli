@@ -9,7 +9,8 @@ use serde_json::json;
 
 use super::{Host, parse_args};
 use crate::llm::{ToolCall, ToolSpec};
-use crate::shell::Exit;
+use crate::sandbox::{Plan, notes};
+use crate::shell::{Exit, Script};
 use crate::tasks::{ASKED, MAX_RUNNING, Waited};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -68,14 +69,21 @@ struct Args {
     background: bool,
 }
 
-pub async fn run(call: &ToolCall, host: &Host) -> anyhow::Result<String> {
+pub async fn run(call: &ToolCall, host: &Host, plan: &Plan) -> anyhow::Result<String> {
     let args: Args = parse_args(&call.arguments)?;
+    if let Some(program) = super::by_sandbox(call, plan) {
+        bail!(notes::not_run(&program));
+    }
+    let script = Script {
+        text: args.command.clone(),
+        plan: plan.clone(),
+    };
     if args.background {
         if !host.kit.background() {
             bail!("background commands aren't available in this run; run it without background");
         }
         let limit = args.timeout_secs.map(Duration::from_secs);
-        let id = host.tasks.start(&call.id, &args.command, limit)?;
+        let id = host.tasks.start(&call.id, script, limit)?;
         return Ok(format!(
             "{STARTED}{id}. You get a message when it finishes; don't wait or poll for it. The task tool \
              shows its output or stops it."
@@ -87,14 +95,33 @@ pub async fn run(call: &ToolCall, host: &Host) -> anyhow::Result<String> {
         .min(MAX_TIMEOUT_SECS);
     let waited = host.tasks.run(
         &call.id,
-        &args.command,
+        script,
         Duration::from_secs(limit),
         host.kit.background(),
         MAX_OUTPUT_CHARS,
     );
     match waited.await? {
-        Waited::Finished { exit, output } => finished(exit, &output),
-        Waited::TimedOut { output } => Err(timed_out(limit, &output)),
+        Waited::Finished {
+            exit,
+            output,
+            notes,
+        } => {
+            // capy's own words come after the program's
+            let add = |text: String| {
+                notes
+                    .iter()
+                    .fold(text, |text, note| notes::added(text, note))
+            };
+            match finished(exit, &output) {
+                Ok(result) => Ok(add(result)),
+                Err(e) => Err(anyhow!(add(e.to_string()))),
+            }
+        }
+        Waited::TimedOut { output, notes } => {
+            let text = timed_out(limit, &output).to_string();
+            let add = |text, note: &String| notes::added(text, note);
+            Err(anyhow!(notes.iter().fold(text, add)))
+        }
         Waited::Moved { id, output } => {
             let output = match output.is_empty() {
                 true => "It has printed nothing so far".to_string(),
@@ -169,7 +196,7 @@ mod tests {
             name: "bash".into(),
             arguments: arguments.clone(),
         };
-        super::run(&call, &Host::test(".").0).await
+        super::run(&call, &Host::test(".").0, &Plan::none()).await
     }
 
     #[tokio::test]

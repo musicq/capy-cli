@@ -149,9 +149,10 @@ pub struct Welcome {
 }
 
 /// What this daemon can do beyond the bare protocol
-/// `tasks`: `task.list`, `task.output` and `task.stop`. `waiting`: `turn.steer`, `turn.queue`, `queue.list` and `queue.take`
+/// `tasks`: `task.list`, `task.output` and `task.stop`. `waiting`: `turn.steer`, `turn.queue`, `queue.list` and `queue.take`.
+/// `sandbox`: `access.allow`, `access.close`, `sandbox.get` and `sandbox.set`
 pub const CAPABILITIES: &[&str] = &[
-    "images", "skills", "mcp", "tasks", "waiting", "compact", "agents",
+    "images", "skills", "mcp", "tasks", "waiting", "compact", "agents", "sandbox",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -356,6 +357,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::Until;
     use crate::session::{ErrorCode, Event, METHODS, Topic, TurnSend};
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
@@ -432,6 +434,18 @@ mod tests {
                 approval_id: 3,
                 allow: true,
             },
+            Command::AccessAllow {
+                what: "~/.taskly".into(),
+                write: true,
+                until: Until::Project,
+                sure: false,
+            },
+            Command::AccessClose {
+                what: "docker".into(),
+                until: Until::Always,
+            },
+            Command::SandboxGet,
+            Command::SandboxSet { on: false },
             Command::SetModel {
                 model: "a/b".into(),
                 effort: None,

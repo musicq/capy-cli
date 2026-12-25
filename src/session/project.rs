@@ -10,8 +10,9 @@
 
 use std::collections::HashMap;
 
-use super::{AnsweredBy, CallInfo, Event, ModelInfo, Outcome};
+use super::{AnsweredBy, CallInfo, Event, ModelInfo, Outcome, Refused};
 use crate::llm::{self, Model, Price, Registry, ToolCall, ToolResult};
+use crate::sandbox::notes::Note;
 use crate::thread::journal::StoredToolResult;
 use crate::thread::{ApprovalBy, Record, RecordBody, Synthetic, TurnOutcome};
 use crate::tools;
@@ -76,6 +77,7 @@ impl Projector {
                 client_msg_id: message.client_msg_id.clone(),
                 waiting: message.waiting,
                 tasks: message.tasks.clone(),
+                from_capy: message.from_capy,
             },
             RecordBody::AssistantMessage { message, .. } => {
                 let reply = message.to_message();
@@ -125,6 +127,7 @@ impl Projector {
                     is_error: stored.is_error,
                     summary: call.map(|call| tools::summarize(call, &result)),
                     detail: call.and_then(|call| tools::detail(call, &result)),
+                    closed: call.map_or_else(Vec::new, |call| closed(call, &result)),
                 }
             }
             RecordBody::Approval {
@@ -168,6 +171,9 @@ impl Projector {
             // Clients hear of these through `queue_changed`
             RecordBody::MessageWaiting(_)
             | RecordBody::MessageTaken { .. }
+            // And of these through `sandbox_changed`
+            | RecordBody::Access { .. }
+            | RecordBody::Sandbox { .. }
             | RecordBody::Unknown => return None,
         })
     }
@@ -195,6 +201,32 @@ impl Projector {
             },
         }
     }
+}
+
+/// What the sandbox kept from a call, for `capy -p`
+fn closed(call: &ToolCall, result: &ToolResult) -> Vec<Refused> {
+    let refused = |what: &String, write: bool, never: &Option<String>| Refused {
+        what: what.clone(),
+        write,
+        never: never.clone(),
+    };
+    let mut all = Vec::new();
+    for note in tools::notes_of(call, result) {
+        match note {
+            Note::Closed {
+                what,
+                write,
+                never,
+                others,
+            } => {
+                all.push(refused(&what, write, &never));
+                all.extend(others.iter().map(|other| refused(other, write, &never)));
+            }
+            Note::Hidden(name) => all.push(refused(&name, false, &None)),
+            Note::NotRun(_) => {}
+        }
+    }
+    all
 }
 
 /// The id part of `provider/id`

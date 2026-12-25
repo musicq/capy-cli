@@ -157,6 +157,7 @@ fn a_run_compacts_by_itself_and_says_so() {
     let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
     let expected = [
         "start",
+        "sandbox",
         "request",
         "assistant",
         "tool_call",
@@ -167,11 +168,11 @@ fn a_run_compacts_by_itself_and_says_so() {
         "result",
     ];
     assert_eq!(kinds, expected);
-    let compaction = &events[5];
+    let compaction = &events[6];
     assert_eq!(compaction["trigger"], "auto");
     assert!(compaction["tokens_before"].as_u64().unwrap() >= 81_000);
     assert!(compaction["tokens_after"].as_u64().unwrap() < 40_000);
-    let result = &events[8];
+    let result = &events[9];
     assert_eq!(result["turns"], 2);
     // It costs something, though
     assert_eq!(result["usage"]["input"], 81_000);
@@ -256,12 +257,20 @@ fn a_busy_server_is_asked_again_and_stderr_says_so() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let types: Vec<_> = lines.iter().map(|line| line["type"].as_str()).collect();
-    let expected = ["start", "request", "retry", "retry", "assistant", "result"];
+    let expected = [
+        "start",
+        "sandbox",
+        "request",
+        "retry",
+        "retry",
+        "assistant",
+        "result",
+    ];
     assert_eq!(types, expected.map(Some));
     let retry = serde_json::json!({"type": "retry", "reason": "test is overloaded",
                                    "wait_ms": 1200, "attempt": 2, "of": 10});
-    assert_eq!(lines[3], retry);
-    assert_eq!(lines[5]["turns"], 1);
+    assert_eq!(lines[4], retry);
+    assert_eq!(lines[6]["turns"], 1);
 
     let sandbox = Sandbox::new(&[busy; 11].join("\n"));
     let output = sandbox

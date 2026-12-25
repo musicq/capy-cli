@@ -33,11 +33,11 @@ use rustix::process::{
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-use crate::sandbox::env;
+use crate::sandbox::{Plan, notes};
 
 /// How much of the output is kept in memory: enough for the 30,000 characters a tool result may have
 const TAIL_BYTES: usize = 128 * 1024;
@@ -65,6 +65,7 @@ pub struct Shell {
     child: Mutex<Option<Child>>,
     output: Mutex<Output>,
     stop: watch::Sender<Stop>,
+    script: Script,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
@@ -82,29 +83,45 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A command, and what it can reach
+#[derive(Debug, Clone)]
+pub struct Script {
+    pub text: String,
+    pub plan: Plan,
+}
+
+/// With everything open
+impl From<&String> for Script {
+    fn from(text: &String) -> Self {
+        text.as_str().into()
+    }
+}
+
+impl From<&str> for Script {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            plan: Plan::none(),
+        }
+    }
+}
+
 impl Shell {
     /// Start the command in `dir`. Somebody has to [`run`](Self::run) it, or it blocks when the pipe is full
-    pub fn spawn(command: &str, dir: &Path) -> anyhow::Result<(Arc<Self>, Pipe)> {
+    pub fn spawn(command: impl Into<Script>, dir: &Path) -> anyhow::Result<(Arc<Self>, Pipe)> {
+        let command = command.into();
+        command.plan.prepare();
         // macOS can't make a pipe that is close-on-exec from the start. Another command started in that moment would
         // hold this one's pipe open for as long as it runs
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let guard = lock(&ONE_AT_A_TIME);
         let (reader, writer) = std::io::pipe().context("could not start bash")?;
-        let mut bash = Command::new("bash");
+        let mut bash = command.plan.bash(&command.text);
         bash.current_dir(dir)
-            .arg("-c")
-            .arg(command)
             .stdin(Stdio::null())
             .stdout(writer.try_clone().context("could not start bash")?)
             .stderr(writer)
             .process_group(0);
-        // Only where the user will be able to open one again
-        if cfg!(target_os = "macos") {
-            let own = crate::llm::REGISTRY.key_names();
-            for name in env::hidden(std::env::vars_os(), &own, |_| false) {
-                bash.env_remove(name);
-            }
-        }
         let child = bash.spawn().context("could not start bash")?;
         // The command still has our copies of the writing end
         drop(bash);
@@ -113,10 +130,17 @@ impl Shell {
             child: Mutex::new(Some(child)),
             output: Mutex::new(Output::default()),
             stop: watch::Sender::new(Stop::No),
+            script: command,
         });
         let reader = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))
             .context("could not read what bash prints")?;
         Ok((shell, Pipe(reader)))
+    }
+
+    /// What capy has to say about the sandbox once the command is over, each a line
+    pub fn notes(&self, output: &str, exit: Exit) -> Vec<String> {
+        let Script { text, plan } = &self.script;
+        notes::about(plan, text, output, exit != Exit::Code(0))
     }
 
     /// Take in the output until the command is over

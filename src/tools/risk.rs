@@ -8,13 +8,16 @@
 //! and newlines, also inside $( ), backticks and ( ), drops leading VAR=value and wrappers like env or nohup, and
 //! matches each command's words against the list. Quoted text is data, so `echo "rm -rf /"` runs without asking.
 //! When the command can't be read (unbalanced quotes, a heredoc), it falls back to the raw text and asks if a pattern
-//! appears anywhere in it: when unsure, ask. It's a list of patterns, not a sandbox
+//! appears anywhere in it: when unsure, ask. It's a list of patterns, not a sandbox: that is sandbox.rs, and what it stops
+//! anyway isn't asked about ([`risk_in_sandbox`])
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
 use crate::llm::ToolCall;
+use crate::sandbox::Plan;
+use crate::sandbox::rules::real;
 
 /// Why a call stops for approval, in a few words for the approval panel ("pushes to a remote")
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +30,93 @@ pub fn risk(call: &ToolCall, workspace_root: &Path) -> Option<Risk> {
     // Tools resolve relative paths against the process's working directory, so the check does too
     let cwd = std::env::current_dir().unwrap_or_else(|_| workspace_root.to_path_buf());
     risk_in(call, workspace_root, &cwd)
+}
+
+/// The same with the sandbox: what it stops anyway needs no question
+pub fn risk_in_sandbox(call: &ToolCall, workspace_root: &Path, plan: &Plan) -> Option<Risk> {
+    match call.name.as_str() {
+        // The rules decide, and who asks to open a file is access.rs
+        "write_file" | "edit_file" if plan.has_rules() => None,
+        "bash" if plan.is_on() => {
+            let command = call.arguments.get("command").and_then(Value::as_str)?;
+            let Ok(segments) = Reader::read(command) else {
+                return raw_risk(&without_sudo(command)).map(|reason| Risk { reason });
+            };
+            let harmless = |segment: &Segment| is_harmless(command, &segment.words, plan);
+            // Its folder is closed for writing, like cargo's
+            let mut commands = segments.iter().map(|segment| segment.words.as_slice());
+            let go = commands.any(|words| {
+                matches!(words, [name, rest @ ..] if basename(name) == "go" && first_plain(rest) == Some("install"))
+            });
+            segments_risk(segments.into_iter().filter(|s| !harmless(s)).collect(), 0)
+                .or(go.then_some("installs a program globally"))
+                .map(|reason| Risk { reason })
+        }
+        _ => risk(call, workspace_root),
+    }
+}
+
+/// A command that can't start in the sandbox: the program's name
+pub fn by_sandbox(call: &ToolCall, plan: &Plan) -> Option<String> {
+    if call.name != "bash" || !plan.is_on() {
+        return None;
+    }
+    let command = call.arguments.get("command").and_then(Value::as_str)?;
+    // In one that can't be read, the word may be data. It fails by itself if it isn't
+    let segments = Reader::read(command).ok()?;
+    let mut words = segments
+        .iter()
+        .filter(|s| !looks_up(&s.words))
+        .filter_map(|segment| {
+            let sudo = segment_risk(&segment.words, 0) == Some(ELEVATED);
+            let names = segment
+                .words
+                .iter()
+                .flat_map(|word| word.split_whitespace());
+            names.map(basename).find(|name| sudo && ROOT.contains(name))
+        });
+    words.next().map(str::to_string)
+}
+
+const ELEVATED: &str = "runs with elevated privileges";
+const ROOT: &[&str] = &["sudo", "su", "doas"];
+
+fn without_sudo(command: &str) -> String {
+    let words = command.split_inclusive(char::is_whitespace);
+    words
+        .filter(|word| !ROOT.contains(&basename(word.trim())))
+        .collect()
+}
+
+/// `command -v sudo` only looks for it
+fn looks_up(words: &[String]) -> bool {
+    matches!(words, [first, option, ..] if first == "command" && matches!(option.as_str(), "-v" | "-V"))
+}
+
+/// Deletes only in temporary folders
+fn is_harmless(command: &str, words: &[String], plan: &Plan) -> bool {
+    if looks_up(words) {
+        return true;
+    }
+    let Some((name, args)) = words.split_first() else {
+        return true;
+    };
+    // The reader leaves out what these print
+    let computed = ["$(", "`", "<("]
+        .iter()
+        .any(|start| command.contains(start));
+    if basename(name) != "rm" || computed {
+        return false;
+    }
+    let mut paths = args.iter().filter(|arg| !arg.starts_with('-')).peekable();
+    paths.peek().is_some()
+        && !args.iter().any(|arg| arg == "--")
+        && paths.all(|path| {
+            let plain = path.starts_with('/')
+                && !path.contains(['$', '*', '?', '[', '{', '~', '\\'])
+                && !path.split('/').any(|part| part == "..");
+            plain && real(Path::new(path)).is_some_and(|real| plan.is_temporary(&real))
+        })
 }
 
 /// risk with the working directory passed in, for tests
@@ -58,36 +148,11 @@ fn inside(path: &str, workspace_root: &Path, cwd: &Path) -> bool {
     let root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
-    match resolve(&cwd.join(path)) {
+    match real(&cwd.join(path)) {
         Some(target) => target.starts_with(&root),
         // A broken symlink on the way: we can't tell where the write goes, so ask
         None => false,
     }
-}
-
-/// Make an absolute path real as far as it exists: each existing prefix is canonicalized (following symlinks),
-/// and .. after it goes to the real parent; the part that doesn't exist yet is joined on lexically.
-/// None when a prefix is a symlink that points nowhere
-fn resolve(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => out.push(component),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(name) => {
-                out.push(name);
-                if let Ok(real) = out.canonicalize() {
-                    out = real;
-                } else if out.symlink_metadata().is_ok() {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(out)
 }
 
 // ===================== bash: reading the command =====================
@@ -355,6 +420,10 @@ fn bash_risk(command: &str, depth: usize) -> Option<&'static str> {
     let Ok(segments) = Reader::read(command) else {
         return raw_risk(command);
     };
+    segments_risk(segments, depth)
+}
+
+fn segments_risk(segments: Vec<Segment>, depth: usize) -> Option<&'static str> {
     if let Some(reason) = segments
         .iter()
         .find_map(|segment| segment_risk(&segment.words, depth))
@@ -485,7 +554,7 @@ fn command_risk(words: &[String], depth: usize) -> Option<&'static str> {
         "find" => find_risk(args, depth),
         "shred" => Some("overwrites files so they can't be recovered"),
         "git" => git_risk(args),
-        "sudo" | "su" | "doas" => Some("runs with elevated privileges"),
+        name if ROOT.contains(&name) => Some(ELEVATED),
         "npm" | "pnpm" | "yarn" | "bun" => package_risk(name, args),
         "cargo" => match first_plain(args) {
             Some("publish") => Some("publishes a crate"),

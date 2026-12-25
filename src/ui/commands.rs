@@ -101,6 +101,34 @@ pub const COMMANDS: &[Command] = &[
         run: |app, _, _| app.open_tasks(),
     },
     Command {
+        name: "/sandbox",
+        category: "agent",
+        description: "Show what commands can reach",
+        listed: true,
+        takes_args: true,
+        during_reply: true,
+        has_page: true,
+        run: |app, args, _| match args {
+            None => app.open_sandbox(),
+            Some("on") => app.set_sandbox(true),
+            Some("off") => app.set_sandbox(false),
+            Some(_) => Err("/sandbox takes on or off".into()),
+        },
+    },
+    Command {
+        name: "/allow",
+        category: "agent",
+        description: "Open a folder, a file or $NAME to commands",
+        listed: true,
+        takes_args: true,
+        during_reply: true,
+        has_page: true,
+        run: |app, args, _| match args {
+            None => app.open_sandbox(),
+            Some(args) => app.allow(args),
+        },
+    },
+    Command {
         name: "/skills",
         category: "agent",
         description: "List loaded skills",
@@ -371,8 +399,8 @@ mod tests {
         assert_eq!(
             names("/"),
             [
-                "/new", "/resume", "/compact", "/model", "/effort", "/tasks", "/skills", "/mcp",
-                "/config", "/update"
+                "/new", "/resume", "/compact", "/model", "/effort", "/tasks", "/sandbox", "/allow",
+                "/skills", "/mcp", "/config", "/update"
             ]
         );
         assert_eq!(names("/ef"), ["/effort"]);
@@ -437,8 +465,8 @@ mod tests {
         assert_eq!(
             categories,
             [
-                "thread", "thread", "thread", "agent", "agent", "agent", "agent", "agent", "capy",
-                "capy", "skill"
+                "thread", "thread", "thread", "agent", "agent", "agent", "agent", "agent", "agent",
+                "agent", "capy", "capy", "skill"
             ]
         );
     }
@@ -456,9 +484,9 @@ mod tests {
             None,
         ));
         let items = completions("/", &catalog);
-        let labels: Vec<&str> = items[10..].iter().map(|i| i.label.as_str()).collect();
+        let labels: Vec<&str> = items[12..].iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["/alpha", "/review"]);
-        assert_eq!(items[11].description, "Review code");
+        assert_eq!(items[13].description, "Review code");
         let found = completions("/Rev", &catalog);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "/review");

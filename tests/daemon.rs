@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
+#[path = "daemon/sandboxed.rs"]
+mod sandboxed;
 #[path = "daemon/upgrade.rs"]
 mod upgrade;
 
@@ -391,25 +394,6 @@ fn other_processes_cant_read_capys_environment() {
     assert!(!seen.contains("planted-0f3a"), "{seen}");
     // The way to look works: this process doesn't hide anything
     assert!(environment_of(std::process::id()).contains("PATH="));
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn commands_dont_see_secrets_of_the_environment() {
-    let sandbox = Sandbox::new(&[
-        json!({"events": [bash("env; echo \"[$PLANTED_TEST_KEY]\"")]}),
-        json!({"expect": {"tool_result_contains": "PLANTED_PLAIN=seen-by-all"}, "events": [{"text": "Done."}]}),
-    ]);
-    let vars = [
-        ("PLANTED_TEST_KEY", "planted-0f3a"),
-        ("PLANTED_PLAIN", "seen-by-all"),
-    ];
-    let (id, _daemon) = sandbox.new_daemon(&vars);
-    let (mut raw, ..) = sandbox.attach(&id, json!({}));
-    raw.turn("look around");
-    let journal = sandbox.home.join("threads").join(&id).join("journal.jsonl");
-    let journal = fs::read_to_string(journal).unwrap();
-    assert!(!journal.contains("planted-0f3a"), "{journal}");
 }
 
 #[test]
@@ -899,8 +883,7 @@ fn sigterm_ends_the_turn_and_cleans_up() {
 #[test]
 fn an_approval_waits_for_a_client_and_is_denied_when_none_comes() {
     let sandbox = Sandbox::new(&[]);
-    let risky = format!("rm -rf {}", sandbox.path("nothing-here").display());
-    sandbox.script(&[json!({"events": [bash(&risky)]})]);
+    sandbox.script(&[json!({"events": [bash("rm -rf nothing-here")]})]);
     let (id, _daemon) = sandbox.new_daemon(&[("CAPY_DAEMON_APPROVAL_MS", "200")]);
     let (mut raw, ..) = sandbox.attach(&id, json!({}));
     raw.call("turn.send", json!({"text": "clean up"}));

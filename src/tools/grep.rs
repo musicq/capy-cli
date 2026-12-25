@@ -10,8 +10,9 @@ use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{check_readable_directory, parse_args, with_skipped};
+use super::{check_open, check_readable_directory, only_open, parse_args, with_skipped};
 use crate::llm::ToolSpec;
+use crate::sandbox::Plan;
 
 /// Return at most this many matches; the model can't take in more anyway
 const MAX_MATCHES: usize = 200;
@@ -48,18 +49,20 @@ struct Args {
     ignore_case: bool,
 }
 
-pub async fn run(arguments: &Value) -> anyhow::Result<String> {
+pub async fn run(arguments: &Value, plan: &Plan) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
     // spawn_blocking hands synchronous work to a thread pool meant for blocking tasks; await waits for it to finish
-    tokio::task::spawn_blocking(move || search(&args)).await?
+    let plan = plan.clone();
+    tokio::task::spawn_blocking(move || search(&args, &plan)).await?
 }
 
-fn search(args: &Args) -> anyhow::Result<String> {
+fn search(args: &Args, plan: &Plan) -> anyhow::Result<String> {
     let regex = RegexBuilder::new(&args.pattern)
         .case_insensitive(args.ignore_case)
         .build()
         .context("invalid regex")?;
     let root = args.path.as_deref().unwrap_or(super::WORKSPACE_DIR);
+    let real = check_open(root, plan)?;
     let metadata = std::fs::metadata(root).with_context(|| format!("cannot access {root}"))?;
     if metadata.is_dir() {
         check_readable_directory(root)?;
@@ -73,6 +76,8 @@ fn search(args: &Args) -> anyhow::Result<String> {
         walker.overrides(overrides);
     }
 
+    only_open(&mut walker, root, real, plan, |_| true);
+
     let mut out = String::new();
     let mut count = 0;
     let mut skipped = 0;
@@ -85,9 +90,14 @@ fn search(args: &Args) -> anyhow::Result<String> {
             continue;
         }
         // Files that aren't UTF-8 text (images, binaries) are skipped
-        let text = match std::fs::read_to_string(entry.path()) {
+        let text = match plan.read_text(entry.path()) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData) =>
+            {
+                continue;
+            }
             Err(_) => {
                 skipped += 1;
                 continue;
@@ -117,6 +127,10 @@ fn search(args: &Args) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn run(args: &Value) -> anyhow::Result<String> {
+        super::run(args, &Plan::none()).await
+    }
 
     #[tokio::test]
     async fn finds_itself() {

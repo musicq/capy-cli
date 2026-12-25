@@ -13,6 +13,7 @@ mod palette;
 mod pointer;
 mod restart;
 mod retry;
+mod sandbox;
 mod tasks;
 mod terminal;
 mod theme;
@@ -78,7 +79,7 @@ use palette::{
 };
 use pointer::Pointer;
 use terminal::{Next, TerminalEvents};
-use theme::{ACCENT, MUTED};
+use theme::{ACCENT, MUTED, WARNING};
 use toast::{Toast, ToastKind};
 use turn::{Phase, TurnView};
 use update::Updates;
@@ -92,6 +93,7 @@ const ANSWER: Duration = Duration::from_secs(5);
 const FRAME: Duration = Duration::from_millis(40);
 /// A connection that is back sooner than this was not worth a word
 const RECONNECT_QUIET: Duration = Duration::from_millis(300);
+
 /// What a request gets that can't wait for the connection to come back
 const RECONNECTING: &str = "Reconnecting to this thread. Try again in a moment";
 
@@ -441,8 +443,13 @@ impl Base {
         #[cfg(test)]
         {
             config.manual = self.manual.clone();
+            config.sandbox = sandbox_tests::sandbox();
         }
-        config
+        // Tests bring their own: this one goes by the user's environment
+        match cfg!(test) {
+            true => config,
+            false => config.sandboxed(),
+        }
     }
 
     fn find(&self, name: &str) -> Option<&'static llm::Model> {
@@ -504,6 +511,10 @@ struct App {
     queue: Vec<WaitingMessage>,
     /// What the thread's process can do (proto.rs)
     capabilities: Vec<String>,
+    /// None: from a process without one
+    sandbox: Option<crate::sandbox::Info>,
+    /// What `/allow` was given when it asked back. The same once more is a yes
+    unsure: Option<String>,
     /// Those the user stopped here, until they have ended
     stopping: Vec<u64>,
     /// The part of `usage` that is the sub-agents'
@@ -834,6 +845,8 @@ impl App {
             runtime,
             running: None,
             tasks: Vec::new(),
+            sandbox: None,
+            unsure: None,
             stopping: Vec::new(),
             agents_usage: Vec::new(),
             queue: Vec::new(),
@@ -895,6 +908,7 @@ impl App {
         self.usage_meter.context = snapshot.context;
         self.running = (snapshot.state != State::Idle).then(RunningTurn::default);
         self.quitting = None;
+        self.sandbox = snapshot.sandbox;
         self.show_waiting(snapshot.queue, snapshot.tasks);
         for warning in snapshot.warnings {
             self.messages.push_local(Role::Assistant, warning);
@@ -1408,8 +1422,22 @@ impl App {
             }
             PageAction::Copy(text) => self.copy(&text),
             PageAction::Stop(id) => self.stop_task(id),
+            PageAction::CloseAccess(opening) => {
+                let closed = self.close_access(opening);
+                self.toast_error(closed);
+            }
+            PageAction::Sandbox(on) => {
+                let switched = self.set_sandbox(on);
+                self.toast_error(switched);
+            }
             PageAction::Choose(Pick::Task(id)) => self.open_task(id),
             PageAction::Choose(pick) => self.picked(pick),
+        }
+    }
+
+    fn toast_error(&mut self, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.toast.show(ToastKind::Error, e);
         }
     }
 
@@ -1711,6 +1739,10 @@ impl App {
             // It was sent just now
             (Sent::Take, Err(e)) => self.toast.show(ToastKind::Error, e.message),
             (Sent::Refresh, Ok(response)) => self.on_refresh(response),
+            // It couldn't be opened for that long. The question stays
+            (Sent::Answer { .. }, Err(e)) if e.code == ErrorCode::InvalidParams => {
+                self.toast.show(ToastKind::Error, e.message);
+            }
             // Already resolved or the turn is over: close the panel anyway
             (
                 Sent::Answer {
@@ -2048,6 +2080,9 @@ impl App {
             }
             // Not from the user: it tells the model what the lines about the ended tasks said
             Event::UserMessage { tasks, .. } if !tasks.is_empty() => {}
+            Event::UserMessage {
+                from_capy: true, ..
+            } => {}
             Event::UserMessage { shown, .. } => {
                 messages.push(Role::User, shown);
             }
@@ -2143,6 +2178,7 @@ impl App {
             }
             Event::ModelChanged { model } => self.model = CurrentModel::new(&model),
             Event::Context(context) => self.usage_meter.context = Some(context),
+            Event::SandboxChanged { sandbox } => self.sandbox_changed(sandbox),
             Event::Synced { turn: None } => {
                 if self.running.take().is_some() {
                     self.turn.done(messages);
@@ -2374,7 +2410,18 @@ impl App {
                 1,
             );
             self.drawn_status = self.status();
-            let rest = if let Some(status) = self.drawn_status.clone() {
+            // That there is no sandbox is always said: before anything else that is on this border
+            let no_sandbox = self.has_no_sandbox();
+            let warning = no_sandbox.then_some(sandbox::NONE.len() as u16 + 1);
+            let warning = warning
+                .filter(|&width| width <= top_border.width)
+                .unwrap_or(0);
+            let has_room = |status: &Status| {
+                let title = status_title(status.clone());
+                title.width() as u16 + 1 + warning <= top_border.width
+            };
+            let status = self.drawn_status.clone();
+            let rest = if let Some(status) = status.filter(|s| warning == 0 || has_room(s)) {
                 let title = status_title(status);
                 let used = (title.width() as u16).saturating_add(1);
                 frame.render_widget(title, top_border);
@@ -2387,6 +2434,7 @@ impl App {
             } else {
                 top_border
             };
+            let rest = Rect::new(rest.x + warning, rest.y, rest.width - warning, 1);
             // The model in the right corner, clear of the status
             let model = ModelName {
                 id: &self.model.id,
@@ -2429,6 +2477,25 @@ impl App {
                 (_, Some(label)) => (Some((label, 0)), Rect::ZERO),
                 _ => (None, meter_border),
             };
+            if warning > 0 {
+                // Left of whatever is there
+                let left = match (&label, self.usage_meter.width(&usage_rows)) {
+                    (Some((label, after)), _) => right - after - label.width() as u16,
+                    (None, Some(meter)) if meter <= meter_border.width => right - meter,
+                    _ => right,
+                };
+                let gap = u16::from(left < top_border.right());
+                let x = left.saturating_sub(warning - 1 + gap).max(top_border.x);
+                let style = Style::new().fg(WARNING).bold();
+                let buf = frame.buffer_mut();
+                buf.set_stringn(
+                    x,
+                    top_border.y,
+                    sandbox::NONE,
+                    usize::from(warning - 1),
+                    style,
+                );
+            }
             if let Some((label, after)) = label {
                 let area = Rect {
                     x: right - after - label.width() as u16,
@@ -2627,6 +2694,9 @@ mod daemon_tests;
 #[path = "ui/retry_tests.rs"]
 mod retry_tests;
 #[cfg(test)]
+#[path = "ui/sandbox_tests.rs"]
+mod sandbox_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::AgentEvent;
@@ -2640,7 +2710,7 @@ mod tests {
 
     /// Drive the UI through the agent's channel without making model requests or running tools:
     /// the session starts a turn whose agent events come from the returned sender
-    fn start_turn(app: &mut App) -> UnboundedSender<AgentEvent> {
+    pub(super) fn start_turn(app: &mut App) -> UnboundedSender<AgentEvent> {
         assert!(app.running.is_none());
         let tx = app.client.start_test_turn();
         app.receive_events();
@@ -2653,12 +2723,16 @@ mod tests {
     }
 
     /// Let the session handle what the test sent its agent channel, then take in its events
-    fn pump(app: &mut App) -> bool {
+    pub(super) fn pump(app: &mut App) -> bool {
         app.client.sync();
         app.receive_events()
     }
 
-    fn ask(app: &mut App, tx: &UnboundedSender<AgentEvent>, name: &str) -> oneshot::Receiver<bool> {
+    pub(super) fn ask(
+        app: &mut App,
+        tx: &UnboundedSender<AgentEvent>,
+        name: &str,
+    ) -> oneshot::Receiver<bool> {
         ask_with(
             app,
             tx,
@@ -2817,7 +2891,7 @@ mod tests {
         let rows = screen(&mut app, 80, 30);
         assert!(rows[1].contains("capy  v0.1.0"));
         // The key that skipped it opened the command list
-        assert!(rows[4].contains(" Command Palette "), "{rows:#?}");
+        assert!(rows[3].contains(" Command Palette "), "{rows:#?}");
 
         // The rest of the typing works as usual, and Enter sends
         for c in "model".chars() {
@@ -3157,7 +3231,7 @@ mod tests {
     }
 
     /// The whole input box, as text
-    fn draft(app: &App) -> String {
+    pub(super) fn draft(app: &App) -> String {
         app.input.draft().text
     }
 
@@ -3170,15 +3244,18 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         let rows = screen(&mut app, 80, 24);
         // The same box as the command list's
-        assert!(rows[1].starts_with("  ╭─ Command Palette › Model ─"));
-        assert_eq!(rows[16], list[16]);
-        assert!(rows[2].starts_with("  │ >  "), "{rows:#?}");
+        assert!(rows[0].starts_with("  ╭─ Command Palette › Model ─"));
+        assert_eq!(rows[17], list[17]);
+        assert!(rows[1].starts_with("  │ >  "), "{rows:#?}");
         assert!(
-            rows[4].contains("│  ●  deepseek    deepseek-flash "),
+            rows[3].contains("│  ●  deepseek    deepseek-flash "),
             "{rows:#?}"
         );
         assert!(on_bar(&mut app).contains("‹ high ›"));
-        assert!(rows[5].starts_with("  │                 deepseek-v4-pro"));
+        assert!(
+            rows[4].contains("│                 deepseek-v4-pro "),
+            "{rows:#?}"
+        );
         assert_eq!(
             note(&mut app),
             "↑↓ choose · ←→ effort · Enter switch · Esc back"
@@ -3877,7 +3954,7 @@ mod tests {
         let mut app = App::new().unwrap();
         open_with_keys(&mut app);
         typed(&mut app, "cl");
-        assert_eq!(cursor(&mut app), Some(Position::new(8, 2)));
+        assert_eq!(cursor(&mut app), Some(Position::new(8, 1)));
         key(&mut app, KeyCode::Esc);
         ctrl(&mut app, 'u');
         typed(&mut app, "/config");
@@ -3976,7 +4053,9 @@ mod tests {
 
     /// The highlighted one of popup_rows
     fn popup_selected(app: &mut App) -> String {
-        popup_rows(app)[app.command_popup.selected()].clone()
+        let rows = popup_rows(app);
+        // A longer list is scrolled until the highlighted one is the last
+        rows[app.command_popup.selected().min(rows.len() - 1)].clone()
     }
 
     /// The screen row of the palette's row for a command
@@ -3993,13 +4072,13 @@ mod tests {
         typed(&mut app, "/");
         let rows = screen(&mut app, 80, 24);
         // In the middle of the message area; the input box stays where it was
-        assert!(rows[1].starts_with("  ╭─ Command Palette ──"), "{rows:#?}");
-        assert!(rows[2].starts_with("  │ >  "), "{rows:#?}");
+        assert!(rows[0].starts_with("  ╭─ Command Palette ──"), "{rows:#?}");
+        assert!(rows[1].starts_with("  │ >  "), "{rows:#?}");
         assert!(
-            rows[15].starts_with("  │  Start a new thread  "),
+            rows[16].starts_with("  │  Start a new thread  "),
             "{rows:#?}"
         );
-        assert!(rows[16].starts_with("  ╰──") && rows[16].trim_end().ends_with("──╯"));
+        assert!(rows[17].starts_with("  ╰──") && rows[17].trim_end().ends_with("──╯"));
         assert!(rows[19].starts_with("╭──"));
         // Which shows nothing, not even what an empty one says
         assert_eq!(rows[20], format!("│{}│", " ".repeat(78)));
@@ -4013,6 +4092,8 @@ mod tests {
                 "agent  model",
                 "agent  effort",
                 "agent  tasks",
+                "agent  sandbox",
+                "agent  allow",
                 "agent  skills",
                 "agent  mcp",
                 "capy  config",
@@ -4031,9 +4112,9 @@ mod tests {
             ]
         );
         let rows = screen(&mut app, 80, 24);
-        assert!(rows[1].contains("Command Palette") && rows[16].starts_with("  ╰──"));
-        assert!(rows[2].starts_with("  │ > C "), "{rows:#?}");
-        assert!(rows[15].contains("Summarize the conversation to free up context"));
+        assert!(rows[0].contains("Command Palette") && rows[17].starts_with("  ╰──"));
+        assert!(rows[1].starts_with("  │ > C "), "{rows:#?}");
+        assert!(rows[16].contains("Summarize the conversation to free up context"));
         typed(&mut app, "x");
         assert!(popup_rows(&mut app).is_empty());
         assert!(!app.command_popup.contains(Position::new(3, 10)));
@@ -4049,13 +4130,13 @@ mod tests {
         };
         let mut app = App::new().unwrap();
         typed(&mut app, "/ef");
-        assert_eq!(cursor(&mut app), Position::new(8, 2));
+        assert_eq!(cursor(&mut app), Position::new(8, 1));
         // It follows the input box's cursor, and typing goes in there
         key(&mut app, KeyCode::Left);
-        assert_eq!(cursor(&mut app), Position::new(7, 2));
+        assert_eq!(cursor(&mut app), Position::new(7, 1));
         key(&mut app, KeyCode::Backspace);
         assert_eq!(app.input.command_line(), Some("/f"));
-        assert_eq!(cursor(&mut app), Position::new(6, 2));
+        assert_eq!(cursor(&mut app), Position::new(6, 1));
         // Closed, it goes back to the input box
         key(&mut app, KeyCode::Esc);
         assert_eq!(cursor(&mut app), Position::new(2, 20));
@@ -4250,12 +4331,12 @@ mod tests {
         assert!(app.running.is_none());
     }
 
-    /// The input box's text rows on an 80×24 screen, without its borders
+    /// The input box's text rows on an 80×30 screen, without its borders
     fn in_box(app: &mut App) -> Vec<String> {
-        let rows = screen(app, 80, 24);
+        let rows = screen(app, 80, 30);
         let top = rows.iter().rposition(|row| row.starts_with('╭')).unwrap();
         let inside = |row: &String| row.trim_matches('│').trim().to_string();
-        rows[top + 1..23].iter().map(inside).collect()
+        rows[top + 1..29].iter().map(inside).collect()
     }
 
     #[test]
@@ -4273,7 +4354,7 @@ mod tests {
         click_model_label(&mut app);
         assert_eq!(page(&mut app).as_deref(), Some("Model"));
         assert_eq!(in_box(&mut app), blank);
-        let rows = screen(&mut app, 80, 24);
+        let rows = screen(&mut app, 80, 30);
         assert!(
             rows.iter().any(|row| row.contains("deepseek flash")),
             "{rows:#?}"
@@ -4912,8 +4993,9 @@ mod tests {
         // Slash popup lists /review after the built-in commands
         typed(&mut app, "/");
         let rows = popup_rows(&mut app);
-        assert_eq!(rows.len(), 11, "{rows:#?}");
-        assert_eq!(rows[9..], ["capy  update", "skill  review"]);
+        assert_eq!(rows.len(), 12, "{rows:#?}");
+        // The list shows twelve; the skill is one further down
+        assert_eq!(rows[10..], ["capy  config", "capy  update"]);
         // Up wraps to the last row; its description is below the list
         key(&mut app, KeyCode::Up);
         assert_eq!(popup_selected(&mut app), "skill  review");

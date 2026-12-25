@@ -14,6 +14,7 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::llm::Model;
+use crate::sandbox::Sandbox;
 
 /// Byte-identical static instructions sent at the top of every session's system prompt.
 pub const STATIC_PROMPT: &str = "\
@@ -41,6 +42,32 @@ A directory's AGENTS.md (or CLAUDE.md when there is no AGENTS.md) holds the proj
 - Reply in the language of the user's latest message, even though this prompt and most tool output are in English. Code, comments and commit messages follow the language the project already uses.
 - Be brief; replies render as Markdown in a terminal. Tool calls are shown collapsed, so don't paste whole files, diffs or logs: say what changed and the result, and quote the key lines of any error.
 - Refer to code as path:line.";
+
+/// What takes the place of [`NOT_A_SANDBOX`] and [`ASKED`] while the sandbox is on (docs/design/sandbox.md, section 6)
+const SANDBOX: &str = "\
+Commands and file tools reach this project, the temporary folder and tool caches. The rest of the user's home folder, \
+their keys and other projects are closed, and secrets are missing from the environment. Only the user can open them. A \
+refusal isn't a fault to fix: never copy, fake or guess what is behind it, and don't change code or tests to avoid it. \
+sudo can't run: give the user the command. Unless the user asked for it,";
+const NOT_A_SANDBOX: &str = "\
+The check is a short list of patterns, not a sandbox: don't rely on it to catch everything. Unless the user asked for \
+it,";
+const ASKED: &str = "push or publish, use sudo, or write outside the workspace stop";
+
+/// The system prompt while the sandbox is on. An agent's own instructions have none of the sentences it replaces
+pub fn with_sandbox(system: String) -> String {
+    if system.contains(NOT_A_SANDBOX) {
+        return system.replacen(NOT_A_SANDBOX, SANDBOX, 1).replacen(
+            ASKED,
+            "push or publish, or install globally stop",
+            1,
+        );
+    }
+    let (start, _) = SANDBOX.split_once(" sudo can't").unwrap_or((SANDBOX, ""));
+    format!(
+        "{start} If your task can't be done without something closed, say so in your report.\n\n{system}"
+    )
+}
 
 /// Total content budget across all injected root..cwd guidance files.
 const MAX_GUIDANCE_BYTES: usize = 32 * 1024;
@@ -567,7 +594,7 @@ fn parse_bash_version(stdout: &str) -> Option<String> {
 }
 
 fn detect_git(cwd: &Path) -> Option<GitInfo> {
-    let output = Command::new("git")
+    let output = Sandbox::quiet_command(cwd, "git")
         .args(["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"])
         .current_dir(cwd)
         .output()
@@ -576,7 +603,7 @@ fn detect_git(cwd: &Path) -> Option<GitInfo> {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let (root, branch) = parse_git_rev_parse(&stdout)?;
         let head = if branch == "HEAD" {
-            let sha = Command::new("git")
+            let sha = Sandbox::quiet_command(cwd, "git")
                 .args(["rev-parse", "--short", "HEAD"])
                 .current_dir(cwd)
                 .output()
@@ -594,7 +621,7 @@ fn detect_git(cwd: &Path) -> Option<GitInfo> {
 
     // Fresh `git init` with no commits yet: `HEAD` isn't a valid revision for `--abbrev-ref`,
     // so fall back to `--show-toplevel` plus `symbolic-ref --short HEAD`.
-    let top = Command::new("git")
+    let top = Sandbox::quiet_command(cwd, "git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)
         .output()
@@ -606,7 +633,7 @@ fn detect_git(cwd: &Path) -> Option<GitInfo> {
     if root.is_empty() {
         return None;
     }
-    let branch = Command::new("git")
+    let branch = Sandbox::quiet_command(cwd, "git")
         .args(["symbolic-ref", "--short", "HEAD"])
         .current_dir(cwd)
         .output()

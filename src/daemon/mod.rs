@@ -256,7 +256,8 @@ fn prepare(args: &DaemonArgs) -> Result<Option<Ready>, String> {
         warnings,
         carry: resumed.carry.take(),
         ..config
-    };
+    }
+    .sandboxed();
     let listener = match listener {
         Some(listener) => listener,
         None => files

@@ -450,12 +450,14 @@ async fn run_calls(calls: &[ToolCall], host: &Host, events: &Events) -> anyhow::
             emit(events, AgentEvent::ToolResult(result))?;
             continue;
         }
+        let plan = host.sandbox.plan();
         // Dry-run before approval so the user isn't prompted for an edit that is doomed to fail.
-        if let Some(result) = tools::check(call).await {
+        if let Some(result) = tools::check(call, &plan).await {
             emit(events, AgentEvent::ToolResult(result))?;
             continue;
         }
-        let risk = tools::risk(call, &host.root);
+        let blocked = tools::by_sandbox(call, &plan).is_some();
+        let risk = tools::risk_in_sandbox(call, &host.root, &plan).filter(|_| !blocked);
         if let Some(risk) = risk
             && !ask(events, call, risk.reason).await?
         {
@@ -507,16 +509,22 @@ async fn run_calls(calls: &[ToolCall], host: &Host, events: &Events) -> anyhow::
 async fn start_agent(call: &ToolCall, events: &Events) -> anyhow::Result<ToolResult> {
     emit(events, AgentEvent::ToolStart(call.id.clone()))?;
     let (reply, answer) = oneshot::channel();
-    let call = call.clone();
-    let call_id = call.id.clone();
-    emit(events, AgentEvent::StartAgent { call, reply })?;
+    let started = AgentEvent::StartAgent {
+        call: call.clone(),
+        reply,
+    };
+    emit(events, started)?;
     let answer = answer.await.map_err(|_| anyhow!("the session is closed"))?;
-    Ok(ToolResult {
-        call_id,
+    Ok(answered(call, answer))
+}
+
+fn answered(call: &ToolCall, answer: Result<String, String>) -> ToolResult {
+    ToolResult {
+        call_id: call.id.clone(),
         is_error: answer.is_err(),
         content: answer.unwrap_or_else(|error| format!("Error: {error}")),
         images: Vec::new(),
-    })
+    }
 }
 
 /// Ask the user whether to run this tool call. If the UI closes without answering, treat it as denied

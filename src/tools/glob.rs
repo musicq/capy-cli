@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::{empty_listing, listing_walk, parse_args, with_skipped};
 use crate::llm::ToolSpec;
+use crate::sandbox::Plan;
 
 const MAX_FILES: usize = 200;
 pub(super) const EMPTY: &str = "No files found.";
@@ -42,14 +43,15 @@ struct Args {
     hidden: bool,
 }
 
-pub async fn run(arguments: &Value) -> anyhow::Result<String> {
+pub async fn run(arguments: &Value, plan: &Plan) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
-    tokio::task::spawn_blocking(move || search(&args)).await?
+    let plan = plan.clone();
+    tokio::task::spawn_blocking(move || search(&args, &plan)).await?
 }
 
-fn search(args: &Args) -> anyhow::Result<String> {
+fn search(args: &Args, plan: &Plan) -> anyhow::Result<String> {
     let root = args.path.as_deref().unwrap_or(super::WORKSPACE_DIR);
-    let mut walker = listing_walk(root, args.hidden)?;
+    let mut walker = listing_walk(root, args.hidden, plan)?;
     // A leading slash anchors even a bare basename and makes leading ! and # literal.
     let pattern = args
         .pattern
@@ -115,6 +117,10 @@ fn format_files(mut files: Vec<(SystemTime, String)>, hidden: bool) -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    async fn run(args: &Value) -> anyhow::Result<String> {
+        super::run(args, &Plan::none()).await
+    }
 
     #[test]
     fn newest_first_then_by_path() {

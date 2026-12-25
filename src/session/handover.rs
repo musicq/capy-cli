@@ -15,6 +15,7 @@ use super::{
     ClosingReason, Command, CommandError, Envelope, ErrorCode, Event, Handle, Inbox, Level,
     Session, Show,
 };
+use crate::sandbox::Opening;
 
 /// What the next image can't read from the journal. It goes through a file that another version of capy reads: only
 /// add fields
@@ -27,6 +28,14 @@ pub struct Carry {
     pub efforts: BTreeMap<String, String>,
     /// The last approval id given out, so a late answer to an old approval never fits a new one
     pub last_approval: u64,
+    /// The sandbox was switched in this thread, and what is open in it. Also only for a thread without a message
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<Opening>,
+    /// What the model hasn't heard of the sandbox yet
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<String>,
     /// What the clients that come back should hear
     #[serde(skip)]
     pub announce: Option<Announce>,
@@ -98,6 +107,9 @@ pub(super) fn changes_something(command: &Command) -> bool {
             | Command::QueueTake { .. }
             | Command::TaskStop { .. }
             | Command::SetModel { .. }
+            | Command::AccessAllow { .. }
+            | Command::AccessClose { .. }
+            | Command::SandboxSet { .. }
             | Command::DaemonShutdown { .. }
     )
 }
@@ -154,6 +166,9 @@ impl Session {
                 .map(|((provider, id), effort)| (format!("{provider}/{id}"), effort.to_string()))
                 .collect(),
             last_approval: self.next_approval,
+            sandbox: self.sandbox.set_in_thread(),
+            open: self.open_in_thread(),
+            news: self.access.news.clone(),
             announce: None,
         }
     }
@@ -165,6 +180,13 @@ impl Session {
         {
             self.model = model;
         }
+        if self.thread.journal.is_none() {
+            self.sandbox.set(carry.sandbox);
+            for opening in carry.open {
+                self.sandbox.restore(opening);
+            }
+        }
+        self.access.news = carry.news;
         for (name, effort) in carry.efforts {
             let Some(model) = self.projector.find(&name) else {
                 continue;
@@ -330,7 +352,7 @@ mod tests {
             ]
             .into(),
             last_approval: 9,
-            announce: None,
+            ..Carry::default()
         });
         let session = Session::spawn(config, &tokio::runtime::Handle::current());
         let client = session.attach(screen()).await.unwrap();

@@ -6,6 +6,7 @@
 
 mod list;
 mod picker;
+mod sandbox_page;
 mod text_page;
 
 use std::ops::Range;
@@ -22,9 +23,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::messages::wrap;
 use super::pointer::Pointer;
 use super::theme::{ACCENT, ERROR, MODEL_LABEL, ON_ACCENT};
+use crate::sandbox::Opening;
 use crate::skills::truncate_description;
 pub use list::List;
 pub use picker::{Choice, KeyStatus, ModelRow, Picker, TaskRow, ThreadRow};
+pub use sandbox_page::SandboxPage;
 pub use text_page::TextPage;
 
 /// Show at most this many rows; longer lists scroll inside the palette
@@ -419,6 +422,7 @@ pub fn find(text: &str, needle: &str) -> Option<Range<usize>> {
 pub enum Page {
     Picker(Picker),
     Text(TextPage),
+    Sandbox(SandboxPage),
 }
 
 /// What a key or the mouse did to a page
@@ -433,6 +437,10 @@ pub enum PageAction {
     Copy(String),
     /// S on the page of this task
     Stop(u64),
+    /// D on what is open besides the project
+    CloseAccess(Opening),
+    /// Switch the sandbox on or off
+    Sandbox(bool),
 }
 
 impl Page {
@@ -440,6 +448,7 @@ impl Page {
         match self {
             Page::Picker(picker) => picker.handle_key(key),
             Page::Text(text) => text.handle_key(key),
+            Page::Sandbox(page) => page.handle_key(key),
         }
     }
 
@@ -447,6 +456,7 @@ impl Page {
         match self {
             Page::Picker(picker) => picker.handle_mouse(mouse),
             Page::Text(text) => text.handle_mouse(mouse),
+            Page::Sandbox(page) => page.handle_mouse(mouse),
         }
     }
 
@@ -469,6 +479,7 @@ impl Page {
         match self {
             Page::Picker(picker) => picker.contains(pos),
             Page::Text(text) => text.contains(pos) || text.is_dragging(),
+            Page::Sandbox(page) => page.contains(pos),
         }
     }
 
@@ -486,14 +497,15 @@ impl Page {
         match self {
             Page::Picker(picker) => picker.hide(),
             Page::Text(text) => text.hide(),
+            Page::Sandbox(page) => page.hide(),
         }
     }
 
     /// See MessageList
     pub fn next_tick(&self) -> Option<Duration> {
         match self {
-            Page::Picker(_) => None,
             Page::Text(text) => text.next_tick(),
+            _ => None,
         }
     }
 
@@ -509,6 +521,10 @@ impl Page {
             Page::Picker(picker) => picker.render(place, esc, buf),
             Page::Text(text) => {
                 text.render(place, esc, buf);
+                None
+            }
+            Page::Sandbox(page) => {
+                page.render(place, esc, buf);
                 None
             }
         }

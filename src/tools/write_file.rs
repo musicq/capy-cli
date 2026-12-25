@@ -1,11 +1,11 @@
 //! write_file: create a file or overwrite it completely. Asks first only when the file is outside the workspace.
 
-use anyhow::Context as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::parse_args;
 use crate::llm::ToolSpec;
+use crate::sandbox::Plan;
 
 pub fn spec() -> ToolSpec {
     ToolSpec {
@@ -31,18 +31,9 @@ struct Args {
     content: String,
 }
 
-pub async fn run(arguments: &Value) -> anyhow::Result<String> {
+pub async fn run(arguments: &Value, plan: &Plan) -> anyhow::Result<String> {
     let args: Args = parse_args(arguments)?;
-    if let Some(parent) = std::path::Path::new(&args.path).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("cannot create directory {}", parent.display()))?;
-    }
-    tokio::fs::write(&args.path, &args.content)
-        .await
-        .with_context(|| format!("cannot write {}", args.path))?;
+    super::write_file(&args.path, args.content.clone(), plan).await?;
     Ok(format!(
         "Wrote {} lines to {}",
         args.content.lines().count(),
@@ -74,6 +65,10 @@ pub fn preview(arguments: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn run(args: &Value) -> anyhow::Result<String> {
+        super::run(args, &Plan::none()).await
+    }
 
     #[tokio::test]
     async fn writes_and_creates_dirs() {

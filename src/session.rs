@@ -51,7 +51,8 @@ use crate::llm::{
     ToolCall, ToolResult, Until, Usage, UserContent,
 };
 use crate::prompt::SessionPrompt;
-use crate::skills::{self, SkillCatalog};
+use crate::sandbox::{Facts, Info, Opening, Sandbox, Until as OpenUntil};
+use crate::skills::{self, SkillCatalog, SkillSource};
 use crate::subagent::{Limits, Role, Step};
 use crate::tasks::{Change, StoppedBy, TaskInfo};
 use crate::thread::{
@@ -59,6 +60,7 @@ use crate::thread::{
     ThreadMeta, ThreadStarted, ThreadStore, TurnOutcome, journal::StoredToolResult,
 };
 use crate::tools;
+use access::Access;
 use agents::Child;
 use background::Background;
 use compaction::{Auto, Compacting, Gauge};
@@ -67,6 +69,7 @@ pub use project::Projector;
 use waiting::Waiting;
 pub use waiting::{WaitMode, WaitingMessage};
 
+mod access;
 mod agents;
 mod background;
 mod compaction;
@@ -129,6 +132,26 @@ pub enum Command {
     /// Answer the pending approval. Error `stale` if it was already answered or the turn ended
     #[serde(rename = "approval.answer")]
     ApprovalAnswer { approval_id: u64, allow: bool },
+    /// Open something for commands and file tools: a path, a group or `$NAME`. Works during a turn. Error `unsure`: ask
+    /// the user once more, and send it with `sure`
+    #[serde(rename = "access.allow")]
+    AccessAllow {
+        what: String,
+        #[serde(default)]
+        write: bool,
+        until: OpenUntil,
+        #[serde(default)]
+        sure: bool,
+    },
+    /// Close something again, as it is named in the snapshot's `sandbox.open`. Error `stale`: it isn't open
+    #[serde(rename = "access.close")]
+    AccessClose { what: String, until: OpenUntil },
+    /// What is open
+    #[serde(rename = "sandbox.get")]
+    SandboxGet,
+    /// Switch it on or off in this thread
+    #[serde(rename = "sandbox.set")]
+    SandboxSet { on: bool },
     /// Switch model and/or effort. `effort: None` keeps the model's current effort. With `save`, also remember the
     /// choice in config.toml for the next start. Errors: `busy`, `unknown_model`, `bad_effort`
     #[serde(rename = "thread.set_model")]
@@ -180,6 +203,10 @@ pub const METHODS: &[&str] = &[
     "task.stop",
     "turn.cancel",
     "approval.answer",
+    "access.allow",
+    "access.close",
+    "sandbox.get",
+    "sandbox.set",
     "thread.set_model",
     "models.list",
     "info.get",
@@ -233,6 +260,12 @@ pub struct TurnSend {
     /// This turn's limit on model requests (`capy -p --max-turns`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests: Option<u32>,
+    /// Open until this turn ends: `capy -p --allow`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<Opening>,
+    /// No sandbox for this turn
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_sandbox: bool,
 }
 
 fn yes() -> bool {
@@ -248,6 +281,8 @@ impl TurnSend {
             expand_skills: true,
             approval: None,
             max_requests: None,
+            open: Vec::new(),
+            no_sandbox: false,
         }
     }
 }
@@ -310,6 +345,15 @@ pub enum Response {
         markdown: String,
     },
     Status(HostStatus),
+    Sandbox {
+        sandbox: Info,
+        /// What `access.allow` opened, as people write it
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened: Option<Opening>,
+        /// How many MCP servers there are: the sandbox doesn't hold them
+        #[serde(default)]
+        mcp: usize,
+    },
     /// `daemon.upgrade` was accepted; it happens once the thread is idle
     Scheduled {
         scheduled: bool,
@@ -379,6 +423,8 @@ pub enum ErrorCode {
     /// The daemon is older than the client and doesn't have this method
     UnknownMethod,
     InvalidParams,
+    /// It would open more than the user may have meant. Ask, then send it with `sure`
+    Unsure,
     /// The request is over the protocol's line limit
     TooLarge,
     /// The session or the connection to it is gone
@@ -452,6 +498,9 @@ pub enum Event {
         /// Not from the user: capy tells the model how these background tasks ended
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tasks: Vec<u64>,
+        /// Not from the user either: capy tells the model what they opened
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_capy: bool,
     },
     /// A command runs in the background from here on
     TaskStarted {
@@ -511,6 +560,9 @@ pub enum Event {
         is_error: bool,
         summary: Option<String>,
         detail: Option<String>,
+        /// What the sandbox kept from it
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        closed: Vec<Refused>,
     },
     /// A usage delta for one model (totals are in the snapshot). A billed web call is `web_requests: 1`
     Usage {
@@ -534,6 +586,10 @@ pub enum Event {
     },
     ModelChanged {
         model: ModelInfo,
+    },
+    /// Something was opened or closed, or the sandbox switched
+    SandboxChanged {
+        sandbox: Info,
     },
     /// How full the model's context window is. After each reply, tool result, compaction and model switch
     Context(ContextInfo),
@@ -593,7 +649,7 @@ pub struct RunningTool {
 }
 
 /// A pending approval: the data of its `approval_requested`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalInfo {
     pub approval_id: u64,
     pub call_id: String,
@@ -661,6 +717,18 @@ pub struct Envelope {
     pub seq: Option<u64>,
     #[serde(flatten)]
     pub event: Event,
+}
+
+/// Something a call wanted and didn't get
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Refused {
+    /// A path, a group or `$NAME`, as people write it
+    pub what: String,
+    #[serde(default)]
+    pub write: bool,
+    /// Why the user can't open it either
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never: Option<String>,
 }
 
 /// A tool call as clients show it
@@ -785,6 +853,9 @@ pub struct Snapshot {
     /// None while there is no message, and from an older capy
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextInfo>,
+    /// None: from a capy without one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<Info>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1124,6 +1195,8 @@ pub struct Config {
     pub carry: Option<Carry>,
     /// On resume, the thread's model and effort win over `model` and `effort` (the TUI). `capy -p` picks its own
     pub thread_model: bool,
+    /// What commands and file tools can reach. None by default: hosts call [`Config::sandboxed`]
+    pub sandbox: Sandbox,
     /// It is a sub-agent's session
     pub role: Option<Role>,
     /// For the sub-agents it starts
@@ -1151,11 +1224,34 @@ impl Config {
             resume: None,
             carry: None,
             thread_model: true,
+            sandbox: Sandbox::none(),
             role: None,
             agent_limits: Limits::default(),
             #[cfg(test)]
             manual: None,
         }
+    }
+
+    /// With the sandbox of this thread's folder, from the environment
+    pub fn sandboxed(mut self) -> Self {
+        let Some(home) = crate::paths::Home::from_env() else {
+            return self;
+        };
+        let mut facts = Facts::from_env(&home, self.registry.key_names());
+        // Instructions that the user installed: the model has to read them
+        let skills = match &self.resume {
+            Some(resume) => {
+                let skills = resume.opened.started.skills.iter();
+                skills.map(|skill| skill.to_skill()).collect()
+            }
+            None => self.skills.skills().to_vec(),
+        };
+        let users = skills
+            .into_iter()
+            .filter(|s| matches!(s.source, SkillSource::User { .. }));
+        facts.tools.extend(users.map(|skill| skill.dir));
+        self.sandbox = Sandbox::new(self.prompt.workspace_root(), facts);
+        self
     }
 }
 
@@ -1204,6 +1300,9 @@ pub struct Session {
     sent: HashMap<String, u64>,
     waiting: Waiting,
     background: Background,
+    /// Shared with the commands and the sub-agents
+    sandbox: Sandbox,
+    access: Access,
     /// It is a sub-agent's session
     child: Option<Child>,
     agent_limits: Limits,
@@ -1358,6 +1457,7 @@ impl Session {
             resume,
             carry,
             thread_model,
+            sandbox,
             role,
             agent_limits,
             #[cfg(test)]
@@ -1396,6 +1496,8 @@ impl Session {
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(),
+                    sandbox,
+                    access: Access::default(),
                     child: role.map(Child::new),
                     agent_limits,
                     warnings: Vec::new(),
@@ -1464,6 +1566,8 @@ impl Session {
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(),
+                    sandbox,
+                    access: Access::default(),
                     child: role.map(Child::new),
                     agent_limits,
                     warnings: Vec::new(),
@@ -1486,6 +1590,7 @@ impl Session {
                 };
                 session.projector.saved = true;
                 session.keep_logs();
+                session.access.is_new = !started.sandbox;
                 if thread_model && let Some(warning) = session.restore_model(&totals) {
                     warnings.push(warning);
                     host_effort = true;
@@ -1519,6 +1624,7 @@ impl Session {
                         .waiting
                         .restore(record, journal_blobs(&session.thread));
                     session.background.restore(record);
+                    session.restore_access(record);
                     if let Some(event) = session.projector.project(record) {
                         session.fold(&event);
                         session.log.push(Arc::new(Envelope {
@@ -1538,6 +1644,10 @@ impl Session {
         if let Some(carry) = carry {
             session.take_over(carry);
         }
+        if session.child.is_none() {
+            session.sandbox.set_thread(&session.thread.id.to_string());
+        }
+        warnings.extend(session.sandbox_warnings());
         session.warnings = warnings;
         if let Some(notices) = notices {
             notices.attach(&inbox);
@@ -1596,6 +1706,7 @@ impl Session {
             queue: self.waiting.list(),
             tasks: self.background.tasks.list(),
             context: (!self.history.is_empty()).then(|| self.context()),
+            sandbox: self.sandbox.info(),
         }
     }
 
@@ -1869,6 +1980,15 @@ impl Session {
                 Ok(Response::Empty {})
             }
             Command::ApprovalAnswer { approval_id, allow } => self.answer(approval_id, allow),
+            Command::AccessAllow {
+                what,
+                write,
+                until,
+                sure,
+            } => self.allow(&what, write, until, sure),
+            Command::AccessClose { what, until } => self.close_access(what, until),
+            Command::SandboxGet => self.sandbox_reply(None),
+            Command::SandboxSet { on } => self.switch_sandbox(on),
             Command::SetModel {
                 model,
                 effort,
@@ -1928,6 +2048,7 @@ impl Session {
             return Err(CommandError::busy());
         }
         let (content, shown) = self.prepare(&send)?;
+        self.open_for_turn(&send.open, send.no_sandbox)?;
         // The thread comes into being with its first message
         self.ensure_thread();
         let turn = self.begin_turn(
@@ -2002,8 +2123,11 @@ impl Session {
         client_msg_id: Option<String>,
         waiting: Option<u64>,
         shown: &str,
-        content: Vec<UserContent>,
+        mut content: Vec<UserContent>,
     ) {
+        if let Some(news) = self.take_news() {
+            content.insert(0, UserContent::Text(news));
+        }
         // Every caller has just started a turn or is in one
         let turn = self.turns;
         self.background.heard_user();
@@ -2018,6 +2142,7 @@ impl Session {
                 content: Vec::new(),
                 waiting,
                 tasks: Vec::new(),
+                from_capy: false,
             },
             content,
         )
@@ -2081,6 +2206,7 @@ impl Session {
         if let Some(event) = self.projector.project(&first) {
             self.emit_seq(Some(0), event);
         }
+        self.record_openings();
     }
 
     /// Writing the thread failed: say so, and carry on with a journal that keeps nothing
@@ -2215,6 +2341,7 @@ impl Session {
             effort: effort.map(str::to_string),
             kind,
         });
+        self.sandbox_seen();
         turn
     }
 
@@ -2230,11 +2357,16 @@ impl Session {
         let Some(running) = &mut self.running else {
             return;
         };
+        let sandbox = match self.child {
+            Some(_) => self.sandbox.clone(),
+            None => self.sandbox.asking(access::whom(running.policy)),
+        };
         let host = tools::Host {
             root,
             tasks,
             kit,
             agent,
+            sandbox,
         };
         let (tx, events) = mpsc::unbounded_channel();
         running.events = events;
@@ -2660,6 +2792,7 @@ impl Session {
         if outcome == Outcome::Cancelled {
             self.hush_agents();
         }
+        self.access_ended();
         tracing::info!(
             "turn {} ended: {outcome:?} after {} requests",
             running.turn,

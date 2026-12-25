@@ -10,6 +10,7 @@ use crate::client::{Client, Update, embedded};
 use crate::llm::{self, scripted};
 use crate::proto::Hello;
 
+mod access;
 mod agents;
 mod auto;
 mod background;
@@ -188,6 +189,7 @@ fn a_turn_runs_tools_and_keeps_the_history() {
             client_msg_id: None,
             waiting: None,
             tasks: Vec::new(),
+            from_capy: false,
         }
     );
     let Event::Reply {
@@ -903,7 +905,7 @@ fn commands_and_events_have_the_protocol_shape() {
         parsed,
         Command::ApprovalAnswer {
             approval_id: 3,
-            allow: true
+            allow: true,
         }
     );
     assert_eq!(
