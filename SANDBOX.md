@@ -128,8 +128,8 @@ What else is different from macOS:
 - **What isn't there can't be opened for writing.** Make the folder first.
 - **Signing with gpg without bubblewrap** needs the line `lock-never` in
   `~/.gnupg/gpg.conf`, since gpg can't make its lock files.
-- **With bubblewrap**, what a command leaves running ends with the command. Use
-  a background command.
+- **With bubblewrap**, a command isn't over before everything that it started is,
+  also after `nohup server > log &`. Have capy start it as a background command.
 - **Programs installed with snap**, and those that need more rights than you
   have (`ping` on some systems), don't start.
 
