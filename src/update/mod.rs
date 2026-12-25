@@ -1307,7 +1307,8 @@ pub(crate) mod tests {
         assert_eq!(version_at(h, &exe), Some(new));
         assert_eq!(version_at(h, Path::new("/usr/bin/capy")), None);
         // The updater is at work: the note is lost, and that's all
-        let _lock = install::try_lock_for(h, Duration::ZERO).unwrap();
+        // (a program that another test starts just now may still have the last one)
+        let _lock = install::try_lock_for(h, Duration::from_secs(5)).unwrap();
         assert!(install::try_lock_for(h, Duration::ZERO).is_none());
     }
 
