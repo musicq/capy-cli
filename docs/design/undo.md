@@ -370,8 +370,8 @@ What `sandbox.md` leaves to this design, and how the two work together:
 - **What a command leaves running.** With Landlock and on macOS it goes on alone, and a file that it still writes stays:
   it changed after the command. With bubblewrap the command isn't over before all of that is, so it is all in the
   record.
-- **A folder with something closed in it.** With Landlock commands can't make anything directly in it. capy can, so an
-  undo brings back what a command deleted there.
+- **A folder with something closed in it.** With Landlock commands can't make or delete anything directly in it, only
+  change the files there. capy can, and an undo needs it: it writes a new file and renames it.
 - **What the user opened stays open** after an undo. It was their decision, and `/sandbox` shows it.
 - **`rm -rf` in the project still asks.** The record doesn't have ignored files, such as `.env` or a local database, and
   it can be switched off by its limits. It could go for files that are all in the record, later.
