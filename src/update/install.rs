@@ -356,20 +356,32 @@ async fn probe_blocking(exe: PathBuf, version: Version) -> anyhow::Result<()> {
 /// Run `<exe> --version` and expect `capy <version>`: catches a wrong architecture or a damaged file before
 /// anything points at it
 pub fn probe(exe: &Path, version: &Version) -> anyhow::Result<()> {
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .env("CAPY_NO_UPDATE", "1")
-        .spawn()
-        .with_context(|| {
-            format!(
-                "the new capy doesn't run on this machine ({})",
-                exe.display()
-            )
-        })?;
+        .env("CAPY_NO_UPDATE", "1");
     let deadline = Instant::now() + PROBE_TIMEOUT;
+    let mut child = loop {
+        match command.spawn() {
+            // Linux: a command that capy starts just now has the file open for writing too, until it is another program
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child => {
+                break child.with_context(|| {
+                    format!(
+                        "the new capy doesn't run on this machine ({})",
+                        exe.display()
+                    )
+                })?;
+            }
+        }
+    };
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -593,6 +605,22 @@ mod tests {
             asset: m.assets[TEST_TARGET].clone(),
             notes: None,
         }
+    }
+
+    #[test]
+    fn a_new_version_that_is_still_open_for_writing_gets_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("capy");
+        fs::write(&exe, "#!/bin/sh\necho capy 0.4.0\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = OpenOptions::new().append(true).open(&exe).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(writer);
+            });
+            probe(&exe, &Version::parse("0.4.0").unwrap()).unwrap();
+        });
     }
 
     #[test]
