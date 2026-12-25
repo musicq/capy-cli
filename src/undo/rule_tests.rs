@@ -215,7 +215,7 @@ impl Thread {
                 path: path(name),
                 before: before.map(|lines| state(lines)),
                 after: after.map(|lines| state(lines)),
-                mode: None,
+                ..Change::default()
             });
         }
         Step {
@@ -350,7 +350,7 @@ fn change(name: &str, before: Option<&[&str]>, after: Option<&[&str]>) -> Change
         path: path(name),
         before: before.map(|names| state(&lines(names))),
         after: after.map(|names| state(&lines(names))),
-        mode: None,
+        ..Change::default()
     }
 }
 
@@ -445,4 +445,77 @@ fn a_step_without_an_end_leaves_its_file() {
     // It never began to write
     let now: &[(&str, &[&str])] = &[("a.rs", &["one"]), ("b.rs", &["two"])];
     assert_eq!(plan(&steps, &mut files(now, &steps, &[])).stay, []);
+}
+
+#[test]
+fn files_that_only_went_through_a_command_stay() {
+    let moved_in = Change {
+        came: true,
+        ..change("notes", None, Some(&["mine"]))
+    };
+    let steps = [
+        step(&[moved_in, change("new", None, Some(&["capys"]))]),
+        // And somewhere else then
+        step(&[
+            change("notes", Some(&["mine"]), None),
+            change("more", None, Some(&["mine", "capys too"])),
+        ]),
+    ];
+    let now: &[(&str, &[&str])] = &[("more", &["mine", "capys too"]), ("new", &["capys"])];
+    let plan = plan(&steps, &mut files(now, &steps, &[]));
+    assert_eq!(plan.back.len(), 1);
+    assert_eq!(plan.back[0].path, path("new"));
+    let expected = ("more".into(), "has text of yours from notes".into());
+    assert_eq!(stays(&plan), [expected]);
+}
+
+#[test]
+fn a_file_starts_again_where_git_brought_it() {
+    let by_git = Change {
+        by_git: true,
+        ..change("a", Some(&["one", "capys"]), Some(&["other"]))
+    };
+    let mut switch = step(&[by_git]);
+    switch.branch = Some("other".into());
+    let edit = step(&[change("a", Some(&["one"]), Some(&["one", "capys"]))]);
+    let steps = [edit, switch.clone()];
+    let after = plan(&steps, &mut files(&[("a", &["other"])], &steps, &[]));
+    assert_eq!(after.back, []);
+    assert_eq!(
+        stays(&after),
+        [("a".into(), "git moved it to other".into())]
+    );
+    // Edited there: it goes back to what the branch has
+    let edit = step(&[change("a", Some(&["other"]), Some(&["other", "more"]))]);
+    let steps = [steps[0].clone(), switch, edit];
+    let now: &[(&str, &[&str])] = &[("a", &["other", "more"])];
+    let after = plan(&steps, &mut files(now, &steps, &[]));
+    assert_eq!(after.stay, []);
+    assert_eq!(after.back[0].to, Some(state(&lines(&["other"]))));
+}
+
+#[test]
+fn what_changed_while_a_task_ran_is_named_if_the_task_goes() {
+    let mut meanwhile = step(&[
+        change("a", Some(&["one"]), Some(&["one", "task"])),
+        change("log", None, Some(&["task"])),
+    ]);
+    let mut outside = Outside {
+        ran: "task 1".into(),
+        named: true,
+    };
+    meanwhile.outside = Some(outside.clone());
+    let edit = step(&[change("a", Some(&["zero"]), Some(&["one"]))]);
+    let steps = [edit.clone(), meanwhile.clone()];
+    let now: &[(&str, &[&str])] = &[("a", &["one", "task"]), ("log", &["task"])];
+    let why = "changed while task 1 ran".to_string();
+    let after = plan(&steps, &mut files(now, &steps, &[]));
+    let expected = [("a".into(), why.clone()), ("log".into(), why.clone())];
+    assert_eq!((after.back.len(), stays(&after)), (0, expected.to_vec()));
+    // One from before goes on, and only explains
+    outside.named = false;
+    meanwhile.outside = Some(outside);
+    let steps = [edit, meanwhile];
+    let after = plan(&steps, &mut files(now, &steps, &[]));
+    assert_eq!(stays(&after), [("a".into(), why)]);
 }

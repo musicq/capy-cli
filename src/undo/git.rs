@@ -1,0 +1,442 @@
+//! Running git for the record: with a time limit, without any setting that could change bytes or run a program, and with
+//! nothing of the user's `GIT_…` variables.
+
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::io::{self, BufReader, Read, Write as _};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process_group};
+
+/// The longest that reading one content may take
+const READ: Duration = super::recorder::patience(10);
+
+/// How long something may take
+#[derive(Debug, Clone)]
+pub struct Until {
+    at: Instant,
+    /// Nobody wants to know any more
+    given_up: Arc<AtomicBool>,
+}
+
+impl Until {
+    pub fn within(time: Duration) -> Self {
+        Self::unless(time, &Arc::default())
+    }
+
+    /// The same, but it is over as soon as this is set
+    pub fn unless(time: Duration, given_up: &Arc<AtomicBool>) -> Self {
+        Self {
+            at: Instant::now() + time,
+            given_up: given_up.clone(),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.given_up.load(Ordering::Relaxed) || Instant::now() >= self.at
+    }
+}
+
+/// How often to look at that
+const LOOK: Duration = Duration::from_millis(50);
+
+/// Why git gave no answer
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    NotInstalled,
+    Slow,
+    /// More files than anybody wants to record
+    TooLarge,
+    Failed(String),
+}
+
+impl Problem {
+    /// For the user, after "what they changed stays:"
+    pub fn text(&self) -> &'static str {
+        match self {
+            Problem::NotInstalled => "git isn't installed",
+            Problem::Slow => "recording it took too long",
+            Problem::TooLarge => "this folder is too large",
+            Problem::Failed(_) => "git couldn't record it",
+        }
+    }
+}
+
+/// git, without anything from capy's environment that would send it somewhere else
+fn plain() -> Command {
+    let mut git = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.as_bytes().starts_with(b"GIT_") {
+            git.env_remove(name);
+        }
+    }
+    git.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // A clone that has only a part of the objects would load the others from the network
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C");
+    for setting in [
+        // A program of the project's
+        "core.fsmonitor=false",
+        "core.hooksPath=/dev/null",
+    ] {
+        git.arg("-c").arg(setting);
+    }
+    git
+}
+
+/// git as the project has it, for questions only
+pub fn in_project(dir: &Path) -> Command {
+    let mut git = plain();
+    git.current_dir(dir);
+    git
+}
+
+/// The user's repository around a folder
+#[derive(Debug, Clone, PartialEq)]
+pub struct Project {
+    pub top: PathBuf,
+    /// Where its objects are, if they are named like ours
+    pub objects: Option<PathBuf>,
+    pub index: PathBuf,
+    /// The log of HEAD
+    pub log: PathBuf,
+    pub exclude: PathBuf,
+    /// Its own setting of `core.excludesFile`
+    pub excludes_file: Option<OsString>,
+}
+
+impl Project {
+    /// None: there is no repository, or none that git wants to work with
+    pub fn find(root: &Path, until: &Until) -> Result<Option<Self>, Problem> {
+        let mut ask = in_project(root);
+        ask.args(["rev-parse", "--show-toplevel", "--git-common-dir"]);
+        for path in ["index", "logs/HEAD", "info/exclude"] {
+            ask.args(["--git-path", path]);
+        }
+        ask.arg("--show-object-format");
+        let answer = match output(ask, None, until) {
+            Ok(answer) => answer,
+            // This isn't a repository. Or git is there and doesn't work, as on a Mac without the developer tools
+            Err(Problem::Failed(_)) => {
+                output(version(), None, until).map_err(|problem| match problem {
+                    Problem::Failed(_) => Problem::NotInstalled,
+                    problem => problem,
+                })?;
+                return Ok(None);
+            }
+            Err(problem) => return Err(problem),
+        };
+        let lines: Vec<&[u8]> = answer.trim_ascii_end().split(|b| *b == b'\n').collect();
+        let [top, common, index, log, exclude, format] = lines[..] else {
+            // A line break in the path
+            return Ok(None);
+        };
+        let path = |bytes: &[u8]| root.join(OsString::from_vec(bytes.to_vec()));
+        let mut ask = in_project(root);
+        ask.args(["config", "--type=path", "--get", "core.excludesFile"]);
+        let excludes_file = output(ask, None, until).ok();
+        let excludes_file = excludes_file.map(|name| name.trim_ascii_end().to_vec());
+        Ok(Some(Self {
+            top: path(top),
+            // An older git doesn't know the question, nor the other format
+            objects: (format != b"sha256").then(|| path(common).join("objects")),
+            index: path(index),
+            log: path(log),
+            exclude: path(exclude),
+            excludes_file: excludes_file
+                .filter(|name| !name.is_empty())
+                .map(OsString::from_vec),
+        }))
+    }
+}
+
+fn version() -> Command {
+    let mut git = plain();
+    git.arg("version");
+    git
+}
+
+/// git on a folder of capy's own (`dir`), with the files of the project (`top`)
+#[derive(Debug, Clone)]
+pub struct Own {
+    pub dir: PathBuf,
+    pub top: PathBuf,
+    pub project: Option<Project>,
+}
+
+impl Own {
+    pub fn git(&self) -> Command {
+        let mut git = plain();
+        git.current_dir(&self.top)
+            .env("GIT_DIR", &self.dir)
+            .env("GIT_WORK_TREE", &self.top)
+            .env("GIT_INDEX_FILE", self.dir.join("index"));
+        for setting in [
+            "core.autocrlf=false",
+            "core.safecrlf=false",
+            "core.fileMode=true",
+            "core.symlinks=true",
+            "core.trustctime=true",
+            "core.checkStat=default",
+            "core.untrackedCache=false",
+            "core.splitIndex=false",
+            "core.precomposeUnicode=false",
+            "core.sparseCheckout=false",
+            "index.sparse=false",
+            // What has to be safe is written once more by capy itself
+            "core.fsync=none",
+            "core.looseCompression=1",
+        ] {
+            git.arg("-c").arg(setting);
+        }
+        let excludes = self.project.as_ref();
+        if let Some(file) = excludes.and_then(|project| project.excludes_file.as_ref()) {
+            let mut setting = OsString::from("core.excludesFile=");
+            setting.push(file);
+            git.arg("-c").arg(setting);
+        }
+        git
+    }
+
+    /// The same, and it finds the project's objects too. Not for writing contents: the project can drop its own any time
+    pub fn git_with_project(&self) -> Command {
+        let mut git = self.git();
+        let project = self.project.as_ref();
+        if let Some(objects) = project.and_then(|project| project.objects.as_ref()) {
+            git.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", quoted(objects));
+        }
+        git
+    }
+}
+
+/// For a variable that holds a list of paths with `:` between them
+fn quoted(path: &Path) -> OsString {
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.contains(&b':') && !bytes.starts_with(b"\"") {
+        return path.into();
+    }
+    let mut quoted = vec![b'"'];
+    for byte in bytes {
+        if matches!(byte, b'"' | b'\\') {
+            quoted.push(b'\\');
+        }
+        quoted.push(*byte);
+    }
+    quoted.push(b'"');
+    OsString::from_vec(quoted)
+}
+
+fn spawn(git: &mut Command) -> Result<Child, Problem> {
+    git.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    git.spawn().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Problem::NotInstalled,
+        _ => Problem::Failed(e.to_string()),
+    })
+}
+
+/// Until it is dropped. Then nothing of it is left
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Not waited for yet, so the number is still its own
+        if matches!(self.0.try_wait(), Ok(None))
+            && let Some(group) = Pid::from_raw(self.0.id() as i32)
+        {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+        let _ = self.0.wait();
+    }
+}
+
+/// What it prints, if it succeeds in time
+pub fn output(mut git: Command, input: Option<&[u8]>, until: &Until) -> Result<Vec<u8>, Problem> {
+    let mut running = Running(spawn(&mut git)?);
+    let mut stdin = running.0.stdin.take().expect("piped");
+    let mut stdout = running.0.stdout.take().expect("piped");
+    let stderr = running.0.stderr.take().expect("piped");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // It may not want all of it
+            let _ = stdin.write_all(input.unwrap_or_default());
+        });
+        let errors = scope.spawn(move || {
+            let mut text = Vec::new();
+            let mut stderr = stderr;
+            let _ = stderr.by_ref().take(4096).read_to_end(&mut text);
+            let _ = io::copy(&mut stderr, &mut io::sink());
+            text
+        });
+        let (done, is_done) = channel();
+        scope.spawn(move || {
+            let mut text = Vec::new();
+            let read = stdout.read_to_end(&mut text);
+            let _ = done.send(read.map(|_| text));
+        });
+        let text = loop {
+            match is_done.recv_timeout(LOOK) {
+                Err(RecvTimeoutError::Timeout) if !until.is_over() => {}
+                text => break text,
+            }
+        };
+        if text.is_err() || until.is_over() {
+            // The threads end with it
+            drop(running);
+            return Err(Problem::Slow);
+        }
+        let status = loop {
+            match running.0.try_wait() {
+                Ok(None) if !until.is_over() => std::thread::sleep(Duration::from_millis(1)),
+                Ok(status) => break status,
+                Err(e) => return Err(Problem::Failed(e.to_string())),
+            }
+        };
+        drop(running);
+        let errors = errors.join().unwrap_or_default();
+        match (status, text) {
+            (None, _) => Err(Problem::Slow),
+            (Some(status), Ok(Ok(text))) if status.success() => Ok(text),
+            (Some(status), _) => {
+                let errors = String::from_utf8_lossy(&errors);
+                Err(Problem::Failed(format!("{status}: {}", errors.trim())))
+            }
+        }
+    })
+}
+
+/// Reads contents out of git, with one process for many of them
+pub struct Blobs {
+    own: Own,
+    batch: RefCell<Option<Batch>>,
+}
+
+struct Batch {
+    ask: ChildStdin,
+    answers: Receiver<Option<Vec<u8>>>,
+    // Last, so that it goes when nobody writes to it any more
+    _running: Running,
+}
+
+impl Blobs {
+    pub fn new(own: Own) -> Self {
+        Self {
+            own,
+            batch: RefCell::default(),
+        }
+    }
+
+    pub fn get(&self, id: &str) -> io::Result<Vec<u8>> {
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "git doesn't have it");
+        let mut batch = self.batch.borrow_mut();
+        if batch.is_none() {
+            *batch = Batch::start(&self.own).ok();
+        }
+        let running = batch.as_mut().ok_or_else(missing)?;
+        let answer = running
+            .ask
+            .write_all(format!("{id}\n").as_bytes())
+            .map_err(|_| RecvTimeoutError::Disconnected)
+            .and_then(|()| running.answers.recv_timeout(READ));
+        match answer {
+            Ok(content) => content.ok_or_else(missing),
+            Err(_) => {
+                *batch = None;
+                Err(io::Error::other("git gave no answer"))
+            }
+        }
+    }
+
+    /// Until the next question
+    pub fn rest(&self) {
+        self.batch.take();
+    }
+}
+
+impl Batch {
+    fn start(own: &Own) -> Result<Self, Problem> {
+        let mut git = own.git_with_project();
+        git.args(["cat-file", "--batch"]);
+        let mut running = Running(spawn(&mut git)?);
+        // Nobody reads what it complains about
+        drop(running.0.stderr.take());
+        let ask = running.0.stdin.take().expect("piped");
+        let mut stdout = BufReader::new(running.0.stdout.take().expect("piped"));
+        let (tell, answers) = sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok(answer) = answer(&mut stdout) {
+                if tell.send(answer).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Self {
+            ask,
+            answers,
+            _running: running,
+        })
+    }
+}
+
+/// `<id> blob <size>`, the content and a line break. Or `<id> missing`
+fn answer(from: &mut impl io::BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut head = Vec::new();
+    if from.read_until(b'\n', &mut head)? == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut words = head.split_whitespace().skip(1);
+    let kind = words.next();
+    let Some(size) = words.next().and_then(|size| size.parse::<usize>().ok()) else {
+        return Ok(None);
+    };
+    let mut content = vec![0; size + 1];
+    from.read_exact(&mut content)?;
+    content.pop();
+    Ok((kind == Some("blob")).then_some(content))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_in_a_list_is_quoted_when_it_has_to_be() {
+        assert_eq!(quoted(Path::new("/a b/c")), "/a b/c");
+        assert_eq!(quoted(Path::new("/a:b\"c")), "\"/a:b\\\"c\"");
+    }
+
+    #[test]
+    fn a_slow_program_is_stopped() {
+        let mut slow = Command::new("bash");
+        slow.args(["-c", "sleep 600 & sleep 600"]);
+        let since = Instant::now();
+        let answer = output(slow, None, &Until::within(Duration::from_millis(50)));
+        assert_eq!(answer, Err(Problem::Slow));
+        // Otherwise it would have waited for the sleeps, which hold the pipe
+        assert!(since.elapsed() < Duration::from_secs(300));
+    }
+
+    #[test]
+    fn a_missing_git_and_a_failing_one_are_told_apart() {
+        let until = &Until::within(Duration::from_secs(60));
+        let missing = Command::new("no-such-git-here");
+        assert_eq!(output(missing, None, until), Err(Problem::NotInstalled));
+        let mut failing = Command::new("bash");
+        failing.args(["-c", "echo out; echo why >&2; exit 3"]);
+        let Err(Problem::Failed(text)) = output(failing, None, until) else {
+            panic!()
+        };
+        assert!(text.ends_with("why"), "{text}");
+    }
+}

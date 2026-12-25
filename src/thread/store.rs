@@ -21,6 +21,9 @@ use crate::llm::{Message, ToolResult};
 use crate::paths::{self, Home};
 
 /// Default for `[threads] keep_days`
+/// How long files can be brought back after a thread was last used
+const KEEP_UNDO: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 pub const DEFAULT_KEEP_DAYS: u32 = 90;
 
 /// How long `lock` keeps trying before it reports the thread as taken. A listing probes locks for a moment
@@ -613,6 +616,7 @@ impl ThreadStore {
     /// caller's own included). `keep_days = 0` keeps everything.
     pub fn prune(&self, keep_days: u32, now: SystemTime) -> Result<PruneReport, Error> {
         let mut report = PruneReport::default();
+        self.prune_undo(now)?;
         if keep_days == 0 {
             return Ok(report);
         }
@@ -635,6 +639,24 @@ impl ThreadStore {
             }
         }
         Ok(report)
+    }
+
+    /// What `/undo` needs is large, so it goes earlier than the thread
+    fn prune_undo(&self, now: SystemTime) -> Result<(), Error> {
+        let cutoff = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let cutoff = cutoff.saturating_sub(KEEP_UNDO).as_millis() as u64;
+        for id in self.ids()? {
+            let dir = self.home.undo_dir(id);
+            if !dir.exists() || self.last_activity_ms(id) >= cutoff {
+                continue;
+            }
+            match self.lock(id) {
+                Ok(_lock) => fs::remove_dir_all(dir)?,
+                Err(Error::Locked(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Thread directories with a valid id as their name, oldest first. Anything else in `threads/` is left alone.

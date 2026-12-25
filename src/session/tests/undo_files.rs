@@ -7,6 +7,7 @@ use super::background::says;
 use super::waiting::Gate;
 use super::*;
 use crate::session::undo::How;
+use crate::tasks::TaskState;
 use crate::thread::RecordBody;
 use crate::undo::disk::TEMP;
 
@@ -419,4 +420,252 @@ fn the_record_is_there_before_the_file_changes() {
     let contents = p.store.home().undo_dir(id).join("files");
     let id = steps[0].files[0].before.as_ref().unwrap().id().unwrap();
     assert!(contents.join(id).is_file());
+}
+
+// Commands
+
+pub(super) fn bash(command: &str) -> serde_json::Value {
+    call("bash", json!({"command": command}))
+}
+
+impl Project {
+    pub fn git(&self, args: &[&str]) {
+        crate::undo::store_tests::git(&self.root, args);
+    }
+
+    pub fn with_git() -> Self {
+        let p = Self::new();
+        p.git(&["init", "-q"]);
+        p.put("a", "a\n");
+        p.put(".gitignore", ".env\ntarget/\n");
+        p.git(&["add", "-A"]);
+        p.git(&["commit", "-qm", "first"]);
+        p
+    }
+
+    fn whole(&self) -> Vec<(String, Option<String>)> {
+        let names = ["a", "b", "new", "moved", "deep/er/file", ".env", "mine"];
+        let whole = names.map(|name| (name.to_string(), self.text(name)));
+        whole.to_vec()
+    }
+}
+
+#[test]
+fn what_commands_did_goes_back_and_forth() {
+    // With git, and without
+    for p in [Project::with_git(), Project::new()] {
+        p.put("a", "a\nmine, in no commit\n");
+        p.put("b", "b\n");
+        p.put(".env", "KEY=1\n");
+        let before = p.whole();
+        let (mut h, model) = p.start(&[
+            reply(&[
+                bash("echo more >> a; mkdir -p deep/er; echo x > deep/er/file"),
+                p.edit("a", "more", "even more"),
+            ]),
+            reply(&[bash("mv b moved; echo new > new; echo KEY=22 > .env")]),
+            says("Done."),
+        ]);
+        h.say("go");
+        let after = p.whole();
+        p.put("mine", "mine\n");
+        let preview = h.preview();
+        let paths: Vec<_> = files(&preview);
+        let has_git = p.path(".git").exists();
+        let mut expected = vec![
+            ("a", How::Back),
+            ("b", How::Returns),
+            ("deep/er/file", How::Gone),
+            ("moved", How::Gone),
+            ("new", How::Gone),
+        ];
+        if !has_git {
+            // Nothing says that this isn't to be recorded
+            expected.insert(0, (".env", How::Back));
+        }
+        assert_eq!(paths, expected);
+        let env = preview.ignored.iter().map(|file| file.path.as_str());
+        assert_eq!(env.collect::<Vec<_>>(), [".env"][usize::from(!has_git)..]);
+        assert_eq!(preview.unrecorded, None);
+        assert!(preview.unchecked);
+        // If capy was still looking when it was saved
+        assert!(preview.stays.iter().all(|file| file.path == "mine"));
+        let moved = preview.files.iter().find(|file| file.path == "moved");
+        let ran = "mv b moved; echo new > new; echo KEY=22 > .env";
+        assert_eq!(moved.unwrap().ran.as_deref(), Some(ran));
+
+        h.undo();
+        let mut expected = before.clone();
+        expected[6].1 = Some("mine\n".into());
+        if has_git {
+            expected[5].1 = Some("KEY=22\n".into());
+        }
+        assert_eq!(p.whole(), expected);
+        assert!(!p.path("deep").exists());
+        let id = p.id();
+        h.close();
+        let mut h = p.reopen(model, id);
+        h.redo();
+        let mut expected = after;
+        expected[6].1 = Some("mine\n".into());
+        assert_eq!(p.whole(), expected);
+        assert!(p.is_tidy());
+    }
+}
+
+#[test]
+fn an_edit_by_hand_during_a_command_is_named_and_comes_back_with_redo() {
+    let p = Project::with_git();
+    let gate = Gate::new();
+    let wait = format!(
+        "touch started; until [ -e '{}' ]; do sleep 0.02; done",
+        gate.path().display()
+    );
+    let (mut h, _) = p.start(&[reply(&[bash(&wait)]), says("Done.")]);
+    h.send("go").unwrap();
+    crate::shell::tests::eventually("it runs", || p.path("started").exists());
+    p.put("a", "a\nmine\n");
+    gate.open();
+    h.turn();
+    let preview = h.preview();
+    let a = preview.files.iter().find(|file| file.path == "a").unwrap();
+    assert!(a.ran.as_ref().unwrap().starts_with("touch started"));
+    h.undo();
+    assert_eq!(p.text("a").as_deref(), Some("a\n"));
+    h.redo();
+    assert_eq!(p.text("a").as_deref(), Some("a\nmine\n"));
+}
+
+#[test]
+fn a_commit_stays_and_a_switched_branch_too() {
+    let p = Project::with_git();
+    p.git(&["branch", "other"]);
+    let commit =
+        "git -c user.name=A -c user.email=a@b.c -c commit.gpgSign=false commit -qam 'Say more'";
+    let (mut h, _) = p.start(&[
+        reply(&[bash(&format!("echo more >> a; {commit}"))]),
+        says("Done."),
+        reply(&[bash("echo x > new; git switch -q other")]),
+        says("Done."),
+    ]);
+    h.say("commit");
+    let preview = h.preview();
+    assert_eq!(files(&preview), [("a", How::Back)]);
+    assert_eq!(preview.commits.len(), 1);
+    assert_eq!(preview.commits[0].title, "Say more");
+    assert_eq!(preview.branch, None);
+    h.say("switch");
+    let preview = h.preview();
+    assert_eq!(files(&preview), [("new", How::Gone)]);
+    assert_eq!(preview.branch, Some(("main".into(), "other".into())));
+    assert_eq!(p.text("a").as_deref(), Some("a\n"));
+    h.undo();
+    // The first one was committed, and git took it away from here
+    let preview = h.preview();
+    assert_eq!(files(&preview), []);
+    assert_eq!(stays(&preview), [("a", "git moved it to other")]);
+    h.undo();
+    assert_eq!(p.text("a").as_deref(), Some("a\n"));
+}
+
+#[test]
+fn a_command_that_was_stopped_is_recorded_when_it_is_gone() {
+    let p = Project::with_git();
+    // It writes until the last moment
+    let command = "touch started; while true; do echo x >> new; done";
+    let (mut h, _) = p.start(&[reply(&[bash(command)]), says("Done.")]);
+    h.send("go").unwrap();
+    crate::shell::tests::eventually("it runs", || p.text("new").is_some());
+    h.client.blocking(Command::TurnCancel).unwrap();
+    h.undo();
+    assert_eq!((p.text("new"), p.text("started")), (None, None));
+}
+
+#[test]
+fn what_a_background_task_changed_stays_and_is_named() {
+    let p = Project::with_git();
+    let gate = Gate::new();
+    let command = format!(
+        "until [ -e '{}' ]; do sleep 0.02; done; echo task >> a; echo task > new; sleep 600",
+        gate.path().display()
+    );
+    let lines = [
+        reply(&[call(
+            "bash",
+            json!({"command": command, "background": true}),
+        )]),
+        reply(&[p.edit("a", "a", "capy")]),
+        says("It runs."),
+    ];
+    let model = leak(scripted::model(&script(&lines)).unwrap());
+    let mut config = p.config(model);
+    // Without anybody to ask there are no background tasks
+    config.approval = ApprovalPolicy::Ask;
+    let mut h = Harness::new(config);
+    h.say("go");
+    gate.open();
+    crate::shell::tests::eventually("it wrote", || p.text("new").is_some());
+    let preview = h.preview();
+    assert_eq!(files(&preview), []);
+    let expected = [
+        ("a", "changed while task 1 ran"),
+        ("new", "changed while task 1 ran"),
+    ];
+    assert_eq!(stays(&preview), expected);
+    assert_eq!(preview.tasks.len(), 1);
+    h.undo();
+    assert_eq!(p.text("a").as_deref(), Some("capy\ntask\n"));
+    assert!(
+        h.tasks()
+            .iter()
+            .all(|task| task.state != TaskState::Running)
+    );
+}
+
+#[test]
+fn a_command_that_capy_didnt_see_the_end_of() {
+    let p = Project::with_git();
+    let (mut h, model) = p.start(&[reply(&[bash("echo x >> a; echo x > new")]), says("Done.")]);
+    h.say("go");
+    let id = p.id();
+    h.close();
+    let file = p.store.home().journal_file(id);
+    let whole = fs::read_to_string(&file).unwrap();
+    let ended = |line: &&str| !(line.contains("file_step") && line.contains("\"done\":true"));
+    let cut: String = whole.split_inclusive('\n').filter(ended).collect();
+    assert_ne!(cut, whole);
+    fs::write(&file, cut).unwrap();
+    let h = p.reopen(model, id);
+    let why = "capy stopped while it was changed";
+    assert_eq!(stays(&h.preview()), [("a", why), ("new", why)]);
+    h.close();
+    // What the user does afterwards has nothing to do with it
+    p.put("later", "mine\n");
+    let mut h = p.reopen(model, id);
+    assert_eq!(stays(&h.preview()), [("a", why), ("new", why)]);
+    h.undo();
+    assert_eq!(p.text("new").as_deref(), Some("x\n"));
+}
+
+#[test]
+fn a_folder_that_isnt_recorded_says_so() {
+    let p = Project::new();
+    p.put("a", "old\n");
+    // capy's own folder is in the project
+    let store = ThreadStore::new(Home::new(p.path("capy")));
+    let p = Project { store, ..p };
+    let (mut h, _) = p.start(&[
+        reply(&[bash("echo x > new"), p.write("a", "new\n")]),
+        says("Done."),
+    ]);
+    h.say("go");
+    let preview = h.preview();
+    let unrecorded = preview.unrecorded.clone().unwrap();
+    assert_eq!(unrecorded.count, 1);
+    assert_eq!(unrecorded.why, "capy's own folder is in this one");
+    // File tools don't need it
+    assert_eq!(files(&preview), [("a", How::Back)]);
+    h.undo();
+    assert_eq!(p.text("a").as_deref(), Some("old\n"));
+    assert!(p.text("new").is_some());
 }

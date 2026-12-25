@@ -55,13 +55,15 @@ struct Thread {
     /// Who, and the files before and after
     log: Vec<(char, World, World)>,
     turns: Vec<(usize, usize)>,
+    /// Files that were changed by hand right after a command
+    at_once: BTreeSet<String>,
 }
 
 impl Thread {
     fn new(seed: u64, dir: &Path) -> Self {
         let root = dir.canonicalize().unwrap().join("project");
         fs::create_dir_all(&root).unwrap();
-        let (recorder, records) = Recorder::new(&dir.join("undo"), &root);
+        let (recorder, records) = Recorder::new(&dir.join("undo"), &root, &dir.join("capy"));
         let mut thread = Self {
             dice: Dice::new(seed),
             root,
@@ -71,6 +73,7 @@ impl Thread {
             done: Vec::new(),
             log: Vec::new(),
             turns: Vec::new(),
+            at_once: BTreeSet::new(),
         };
         for i in 0..10 {
             let folder = ["", "d0/", "d1/", "d2/e/"][i % 4];
@@ -186,10 +189,41 @@ impl Thread {
             return;
         }
         assert!(news.step.done);
+        assert_eq!(news.step.unknown, None);
         self.done.push(Step {
             files: news.step.files,
+            more: news.step.more,
+            ran: news.step.ran,
             ..Step::default()
         });
+    }
+
+    /// A command that changes some files, in any way
+    async fn command(&mut self) {
+        let before = world(&self.root);
+        let steps = self.steps.clone();
+        let begin = steps.begin_command("call", "a command", Box::new(|| true));
+        let open = tokio::join!(begin, async {
+            let news = self.records.recv().await.unwrap();
+            self.take(news);
+        });
+        for _ in 0..self.dice.some(4) {
+            self.any_edit('C');
+        }
+        open.0.expect("a step").end();
+        let after = world(&self.root);
+        self.log.push(('C', before, after));
+        if self.dice.chance(20) {
+            // At once, while capy still looks. The clock of the disk may be a little behind
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.logged('H', |thread| {
+                let (name, text) = thread.new_text('H');
+                thread.write(&name, &text);
+                // Nobody can tell whether the command had changed it too
+                thread.at_once.insert(name);
+            });
+        }
+        self.record().await;
     }
 
     async fn file_tool(&mut self) {
@@ -261,6 +295,9 @@ impl Thread {
             if matches!(why, Some((_, Why::TextFrom(_) | Why::InTheWay))) {
                 continue;
             }
+            if matches!(why, Some((_, Why::Changed))) && self.at_once.contains(name) {
+                continue;
+            }
             assert_eq!(why, None, "{name}: {plan:#?}");
             match capys[0].1 {
                 Some(file) => expected.insert(name.clone(), file.clone()),
@@ -286,7 +323,10 @@ async fn run(seed: u64) -> bool {
             if thread.dice.chance(35) {
                 thread.logged('H', |thread| thread.any_edit('H'));
             }
-            thread.file_tool().await;
+            match thread.dice.chance(50) {
+                true => thread.command().await,
+                false => thread.file_tool().await,
+            }
         }
         for _ in 0..thread.dice.below(3) {
             thread.logged('H', |thread| thread.any_edit('H'));
@@ -310,13 +350,25 @@ async fn run(seed: u64) -> bool {
 }
 
 /// `CAPY_UNDO_DISK=300` for more
-#[tokio::test]
-async fn random_threads_on_a_real_disk() {
+#[test]
+fn random_threads_on_a_real_disk() {
     let many = std::env::var("CAPY_UNDO_DISK").ok();
-    let threads = many.and_then(|many| many.parse().ok()).unwrap_or(25);
-    let mut went_back = 0;
-    for seed in 0..threads {
-        went_back += u64::from(run(seed).await);
-    }
-    assert!(went_back * 2 > threads, "{went_back} of {threads}");
+    let threads: u64 = many.and_then(|many| many.parse().ok()).unwrap_or(24);
+    // Most of the time they wait for git
+    let went_back = std::thread::scope(|scope| {
+        let some = |first: u64| {
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread();
+                let runtime = { runtime }.enable_all().build().unwrap();
+                let seeds = (first..threads).step_by(4);
+                seeds.filter(|seed| runtime.block_on(run(*seed))).count()
+            }
+        };
+        let parts: Vec<_> = (0..4).map(|first| scope.spawn(some(first))).collect();
+        parts
+            .into_iter()
+            .map(|part| part.join().unwrap())
+            .sum::<usize>()
+    });
+    assert!(went_back as u64 * 2 > threads, "{went_back} of {threads}");
 }

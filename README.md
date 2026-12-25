@@ -13,6 +13,8 @@ files, runs commands and reports back.
   skills you already have in `.claude/skills` and `.agents/skills`.
 - **Threads:** conversations are saved on disk and run in the background, so you
   can quit, even in the middle of a reply, and pick them up later.
+- **Undo:** `/undo` takes back your last message and what capy did to the files,
+  and leaves alone what you changed yourself.
 - **Sub-agents:** for a broad question capy can start up to four helpers that
   look things up in parallel and report back. They only read.
 - **Headless mode:** `capy -p` runs one task for scripts and other agents.
@@ -104,6 +106,44 @@ with `/allow`. `/sandbox` shows what is open. The network isn't closed, so this
 doesn't stop a command from sending your project away; [SANDBOX.md](SANDBOX.md)
 says what else it doesn't protect from. On Linux before 7.1 it is only complete
 with bubblewrap installed.
+
+### Taking something back
+
+`/undo` takes back your last message, everything after it, and what capy did to
+the files because of it. It shows first what will happen and asks. Your message
+is in the input box again, to be changed and sent once more. Use it again to go
+back further. `/redo` puts everything back, until you send the next message.
+Both work after a restart too.
+
+What you wrote yourself stays. A file that you and capy both changed stays whole,
+and capy names it, as it does with every file it isn't sure about.
+
+**An edit by hand while a command runs is taken along.** When a file changes
+during `cargo test`, nobody can tell who did it, so it counts as the command's.
+The question names the command that ran for each file, and `/redo` brings the edit
+back.
+
+Not everything can be taken back:
+
+- What went out: a push, a published package, a message, a request to a server.
+- Commits, and a switched branch. The files go back, but git stays where it is.
+- Files that git ignores, such as `.env` or `target`, when a command changed them.
+  capy names single files that changed, but has no copy. What capy's own file
+  tools changed goes back there too.
+- Other folders, databases and containers that a command changed, and anything
+  that an MCP tool did.
+- Files over 10 MB, and commands in a very large folder or your home folder. capy
+  says so when that is the reason.
+- What a background task wrote while it ran. `/undo` stops the task and names the
+  files.
+- The cost.
+
+For this capy keeps copies of the files that change, in the thread's folder in
+`~/.capy`, and deletes them 7 days after you last used the thread. Commands need
+`git` for it, but your project doesn't have to be a repository, and capy doesn't
+change yours.
+
+### Long threads and scripts
 
 When a thread gets long, capy replaces what the model has of it with a summary,
 by itself when the model's context window is nearly full or on `/compact`.

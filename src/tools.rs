@@ -206,7 +206,7 @@ pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
         "glob" => glob::run(&call.arguments, plan).await,
         "grep" => grep::run(&call.arguments, plan).await,
         "edit_file" | "write_file" => change_file(call, host, plan).await,
-        "bash" => bash::run(call, host, plan).await,
+        "bash" => command(call, host, plan).await,
         "task" => task::run(&call.arguments, host).await,
         "web_search" | "web_fetch" => match &REGISTRY.web {
             Some(api) if call.name == "web_search" => web_search::run(api, &call.arguments).await,
@@ -276,6 +276,27 @@ async fn change_file(call: &ToolCall, host: &Host, plan: &Plan) -> anyhow::Resul
         })
     });
     change.await?
+}
+
+/// Run a command, and record what it changes. Its step ends when it does, when it goes on in the background, or when this is
+/// dropped because the user stopped it
+async fn command(call: &ToolCall, host: &Host, plan: &Plan) -> anyhow::Result<String> {
+    let command = call.arguments.get("command").and_then(Value::as_str);
+    let step = match (&host.steps, command) {
+        // One that the sandbox doesn't let begin changes nothing
+        (Some(steps), Some(command)) if by_sandbox(call, plan).is_none() => {
+            let tasks = host.tasks.clone();
+            let is_gone = Box::new(move || tasks.is_gone());
+            let ran = crate::thread::journal::title_from(command);
+            steps.begin_command(&call.id, &ran, is_gone).await
+        }
+        _ => None,
+    };
+    let result = bash::run(call, host, plan).await;
+    if let Some(step) = step {
+        step.end();
+    }
+    result
 }
 
 /// Empty searches and failed requests are free.

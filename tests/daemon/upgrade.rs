@@ -168,7 +168,7 @@ fn an_idle_daemon_becomes_the_version_of_its_client_in_the_same_process() {
     assert_eq!(new.event("turn_ended"), after);
     let mut whole = durable(&before);
     whole.extend(durable(&after));
-    assert_complete(&whole);
+    sandbox.assert_complete(&whole);
     // It has become what the client wants: nothing more to do
     assert_eq!(new.call("daemon.status", json!({}))["upgrade"], Value::Null);
     assert_eq!(sandbox.log().matches("now capy ").count(), 1);
@@ -216,7 +216,7 @@ fn a_running_turn_finishes_before_the_switch() {
     assert_eq!(deltas(&seen), "Wait for it.Done.");
     assert_eq!(data(&seen, "tool_result")["is_error"], false);
     assert_eq!(data(&seen, "turn_ended")["outcome"], "completed");
-    assert_complete(&seen);
+    sandbox.assert_complete(&seen);
     let (_raw, welcome, mut replay) = sandbox.attach(&id, json!({}));
     assert_eq!(welcome["daemon"]["pid"], daemon.pid());
     replay.pop();
@@ -356,7 +356,7 @@ fn messages_sent_around_switches_arrive_once() {
     });
     let (_raw, _, mut replay) = sandbox.attach(&id, json!({}));
     replay.pop();
-    assert_complete(&replay);
+    sandbox.assert_complete(&replay);
     let shown: Vec<&str> = replay
         .iter()
         .filter(|line| line["event"] == "user_message")

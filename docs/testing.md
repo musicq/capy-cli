@@ -139,6 +139,25 @@ Each call gets a fresh id (`test/scripted-N`), so tests never share a script.
 cannot (it finds the script). `scripted::consumed(model)` says how many
 requests have taken a step.
 
+## Undo
+
+`/undo` decides which files go back, so a mistake there loses somebody's work.
+Two tests make random threads, with edits by capy's tools, by commands and by
+hand, and with undos in the middle, and compare with a log of their own that
+knows who wrote each line. The suite runs a small number of them. After a change
+in `src/undo/`, run many:
+
+```sh
+CAPY_UNDO_THREADS=400000 cargo test --release --bin capy undo::rule   # in memory
+CAPY_UNDO_DISK=300 cargo test --release --bin capy undo::recorder     # real files, real git
+```
+
+`random_threads_do_lose_lines_without_the_check` shows that the first one finds
+something: the same threads lose lines when the check is off.
+
+Commands of a test that has a project of its own (`session/tests/undo_files.rs`)
+run in that project, never in this checkout.
+
 ## The daemon
 
 Threads run in a background process (`capy daemon`, see `docs/design/daemon.md`).

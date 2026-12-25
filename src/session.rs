@@ -1557,6 +1557,7 @@ impl Session {
             manual,
         } = config;
         let projector = Projector::new(registry, vec![model]);
+        let root = prompt.workspace_root().to_path_buf();
         // A resumed thread keeps its own effort unless the host picks the model (capy -p), or its model is gone
         let mut host_effort = resume.is_none() || !thread_model;
         let mut session = match resume {
@@ -1590,7 +1591,7 @@ impl Session {
                     steps: None,
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
-                    background: Background::new(),
+                    background: Background::new(&root),
                     sandbox,
                     access: Access::default(),
                     child: role.map(Child::new),
@@ -1660,7 +1661,7 @@ impl Session {
                     steps: None,
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
-                    background: Background::new(),
+                    background: Background::new(&root),
                     sandbox,
                     access: Access::default(),
                     child: role.map(Child::new),
@@ -2473,6 +2474,10 @@ impl Session {
         let kit = self.kit();
         let agent = self.child.as_ref().map(|child| child.role.title.clone());
         let recorder = self.recorder();
+        let turn = self.running.as_ref().map_or(0, |running| running.turn);
+        if let Some(recorder) = &recorder {
+            recorder.get_ready(turn);
+        }
         #[cfg(test)]
         let manual = self.manual.clone();
         let Some(running) = &mut self.running else {
@@ -2922,7 +2927,6 @@ impl Session {
             handle.abort();
             let _ = handle.await;
         }
-        self.settle_steps().await;
         let Some(running) = &mut self.running else {
             return;
         };

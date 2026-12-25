@@ -14,7 +14,7 @@
 //! a command. It has no process and no log. Its work is kept here step by step, and is in its own journal.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,8 @@ struct State {
     logs: Option<PathBuf>,
     /// The folder with a folder for each sub-agent
     agents: Option<PathBuf>,
+    /// The last command that somebody waited for
+    waited_for: Weak<Shell>,
 }
 
 /// What decides whether a command is moved
@@ -311,6 +313,7 @@ impl Tasks {
         let since = Instant::now();
         let command = command.into();
         let (shell, mut over) = self.spawn(command.clone())?;
+        self.state().waited_for = Arc::downgrade(&shell);
         let waiting = Waiting(Some(shell.clone()));
         let output = |shell: &Shell| shell.output().text(max_output);
         tokio::select! {
@@ -333,6 +336,7 @@ impl Tasks {
         // Nothing here waits, so the call can't be cancelled between these
         let id = self.add(call_id, &command.text, since, true, &shell);
         waiting.release();
+        self.state().waited_for = Weak::new();
         let output = notes::unforged(tail(&shell.output().text(TAIL_CHARS)));
         self.watch(id, over, None);
         Ok(Waited::Moved { id, output })
@@ -356,6 +360,12 @@ impl Tasks {
         let id = self.add(call_id, &command.text, Instant::now(), false, &shell);
         self.watch(id, over, limit);
         Ok(id)
+    }
+
+    /// Whether the last command that somebody waited for is over. For after it was stopped: a second time changes nothing
+    pub fn is_gone(&self) -> bool {
+        let shell = self.state().waited_for.upgrade();
+        shell.is_none_or(|shell| !shell.stop())
     }
 
     /// The command, and who reads what it prints

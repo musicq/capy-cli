@@ -6,6 +6,7 @@
 //! it. A task the user or the model stopped, or one that was lost, starts no turn. After a turn that was cancelled or
 //! failed, the tasks that ended during it don't either.
 
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -47,8 +48,14 @@ pub(super) struct Background {
 }
 
 impl Background {
-    pub fn new() -> Self {
-        let (tasks, news) = Tasks::new(tools::WORKSPACE_DIR);
+    pub fn new(root: &Path) -> Self {
+        // capy's own folder is the workspace. Tests have several workspaces in one process, and their commands write
+        let dir = if cfg!(test) {
+            root
+        } else {
+            Path::new(tools::WORKSPACE_DIR)
+        };
+        let (tasks, news) = Tasks::new(dir);
         Self {
             tasks,
             news,
@@ -123,8 +130,16 @@ pub(super) async fn wake_time(at: Option<Instant>) {
 impl Session {
     pub(super) fn on_task(&mut self, change: Change) {
         match change {
-            Change::Started(task) => self.record(RecordBody::TaskStarted(task)),
+            Change::Started(task) => {
+                if let Some(recorder) = self.recorder() {
+                    recorder.task_started(task.id);
+                }
+                self.record(RecordBody::TaskStarted(task));
+            }
             Change::Ended(task) => {
+                if let Some(recorder) = self.recorder() {
+                    recorder.task_ended(task.id);
+                }
                 self.activity += 1;
                 self.background.ended(&task);
                 let by_itself = matches!(task.stopped_by, None | Some(StoppedBy::Limit));

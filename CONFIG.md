@@ -372,6 +372,10 @@ keep_days = 90    # remove threads with no activity for this many days; 0 keeps 
 persist = true    # false: new threads are not written to disk and can't be resumed
 ```
 
+- What `/undo` needs to bring files back is in the thread's folder too. It can
+  be large, so capy removes it 7 days after the thread was last used, whatever
+  `keep_days` says. In a thread that isn't saved, `/undo` only takes back
+  messages.
 - `capy -c` (`--continue`) reopens the newest thread of the project (the git
   root, else the working directory). `capy -r ID` (`--resume`) opens one by
   id or a unique prefix of it; `capy -r` alone opens a list to choose from.

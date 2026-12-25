@@ -1,12 +1,17 @@
 //! The contents that the records name. What the file tools changed is kept in a folder of its own, a file for each
-//! content, named like git names it. It goes with the thread
+//! content, named like git names it. What commands changed is in capy's git folder. Both go with the thread
 
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 
+use super::git::Blobs;
 use super::sha1::blob_id;
 use crate::paths;
+
+fn gone(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
 
 /// What a content is made of, for the question whether something would vanish. A line, or the whole if it isn't text
 pub type Piece = u128;
@@ -14,11 +19,18 @@ pub type Piece = u128;
 pub struct Contents {
     /// `threads/<id>/undo/files`
     dir: PathBuf,
+    /// The rest
+    pub blobs: Option<Blobs>,
 }
 
 impl Contents {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self { dir, blobs: None }
+    }
+
+    /// Whether it is here, and not only in git
+    pub fn has(&self, id: &str) -> bool {
+        self.dir.join(id).exists()
     }
 
     /// Keep this content, and give back its name. After a power cut it may be missing or damaged, which `get` notices
@@ -39,22 +51,29 @@ impl Contents {
 
     /// Make sure of a content whose file is about to go: whatever happens now, it is here
     pub fn keep_safe(&self, id: &str, content: &[u8]) -> io::Result<()> {
-        let path = self.dir.join(id);
-        if self.get(id).is_err() {
-            paths::create_private_dir_all(&self.dir)?;
-            return paths::write_private_atomic(&path, content);
+        if blob_id(content) != id {
+            return Err(gone("the content is damaged"));
         }
-        std::fs::File::open(&path)?.sync_data()
+        let path = self.dir.join(id);
+        if std::fs::read(&path).is_ok_and(|kept| kept != content) {
+            std::fs::remove_file(&path)?;
+        }
+        self.keep(content)?;
+        // The journal is written to the disk after this, and really so
+        rustix::fs::fsync(std::fs::File::open(&path)?)?;
+        Ok(())
     }
 
     /// The content of this name. An error if it isn't there or not what it was
     pub fn get(&self, id: &str) -> io::Result<Vec<u8>> {
-        let gone = |why| io::Error::new(io::ErrorKind::InvalidData, why);
         // It comes from the journal
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(gone("not a name"));
         }
-        let content = std::fs::read(self.dir.join(id))?;
+        let content = match (std::fs::read(self.dir.join(id)), &self.blobs) {
+            (Err(_), Some(blobs)) => blobs.get(id)?,
+            (content, _) => content?,
+        };
         if blob_id(&content) != id {
             return Err(gone("the content is damaged"));
         }

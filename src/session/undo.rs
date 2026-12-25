@@ -20,6 +20,7 @@ use super::{
     shown_text,
 };
 use crate::llm::ToolCall;
+use crate::mcp;
 use crate::tasks::{StoppedBy, TaskInfo, TaskState};
 use crate::thread::journal::{
     self, Did, Stays, TurnsRedone, TurnsUndone, UndoFiles, Undone, UserMessage, UserPart,
@@ -28,7 +29,7 @@ use crate::thread::{self, Record, RecordBody};
 use crate::tools;
 use crate::undo::recorder::{Done, News, Recorder, Records};
 use crate::undo::rule::{Back, Plan};
-use crate::undo::{Change, FilePath, Step, Why};
+use crate::undo::{Change, Commit, FilePath, FileStep, GitMove, Outside, Step, Why};
 
 /// What `/undo` would do: the reply to `undo.preview`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,7 +50,7 @@ pub struct UndoPreview {
     pub commands: Vec<String>,
     #[serde(default)]
     pub commits: Vec<Commit>,
-    /// The branch was switched: from, to
+    /// The branch was switched: from, to. The same twice: it is at another commit now
     #[serde(default)]
     pub branch: Option<(String, String)>,
     /// Commands whose changes weren't recorded
@@ -92,12 +93,6 @@ pub enum How {
 pub struct Ran {
     pub path: String,
     pub ran: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Commit {
-    pub id: String,
-    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,14 +165,12 @@ impl Past {
             .unwrap_or_default()
     }
 
-    /// The tool calls that ran in this turn and later ones
-    fn calls(&self, turn: u64) -> Vec<ToolCall> {
-        let mut ran = std::collections::HashSet::new();
+    /// The tool calls in this turn and later ones, and whether each went well. Those that never ran aren't here
+    fn calls(&self, turn: u64) -> Vec<(ToolCall, bool)> {
+        let mut ended = HashMap::new();
         for record in self.since(turn) {
-            if let RecordBody::ToolResult(result) = &record.body
-                && !result.is_error
-            {
-                ran.insert((result.turn, result.call_id.as_str()));
+            if let RecordBody::ToolResult(result) = &record.body {
+                ended.insert((result.turn, result.call_id.as_str()), !result.is_error);
             }
         }
         let replies = self.since(turn).filter_map(|record| match &record.body {
@@ -190,9 +183,27 @@ impl Past {
             calls.into_iter().map(move |call| (turn, call))
         });
         calls
-            .filter(|(turn, call)| ran.contains(&(*turn, call.id.as_str())))
-            .map(|(_, call)| call)
+            .filter_map(|(turn, call)| {
+                let went_well = *ended.get(&(turn, call.id.as_str()))?;
+                Some((call, went_well))
+            })
             .collect()
+    }
+
+    /// The steps of commands in this turn and later ones, as they ended
+    fn commands(&self, turn: u64) -> Vec<&FileStep> {
+        let mut commands: Vec<&FileStep> = Vec::new();
+        for record in self.since(turn) {
+            if let RecordBody::FileStep(step) = &record.body
+                && step.ran.is_some()
+            {
+                let same =
+                    |known: &&&FileStep| known.turn == step.turn && known.call_id == step.call_id;
+                commands.retain(|known| !same(&known));
+                commands.push(step);
+            }
+        }
+        commands
     }
 
     /// What was done to files since this turn began. An undo is a step like others, so none is ever left out
@@ -200,7 +211,11 @@ impl Past {
         let start = self.records.iter().position(
             |record| matches!(record.body, RecordBody::TurnStarted { turn: of, .. } if of == turn),
         );
-        steps(&self.records[start.unwrap_or(self.records.len())..])
+        let stopped = self.tasks(turn);
+        steps(
+            &self.records[start.unwrap_or(self.records.len())..],
+            &stopped,
+        )
     }
 
     /// What this undo did, and one before it that capy didn't live to finish, and all since
@@ -216,7 +231,7 @@ impl Past {
                 _ => {}
             }
         }
-        steps(&self.records[first..])
+        steps(&self.records[first..], &[])
     }
 
     /// The tasks and sub-agents that were started in this turn or later
@@ -229,21 +244,37 @@ impl Past {
     }
 }
 
-fn steps(records: &[Record]) -> Vec<Step> {
+/// `stopped`: the background tasks that an undo of these stops
+fn steps(records: &[Record], stopped: &[u64]) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     let mut calls: HashMap<(u64, &str), usize> = HashMap::new();
     for record in records {
         let files = match &record.body {
             RecordBody::FileStep(step) => {
                 let call = (step.turn, step.call_id.as_str());
-                let of = Step {
+                let mut of = Step {
                     files: step.files.clone(),
                     open: !step.done,
-                    ran: None,
+                    ran: step.ran.clone(),
+                    more: step.more.clone(),
+                    branch: step.git.as_ref().map(|git| git.to.clone()),
+                    outside: None,
                 };
-                // Where it began, also when its end was recorded later
+                if !step.tasks.is_empty() {
+                    let ids: Vec<String> = step.tasks.iter().map(u64::to_string).collect();
+                    let s = if ids.len() == 1 { "" } else { "s" };
+                    of.outside = Some(Outside {
+                        ran: format!("task{s} {}", ids.join(" and ")),
+                        named: step.tasks.iter().any(|id| stopped.contains(id)),
+                    });
+                    steps.push(of);
+                    continue;
+                }
+                // Where it began, also when its end was recorded later. If it began before these records, it isn't theirs
+                let is_end = step.done || step.ran.is_some() && step.tree.is_none();
                 match calls.get(&call) {
                     Some(&at) => steps[at] = of,
+                    None if is_end => {}
                     None => {
                         calls.insert(call, steps.len());
                         steps.push(of);
@@ -338,7 +369,11 @@ impl Session {
         if self.steps.is_none() {
             let store = self.thread.store.as_ref()?;
             let dir = store.home().undo_dir(self.thread.id);
-            self.steps = Some(Recorder::new(&dir, self.prompt.workspace_root()));
+            self.steps = Some(Recorder::new(
+                &dir,
+                self.prompt.workspace_root(),
+                store.home().root(),
+            ));
         }
         self.steps.as_ref().map(|(recorder, _)| recorder.clone())
     }
@@ -370,6 +405,7 @@ impl Session {
         let Ok(past) = self.past() else {
             return;
         };
+        self.finish_commands(&past);
         let last = past.records.iter().rev().find(|record| {
             matches!(
                 record.body,
@@ -396,6 +432,24 @@ impl Session {
         self.record(RecordBody::UndoStopped(UndoFiles { files }));
     }
 
+    /// capy stopped while a command ran. What has changed since is recorded now, before the user goes on for long
+    fn finish_commands(&mut self, past: &Past) {
+        let last = past
+            .records
+            .iter()
+            .rev()
+            .find_map(|record| match &record.body {
+                RecordBody::FileStep(step) if step.tasks.is_empty() => Some(step),
+                _ => None,
+            });
+        let open = last.filter(|step| !step.done && step.tree.is_some());
+        if let Some(step) = open.cloned()
+            && let Some(recorder) = self.recorder()
+        {
+            recorder.finish_command(step);
+        }
+    }
+
     /// undo.preview
     pub(super) async fn preview_undo(&mut self, turn: Option<u64>) -> CommandResult {
         if self.running.is_some() {
@@ -403,6 +457,7 @@ impl Session {
         }
         self.drain_tasks();
         self.settle_steps().await;
+        self.look_between().await;
         let past = self.past()?;
         let look = self.look(&past, turn).await?;
         Ok(Response::Undo(Box::new(look.preview)))
@@ -431,7 +486,27 @@ impl Session {
         }
         let root = self.root();
         let calls = past.calls(turn);
-        let ran = calls.iter().filter(|call| call.name == "bash").count();
+        let outside = |(call, _): &(ToolCall, bool)| call.name == "bash" || mcp::is_mcp(&call.name);
+        let unchecked = calls.iter().any(outside);
+        let commands = past.commands(turn);
+        let unrecorded = self.unrecorded(&commands, &calls);
+        let calls: Vec<ToolCall> = calls
+            .into_iter()
+            .filter_map(|(call, went_well)| went_well.then_some(call))
+            .collect();
+        let git: Vec<&GitMove> = commands
+            .iter()
+            .filter_map(|step| step.git.as_ref())
+            .collect();
+        let mut ignored: Vec<Ran> = Vec::new();
+        for step in &commands {
+            for path in &step.ignored {
+                let path = path.shown(&root);
+                ignored.retain(|known| known.path != path);
+                let ran = step.ran.clone().unwrap_or_default();
+                ignored.push(Ran { path, ran });
+            }
+        }
         let mut stays: Vec<Stays> = stays(&plan, &root);
         self.unrecorded_files(past, turn, &calls, &mut stays);
         let mut preview = UndoPreview {
@@ -439,16 +514,13 @@ impl Session {
             shown: past.title(turn),
             files: plan.back.iter().map(|back| file(back, &root)).collect(),
             stays,
-            ignored: Vec::new(),
+            ignored,
             commands: self.approved(past, turn, &calls),
-            commits: Vec::new(),
-            branch: None,
-            unrecorded: (ran > 0).then(|| Unrecorded {
-                count: ran,
-                why: "this capy doesn't record it".into(),
-            }),
+            commits: git.iter().flat_map(|git| git.commits.clone()).collect(),
+            branch: branch(&git),
+            unrecorded,
             tasks: self.tasks_to_stop(past, turn),
-            unchecked: ran > 0,
+            unchecked,
             // The plan knows more than what is shown
             token: name,
         };
@@ -458,6 +530,38 @@ impl Session {
             steps,
             plan,
         })
+    }
+
+    /// Commands that nobody knows the changes of
+    fn unrecorded(&self, commands: &[&FileStep], calls: &[(ToolCall, bool)]) -> Option<Unrecorded> {
+        let known: HashSet<&str> = commands.iter().map(|step| step.call_id.as_str()).collect();
+        let without = calls.iter().filter(|(call, went_well)| {
+            call.name == "bash" && *went_well && !known.contains(call.id.as_str())
+        });
+        let without = without.count();
+        let cut_off =
+            |step: &&&FileStep| !step.done && step.files.is_empty() && step.more.is_none();
+        let cut_off = commands.iter().filter(cut_off).count();
+        let unknown = commands.iter().filter_map(|step| step.unknown.as_ref());
+        let why = match unknown.clone().next_back() {
+            Some(why) => why.as_str(),
+            None if cut_off > 0 => "capy stopped while it ran",
+            None if !self.projector.saved => NOT_SAVED,
+            None => "capy has no record of it",
+        };
+        let count = without + cut_off + unknown.count();
+        (count > 0).then(|| Unrecorded {
+            count,
+            why: why.into(),
+        })
+    }
+
+    /// Background tasks may have changed something since the last step
+    async fn look_between(&mut self) {
+        if let Some((recorder, _)) = &self.steps {
+            recorder.clone().look_between().await;
+            self.settle_steps().await;
+        }
     }
 
     fn root(&self) -> PathBuf {
@@ -600,6 +704,7 @@ impl Session {
             before: back.from.clone(),
             after: back.to.clone(),
             mode: back.mode,
+            ..Change::default()
         });
         let files = files.collect();
         self.record(RecordBody::UndoStarted(UndoFiles { files }));
@@ -790,6 +895,14 @@ pub(super) fn untold(past: &Past) -> Vec<u64> {
 
 /// For the user, when a turn runs
 pub const STILL_WORKING: &str = "capy is still working. Esc stops it, then /undo";
+
+/// Where git was before the first of these, and after the last, if it isn't there any more by more than capy's commits
+fn branch(moves: &[&GitMove]) -> Option<(String, String)> {
+    let (first, last) = (moves.first()?, moves.last()?);
+    let went = moves.iter().any(|git| git.moved);
+    let is_other = first.from != last.to;
+    (is_other || went).then(|| (first.from.clone(), last.to.clone()))
+}
 
 const NOT_SAVED: &str = "this thread isn't saved";
 

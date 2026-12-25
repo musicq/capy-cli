@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::contents::Piece;
-use super::{FilePath, State, Step, Why};
+use super::{FilePath, Outside, State, Step, Why};
 
 /// What the rule has to know about files
 pub trait Files {
@@ -42,6 +42,9 @@ struct Chain {
     broken: bool,
     open: bool,
     ran: Option<String>,
+    /// Git changed it for this branch, after capy
+    by_git: Option<String>,
+    came: bool,
 }
 
 /// Which files go back when these steps are taken back, and which stay
@@ -64,8 +67,19 @@ pub fn plan_without(steps: &[Step], files: &mut impl Files, stay: &[(FilePath, W
 /// By the files' states alone: those that nobody else changed since the first step go back to before it
 fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
     let mut chains: BTreeMap<&FilePath, Chain> = BTreeMap::new();
+    let mut outside: BTreeMap<&FilePath, (&Outside, &Option<State>)> = BTreeMap::new();
     for step in steps {
         for change in &step.files {
+            if let Some(what) = &step.outside {
+                let known = outside
+                    .entry(&change.path)
+                    .or_insert((what, &change.before));
+                if what.named {
+                    known.0 = what;
+                }
+                continue;
+            }
+            let is_new = !chains.contains_key(&change.path);
             let chain = chains.entry(&change.path).or_insert_with(|| Chain {
                 first: change.before.clone(),
                 mode: change.mode,
@@ -73,9 +87,21 @@ fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
                 broken: false,
                 open: false,
                 ran: None,
+                by_git: None,
+                came: false,
             });
-            chain.broken |= chain.last != change.before;
+            if change.by_git && !step.open {
+                // Whatever was before is in a commit, and this is where the file begins now
+                chain.by_git = step.branch.clone().filter(|_| !is_new);
+                chain.first = change.after.clone();
+                chain.last = change.after.clone();
+                (chain.mode, chain.ran) = (None, None);
+                (chain.broken, chain.came) = (false, false);
+                continue;
+            }
+            chain.broken |= chain.last != change.before || change.theirs;
             chain.open |= step.open;
+            chain.came |= change.came;
             if !step.open {
                 chain.last = change.after.clone();
             }
@@ -87,7 +113,12 @@ fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
     let mut plan = Plan::default();
     for (path, chain) in chains {
         let now = files.now(path);
+        let meanwhile = outside.remove(path);
         if now == chain.first {
+            // Capy's edit is gone from here, but maybe not from the branch it was on
+            if let Some(branch) = chain.by_git.filter(|_| chain.last == chain.first) {
+                plan.stay.push((path.clone(), Why::ByGit(branch)));
+            }
             continue;
         }
         let no_copy = [&chain.first, &now]
@@ -103,7 +134,12 @@ fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
         let why = if chain.open {
             Why::Interrupted
         } else if chain.broken || now != chain.last {
-            Why::Changed
+            match meanwhile {
+                Some((what, _)) => Why::ChangedWhile(what.ran.clone()),
+                None => Why::Changed,
+            }
+        } else if chain.came {
+            Why::Came
         } else if let Some(why) = no_copy {
             Why::NoCopy(why)
         } else if missing(&chain.first) || missing(&now) {
@@ -120,6 +156,14 @@ fn simple(steps: &[Step], files: &mut impl Files) -> Plan {
         };
         plan.stay.push((path.clone(), why));
     }
+    // What no step of capy's touched stays in any case. But the user stops what changed it, and should know
+    for (path, (what, before)) in outside {
+        if what.named && files.now(path) != *before {
+            let why = Why::ChangedWhile(what.ran.clone());
+            plan.stay.push((path.clone(), why));
+        }
+    }
+    plan.stay.sort_by(|a, b| a.0.cmp(&b.0));
     plan
 }
 
@@ -176,15 +220,28 @@ struct Foreign {
 }
 
 impl Foreign {
-    /// What a file held before capy's first step, and what came in between the steps
+    /// What a file held before capy's first step, what came in between the steps, and what came from other folders
     fn of(steps: &[Step], files: &mut impl Files) -> Self {
         let mut foreign = Foreign {
             pieces: HashMap::new(),
             unknown: None,
         };
         let mut last: HashMap<&FilePath, &Option<State>> = HashMap::new();
-        for change in steps.iter().flat_map(|step| &step.files) {
+        let capys = steps.iter().filter(|step| step.outside.is_none());
+        for change in capys.flat_map(|step| &step.files) {
             let known = last.insert(&change.path, &change.after);
+            // From a commit into a commit
+            if change.by_git {
+                continue;
+            }
+            if (change.came || change.theirs)
+                && let Some(id) = change.after.as_ref().and_then(State::id)
+            {
+                match files.pieces(id) {
+                    Some(pieces) => foreign.add(pieces.iter(), &change.path),
+                    None => foreign.is_unknown(&change.path),
+                }
+            }
             let Some(before) = &change.before else {
                 continue;
             };
@@ -194,22 +251,30 @@ impl Foreign {
             let Some(id) = before.id() else {
                 // It may have gone into another file, unless it is still there
                 if !still_there(before, files.now(&change.path)) {
-                    foreign.unknown.get_or_insert(change.path.clone());
+                    foreign.is_unknown(&change.path);
                 }
                 continue;
             };
             let Some(pieces) = files.pieces(id) else {
-                foreign.unknown.get_or_insert(change.path.clone());
+                foreign.is_unknown(&change.path);
                 continue;
             };
             let own = known.and_then(Option::as_ref).and_then(State::id);
             let own = own.and_then(|id| files.pieces(id)).unwrap_or_default();
-            for piece in pieces.difference(&own) {
-                let source = foreign.pieces.entry(*piece);
-                source.or_insert_with(|| change.path.clone());
-            }
+            foreign.add(pieces.difference(&own), &change.path);
         }
         foreign
+    }
+
+    fn add<'a>(&mut self, pieces: impl Iterator<Item = &'a Piece>, from: &FilePath) {
+        for piece in pieces {
+            let source = self.pieces.entry(*piece);
+            source.or_insert_with(|| from.clone());
+        }
+    }
+
+    fn is_unknown(&mut self, from: &FilePath) {
+        self.unknown.get_or_insert(from.clone());
     }
 
     fn source(&self, piece: &Piece) -> Option<&FilePath> {

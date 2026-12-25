@@ -992,6 +992,28 @@ fn prune_removes_old_threads_but_skips_live_ones() {
     );
 }
 
+#[test]
+fn what_undo_needs_goes_after_a_week_also_when_threads_are_kept() {
+    let fx = Fixture::new();
+    let mk = || {
+        let (lock, mut journal) = fx.create();
+        start_turn(&mut journal, 1, "one");
+        end_turn(&mut journal, 1);
+        fs::create_dir_all(fx.home().undo_dir(lock.id()).join("git")).unwrap();
+        lock
+    };
+    let (closed, live) = (mk(), mk());
+    let id = closed.id();
+    drop(closed);
+    let after = |days: u64| SystemTime::now() + Duration::from_secs(days * 24 * 3600);
+    fx.store.prune(0, after(6)).unwrap();
+    assert!(fx.home().undo_dir(id).exists());
+    fx.store.prune(0, after(8)).unwrap();
+    assert!(!fx.home().undo_dir(id).exists());
+    assert!(fx.home().journal_file(id).exists());
+    assert!(fx.home().undo_dir(live.id()).exists());
+}
+
 const FAKE_KEY: &str = "sk-ant-api03-CAPYTESTSECRET0123456789abcdefSECRET";
 
 /// Child side of the secrets test: a whole thread written by a process whose environment holds API keys

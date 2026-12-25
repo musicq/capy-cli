@@ -451,7 +451,10 @@ fn warnings(preview: &UndoPreview) -> Vec<String> {
         }
     }
     if let Some((from, to)) = &preview.branch {
-        lines.push(format!("capy switched from {from} to {to}. That stays"));
+        lines.push(match from == to {
+            true => format!("capy moved {from} to another commit. That stays"),
+            false => format!("capy switched from {from} to {to}. That stays"),
+        });
     }
     for file in preview.ignored.iter().take(MAX_FILES) {
         lines.push(format!(

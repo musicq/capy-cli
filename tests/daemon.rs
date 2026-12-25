@@ -138,6 +138,26 @@ impl Sandbox {
         fs::read_to_string(self.home.join("logs/daemon.log")).unwrap_or_default()
     }
 
+    /// Every seq once, in order, from the thread's first. Only the records for `/undo` are the journal's alone
+    fn assert_complete(&self, lines: &[Value]) {
+        let seqs: Vec<u64> = lines
+            .iter()
+            .filter_map(|line| line["seq"].as_u64())
+            .collect();
+        let id = data(lines, "thread_started")["id"].as_str().unwrap();
+        let journal = self.home.join("threads").join(id).join("journal.jsonl");
+        let journal = fs::read_to_string(journal).unwrap();
+        let records = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        let events = records.filter(|record| record["type"] != "file_step");
+        let events: Vec<u64> = events
+            .filter_map(|record| record["seq"].as_u64())
+            .filter(|seq| Some(seq) <= seqs.last())
+            .collect();
+        assert_eq!(seqs, events);
+    }
+
     /// The only thread there is
     fn thread(&self) -> String {
         wait_for("a thread", || {
@@ -329,15 +349,6 @@ fn last_seq(lines: &[Value]) -> u64 {
         .unwrap()
 }
 
-/// Every seq once, in order, from the thread's first
-fn assert_complete(lines: &[Value]) {
-    let seqs: Vec<u64> = lines
-        .iter()
-        .filter_map(|line| line["seq"].as_u64())
-        .collect();
-    assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
-}
-
 fn deltas(lines: &[Value]) -> String {
     let deltas = lines.iter().filter(|line| line["event"] == "text_delta");
     deltas
@@ -421,7 +432,7 @@ fn clients_of_one_daemon_see_the_same_turn_and_a_new_daemon_replays_it() {
     let (mut two, ..) = sandbox.attach(&id, json!({}));
     let seen = one.turn("have a look");
     assert_eq!(two.event("turn_ended"), seen);
-    assert_complete(&seen);
+    sandbox.assert_complete(&seen);
     assert_eq!(deltas(&seen), "Let me look.Done.");
     assert_eq!(data(&seen, "thread_started")["id"], id.as_str());
 
@@ -496,7 +507,7 @@ fn a_killed_client_leaves_the_turn_running_and_reattaching_has_no_gaps() {
     assert_eq!(data(&rest, "reply")["text"], "one two three four");
     let mut whole = durable(&first);
     whole.extend(durable(&rest));
-    assert_complete(&whole);
+    sandbox.assert_complete(&whole);
 
     // The same as someone sees who wasn't there
     let (fresh, _, mut replay) = sandbox.attach(&id, json!({}));
@@ -521,7 +532,7 @@ fn a_client_that_stops_reading_is_dropped_and_resumes() {
     let (mut slow, ..) = sandbox.attach(&id, json!({}));
     let (mut quick, ..) = sandbox.attach(&id, json!({}));
     let all = quick.turn("a lot");
-    assert_complete(&all);
+    sandbox.assert_complete(&all);
     // The other one waits for nobody
     wait_for("the slow client to be dropped", || {
         let status = quick.call("daemon.status", json!({}));

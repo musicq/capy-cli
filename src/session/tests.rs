@@ -1098,6 +1098,7 @@ fn thread_of(envelopes: &[Envelope]) -> ThreadId {
         .expect("a thread_started event")
 }
 
+/// What is in the journal, without the records for `/undo`: the end of a step comes when it comes
 fn record_types(store: &ThreadStore, id: ThreadId) -> Vec<String> {
     let text = std::fs::read_to_string(store.home().journal_file(id)).unwrap();
     text.lines()
@@ -1105,6 +1106,7 @@ fn record_types(store: &ThreadStore, id: ThreadId) -> Vec<String> {
             let value: serde_json::Value = serde_json::from_str(line).unwrap();
             value["type"].as_str().unwrap().to_string()
         })
+        .filter(|name| name != "file_step")
         .collect()
 }
 
@@ -1133,7 +1135,8 @@ fn durable_events_are_journalled_first_and_carry_their_seq() {
     h.send("what's here?").unwrap();
     let envelopes = h.turn_envelopes();
     let id = thread_of(&envelopes);
-    // Durable events and only those have a seq, counting up from thread_started's 0
+    // Durable events and only those have a seq, counting up from thread_started's 0. What only the journal has is
+    // counted too
     for envelope in &envelopes {
         assert_eq!(
             envelope.seq.is_some(),
@@ -1142,7 +1145,7 @@ fn durable_events_are_journalled_first_and_carry_their_seq() {
         );
     }
     let seqs: Vec<u64> = envelopes.iter().filter_map(|e| e.seq).collect();
-    assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
+    assert!(seqs.is_sorted_by(|a, b| a < b), "{seqs:?}");
     assert!(matches!(
         envelopes[0],
         Envelope {
@@ -1222,7 +1225,7 @@ fn a_reopened_thread_replays_what_was_shown_live() {
     assert_eq!(h.client.drain_envelopes(), durable(&live));
     let snapshot = h.client.snapshot.clone();
     assert_eq!(snapshot.thread_id, Some(id));
-    assert_eq!(snapshot.last_seq, live.last().unwrap().seq);
+    assert!(snapshot.last_seq >= live.last().unwrap().seq);
     assert_eq!((snapshot.usage.clone(), snapshot.web_requests), usage);
     assert_eq!(snapshot.model, model_info);
     assert!(snapshot.warnings.is_empty(), "{:?}", snapshot.warnings);
@@ -1239,7 +1242,7 @@ fn a_reopened_thread_replays_what_was_shown_live() {
     );
     assert_eq!(
         next.iter().find_map(|e| e.seq),
-        Some(live.last().unwrap().seq.unwrap() + 1)
+        Some(snapshot.last_seq.unwrap() + 1)
     );
 }
 

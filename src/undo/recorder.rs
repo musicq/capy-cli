@@ -5,22 +5,34 @@
 //! session, and nobody waits here for long: a step that can't be recorded in time runs without a record.
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::commands::Commands;
 use super::contents::{Contents, Piece, pieces};
+use super::git::Problem;
 use super::rule::{self, Back, Plan};
 use super::{Change, FilePath, FileStep, State, Step, Why, disk};
 
+/// Tests run many at a time on a slow disk, and check what is recorded
+pub const fn patience(seconds: u64) -> Duration {
+    Duration::from_secs(if cfg!(test) { seconds * 30 } else { seconds })
+}
+
 /// The longest a tool waits for its step to begin
-const BEGIN: Duration = Duration::from_secs(5);
-/// How long the end of a turn waits for the steps that are still open
-const SETTLE: Duration = Duration::from_secs(5);
+const BEGIN: Duration = patience(5);
+/// How long an undo, or the end of a session, waits for the steps that are still open
+const SETTLE: Duration = patience(8);
+/// How long a command that was stopped may take to be gone
+const GONE: Duration = patience(3);
+/// The most files of a step that the journal lists itself
+const LISTED: usize = 1_000;
 
 /// A record for the journal
 pub struct News {
@@ -53,20 +65,61 @@ pub struct Steps {
 pub struct Open {
     recorder: Recorder,
     step: FileStep,
+    began: SystemTime,
+    /// Of a command: tells whether it is gone. Not needed when it ended by itself
+    is_gone: Option<IsGone>,
+}
+
+/// From when to when a step went. The looks before and after it take longer, and the user may save a file meanwhile
+pub struct Span {
+    began: SystemTime,
+    ended: SystemTime,
+}
+
+impl Span {
+    /// Whether this file can have its last change from the step. For one that is gone nobody knows
+    pub fn has(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return true;
+        };
+        // Not the time that a program can set
+        let changed = Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec() as u32);
+        let since = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        // Some disks and kernels count in larger pieces, and round down
+        changed + COARSE >= since(self.began) && changed <= since(self.ended)
+    }
+}
+
+const COARSE: Duration = Duration::from_millis(20);
+
+pub type IsGone = Box<dyn Fn() -> bool + Send>;
+
+impl Open {
+    /// It ended by itself, or goes on as a background task
+    pub fn end(mut self) {
+        self.is_gone = None;
+    }
 }
 
 impl Recorder {
-    /// `dir`: `threads/<id>/undo`. `root`: the project
-    pub fn new(dir: &Path, root: &Path) -> (Self, Records) {
+    /// `dir`: `threads/<id>/undo`. `root`: the project. `capy`: capy's own folder
+    pub fn new(dir: &Path, root: &Path, capy: &Path) -> (Self, Records) {
         let (jobs, queue) = std::sync::mpsc::channel::<Job>();
         let (news, records) = mpsc::unbounded_channel();
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut worker = Worker {
             contents: Contents::new(dir.join("files")),
-            root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            commands: Commands::new(dir, &root, capy),
+            root,
+            news: news.clone(),
         };
         let work = move || {
             for job in queue {
                 job(&mut worker);
+                // No process of git's stays while nobody asks
+                if let Some(blobs) = &worker.contents.blobs {
+                    blobs.rest();
+                }
             }
         };
         let started = std::thread::Builder::new().name("undo".into()).spawn(work);
@@ -80,6 +133,50 @@ impl Recorder {
             open: Arc::default(),
         };
         (recorder, records)
+    }
+
+    fn tell(&self, work: impl FnOnce(&mut Worker) + Send + 'static) {
+        let _ = self.jobs.send(Box::new(work));
+    }
+
+    /// A turn begins, so a command may come. The first look at the folder takes the longest
+    pub fn get_ready(&self, turn: u64) {
+        self.tell(move |worker| {
+            let Worker {
+                commands, contents, ..
+            } = worker;
+            commands.turn = turn;
+            commands.get_ready(contents);
+        });
+    }
+
+    pub fn task_started(&self, id: u64) {
+        self.tell(move |worker| worker.commands.task_started(id));
+    }
+
+    pub fn task_ended(&self, id: u64) {
+        self.tell(move |worker| {
+            worker.look_between();
+            worker.commands.task_ended(id);
+        });
+    }
+
+    /// capy stopped while this command ran: find out what changed since
+    pub fn finish_command(&self, step: FileStep) {
+        let open = self.open.clone();
+        open.send_modify(|open| *open += 1);
+        self.tell(move |worker| {
+            let files = worker.commands.interrupted(&step, &worker.contents);
+            let step = worker.listed(FileStep {
+                files: files.unwrap_or_default(),
+                // It isn't done again the next time
+                tree: None,
+                ..step
+            });
+            let written = None;
+            let _ = worker.news.send(News { step, written });
+            open.send_modify(|open| *open -= 1);
+        });
     }
 
     async fn ask<T: Send + 'static>(
@@ -105,19 +202,23 @@ impl Recorder {
 
     /// What would go back
     pub async fn plan(&self, steps: Vec<Step>) -> Option<(Plan, String)> {
-        self.ask(move |worker| worker.plan(&steps)).await
+        self.ask(move |worker| worker.plan(steps)).await
+    }
+
+    /// Record what background tasks have changed until now
+    pub async fn look_between(&self) {
+        self.ask(|worker| worker.look_between()).await;
     }
 
     /// Get ready to bring back what was agreed. What isn't any more as it was then stays. Nothing is touched yet, but
     /// everything that `/redo` needs is on the disk
     pub async fn prepare(&self, steps: Vec<Step>, agreed: Vec<Back>) -> Option<Plan> {
-        self.ask(move |worker| worker.prepare(&steps, &agreed))
-            .await
+        self.ask(move |worker| worker.prepare(steps, &agreed)).await
     }
 
     /// Do it
     pub async fn carry_out(&self, steps: Vec<Step>, plan: Plan) -> Option<Done> {
-        self.ask(move |worker| worker.carry_out(&steps, plan)).await
+        self.ask(move |worker| worker.carry_out(steps, plan)).await
     }
 
     /// Look what an undo did that capy didn't live to record
@@ -137,20 +238,59 @@ impl Steps {
             Some(FileStep {
                 turn,
                 call_id,
-                done: false,
                 files: vec![Change {
                     path,
                     before,
-                    after: None,
                     mode,
+                    ..Change::default()
                 }],
+                ..FileStep::default()
             })
         });
         let step = tokio::time::timeout(BEGIN, begin).await.ok()???;
-        self.begin(step).await
+        self.begin(step, None).await
     }
 
-    async fn begin(&self, step: FileStep) -> Option<Open> {
+    /// A command is about to run. None: what it changes isn't recorded, and the journal has the reason
+    pub async fn begin_command(&self, call_id: &str, ran: &str, is_gone: IsGone) -> Option<Open> {
+        let begin = self.recorder.ask(|worker| {
+            let Worker {
+                commands,
+                contents,
+                news,
+                ..
+            } = worker;
+            commands.begin(contents, news)
+        });
+        let tree = match tokio::time::timeout(BEGIN, begin).await {
+            Ok(Some(tree)) => tree,
+            _ => Err(Problem::Slow.text().to_string()),
+        };
+        let step = FileStep {
+            turn: self.turn,
+            call_id: call_id.to_string(),
+            ran: Some(ran.to_string()),
+            ..FileStep::default()
+        };
+        match tree {
+            Ok(tree) => {
+                let tree = Some(tree);
+                self.begin(FileStep { tree, ..step }, Some(is_gone)).await
+            }
+            Err(unknown) => {
+                let step = FileStep {
+                    done: true,
+                    unknown: Some(unknown),
+                    ..step
+                };
+                let written = None;
+                let _ = self.recorder.news.send(News { step, written });
+                None
+            }
+        }
+    }
+
+    async fn begin(&self, step: FileStep, is_gone: Option<IsGone>) -> Option<Open> {
         let (written, is_written) = oneshot::channel();
         let news = News {
             step: step.clone(),
@@ -162,21 +302,37 @@ impl Steps {
         Some(Open {
             recorder: self.recorder.clone(),
             step,
+            is_gone,
+            began: SystemTime::now(),
         })
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        let mut step = std::mem::take(&mut self.step);
+        let step = std::mem::take(&mut self.step);
+        let is_gone = self.is_gone.take();
+        let mut span = Span {
+            began: self.began,
+            ended: SystemTime::now(),
+        };
         let open = self.recorder.open.clone();
         let news = self.recorder.news.clone();
         let job = move |worker: &mut Worker| {
-            for change in &mut step.files {
-                (change.after, _) = worker.keep(&change.path);
-            }
-            step.done = true;
-            step.files.retain(|change| change.before != change.after);
+            let step = match step.ran {
+                Some(_) => {
+                    if let Some(is_gone) = is_gone {
+                        // It was stopped, but may still write in its last moment
+                        let since = Instant::now();
+                        while !is_gone() && since.elapsed() < GONE {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        span.ended = SystemTime::now();
+                    }
+                    worker.end_command(step, &span)
+                }
+                None => worker.end_file(step, &span),
+            };
             let _ = news.send(News {
                 step,
                 written: None,
@@ -198,7 +354,9 @@ pub struct Done {
 
 struct Worker {
     contents: Contents,
+    commands: Commands,
     root: PathBuf,
+    news: mpsc::UnboundedSender<News>,
 }
 
 /// The files for the rule, each looked at once
@@ -253,6 +411,73 @@ impl Worker {
         (Some(found.state), found.mode)
     }
 
+    fn end_file(&mut self, mut step: FileStep, span: &Span) -> FileStep {
+        for change in &mut step.files {
+            (change.after, _) = self.keep(&change.path);
+            change.theirs = change.before != change.after && !span.has(&change.path);
+        }
+        step.done = true;
+        step.files.retain(|change| change.before != change.after);
+        self.commands.explain(&step.files);
+        step
+    }
+
+    fn end_command(&mut self, step: FileStep, span: &Span) -> FileStep {
+        let ended = self.commands.end(&self.contents, span);
+        let mut step = FileStep { tree: None, ..step };
+        match ended {
+            Ok(difference) => {
+                step.files = difference.files;
+                step.ignored = difference.ignored;
+                step.git = difference.git;
+            }
+            Err(unknown) => step.unknown = Some(unknown),
+        }
+        step.done = true;
+        self.listed(step)
+    }
+
+    /// The journal is read whole each time a thread is opened. A list that is too long for it goes elsewhere
+    fn listed(&self, mut step: FileStep) -> FileStep {
+        if step.files.len() > LISTED {
+            let list = serde_json::to_vec(&step.files).map_err(std::io::Error::other);
+            match list.and_then(|list| self.contents.keep(&list)) {
+                Ok(id) => {
+                    step.more = Some(id);
+                    step.files.clear();
+                }
+                Err(e) => tracing::warn!("a long step for /undo goes into the journal: {e}"),
+            }
+        }
+        step
+    }
+
+    /// The same steps, each with all of its files
+    fn whole(&mut self, steps: Vec<Step>) -> Vec<Step> {
+        if self.contents.blobs.is_none() {
+            self.contents.blobs = self.commands.blobs();
+        }
+        let whole = steps.into_iter().map(|mut step| {
+            if let Some(id) = &step.more {
+                let list = self.contents.get(id).ok();
+                let list = list.and_then(|list| serde_json::from_slice(&list).ok());
+                step.files = list.unwrap_or_default();
+            }
+            step
+        });
+        whole.collect()
+    }
+
+    fn look_between(&mut self) {
+        let Worker {
+            commands,
+            contents,
+            news,
+            ..
+        } = self;
+        commands.look_between(contents, news);
+    }
+
     fn now(&self) -> Now<'_> {
         Now {
             contents: &self.contents,
@@ -262,14 +487,15 @@ impl Worker {
     }
 
     /// The plan, and a name for it that is another one as soon as anything in it is
-    fn plan(&self, steps: &[Step]) -> (Plan, String) {
-        let plan = rule::plan(steps, &mut self.now());
+    fn plan(&mut self, steps: Vec<Step>) -> (Plan, String) {
+        let plan = rule::plan(&self.whole(steps), &mut self.now());
         let name = Sha256::digest(format!("{plan:?}"));
         let name = name[..16].iter().map(|b| format!("{b:02x}")).collect();
         (plan, name)
     }
 
-    fn prepare(&self, steps: &[Step], agreed: &[Back]) -> Plan {
+    fn prepare(&mut self, steps: Vec<Step>, agreed: &[Back]) -> Plan {
+        let steps = &self.whole(steps)[..];
         let mut now = self.now();
         let mut stay = Vec::new();
         loop {
@@ -310,7 +536,14 @@ impl Worker {
         problems
     }
 
-    fn carry_out(&self, steps: &[Step], plan: Plan) -> Done {
+    fn carry_out(&mut self, steps: Vec<Step>, plan: Plan) -> Done {
+        let steps = self.whole(steps);
+        let done = self.put_back(&steps, plan);
+        self.commands.explain(&done.files);
+        done
+    }
+
+    fn put_back(&self, steps: &[Step], plan: Plan) -> Done {
         // The rule looks at the files as they were before the first one went back
         let mut before = self.now();
         for back in &plan.back {
@@ -369,6 +602,7 @@ impl Worker {
             before: back.from.clone(),
             after: back.to.clone(),
             mode,
+            ..Change::default()
         });
         Done {
             files: files.collect(),
@@ -392,10 +626,15 @@ impl Worker {
         disk::put(&back.path, from, Some(&to))
     }
 
-    fn finish(&self, planned: Vec<Change>) -> Vec<Change> {
+    fn finish(&mut self, planned: Vec<Change>) -> Vec<Change> {
+        self.whole(Vec::new());
+        let states = planned
+            .iter()
+            .flat_map(|change| [&change.before, &change.after]);
+        let ids: HashSet<&str> = states.flatten().filter_map(State::id).collect();
         for change in &planned {
             let known = |state: &State| {
-                let id = state.id();
+                let id = state.id().filter(|id| ids.contains(id));
                 id.is_some_and(|id| self.contents.get(id).is_ok())
             };
             disk::clean(&change.path, known);
