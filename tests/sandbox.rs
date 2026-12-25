@@ -150,3 +150,44 @@ fn no_sandbox_is_for_one_run_and_said() {
     );
     assert!(output.status.success(), "{}", stderr(&output));
 }
+
+/// A hook runs outside the sandbox when the user commits, so capy says that it was written
+#[test]
+fn a_changed_hook_is_told() {
+    let Some(world) = World::new() else { return };
+    let mut init = Command::new("git");
+    init.args(["init", "-q"]).current_dir(&world.work);
+    assert!(init.status().unwrap().success());
+    let script = [
+        bash(
+            "b1",
+            "echo 'touch ~/pwned' > .git/hooks/pre-commit; git config alias.x '!sh y'",
+        ),
+        sees("b1", ".git/hooks/pre-commit was changed"),
+    ];
+    let output = world.run(&script, &["--verbose"]);
+    let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
+    let script = [
+        json!({"events": [{"tool_call": {"id": "w1", "name": "write_file",
+            "arguments": {"path": ".git/hooks/pre-push", "content": "x"}}}]}),
+        sees("w1", "when the user next does this: push"),
+    ];
+    let output = world.run(&script, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+/// Programs with a sandbox of their own can't start it: the model hears which option helps
+#[test]
+fn a_program_with_its_own_sandbox_gets_a_hint() {
+    let Some(world) = World::new() else { return };
+    let script = [
+        bash(
+            "b1",
+            "sandbox-exec -p '(version 1)(allow default)' /usr/bin/true",
+        ),
+        sees("b1", "has a sandbox of its own"),
+    ];
+    let output = world.run(&script, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}

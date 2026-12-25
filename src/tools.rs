@@ -31,7 +31,7 @@ use serde_json::Value;
 
 use crate::llm::{Model, REGISTRY, Registry, ToolCall, ToolResult, ToolSpec};
 use crate::mcp;
-use crate::sandbox::{Closed, Plan, Sandbox, notes};
+use crate::sandbox::{Closed, Plan, Sandbox, hooks, notes};
 use crate::tasks::Tasks;
 pub use access::{
     Request as AccessRequest, TOOL as ACCESS, for_file, parse as parse_access,
@@ -201,8 +201,19 @@ pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
         "ls" => ls::run(&call.arguments, plan).await,
         "glob" => glob::run(&call.arguments, plan).await,
         "grep" => grep::run(&call.arguments, plan).await,
-        "edit_file" => edit_file::run(&call.arguments, plan).await,
-        "write_file" => write_file::run(&call.arguments, plan).await,
+        "edit_file" | "write_file" => {
+            let hooks = hooks::Watch::new(plan);
+            let done = match call.name.as_str() {
+                "edit_file" => edit_file::run(&call.arguments, plan).await,
+                _ => write_file::run(&call.arguments, plan).await,
+            };
+            let notes = notes::changed(&hooks);
+            done.map(|done| {
+                notes
+                    .iter()
+                    .fold(done, |text, note| notes::added(text, note))
+            })
+        }
         "bash" => bash::run(call, host, plan).await,
         "task" => task::run(&call.arguments, host).await,
         "web_search" | "web_fetch" => match &REGISTRY.web {

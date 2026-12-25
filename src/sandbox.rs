@@ -11,6 +11,7 @@
 pub mod env;
 pub mod files;
 pub mod groups;
+pub mod hooks;
 pub mod macos;
 pub mod notes;
 pub mod places;
@@ -116,6 +117,8 @@ pub struct Facts {
     /// `$TMPDIR`
     pub temp: Option<PathBuf>,
     pub gnupg: Option<PathBuf>,
+    /// `$DOCKER_HOST`
+    pub docker: Option<String>,
     pub ssh_agent: Option<PathBuf>,
     /// More folders of tools: `$RUSTUP_HOME`, and the user's skills
     pub tools: Vec<PathBuf>,
@@ -149,6 +152,7 @@ impl Facts {
                 .collect(),
             temp: path("TMPDIR"),
             gnupg: path("GNUPGHOME"),
+            docker: std::env::var("DOCKER_HOST").ok(),
             ssh_agent: path(env::SSH_AGENT),
             tools: path("RUSTUP_HOME").into_iter().collect(),
             own_keys,

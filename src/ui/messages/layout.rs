@@ -599,11 +599,17 @@ fn render_fold(builder: &mut MessageBuilder, run: &[Message], expanded: bool) {
         runs.push((" · ".to_string(), Style::new().fg(TOOL_DIM)));
         runs.push((format!("{failed} failed"), Style::new().fg(ERROR)));
     }
-    let closed = |msg: &&Message| tool_parts(msg).1.starts_with(notes::CLOSED);
-    let closed = run.iter().filter(closed).count();
-    if closed > 0 {
-        runs.push((" · ".to_string(), Style::new().fg(TOOL_DIM)));
-        runs.push((format!("{closed} closed"), Style::new().fg(WARNING)));
+    // A changed hook runs outside the sandbox later, so it must not go unseen in here
+    for (start, word) in [
+        (notes::CLOSED, "closed"),
+        (notes::CHANGED_ROW, "changed a hook"),
+    ] {
+        let is_one = |msg: &&Message| tool_parts(msg).1.starts_with(start);
+        let count = run.iter().filter(is_one).count();
+        if count > 0 {
+            runs.push((" · ".to_string(), Style::new().fg(TOOL_DIM)));
+            runs.push((format!("{count} {word}"), Style::new().fg(WARNING)));
+        }
     }
     let marker = if expanded { "▾ " } else { "▸ " };
     builder.next_marker = Some((marker, Style::new().fg(TOOL_DONE)));

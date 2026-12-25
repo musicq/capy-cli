@@ -62,7 +62,7 @@ pub struct Cli {
     pub allow_risky: bool,
 
     /// Open something for this run: a path for reading, $NAME (a variable that is hidden from commands), or one of
-    /// ssh, gpg, keychain, gh. Can be repeated
+    /// ssh, gpg, keychain, gh, docker, clipboard, apps. Can be repeated
     #[arg(long, value_name = "WHAT", requires = "print")]
     pub allow: Vec<String>,
 

@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget};
 
 use super::messages::wrap;
-use super::theme::{ACCENT, MUTED, ON_ACCENT, TOOL};
+use super::theme::{ACCENT, MUTED, ON_ACCENT, TOOL, WARNING};
 use crate::sandbox::Until;
 use crate::session::ApprovalInfo;
 
@@ -20,6 +20,7 @@ use crate::session::ApprovalInfo;
 const MAX_PREVIEW_LINES: usize = 12;
 /// A long path takes at most so many lines. Its middle is left out then: where it starts and ends matters
 const MAX_TITLE_LINES: usize = 3;
+const DOCKER: &str = "Careful: through Docker, commands can reach every file on this computer";
 
 /// The user's choice
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,6 +111,9 @@ impl ApprovalPrompt {
         let mut about = Vec::new();
         if let Some(reason) = access.reason {
             about.push(("capy says: ", reason, quiet));
+        }
+        if access.what == "docker" {
+            about.push(("", DOCKER.to_string(), Style::new().fg(WARNING)));
         }
         let mut options = vec![
             OptionRow::new(

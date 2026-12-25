@@ -11,12 +11,23 @@ pub enum Group {
     Gpg,
     Keychain,
     Gh,
+    Docker,
+    Clipboard,
+    Apps,
     /// The folders that tools are installed in, for writing. Only for a command the user approved
     Tools,
 }
 
 /// Those the user can name
-pub const GROUPS: &[Group] = &[Group::Ssh, Group::Gpg, Group::Keychain, Group::Gh];
+pub const GROUPS: &[Group] = &[
+    Group::Ssh,
+    Group::Gpg,
+    Group::Keychain,
+    Group::Gh,
+    Group::Docker,
+    Group::Clipboard,
+    Group::Apps,
+];
 
 /// What a group opens
 #[derive(Debug, Default)]
@@ -43,6 +54,9 @@ impl Group {
             Self::Gpg => "gpg",
             Self::Keychain => "keychain",
             Self::Gh => "gh",
+            Self::Docker => "docker",
+            Self::Clipboard => "clipboard",
+            Self::Apps => "apps",
             Self::Tools => "tool folders",
         }
     }
@@ -88,12 +102,23 @@ impl Group {
                     opened.rules.push(Rule::open(home.join(dir), true));
                 }
             }
+            Self::Docker => {
+                opened.rules.push(Rule::open(home.join(".docker"), false));
+                let host = facts.docker.as_deref();
+                let host = host.and_then(|host| host.strip_prefix("unix://"));
+                opened.sockets.extend(host.map(PathBuf::from));
+                opened.sockets.push("/var/run/docker.sock".into());
+                for dir in [".docker/run", ".orbstack/run", ".colima", ".rd", ".lima"] {
+                    opened.sockets.push(home.join(dir));
+                }
+            }
+            Self::Clipboard | Self::Apps => {}
             Self::Tools => {
                 let rules = installs.iter().map(|dir| Rule::open(dir, true));
                 opened.rules.extend(rules);
             }
         }
-        // Some are links to where they are
+        // `/var/run/docker.sock` is a link to where it is
         let real: Vec<PathBuf> = opened
             .sockets
             .iter()
@@ -205,7 +230,7 @@ pub fn for_approval(reason: &str) -> &'static [&'static str] {
         | "deletes a repository" => &["ssh", "gpg", "gh", "keychain"],
         "publishes a package" => &["~/.npmrc", "$NPM_TOKEN", "$NODE_AUTH_TOKEN"],
         "publishes a crate" => &["~/.cargo/credentials.toml", "$CARGO_REGISTRY_TOKEN"],
-        "pushes an image to a registry" => &["keychain"],
+        "pushes an image to a registry" => &["docker", "keychain"],
         "changes a Kubernetes cluster" => &["~/.kube", "~/.aws", "~/.config/gcloud"],
         "changes infrastructure" => &[
             "~/.terraform.d",

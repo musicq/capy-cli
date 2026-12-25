@@ -643,7 +643,7 @@ fn what_people_write_is_understood() {
     let sandbox = world.rules();
     let parse = |text: &str| sandbox.parse(text);
     assert_eq!(parse("ssh"), Ok(What::Group(Group::Ssh)));
-    assert_eq!(parse(" 'GPG' "), Ok(What::Group(Group::Gpg)));
+    assert_eq!(parse(" 'Docker' "), Ok(What::Group(Group::Docker)));
     assert_eq!(parse("$A_KEY"), Ok(What::Variable("A_KEY".into())));
     assert_eq!(parse("${A_KEY}"), Ok(What::Variable("A_KEY".into())));
     let letter = Ok(What::Path(world.at("Documents/letter")));

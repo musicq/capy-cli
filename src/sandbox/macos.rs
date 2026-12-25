@@ -38,11 +38,11 @@ const SERVICES: &[(Option<Group>, &[&str])] = &[
         ],
     ),
     (
-        None,
+        Some(Group::Clipboard),
         &["com.apple.pasteboard.1", "com.apple.pasteboard.pasted"],
     ),
     (
-        None,
+        Some(Group::Apps),
         &[
             "com.apple.coreservices.appleevents",
             "com.apple.lsd.modifydb",
@@ -170,7 +170,9 @@ impl Profile<'_> {
             "(deny mach-lookup (global-name-regex #\"^com\\.apple\\.metadata\\.\"))\n\
              (deny user-preference-read user-preference-write)\n",
         );
-        out.push_str("(deny appleevent-send)\n(deny lsopen)\n");
+        if !has(Group::Apps) {
+            out.push_str("(deny appleevent-send)\n(deny lsopen)\n");
+        }
         // Taking hold of another process makes the kernel ask a service of the system, which opens a window for a password
         // and starts no other program until it is answered. The debuggers are named as well, should the rule before miss
         out.push_str(

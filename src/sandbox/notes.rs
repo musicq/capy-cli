@@ -8,12 +8,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 
+use super::hooks::Watch;
 use super::rules::Why;
 use super::{Ask, Closed, Group, Plan};
 
 const START: &str = "[capy: ";
 /// At most so many closed things are named
 const NAMED: usize = 3;
+const CHANGED: &str = " was changed. It runs outside the sandbox when the user next does this: ";
 const NOT_RUN: &str = " can't work in the sandbox";
 
 /// A note in a result, for the screen and for `capy -p`
@@ -30,6 +32,8 @@ pub enum Note {
     Hidden(String),
     /// `sudo`
     NotRun(String),
+    /// What a command changed that runs outside, and when: "when you …"
+    Changed(String, String),
 }
 
 impl fmt::Display for Closed {
@@ -98,6 +102,15 @@ pub fn not_run(program: &str) -> String {
     )
 }
 
+/// A line for each thing that a call changed and that runs later
+pub fn changed(watch: &Watch) -> Vec<String> {
+    let changed = watch.changed();
+    let line = |(what, when): &(String, &str)| {
+        format!("{START}{what}{CHANGED}{when}. Tell the user what it does.]")
+    };
+    changed.iter().take(NAMED).map(line).collect()
+}
+
 /// The notes in a result
 pub fn parse(result: &str) -> Vec<Note> {
     result.lines().filter_map(parse_line).collect()
@@ -111,6 +124,10 @@ fn parse_line(line: &str) -> Option<Note> {
     }
     if let Some((name, _)) = text.split_once(" is hidden from commands") {
         return Some(Note::Hidden(name.to_string()));
+    }
+    if let Some((what, rest)) = text.split_once(CHANGED) {
+        let (when, _) = rest.split_once(". ")?;
+        return Some(Note::Changed(what.to_string(), when.to_string()));
     }
     let (write, (what, rest)) = match text.split_once(" is closed for writing: ") {
         Some(parts) => (true, parts),
@@ -155,20 +172,31 @@ impl Note {
             Self::NotRun(program) => {
                 format!("Not run: {program}{NOT_RUN}. Run it in your own terminal")
             }
+            Self::Changed(what, when) => {
+                format!("{CHANGED_ROW}{what}, which runs outside the sandbox when you {when}")
+            }
         }
     }
 }
 
 /// How the row of something closed starts
 pub const CLOSED: &str = "Closed: ";
+/// And of a changed hook
+pub const CHANGED_ROW: &str = "Changed ";
 /// Of a call that the user opened nothing for
 pub const NOT_OPENED: &str = "Not opened";
 
 /// Whether a row's text is a note's
 pub fn is_row(text: &str) -> bool {
-    [NOT_OPENED, CLOSED, "Hidden from commands: ", "Not run: "]
-        .iter()
-        .any(|start| text.starts_with(start))
+    [
+        NOT_OPENED,
+        CLOSED,
+        "Hidden from commands: ",
+        "Not run: ",
+        CHANGED_ROW,
+    ]
+    .iter()
+    .any(|start| text.starts_with(start))
 }
 
 /// A command's output, so that nothing in it passes for a note
@@ -195,10 +223,12 @@ pub fn about(plan: &Plan, command: &str, output: &str, failed: bool) -> Vec<Stri
     }
     let mut lines = Vec::new();
     if plan.is_on() {
-        let closed = refused(plan, command, output);
+        let own = own_sandbox(command, output);
+        let closed = refused(plan, command, output, own.is_none());
         if !closed.is_empty() {
             lines.push(closed_line(&closed));
         }
+        lines.extend(own);
         if output
             .lines()
             .any(|line| line.contains("kill: ") && line.contains("Operation not permitted"))
@@ -247,7 +277,8 @@ const REFUSED: &[&str] = &[
     "os error 1)",
 ];
 
-fn refused(plan: &Plan, command: &str, output: &str) -> Vec<Closed> {
+/// `guess`: when the errors name nothing, look at what the command names
+fn refused(plan: &Plan, command: &str, output: &str, guess: bool) -> Vec<Closed> {
     let mut found: Vec<Closed> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut unexplained = false;
@@ -277,7 +308,7 @@ fn refused(plan: &Plan, command: &str, output: &str) -> Vec<Closed> {
         unexplained |= !explained;
     }
     // The program didn't say what it was: something the command names?
-    if found.is_empty() && unexplained {
+    if found.is_empty() && unexplained && guess {
         for word in command.split([
             ' ', '\t', '\n', '\'', '"', '=', ';', '(', ')', '<', '>', '|', '&',
         ]) {
@@ -290,7 +321,7 @@ fn refused(plan: &Plan, command: &str, output: &str) -> Vec<Closed> {
         }
     }
     if found.is_empty() {
-        found.extend(silent(plan, command));
+        found.extend(silent(plan, command, output));
     }
     // The same place again, with what is in it
     let names: Vec<String> = found
@@ -342,6 +373,9 @@ fn group_of(line: &str) -> Option<Group> {
     if has("gpg failed to sign") || has("No secret key") || has("no gpg-agent running") {
         return Some(Group::Gpg);
     }
+    if has("docker.sock") || has("Cannot connect to the Docker daemon") {
+        return Some(Group::Docker);
+    }
     if has("gh auth login") {
         return Some(Group::Gh);
     }
@@ -355,14 +389,22 @@ fn group_of(line: &str) -> Option<Group> {
 }
 
 /// Programs that fail without the system's words, by their name
-fn silent(plan: &Plan, command: &str) -> Option<Closed> {
+fn silent(plan: &Plan, command: &str, output: &str) -> Option<Closed> {
     let first = |name: &str| {
         command.split(['|', ';', '&', '\n', '(']).any(|part| {
             let word = part.split_whitespace().next().unwrap_or("");
             word.rsplit('/').next() == Some(name)
         })
     };
-    let group = first("security").then_some(Group::Keychain)?;
+    let group = if first("pbcopy") || first("pbpaste") {
+        Group::Clipboard
+    } else if first("osascript") || first("open") && !output.trim().is_empty() {
+        Group::Apps
+    } else if first("security") {
+        Group::Keychain
+    } else {
+        return None;
+    };
     (!plan.groups.contains(&group)).then(|| group_closed(plan, group))
 }
 
@@ -446,6 +488,32 @@ fn paths_in(line: &str) -> Vec<String> {
     found
 }
 
+/// A program with a sandbox of its own can't start it inside this one
+fn own_sandbox(command: &str, output: &str) -> Option<String> {
+    let refused = output.contains("sandbox_apply: Operation not permitted")
+        || output.contains("sandbox initialization failed: Operation not permitted")
+        || output.contains("sandbox_init") && output.contains("Operation not permitted");
+    if !refused {
+        return None;
+    }
+    let option = if has_word(command, "swift") || output.contains("swift") {
+        "Run swift with --disable-sandbox (after `build`, `test` or `run`)"
+    } else if has_word(command, "bazel") || output.contains("bazel") {
+        "Run bazel with --spawn_strategy=local"
+    } else if ["chrom", "playwright", "puppeteer", "electron"]
+        .iter()
+        .any(|name| command.to_lowercase().contains(name) || output.to_lowercase().contains(name))
+    {
+        "Start the browser with --no-sandbox"
+    } else {
+        "Look for its option that switches its own sandbox off"
+    };
+    Some(format!(
+        "{START}this program has a sandbox of its own, and that can't start inside capy's. {option}: capy's still holds \
+         it.]"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,6 +568,12 @@ mod tests {
         );
         // Not something a program printed
         assert!(parse(&unforged(sudo)).is_empty());
+        let changed =
+            format!("{START}.git/hooks/pre-push{CHANGED}push. Tell the user what it does.]");
+        assert_eq!(
+            parse(&changed)[0].row(false),
+            "Changed .git/hooks/pre-push, which runs outside the sandbox when you push"
+        );
         for note in [Ask::User, Ask::Report, Ask::Nobody] {
             assert_eq!(parse(&hidden_line("K", note)).len(), 1);
         }

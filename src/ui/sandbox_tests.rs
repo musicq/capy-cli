@@ -175,7 +175,7 @@ fn what_is_being_typed_is_no_answer() {
 }
 
 #[test]
-fn a_long_path_is_told_in_full() {
+fn a_long_path_and_docker_are_told_in_full() {
     let World {
         mut app,
         home,
@@ -187,6 +187,17 @@ fn a_long_path_is_told_in_full() {
     let text = screen(&mut app, 34, 24).join("\n");
     assert!(text.contains("◆ Read") && text.contains("folder"), "{text}");
     assert!(text.contains("No (n)"), "{text}");
+    let World {
+        mut app, dir: _dir, ..
+    } = world();
+    let tx = start_turn(&mut app);
+    let _answer = ask_for(&mut app, &tx, "docker", false);
+    let text = screen(&mut app, 100, 24).join("\n");
+    assert!(text.contains("◆ Use docker"), "{text}");
+    assert!(
+        text.contains("Careful: through Docker, commands can reach every file"),
+        "{text}"
+    );
 }
 
 #[test]

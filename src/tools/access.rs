@@ -28,7 +28,8 @@ pub fn spec() -> ToolSpec {
                 "what": {
                     "type": "string",
                     "description": "One path (~ is the home folder), a variable as $NAME, or one of: ssh (git over ssh), \
-                                    gpg (signed commits), gh (GitHub's command and login), keychain",
+                                    gpg (signed commits), gh (GitHub's command and login), keychain, docker, clipboard, \
+                                    apps (opening apps and links)",
                 },
                 "write": {"type": "boolean", "description": "Also change what is there. Default false"},
                 "reason": {

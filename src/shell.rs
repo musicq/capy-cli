@@ -37,7 +37,7 @@ use tokio::process::Child;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-use crate::sandbox::{Plan, notes};
+use crate::sandbox::{Plan, hooks, notes};
 
 /// How much of the output is kept in memory: enough for the 30,000 characters a tool result may have
 const TAIL_BYTES: usize = 128 * 1024;
@@ -66,6 +66,7 @@ pub struct Shell {
     output: Mutex<Output>,
     stop: watch::Sender<Stop>,
     script: Script,
+    hooks: hooks::Watch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
@@ -111,6 +112,7 @@ impl Shell {
     pub fn spawn(command: impl Into<Script>, dir: &Path) -> anyhow::Result<(Arc<Self>, Pipe)> {
         let command = command.into();
         command.plan.prepare();
+        let hooks = hooks::Watch::new(&command.plan);
         // macOS can't make a pipe that is close-on-exec from the start. Another command started in that moment would
         // hold this one's pipe open for as long as it runs
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -131,6 +133,7 @@ impl Shell {
             output: Mutex::new(Output::default()),
             stop: watch::Sender::new(Stop::No),
             script: command,
+            hooks,
         });
         let reader = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))
             .context("could not read what bash prints")?;
@@ -140,7 +143,9 @@ impl Shell {
     /// What capy has to say about the sandbox once the command is over, each a line
     pub fn notes(&self, output: &str, exit: Exit) -> Vec<String> {
         let Script { text, plan } = &self.script;
-        notes::about(plan, text, output, exit != Exit::Code(0))
+        let mut lines = notes::about(plan, text, output, exit != Exit::Code(0));
+        lines.extend(notes::changed(&self.hooks));
+        lines
     }
 
     /// Take in the output until the command is over
