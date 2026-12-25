@@ -185,6 +185,7 @@ impl Session {
                 waiting: None,
                 tasks: Vec::new(),
                 from_capy: true,
+                note: false,
             };
             self.add_message(message, vec![UserContent::Text(text)]);
         }

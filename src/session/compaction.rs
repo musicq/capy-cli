@@ -413,19 +413,7 @@ impl Session {
 
     /// What the user typed, oldest first, without the last `keep` messages (some of those may be capy's)
     fn users_words(&self, keep: usize) -> Vec<String> {
-        let messages = self
-            .log
-            .iter()
-            .filter_map(|envelope| match &envelope.event {
-                Event::UserMessage {
-                    shown,
-                    tasks,
-                    from_capy,
-                    ..
-                } => Some((shown, tasks.is_empty() && !from_capy)),
-                _ => None,
-            });
-        let mut messages: Vec<_> = messages.collect();
+        let mut messages: Vec<_> = self.messages_that_count().collect();
         messages.truncate(messages.len().saturating_sub(keep));
         messages
             .into_iter()
@@ -515,7 +503,7 @@ impl Session {
     }
 
     /// The last count of a resumed thread, if the conversation is still the one that was counted
-    pub(super) fn restore_gauge(&mut self, records: &[Record]) {
+    pub(super) fn restore_gauge<'a>(&mut self, records: impl Iterator<Item = &'a Record>) {
         let mut turn_model = None;
         let mut last = None;
         for record in records {

@@ -18,6 +18,7 @@ mod compaction;
 mod context;
 mod refusals;
 mod retry;
+mod undo;
 mod waiting;
 
 /// A session on its own runtime, and helpers to wait for what it emits
@@ -190,6 +191,7 @@ fn a_turn_runs_tools_and_keeps_the_history() {
             waiting: None,
             tasks: Vec::new(),
             from_capy: false,
+            note: false,
         }
     );
     let Event::Reply {

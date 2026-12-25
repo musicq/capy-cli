@@ -14,6 +14,10 @@ const SKILL_CATEGORY: &str = "skill";
 /// `/update`. Whether it can run now is for restart.rs to say
 pub const UPDATE: &str = "/update";
 
+/// `/undo` and `/redo` (undo.rs)
+pub const UNDO: &str = "/undo";
+pub const REDO: &str = "/redo";
+
 pub struct Command {
     /// With the slash, e.g. "/model"
     pub name: &'static str,
@@ -69,6 +73,26 @@ pub const COMMANDS: &[Command] = &[
         during_reply: false,
         has_page: false,
         run: |app, args, _| app.compact(args),
+    },
+    Command {
+        name: UNDO,
+        category: "thread",
+        description: "Take back your last message and its changes",
+        listed: true,
+        takes_args: false,
+        during_reply: false,
+        has_page: false,
+        run: |app, _, _| app.open_undo(),
+    },
+    Command {
+        name: REDO,
+        category: "thread",
+        description: "Put back what /undo took",
+        listed: true,
+        takes_args: false,
+        during_reply: false,
+        has_page: false,
+        run: |app, _, _| app.redo(),
     },
     Command {
         name: "/model",
@@ -399,8 +423,8 @@ mod tests {
         assert_eq!(
             names("/"),
             [
-                "/new", "/resume", "/compact", "/model", "/effort", "/tasks", "/sandbox", "/allow",
-                "/skills", "/mcp", "/config", "/update"
+                "/new", "/resume", "/compact", "/undo", "/redo", "/model", "/effort", "/tasks",
+                "/sandbox", "/allow", "/skills", "/mcp", "/config", "/update"
             ]
         );
         assert_eq!(names("/ef"), ["/effort"]);
@@ -436,7 +460,10 @@ mod tests {
             ]
         );
         // Categories match from their start only
-        assert_eq!(names("/thr"), ["/new", "/resume", "/compact"]);
+        assert_eq!(
+            names("/thr"),
+            ["/new", "/resume", "/compact", "/undo", "/redo"]
+        );
         assert!(names("/hread").is_empty());
         assert_eq!(names("/skill"), ["/skills", "/cmd-tool", "/new-model"]);
         // What matched, for the highlight
@@ -465,8 +492,8 @@ mod tests {
         assert_eq!(
             categories,
             [
-                "thread", "thread", "thread", "agent", "agent", "agent", "agent", "agent", "agent",
-                "agent", "capy", "capy", "skill"
+                "thread", "thread", "thread", "thread", "thread", "agent", "agent", "agent",
+                "agent", "agent", "agent", "agent", "capy", "capy", "skill"
             ]
         );
     }
@@ -484,9 +511,9 @@ mod tests {
             None,
         ));
         let items = completions("/", &catalog);
-        let labels: Vec<&str> = items[12..].iter().map(|i| i.label.as_str()).collect();
+        let labels: Vec<&str> = items[14..].iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["/alpha", "/review"]);
-        assert_eq!(items[13].description, "Review code");
+        assert_eq!(items[15].description, "Review code");
         let found = completions("/Rev", &catalog);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "/review");

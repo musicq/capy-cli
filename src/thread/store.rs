@@ -1,10 +1,11 @@
 //! All threads under `~/.capy`: the per-thread lock, creating and opening journals (with repair), `meta.json`,
 //! image blobs, listing for `/resume` and `capy threads`, removal and retention.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -88,16 +89,29 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// By name
+type Contents = HashMap<String, Vec<u8>>;
+
 /// Image bytes by sha256 in `threads/<id>/blobs/`, kept out of the journal
 #[derive(Debug, Clone)]
 pub struct BlobStore {
     /// None when the thread is not persisted
     dir: Option<PathBuf>,
+    /// Where new ones go then
+    memory: Option<Arc<Mutex<Contents>>>,
 }
 
 impl BlobStore {
     pub(crate) fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
+        let memory = dir.is_none().then(Arc::default);
+        Self { dir, memory }
+    }
+
+    /// The same blobs, with new ones only in memory
+    pub(crate) fn in_memory(&self) -> Self {
+        let mut store = self.clone();
+        store.memory.get_or_insert_default();
+        store
     }
 
     /// Store `bytes` (once per content) and return the name to put in the journal
@@ -106,7 +120,10 @@ impl BlobStore {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        if let Some(dir) = &self.dir {
+        if let Some(memory) = &self.memory {
+            let mut memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
+            memory.entry(hash.clone()).or_insert_with(|| bytes.to_vec());
+        } else if let Some(dir) = &self.dir {
             let path = dir.join(&hash);
             if !path.exists() {
                 paths::create_private_dir_all(dir)?;
@@ -125,6 +142,12 @@ impl BlobStore {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         if !valid {
             return None;
+        }
+        if let Some(memory) = &self.memory {
+            let memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(bytes) = memory.get(name) {
+                return Some(bytes.clone());
+            }
         }
         fs::read(self.dir.as_ref()?.join(name)).ok()
     }
@@ -158,6 +181,9 @@ pub struct ThreadMeta {
     pub last_outcome: Option<TurnOutcome>,
     #[serde(default)]
     pub last_seq: u64,
+    /// The message that gave the title was taken back, and the next one gives another
+    #[serde(skip)]
+    retitle: bool,
 }
 
 impl ThreadMeta {
@@ -176,6 +202,7 @@ impl ThreadMeta {
             turns: 0,
             last_outcome: None,
             last_seq: 0,
+            retitle: false,
         }
     }
 
@@ -203,8 +230,11 @@ impl ThreadMeta {
                 self.model = Some(model.clone());
                 self.effort = effort.clone();
             }
-            RecordBody::UserMessage(message) if self.title.is_empty() => {
+            RecordBody::UserMessage(message)
+                if !message.note && (self.title.is_empty() || self.retitle) =>
+            {
                 self.title = journal::title_from(&message.shown);
+                self.retitle = false;
             }
             RecordBody::TurnEnded { outcome, .. } => self.last_outcome = Some(*outcome),
             _ => {}
@@ -213,10 +243,35 @@ impl ThreadMeta {
 
     fn from_records(started: &ThreadStarted, records: &[Record]) -> Self {
         let mut meta = Self::new(started);
-        for record in records {
-            meta.apply(record);
-        }
+        meta.recount(records);
         meta
+    }
+
+    /// Begin again with these records. Turns that were taken back don't count
+    pub(crate) fn recount(&mut self, records: &[Record]) {
+        self.title.clear();
+        self.retitle = false;
+        self.turns = 0;
+        self.last_outcome = None;
+        for (record, counts) in records.iter().zip(journal::counting(records)) {
+            let known = (!counts).then(|| self.clone());
+            self.apply(record);
+            if let Some(known) = known {
+                self.title = known.title;
+                self.retitle = known.retitle;
+                self.turns = known.turns;
+                self.last_outcome = known.last_outcome;
+            }
+        }
+        if self.title.is_empty() {
+            // The old one stays until there is another message
+            let first = records.iter().find_map(|record| match &record.body {
+                RecordBody::UserMessage(message) if !message.note => Some(&message.shown),
+                _ => None,
+            });
+            self.title = first.map(|s| journal::title_from(s)).unwrap_or_default();
+            self.retitle = true;
+        }
     }
 
     pub(crate) fn write(&self, path: &Path) -> io::Result<()> {

@@ -106,6 +106,7 @@ fn message(turn: u64, client_msg_id: Option<&str>, shown: &str) -> journal::User
         waiting: None,
         tasks: Vec::new(),
         from_capy: false,
+        note: false,
     }
 }
 
@@ -1126,6 +1127,7 @@ fn the_record_shapes_match_the_design() {
             waiting: None,
             tasks: Vec::new(),
             from_capy: false,
+            note: false,
         })),
         json!({"seq":1,"ts":2,"type":"user_message","turn":1,"client_msg_id":"m","shown":"/skill pdf",
                "content":[{"type":"text","text":"t"},{"type":"image","mime":"image/png","blob":"ab","width":3}]})

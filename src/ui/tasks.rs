@@ -264,6 +264,7 @@ fn rows(mut tasks: Vec<TaskInfo>) -> Vec<TaskRow> {
 }
 
 /// The task page's text: what stands above the output, and the output
+#[derive(Clone)]
 pub struct TaskText {
     pub command: String,
     pub state: (String, String),
@@ -275,6 +276,7 @@ pub struct TaskText {
 }
 
 /// A sub-agent's page
+#[derive(Clone)]
 pub struct AgentText {
     /// `explore · deepseek-flash high · running, 0:24 · 7 requests · 86.4k tokens · $0.01`
     pub about: String,

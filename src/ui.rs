@@ -19,6 +19,7 @@ mod terminal;
 mod theme;
 mod toast;
 mod turn;
+mod undo;
 mod update;
 pub(crate) mod usage_meter;
 mod waiting;
@@ -82,6 +83,7 @@ use terminal::{Next, TerminalEvents};
 use theme::{ACCENT, MUTED, WARNING};
 use toast::{Toast, ToastKind};
 use turn::{Phase, TurnView};
+use undo::UndoView;
 use update::Updates;
 use usage_meter::{ModelUsage, UsageMeter};
 use workspace::WorkspaceLabel;
@@ -528,6 +530,8 @@ struct App {
     quitting: Option<Picker>,
     /// How the running turn is shown
     turn: TurnView,
+    /// What `/undo` asks, and what it took off the screen
+    undo: UndoView,
     /// The status on the input box's border as drawn last time; only redraw when it changes
     drawn_status: Option<Status>,
     /// The seconds the only background task has run, as drawn last time
@@ -581,6 +585,12 @@ enum Sent {
     Take,
     /// What the open page shows
     Refresh,
+    /// What `/undo` would do. `again`: after it was something else
+    UndoPreview {
+        again: bool,
+    },
+    Undo,
+    Redo,
 }
 
 /// What the left of the input box's top border says
@@ -858,6 +868,7 @@ impl App {
             refreshed: Instant::now(),
             quitting: None,
             turn: TurnView::default(),
+            undo: UndoView::default(),
             drawn_status: None,
             drawn_task_time: None,
             drawn_retry: None,
@@ -889,6 +900,7 @@ impl App {
     fn show(&mut self, snapshot: Snapshot) {
         self.messages = MessageList::default();
         self.turn = TurnView::default();
+        self.undo = UndoView::default();
         self.page = None;
         self.thread = snapshot.thread_id.map(|id| (id, true));
         self.replayed_until = snapshot.last_seq;
@@ -1199,6 +1211,12 @@ impl App {
                     self.input.handle_key(key);
                 }
             }
+            _ if self.undo.panel.is_some() => {
+                let panel = self.undo.panel.as_mut();
+                if let Some(answer) = panel.and_then(|panel| panel.handle_key(key)) {
+                    self.answer_undo(answer);
+                }
+            }
             // While the agent waits for approval, keys go to the approval panel, not the input box
             _ if self.is_asking() => {
                 if let Some(choice) = self.approval_mut().and_then(|a| a.prompt.handle_key(key)) {
@@ -1397,6 +1415,11 @@ impl App {
         match command {
             Some(command) if command.name == commands::UPDATE => self.cannot_update_yet(),
             Some(command) if command.during_reply => None,
+            Some(command)
+                if matches!(command.name, commands::UNDO | commands::REDO) && !self.sending() =>
+            {
+                self.cannot_undo_yet()
+            }
             _ if self.sending() => Some(STILL_SENDING),
             _ if self.running.is_none() => None,
             Some(_) => Some(REPLY_RUNNING),
@@ -1550,6 +1573,10 @@ impl App {
             if let Some(choice) = choice {
                 self.answer(choice);
             }
+            let panel = self.undo.panel.as_mut();
+            if let Some(answer) = panel.and_then(|panel| panel.handle_mouse(mouse)) {
+                self.answer_undo(answer);
+            }
             false
         } else if over_meter {
             self.input.clear_top_hover();
@@ -1604,10 +1631,13 @@ impl App {
                 true => Pointer::Hand,
                 false => Pointer::Arrow,
             }
-        } else if let Some(approval) = approval {
+        } else if self.undo.panel.as_ref().is_some_and(|p| p.on_answer(pos)) {
+            Pointer::Hand
+        } else if self.is_asking() {
             // While the panel is shown the input box isn't on screen, so ignore its border; the panel gets the normal arrow
             if self.messages.is_dragging()
-                || approval.prompt.contains(pos)
+                || approval.is_some_and(|approval| approval.prompt.contains(pos))
+                || self.undo.panel.as_ref().is_some_and(|p| p.contains(pos))
                 || self.messages.on_scrollbar(pos)
             {
                 Pointer::Arrow
@@ -1781,6 +1811,9 @@ impl App {
                     self.turn.answered(&mut self.messages, &call_id, allowed);
                 }
             }
+            (Sent::UndoPreview { again }, result) => self.show_preview(result, again),
+            (Sent::Undo, result) => self.took_back(result),
+            (Sent::Redo, Err(e)) => self.toast.show(ToastKind::Error, e.message),
             // The effects came as events
             _ => {}
         }
@@ -2083,7 +2116,8 @@ impl App {
         match envelope.event {
             Event::ThreadStarted { id, saved } => self.thread = Some((id, saved)),
             Event::Usage { .. } | Event::ModelChanged { .. } if replayed => {}
-            Event::TurnStarted { kind, .. } => {
+            Event::TurnStarted { turn, kind, .. } => {
+                self.undo.turn_started(turn, messages);
                 self.running = Some(RunningTurn {
                     compact: kind == Some(TurnKind::Compact),
                     approval: None,
@@ -2106,6 +2140,18 @@ impl App {
             Event::UserMessage {
                 from_capy: true, ..
             } => {}
+            // turns_undone, right behind it, says it
+            Event::UserMessage { note: true, .. } => {}
+            Event::TurnsUndone { turn, shown, did } => {
+                let line = undo::undone_line(&shown, &did);
+                self.undo.undone(envelope.seq, turn, line, messages);
+                self.turn = TurnView::default();
+                if !replayed {
+                    // The session says what is left, if anything is
+                    self.usage_meter.context = None;
+                }
+            }
+            Event::TurnsRedone { undone, shown, did } => self.on_redone(undone, &shown, &did),
             Event::UserMessage { shown, .. } => {
                 messages.push(Role::User, shown);
             }
@@ -2221,6 +2267,7 @@ impl App {
             }
             Event::QueueChanged { messages } => self.queue = messages,
             Event::TaskStarted { task } => {
+                self.undo.task_started(task.id);
                 if task.agent.is_some() {
                     let (id, title) = (task.id, &task.command);
                     self.turn.agent_started(messages, &task.call_id, id, title);
@@ -2241,7 +2288,7 @@ impl App {
                 self.tasks.retain(|known| known.id != task.id);
                 self.stopping.retain(|&id| id != task.id);
                 messages.update_agent(task.id, &task.command, &tasks::agent_state(&task, false));
-                messages.push(Role::Notice, tasks::notice(&task));
+                messages.push_notice(task.id, tasks::notice(&task));
                 if self.tasks.is_empty() {
                     self.quitting = None;
                 }
@@ -2290,11 +2337,10 @@ impl App {
         self.page.as_mut().map(|open| &mut open.page)
     }
 
-    /// The session is waiting for the user's approval
+    /// A question is in the place of the input box: the session waits for the user's approval, or `/undo` asks
     fn is_asking(&self) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|running| running.approval.is_some())
+        let running = self.running.as_ref();
+        self.undo.panel.is_some() || running.is_some_and(|running| running.approval.is_some())
     }
 
     fn approval_mut(&mut self) -> Option<&mut Approval> {
@@ -2345,9 +2391,11 @@ impl App {
         let open = filtering || self.page.is_some() || self.quitting.is_some();
         self.input.cover(open && palette::fits(screen), filtering);
         let max_height = screen.height.saturating_sub(3);
-        let bottom_height = match self.running.as_ref().and_then(|r| r.approval.as_ref()) {
-            Some(approval) => approval.prompt.height(screen.width).min(max_height),
-            None => self.input.height(screen.width, max_height),
+        let approval = self.running.as_ref().and_then(|r| r.approval.as_ref());
+        let bottom_height = match (approval, &mut self.undo.panel) {
+            (Some(approval), _) => approval.prompt.height(screen.width).min(max_height),
+            (_, Some(panel)) => panel.height(screen.width, max_height).min(max_height),
+            _ => self.input.height(screen.width, max_height),
         };
         // What waits is listed above the input box, as far as there is room
         let queue_height = match self.is_asking() {
@@ -2399,6 +2447,8 @@ impl App {
         if let Some(approval) = self.approval_mut() {
             // No cursor during approval: typing doesn't go into the input box then
             frame.render_widget(&mut approval.prompt, bottom_area);
+        } else if let Some(panel) = &mut self.undo.panel {
+            frame.render_widget(panel, bottom_area);
         } else {
             let placeholder = match self.running {
                 Some(_) if self.can("waiting") => "Type a message while it works",
@@ -2720,6 +2770,9 @@ mod retry_tests;
 #[cfg(test)]
 #[path = "ui/sandbox_tests.rs"]
 mod sandbox_tests;
+#[cfg(test)]
+#[path = "ui/undo_tests.rs"]
+mod undo_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3270,7 +3323,7 @@ mod tests {
         let rows = screen(&mut app, 80, 24);
         // The same box as the command list's
         assert!(rows[0].starts_with("  ╭─ Command Palette › Model ─"));
-        assert_eq!(rows[17], list[17]);
+        assert!(rows[17].starts_with("  ╰──") && list[17].starts_with("  ╰──"));
         assert!(rows[1].starts_with("  │ >  "), "{rows:#?}");
         assert!(
             rows[3].contains("│  ●  deepseek    deepseek-flash "),
@@ -4104,17 +4157,19 @@ mod tests {
             rows[16].starts_with("  │  Start a new thread  "),
             "{rows:#?}"
         );
-        assert!(rows[17].starts_with("  ╰──") && rows[17].trim_end().ends_with("──╯"));
+        assert!(rows[17].starts_with("  ╰──") && rows[17].trim_end().ends_with("─ 1/14 ─╯"));
         assert!(rows[19].starts_with("╭──"));
         // Which shows nothing, not even what an empty one says
         assert_eq!(rows[20], format!("│{}│", " ".repeat(78)));
-        // /md still runs, but isn't offered
+        // The last two are further down. /md still runs, but isn't offered
         assert_eq!(
             popup_rows(&mut app),
             [
                 "thread  new",
                 "thread  resume",
                 "thread  compact",
+                "thread  undo",
+                "thread  redo",
                 "agent  model",
                 "agent  effort",
                 "agent  tasks",
@@ -4122,8 +4177,6 @@ mod tests {
                 "agent  allow",
                 "agent  skills",
                 "agent  mcp",
-                "capy  config",
-                "capy  update",
             ]
         );
         typed(&mut app, "C");
@@ -4388,7 +4441,7 @@ mod tests {
         typed(&mut app, "claude");
         app.on_paste("nope".into());
         // The wheel over the box moves nothing in it
-        mouse(&mut app, MouseEventKind::ScrollUp, 0, 20);
+        mouse(&mut app, MouseEventKind::ScrollUp, 0, 24);
         assert_eq!(in_box(&mut app), blank);
         key(&mut app, KeyCode::Esc);
         assert_eq!(in_box(&mut app), shown);
@@ -4625,14 +4678,15 @@ mod tests {
     #[test]
     fn clicking_a_row_runs_it() {
         let mut app = App::new().unwrap();
-        typed(&mut app, "/");
+        // Few enough to see all of them
+        typed(&mut app, "/c");
         let config = popup_row_of(&mut app, "config");
-        let skills_row = popup_row_of(&mut app, "skills");
+        let last = popup_row_of(&mut app, "update");
         mouse(&mut app, MouseEventKind::Moved, 6, config);
         assert_eq!(app.pointer, Pointer::Hand);
         assert_eq!(popup_selected(&mut app), "capy  config");
         // The border is the popup's too: an arrow, and it doesn't start a selection in the message area
-        mouse(&mut app, MouseEventKind::Moved, 6, skills_row + 1);
+        mouse(&mut app, MouseEventKind::Moved, 6, last + 1);
         let border = row_of(&screen(&mut app, 80, 24), " Command Palette ");
         mouse(&mut app, MouseEventKind::Moved, 6, border);
         assert_eq!(app.pointer, Pointer::Arrow);
@@ -4645,6 +4699,8 @@ mod tests {
         );
         assert_ne!(app.pointer, Pointer::Hand);
         key(&mut app, KeyCode::Esc);
+        ctrl(&mut app, 'u');
+        typed(&mut app, "/");
         let model = popup_row_of(&mut app, "model");
         click(&mut app, 6, model);
         // The release that opened it didn't also choose the row now under the mouse
@@ -5019,12 +5075,12 @@ mod tests {
         // Slash popup lists /review after the built-in commands
         typed(&mut app, "/");
         let rows = popup_rows(&mut app);
-        assert_eq!(rows.len(), 12, "{rows:#?}");
-        // The list shows twelve; the skill is one further down
-        assert_eq!(rows[10..], ["capy  config", "capy  update"]);
+        // More than fit
+        assert_eq!(rows.last().unwrap(), "agent  mcp", "{rows:#?}");
         // Up wraps to the last row; its description is below the list
         key(&mut app, KeyCode::Up);
-        assert_eq!(popup_selected(&mut app), "skill  review");
+        let rows = popup_rows(&mut app);
+        assert_eq!(rows[rows.len() - 2..], ["capy  update", "skill  review"]);
         let text = screen(&mut app, 80, 24).join("\n");
         assert!(text.contains("Review code for bugs"), "{text}");
         key(&mut app, KeyCode::Esc);

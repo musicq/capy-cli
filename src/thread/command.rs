@@ -314,6 +314,7 @@ mod tests {
             waiting: None,
             tasks: Vec::new(),
             from_capy: false,
+            note: false,
         };
         journal.user_message(message, &[]).unwrap();
         (id, lock)

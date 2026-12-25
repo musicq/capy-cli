@@ -148,6 +148,10 @@ pub enum RecordBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
     },
+    /// The user took back this turn and what came after it (docs/design/undo.md)
+    TurnsUndone(TurnsUndone),
+    /// And put it back
+    TurnsRedone(TurnsRedone),
     /// A type this capy doesn't know (written by a newer one). Read and skipped; never written.
     #[serde(other)]
     Unknown,
@@ -167,6 +171,8 @@ impl RecordBody {
             RecordBody::ToolResult(r) => Some(r.turn),
             RecordBody::Compaction(c) => Some(c.turn),
             RecordBody::ThreadStarted(_)
+            | RecordBody::TurnsUndone(_)
+            | RecordBody::TurnsRedone(_)
             | RecordBody::ModelChanged { .. }
             | RecordBody::MessageWaiting(_)
             | RecordBody::MessageTaken { .. }
@@ -269,6 +275,54 @@ pub struct UserMessage {
     /// capy itself says something else, such as what the user opened
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_capy: bool,
+    /// It is only there for a capy that doesn't know `turns_undone`, and tells the model of it. Nothing else reads it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note: bool,
+}
+
+/// All records before this one that belong to this turn or a later one don't count for the conversation any more
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnsUndone {
+    pub turn: u64,
+    /// The beginning of the message, for the line on the screen
+    #[serde(default)]
+    pub shown: String,
+    /// The question that was answered with yes. The same answer again does nothing
+    #[serde(default)]
+    pub token: String,
+    #[serde(flatten)]
+    pub did: Did,
+}
+
+/// `undone`: the seq of the `turns_undone` that doesn't count any more
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnsRedone {
+    pub undone: u64,
+    #[serde(default)]
+    pub shown: String,
+    #[serde(flatten)]
+    pub did: Did,
+}
+
+/// What an undo did to the files
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Did {
+    /// Files that are as they were
+    pub back: usize,
+    /// Files that are gone
+    pub gone: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stays: Vec<Stays>,
+}
+
+/// A file that an undo leaves as it is
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stays {
+    /// As it is shown: relative to the project if it is in it
+    pub path: String,
+    /// For the user
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -629,7 +683,8 @@ fn tool_result(stored: &StoredToolResult, blobs: &BlobStore) -> ToolResult {
 ///
 /// The result is always a valid request history: a tool call that never got a result (which only a bug or a
 /// repair that could not write leaves behind) gets an in-memory "interrupted" result before the next message,
-/// and a result whose call is not pending is left out. It begins with the last compaction, if there was one.
+/// and a result whose call is not pending is left out. It begins with the last compaction, if there was one. What the
+/// user took back is not in it.
 pub fn rebuild_history(records: &[Record], blobs: &BlobStore) -> Vec<Arc<Message>> {
     fn close_pending(history: &mut Vec<Arc<Message>>, pending: &mut Vec<String>) {
         for call_id in pending.drain(..) {
@@ -644,7 +699,9 @@ pub fn rebuild_history(records: &[Record], blobs: &BlobStore) -> Vec<Arc<Message
 
     let mut history = Vec::new();
     let mut pending: Vec<String> = Vec::new();
-    for record in records {
+    let counting = counting(records);
+    let records = records.iter().zip(counting).filter(|(_, counts)| *counts);
+    for (record, _) in records {
         match &record.body {
             RecordBody::UserMessage(message) => {
                 close_pending(&mut history, &mut pending);
@@ -674,6 +731,83 @@ pub fn rebuild_history(records: &[Record], blobs: &BlobStore) -> Vec<Arc<Message
     }
     // A turn still running keeps its open calls: their results come next
     history
+}
+
+/// The undos that count
+#[derive(Debug, Clone, Default)]
+pub struct Undone {
+    /// By their seq, with the turn each begins at
+    live: Vec<(u64, u64)>,
+    /// The seq of the last `turn_started`
+    last_start: Option<u64>,
+}
+
+impl Undone {
+    pub fn of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Self {
+        let mut undone = Self::default();
+        for record in records {
+            undone.see(record);
+        }
+        undone
+    }
+
+    /// Fold in the next record
+    pub fn see(&mut self, record: &Record) {
+        match &record.body {
+            RecordBody::TurnStarted { .. } => self.last_start = Some(record.seq),
+            RecordBody::TurnsUndone(undone) => self.live.push((record.seq, undone.turn)),
+            RecordBody::TurnsRedone(redone) => self.live.retain(|(seq, _)| *seq != redone.undone),
+            _ => {}
+        }
+    }
+
+    /// Whether a record with this seq that belongs to this turn was taken back
+    pub fn has(&self, turn: u64, seq: u64) -> bool {
+        let mut live = self.live.iter();
+        live.any(|&(at, from)| turn >= from && seq < at)
+    }
+
+    /// The last undo
+    pub fn last(&self) -> Option<u64> {
+        self.live.last().map(|&(seq, _)| seq)
+    }
+
+    /// The one that `/redo` puts back: the last, as long as nothing was said since
+    pub fn redoable(&self) -> Option<u64> {
+        self.last().filter(|&seq| self.last_start < Some(seq))
+    }
+}
+
+/// The turn that each record belongs to. A task belongs to the turn it was started in
+pub fn turns(records: &[Record]) -> Vec<Option<u64>> {
+    let mut current = None;
+    let mut tasks = std::collections::HashMap::new();
+    let turn = |record: &Record| {
+        if let RecordBody::TurnStarted { turn, .. } = record.body {
+            current = Some(turn);
+        }
+        match &record.body {
+            RecordBody::TaskStarted(task) | RecordBody::AgentStarted(task) => {
+                tasks.insert(task.id, current);
+                current
+            }
+            RecordBody::TaskEnded(task) | RecordBody::AgentEnded { task, .. } => {
+                tasks.get(&task.id).copied().flatten()
+            }
+            body => body.turn(),
+        }
+    };
+    records.iter().map(turn).collect()
+}
+
+/// Whether each record counts for the conversation: it wasn't taken back, and isn't a note for older versions
+pub fn counting(records: &[Record]) -> Vec<bool> {
+    let undone = Undone::of(records);
+    let counts = |(record, turn): (&Record, Option<u64>)| {
+        let note = matches!(&record.body, RecordBody::UserMessage(message) if message.note);
+        !note && !turn.is_some_and(|turn| undone.has(turn, record.seq))
+    };
+    records.iter().zip(turns(records)).map(counts).collect()
 }
 
 /// First line of the first user message, cut to 80 characters
@@ -814,6 +948,8 @@ pub struct Journal {
     meta_path: Option<PathBuf>,
     /// meta.json has been written at least once by this writer
     meta_written: bool,
+    /// Every record, when there is no file to read them from
+    kept: Vec<Record>,
 }
 
 impl Journal {
@@ -841,11 +977,8 @@ impl Journal {
             meta,
             meta_path,
             meta_written: false,
+            kept: Vec::new(),
         })
-    }
-
-    pub fn id(&self) -> ThreadId {
-        self.id
     }
 
     /// The seq the next record gets; the last written one is `next_seq() - 1`
@@ -859,6 +992,7 @@ impl Journal {
     }
 
     /// The summary `meta.json` gets, kept up to date with every record
+    #[cfg(test)]
     pub fn meta(&self) -> &ThreadMeta {
         &self.meta
     }
@@ -871,31 +1005,50 @@ impl Journal {
     /// when the line would be over `MAX_LINE` or the write fails. The one error after a successful write is a
     /// failed `sync_data` at `turn_ended`: the record is then in the file but maybe not on the disk.
     pub fn append(&mut self, body: RecordBody) -> Result<Record, Error> {
-        if matches!(body, RecordBody::Unknown) {
-            return Err(Error::Misuse("an unknown record cannot be written".into()));
-        }
-        let record = Record {
-            seq: self.next_seq,
-            ts: now_ms(),
-            body,
-        };
-        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        line.push(b'\n');
-        if line.len() > MAX_LINE {
-            return Err(Error::TooLarge { bytes: line.len() });
+        let mut written = self.append_all(vec![body])?;
+        written
+            .pop()
+            .ok_or_else(|| Error::Misuse("nothing was written".into()))
+    }
+
+    /// The same for records that belong together, with one write
+    pub fn append_all(&mut self, bodies: Vec<RecordBody>) -> Result<Vec<Record>, Error> {
+        let mut lines = Vec::new();
+        let mut records = Vec::with_capacity(bodies.len());
+        for (seq, body) in (self.next_seq..).zip(bodies) {
+            if matches!(body, RecordBody::Unknown) {
+                return Err(Error::Misuse("an unknown record cannot be written".into()));
+            }
+            let ts = now_ms();
+            let record = Record { seq, ts, body };
+            let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+            line.push(b'\n');
+            if line.len() > MAX_LINE {
+                return Err(Error::TooLarge { bytes: line.len() });
+            }
+            lines.append(&mut line);
+            records.push(record);
         }
         if let Some(file) = &mut self.file {
-            if let Err(e) = file.write_all(&line) {
+            if let Err(e) = file.write_all(&lines) {
                 // A partial line would glue itself to the next record; cut it off
                 let _ = file.set_len(self.len);
                 return Err(e.into());
             }
-            self.len += line.len() as u64;
+            self.len += lines.len() as u64;
+        } else {
+            self.kept.extend(records.iter().cloned());
         }
-        self.next_seq += 1;
+        self.next_seq += records.len() as u64;
+        for record in &records {
+            self.written(record)?;
+        }
+        Ok(records)
+    }
 
+    fn written(&mut self, record: &Record) -> Result<(), Error> {
         let first_message = !self.meta_written && matches!(record.body, RecordBody::UserMessage(_));
-        self.meta.apply(&record);
+        self.meta.apply(record);
         // meta.json is a cache that listings rebuild from the journal when it is missing or behind, so failing to
         // write it does not fail the append
         match &record.body {
@@ -906,12 +1059,27 @@ impl Journal {
             RecordBody::ModelChanged { .. } => {
                 let _ = self.write_meta();
             }
+            RecordBody::TurnsUndone(_) | RecordBody::TurnsRedone(_) => self.sync()?,
             RecordBody::UserMessage(_) if first_message => {
                 let _ = self.write_meta();
             }
             _ => {}
         }
-        Ok(record)
+        Ok(())
+    }
+
+    /// Every record so far
+    pub fn records(&self) -> Result<Vec<Record>, Error> {
+        match self.file {
+            Some(_) => Ok(read_records(&self.path)?.records),
+            None => Ok(self.kept.clone()),
+        }
+    }
+
+    /// Turns were taken back or put back: count them again
+    pub fn recount(&mut self, records: &[Record]) {
+        self.meta.recount(records);
+        let _ = self.write_meta();
     }
 
     /// `user_message` with this content, its images moved to the blob store
@@ -1048,8 +1216,8 @@ impl Journal {
         &self.path
     }
 
-    /// A writer that keeps nothing: records get their seq and are returned, nothing is written. For a thread that
-    /// is not persisted (`persist = false`, no capy home, tests), and to carry on after a write failed.
+    /// A writer without a file: records get their seq and are returned, and are only kept in memory. For a thread that
+    /// is not persisted (`persist = false`, no capy home, tests).
     pub fn detached(id: ThreadId, meta: ThreadMeta, next_seq: u64) -> Self {
         Self {
             id,
@@ -1061,7 +1229,16 @@ impl Journal {
             meta,
             meta_path: None,
             meta_written: false,
+            kept: Vec::new(),
         }
+    }
+
+    /// The same to carry on after a write failed
+    pub fn detach(&self) -> Self {
+        let mut journal = Self::detached(self.id, self.meta.clone(), self.next_seq);
+        journal.blobs = self.blobs.in_memory();
+        journal.kept = self.records().unwrap_or_default();
+        journal
     }
 }
 

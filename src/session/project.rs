@@ -78,6 +78,7 @@ impl Projector {
                 waiting: message.waiting,
                 tasks: message.tasks.clone(),
                 from_capy: message.from_capy,
+                note: message.note,
             },
             RecordBody::AssistantMessage { message, .. } => {
                 let reply = message.to_message();
@@ -168,6 +169,16 @@ impl Projector {
             RecordBody::TaskEnded(task) => Event::TaskEnded { task: task.clone() },
             RecordBody::AgentStarted(task) => Event::TaskStarted { task: task.clone() },
             RecordBody::AgentEnded { task, .. } => Event::TaskEnded { task: task.clone() },
+            RecordBody::TurnsUndone(undone) => Event::TurnsUndone {
+                turn: undone.turn,
+                shown: undone.shown.clone(),
+                did: undone.did.clone(),
+            },
+            RecordBody::TurnsRedone(redone) => Event::TurnsRedone {
+                undone: redone.undone,
+                shown: redone.shown.clone(),
+                did: redone.did.clone(),
+            },
             // Clients hear of these through `queue_changed`
             RecordBody::MessageWaiting(_)
             | RecordBody::MessageTaken { .. }

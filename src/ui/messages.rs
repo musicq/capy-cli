@@ -25,6 +25,7 @@ use selection::{ClickCounter, Hit, Selection};
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Who a message is from
+#[derive(Clone)]
 pub enum Role {
     User,
     Assistant,
@@ -35,6 +36,8 @@ pub enum Role {
     Agent(u64),
     /// What became of a background task, as tasks::notice says it
     Notice,
+    /// What `/undo` or `/redo` did, as undo.rs says it. Gone with the next turn
+    Undo,
     /// The conversation before it was replaced by a summary for the model. The summary is the detail
     Divider,
     /// Something didn't work
@@ -47,6 +50,7 @@ pub enum Role {
     Page,
 }
 
+#[derive(Clone)]
 pub struct Message {
     pub role: Role,
     pub text: String,
@@ -64,6 +68,8 @@ pub struct Message {
     /// Only on this screen, not part of the thread: a local command's output, a startup warning. A replay of the
     /// thread won't have it, so a saved view counts messages without these
     pub local: bool,
+    /// The background task it says something about
+    pub about: Option<u64>,
 }
 
 /// A run of consecutive tool calls from a finished turn, shown as one summary line until it's clicked open.
@@ -91,6 +97,7 @@ impl Message {
             done: false,
             fold: None,
             local: false,
+            about: None,
         }
     }
 }
@@ -254,6 +261,7 @@ impl MessageList {
                     Role::Tool => "tool",
                     Role::Agent(_) => "agent",
                     Role::Notice => "notice",
+                    Role::Undo => "undo",
                     Role::Divider => "divider",
                     Role::Warning => "warning",
                     Role::Error => "error",
@@ -278,6 +286,48 @@ impl MessageList {
         // A new message jumps back to the bottom
         self.scroll_up = 0;
         self.messages.len() - 1
+    }
+
+    /// What became of a background task
+    pub fn push_notice(&mut self, task: u64, text: String) {
+        let index = self.push(Role::Notice, text);
+        self.messages[index].about = Some(task);
+    }
+
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    /// Take off the messages from this one on
+    pub fn split_off(&mut self, at: usize) -> Vec<Message> {
+        self.changed();
+        self.messages.split_off(at.min(self.messages.len()))
+    }
+
+    pub fn append(&mut self, messages: Vec<Message>) {
+        self.changed();
+        self.messages.extend(messages);
+    }
+
+    /// The lines about undos go with the next turn
+    pub fn drop_undone(&mut self) {
+        let before = self.messages.len();
+        self.messages.retain(|msg| !matches!(msg.role, Role::Undo));
+        if self.messages.len() != before {
+            self.changed();
+        }
+    }
+
+    /// Messages went or came back: nothing may point into the old ones
+    fn changed(&mut self) {
+        self.layout = None;
+        self.scroll_up = 0;
+        self.selection = None;
+        self.selecting = false;
+        self.pressed_toggle = None;
+        self.next_autoscroll = None;
+        self.keep_top = None;
+        self.reveal = None;
     }
 
     /// Add a message that is not part of the thread (see Message::local)

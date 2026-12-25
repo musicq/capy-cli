@@ -182,7 +182,7 @@ async fn welcome_carries_the_version_and_the_snapshot() {
     assert_eq!(
         welcome["capabilities"],
         json!([
-            "images", "skills", "mcp", "tasks", "waiting", "compact", "agents", "sandbox"
+            "images", "skills", "mcp", "tasks", "waiting", "compact", "agents", "sandbox", "undo"
         ])
     );
     let thread = &welcome["thread"];

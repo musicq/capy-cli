@@ -105,6 +105,8 @@ pub(super) fn changes_something(command: &Command) -> bool {
             | Command::TurnQueue(_)
             | Command::ThreadCompact { .. }
             | Command::QueueTake { .. }
+            | Command::UndoApply { .. }
+            | Command::UndoRedo { .. }
             | Command::TaskStop { .. }
             | Command::SetModel { .. }
             | Command::AccessAllow { .. }

@@ -150,6 +150,7 @@ impl Document {
             let mut next = msg_index + 1;
             match &msg.role {
                 Role::Notice => render_notice(&mut builder, &msg.text),
+                Role::Undo => render_undo(&mut builder, &msg.text),
                 Role::Agent(_) => render_agent(&mut builder, msg),
                 Role::Divider => render_divider(&mut builder, msg),
                 Role::Warning => render_warning(&mut builder, &msg.text, WARNING),
@@ -279,6 +280,29 @@ fn render_notice(builder: &mut MessageBuilder, text: &str) {
         (rest.to_string(), Style::new().fg(TOOL_DIM)),
     ];
     builder.paragraph(&runs, &[], &[Part::Decor("  ".to_string(), Style::new())]);
+}
+
+/// `↩ Took back "make the parser faster" · 2 files back · /redo`, and what stays below it
+fn render_undo(builder: &mut MessageBuilder, text: &str) {
+    let dim = Style::new().fg(TOOL_DIM);
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            let indent = [Part::Decor("  ".to_string(), Style::new())];
+            builder.paragraph(&[(line.to_string(), dim)], &indent, &indent);
+            continue;
+        }
+        let (mark, rest) = line.split_at(line.chars().next().map_or(0, char::len_utf8));
+        // The message may have such a dot too
+        let quote = rest.rfind("\" · ").map(|at| at + 1);
+        let end = quote.or_else(|| rest.find(" · ")).unwrap_or(rest.len());
+        let runs = [
+            (mark.to_string(), Style::new().fg(ACCENT)),
+            (rest[..end].to_string(), Style::new()),
+            (rest[end..].to_string(), dim),
+        ];
+        builder.next_marker = Some(("", Style::new()));
+        builder.paragraph(&runs, &[], &[Part::Decor("  ".to_string(), Style::new())]);
+    }
 }
 
 /// `──── ▸ Compacted · 680k → ~38k tokens ────` across the whole width; open, the summary follows
@@ -812,7 +836,7 @@ impl MessageBuilder {
             // Tool call: a diamond on the first line, results indented below
             Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
             Role::Agent(_) => (("◆ ", Style::new().fg(ACCENT)), ("  ", Style::new())),
-            Role::Notice | Role::Divider | Role::Warning | Role::Error => {
+            Role::Notice | Role::Undo | Role::Divider | Role::Warning | Role::Error => {
                 (("  ", Style::new()), ("  ", Style::new()))
             }
             Role::Page | Role::Task(_) => (("", Style::new()), ("", Style::new())),

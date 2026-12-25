@@ -135,7 +135,7 @@ impl Waiting {
     }
 }
 
-fn image(part: &UserPart, blobs: &BlobStore) -> Option<ImageIn> {
+pub(super) fn image(part: &UserPart, blobs: &BlobStore) -> Option<ImageIn> {
     let UserPart::Image {
         mime,
         blob,

@@ -57,7 +57,8 @@ use crate::subagent::{Limits, Role, Step};
 use crate::tasks::{Change, StoppedBy, TaskInfo};
 use crate::thread::{
     self, ApprovalBy, Journal, Opened, Record, RecordBody, Synthetic, ThreadId, ThreadLock,
-    ThreadMeta, ThreadStarted, ThreadStore, TurnOutcome, journal::StoredToolResult,
+    ThreadMeta, ThreadStarted, ThreadStore, TurnOutcome,
+    journal::{Did, StoredToolResult, Undone},
 };
 use crate::tools;
 use access::Access;
@@ -66,6 +67,7 @@ use background::Background;
 use compaction::{Auto, Compacting, Gauge};
 pub use handover::{Announce, Carry, Freeze};
 pub use project::Projector;
+pub use undo::{How, STILL_WORKING, UndoPreview};
 use waiting::Waiting;
 pub use waiting::{WaitMode, WaitingMessage};
 
@@ -75,6 +77,7 @@ mod background;
 mod compaction;
 mod handover;
 mod project;
+mod undo;
 mod waiting;
 
 /// Under `deny-continue`, after this many denied actions the model is clearly stuck on something it can't do
@@ -192,6 +195,24 @@ pub enum Command {
         #[serde(default)]
         force: bool,
     },
+    /// What taking back this turn and everything after it would do. Without `turn`: the last one with a message of the
+    /// user's. Errors: `busy`, `nothing_to_undo`
+    #[serde(rename = "undo.preview")]
+    UndoPreview {
+        #[serde(default)]
+        turn: Option<u64>,
+    },
+    /// Do it. `token` is the preview's. Answered with the message, for the input box. Error `stale` when the answer to
+    /// `undo.preview` is another one now: ask again. The same token again gives the same answer
+    #[serde(rename = "undo.apply")]
+    UndoApply { turn: u64, token: String },
+    /// Put back what the last undo took. `undone`: the seq of its event, so that the same request again does nothing.
+    /// Errors: `busy`, `nothing_to_undo`, `stale` when something was said since
+    #[serde(rename = "undo.redo")]
+    UndoRedo {
+        #[serde(default)]
+        undone: Option<u64>,
+    },
     #[serde(rename = "ping")]
     Ping,
 }
@@ -219,6 +240,9 @@ pub const METHODS: &[&str] = &[
     "daemon.status",
     "daemon.upgrade",
     "daemon.shutdown",
+    "undo.preview",
+    "undo.apply",
+    "undo.redo",
     "ping",
 ];
 
@@ -314,6 +338,8 @@ pub enum Topic {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
+    /// Before `Turn`, which matches this too
+    Undo(Box<UndoPreview>),
     Turn {
         turn: u64,
     },
@@ -423,6 +449,8 @@ pub enum ErrorCode {
     BadEffort,
     /// There is too little in the thread for `thread.compact`
     NothingToCompact,
+    /// There is nothing to take back or to put back
+    NothingToUndo,
     /// The daemon is being replaced by another version right now. Nothing was done; it can be sent again after
     /// reconnecting (client.rs does)
     Upgrading,
@@ -507,6 +535,24 @@ pub enum Event {
         /// Not from the user either: capy tells the model what they opened
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         from_capy: bool,
+        /// Only for clients that don't know `turns_undone`, which follows
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        note: bool,
+    },
+    /// This turn and what came after it don't count any more: the user took them back
+    TurnsUndone {
+        turn: u64,
+        /// The beginning of the message
+        shown: String,
+        #[serde(flatten)]
+        did: Did,
+    },
+    /// And put them back. `undone`: the seq of the `turns_undone`
+    TurnsRedone {
+        undone: u64,
+        shown: String,
+        #[serde(flatten)]
+        did: Did,
     },
     /// A command runs in the background from here on
     TaskStarted {
@@ -734,6 +780,8 @@ impl Event {
                 | Event::ToolResult { .. }
                 | Event::Usage { .. }
                 | Event::TurnEnded { .. }
+                | Event::TurnsUndone { .. }
+                | Event::TurnsRedone { .. }
                 | Event::ModelChanged { .. }
         )
     }
@@ -1326,6 +1374,8 @@ pub struct Session {
     /// Every durable event so far, projected from its journal record: what an attaching client is replayed.
     /// Kept here rather than read back from the file, so it also works for a thread that isn't saved
     log: Vec<Arc<Envelope>>,
+    /// What was taken back
+    undone: Undone,
     /// The turn each client_msg_id started
     sent: HashMap<String, u64>,
     waiting: Waiting,
@@ -1533,6 +1583,7 @@ impl Session {
                     subscribers: Vec::new(),
                     next_subscriber: 0,
                     log: Vec::new(),
+                    undone: Undone::default(),
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(),
@@ -1585,9 +1636,7 @@ impl Session {
                     model,
                     efforts: HashMap::new(),
                     history,
-                    checkpoint: records
-                        .iter()
-                        .any(|r| matches!(r.body, RecordBody::Compaction(_))),
+                    checkpoint: false,
                     gauge: Gauge::default(),
                     full: false,
                     compaction,
@@ -1603,6 +1652,7 @@ impl Session {
                     subscribers: Vec::new(),
                     next_subscriber: 0,
                     log: Vec::new(),
+                    undone: Undone::of(&records),
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(),
@@ -1673,8 +1723,8 @@ impl Session {
                         }));
                     }
                 }
+                session.take_up(&undo::Past::new(records));
                 session.tasks_lost();
-                session.restore_gauge(&records);
                 session
             }
         };
@@ -2078,6 +2128,9 @@ impl Session {
                 self.shutdown = true;
                 Ok(Response::Empty {})
             }
+            Command::UndoPreview { turn } => self.preview_undo(turn),
+            Command::UndoApply { turn, token } => self.undo(turn, token).await,
+            Command::UndoRedo { undone } => self.redo(undone),
             Command::Ping => Ok(Response::Empty {}),
         }
     }
@@ -2187,6 +2240,7 @@ impl Session {
                 waiting,
                 tasks: Vec::new(),
                 from_capy: false,
+                note: false,
             },
             content,
         )
@@ -2275,13 +2329,9 @@ impl Session {
                 Ok(record) => Some(record),
                 Err(e) if journal.is_persistent() => {
                     // Keep going without the file: the conversation matters more than its copy on disk
-                    let mut detached =
-                        Journal::detached(journal.id(), journal.meta().clone(), journal.next_seq());
-                    let retried = write(&mut detached).ok();
-                    self.thread.journal = Some(detached);
-                    self.projector.saved = false;
-                    self.not_saved(&e);
-                    retried
+                    self.lose_journal(&e);
+                    let journal = self.thread.journal.as_mut();
+                    journal.and_then(|journal| write(journal).ok())
                 }
                 Err(_) => None,
             },
@@ -2297,7 +2347,22 @@ impl Session {
                 },
             ),
         };
-        if let Some(event) = self.projector.project(&record) {
+        self.recorded(&record, seq);
+    }
+
+    /// Writing failed: go on without the file
+    fn lose_journal(&mut self, error: &thread::Error) {
+        if let Some(journal) = &mut self.thread.journal {
+            *journal = journal.detach();
+        }
+        self.projector.saved = false;
+        self.not_saved(error);
+    }
+
+    /// A record is written: tell the clients
+    fn recorded(&mut self, record: &Record, seq: Option<u64>) {
+        self.undone.see(record);
+        if let Some(event) = self.projector.project(record) {
             self.fold(&event);
             self.emit_seq(seq, event);
         }
