@@ -16,8 +16,6 @@ pub enum Why {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub path: PathBuf,
-    /// Not what is below it
-    pub only: bool,
     /// None: as the rules before say
     pub read: Option<bool>,
     pub write: Option<bool>,
@@ -28,7 +26,6 @@ impl Rule {
     pub fn read_only(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            only: false,
             read: Some(true),
             write: Some(false),
             why: Why::Outside,
@@ -54,7 +51,6 @@ impl Rule {
         match self.read == Some(false) {
             // A name that doesn't exist yet comes as it was written, and most Macs don't tell cases apart
             true => below(path, &self.path, cfg!(target_os = "macos")),
-            false if self.only => path == self.path,
             false => path.starts_with(&self.path),
         }
     }
@@ -97,6 +93,37 @@ pub fn decide(rules: &[Rule], path: &Path, write: bool) -> Result<(), Why> {
         Some((false, why)) => Err(why),
         None => Err(Why::Outside),
     }
+}
+
+/// The rules that make a difference, for reading or for writing: each costs time at every start of a command. Opening
+/// for reading what isn't there makes none either
+#[cfg(any(target_os = "macos", test))]
+pub fn needed(rules: &[Rule], write: bool, exists: impl Fn(&Path) -> bool) -> Vec<(bool, &Path)> {
+    let mut kept: Vec<(bool, &Path)> = Vec::new();
+    for rule in rules {
+        let (path, open) = (
+            rule.path.as_path(),
+            if write { rule.write } else { rule.read },
+        );
+        let Some(open) = open else { continue };
+        if open && rule.write != Some(true) && !exists(path) {
+            continue;
+        }
+        let is_so = |any_case: bool| {
+            let above = |(_, dir): &&(bool, &Path)| below(path, dir, any_case);
+            kept.iter()
+                .rev()
+                .find(above)
+                .map_or(!write, |(open, _)| *open)
+                == open
+        };
+        let mut others = kept.iter().filter(|(other, _)| *other != open);
+        let changes_one = others.any(|(_, other)| below(other, path, true));
+        if changes_one || !is_so(false) || !is_so(true) {
+            kept.push((open, path));
+        }
+    }
+    kept
 }
 
 /// Make an absolute path real as far as it exists: links are followed, and what doesn't exist yet is added as it is.
@@ -190,6 +217,66 @@ mod tests {
             assert_eq!(check("/home/ME/.Capy/new"), [false, false]);
             assert_eq!(check("/System/Volumes/Data/home/me/f"), [false, false]);
         }
+    }
+
+    /// Made-up lists of rules, and every path there can be in them
+    #[test]
+    fn leaving_out_what_makes_no_difference_makes_none() {
+        let mut seed = 7_u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % below
+        };
+        let mut all = vec![PathBuf::from("/")];
+        for depth in 0..4 {
+            let last: Vec<PathBuf> = all
+                .iter()
+                .filter(|p| p.components().count() == depth + 1)
+                .cloned()
+                .collect();
+            all.extend(
+                last.iter()
+                    .flat_map(|dir| ["a", "b", "c"].map(|name| dir.join(name))),
+            );
+        }
+        let mut left_out = 0;
+        for _ in 0..400 {
+            let rules: Vec<Rule> = (0..12)
+                .map(|_| {
+                    let path = &all[next(all.len() as u32) as usize];
+                    match next(4) {
+                        0 => Rule::open(path, true),
+                        1 => Rule::open(path, false),
+                        2 => Rule::read_only(path),
+                        _ => Rule::closed(path, Why::Outside),
+                    }
+                })
+                .collect();
+            for write in [false, true] {
+                let needed = needed(&rules, write, |_| true);
+                left_out += rules.len() - needed.len();
+                for path in &all {
+                    let of = |rule: &Rule| if write { rule.write } else { rule.read };
+                    let fits = |rule: &&Rule| of(rule).is_some() && path.starts_with(&rule.path);
+                    let before = rules.iter().rfind(fits).and_then(of).unwrap_or(!write);
+                    let after = needed.iter().rfind(|(_, dir)| path.starts_with(dir));
+                    let after = after.map_or(!write, |(open, _)| *open);
+                    assert_eq!(before, after, "{path:?} {write} {rules:#?} {needed:?}");
+                }
+            }
+        }
+        assert!(left_out > 1000, "{left_out}");
+        // What isn't there only loses that it can be read
+        let rules = [
+            Rule::closed("/a", Why::Outside),
+            Rule::open("/a/b", false),
+            Rule::open("/a/c", true),
+        ];
+        let needed = needed(&rules, false, |_| false);
+        assert_eq!(
+            needed,
+            [(false, Path::new("/a")), (true, Path::new("/a/c"))]
+        );
     }
 
     #[cfg(unix)]

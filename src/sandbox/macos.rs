@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use super::groups::{Group, Keys};
-use super::rules::Rule;
+use super::rules::{Rule, needed};
 
 pub const PROGRAM: &str = "/usr/bin/sandbox-exec";
 
@@ -102,17 +102,13 @@ impl Profile<'_> {
     pub fn text(&self) -> String {
         let has = |group: Group| self.groups.contains(&group);
         let mut out = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
-        for rule in self.rules {
-            let kind = if rule.only { "literal" } else { "subpath" };
-            let path = format!("({kind} {})", quoted(&rule.path));
-            for (what, operations) in [
-                (rule.read, "file-read-data file-read-xattr"),
-                (rule.write, "file-write*"),
-            ] {
-                if let Some(open) = what {
-                    let word = if open { "allow" } else { "deny" };
-                    let _ = writeln!(out, "({word} {operations} {path})");
-                }
+        for (write, operations) in [
+            (false, "file-read-data file-read-xattr"),
+            (true, "file-write*"),
+        ] {
+            for (open, path) in needed(self.rules, write, |path| path.symlink_metadata().is_ok()) {
+                let word = if open { "allow" } else { "deny" };
+                let _ = writeln!(out, "({word} {operations} (subpath {}))", quoted(path));
             }
         }
         for keys in self.keys.iter().filter(|keys| !keys.paths.is_empty()) {
