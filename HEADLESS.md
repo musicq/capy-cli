@@ -22,7 +22,10 @@ capy -p "summarise the last commit" --output-format json | jq -r .result
 | `--effort <level>` | Thinking effort. It must be a level the model offers. The default is the config's `effort` when the run uses the config's model, otherwise the model's default. |
 | `--output-format text\|json\|stream-json` | What goes to stdout (see below). The default is `text`. |
 | `-C`, `--cd <dir>` | Change into `dir` before anything else. It becomes the working directory and the project. This also works without `-p`. |
-| `--allow-risky` | Run actions that would ask for approval in the TUI. |
+| `--allow-risky` | Run actions that would ask for approval in the TUI. The [sandbox](#the-sandbox) stays on. |
+| `--allow <WHAT>` | Open something for this run: a path for reading, `ssh`, `gpg`, `gh`, `keychain`, `docker`, `clipboard`, `apps`, or `'$NAME'` for a variable. Can be repeated. |
+| `--allow-write <PATH>` | Open a path for reading and writing. Can be repeated. |
+| `--no-sandbox` | Run without the sandbox. |
 | `--max-turns <n>` | Stop with an error before model request `n + 1`. |
 | `--verbose` | In text mode, print progress on stderr: tool calls as one-liners, their result summaries, and text the model writes alongside tool calls. |
 | `-c`, `--continue` | Continue the newest thread of the project instead of starting a new one. If the project has none, the run starts a new thread and stderr says so. |
@@ -94,8 +97,7 @@ command works with `-p`.
 
 No one can answer an approval question in a headless run. So every call that
 would ask in the TUI is **denied**, unless you pass `--allow-risky`. This
-covers risky commands such as `git push` and `rm -rf`, and edits outside the
-project. stderr gets a note:
+covers risky commands such as `git push` and `rm -rf`. stderr gets a note:
 
 ```
 capy: denied bash: pushes to a remote (use --allow-risky)
@@ -105,6 +107,24 @@ In the TUI, a denial ends the turn so you can say what to do instead. Here
 the run continues instead. The model is told that the action can't be
 approved in this run, so it can try another way or finish by explaining what
 you need to run yourself. After 8 denials the run stops with an error.
+
+## The sandbox
+
+A run has the same [sandbox](SANDBOX.md) as the TUI, and nobody to open more. What
+you opened for the project or for good counts here too; `--allow` and
+`--allow-write` open more for one run. Edits outside the project need
+`--allow-write`; `--allow-risky` doesn't cover them.
+
+stderr says what was closed, once for each thing, and what is open:
+
+```
+capy: open besides this project: ~/code/shared (write), ssh
+capy: closed: ~/.taskly/token is outside this project (use --allow ~/.taskly/token)
+capy: hidden from commands: $STRIPE_TEST_KEY (use --allow '$STRIPE_TEST_KEY')
+capy: warning: no sandbox, commands can reach all your files
+```
+
+The exit code doesn't change: a run that got by without it has succeeded.
 
 ## Exit codes
 
@@ -163,6 +183,7 @@ result object above.
 
 ```json
 {"type":"start","model":"deepseek/deepseek-flash","effort":"high","cwd":"/work/app","allow_risky":false}
+{"type":"sandbox","state":"on","open":[]}
 {"type":"request","turn":1}
 {"type":"assistant","text":"Let me look.","stop":"tool_use"}
 {"type":"tool_call","id":"call_0","name":"bash","arguments":{"command":"git push"}}
@@ -176,6 +197,8 @@ result object above.
 | `type` | Fields | When |
 | --- | --- | --- |
 | `start` | `model`, `effort`, `cwd`, `allow_risky` | Once, first |
+| `sandbox` | `state` (`on`, `off`, `off_for_good` or `unavailable`), `open` (a list of `what`, `write`, `until`) | Once, after `start` |
+| `access_refused` | `what`, `write` | Something was closed to a call. Once for each thing |
 | `request` | `turn` (1-based) | A model request starts |
 | `assistant` | `text`, `stop` (`end_turn`, `tool_use`, `max_tokens`, `model_context_window_exceeded`, `refusal`, or the raw reason) | A reply with text arrives. Replies with only tool calls have none. |
 | `tool_call` | `id`, `name`, `arguments` (the tool's JSON arguments) | For each call in a reply |

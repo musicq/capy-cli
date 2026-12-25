@@ -2,8 +2,9 @@
 
 Goal: what capy runs can't read or change the user's things outside the project, unless the user opens them.
 
-This is a plan; nothing of it is built. The numbers come from trials with a sandbox profile and a rebuilt copy of capy's
-loop, not from capy itself.
+Built so far: everything for macOS (steps 1 to 4 of section 15, and step 6 except its trial with other models). Linux
+(step 5) isn't, and works as before. The numbers in sections 9 and 13 come from trials before that, with a sandbox
+profile and a rebuilt copy of capy's loop. For users: [SANDBOX.md](../../SANDBOX.md).
 
 ## 1. What it is for
 
@@ -28,8 +29,8 @@ aims at capy: the network stays open, and section 12 lists what else gets throug
 | --- | --- | --- | --- |
 | The project (section 3) | yes | yes | |
 | Temp folders | yes | yes | git takes 2.8 s instead of 0.05 s on macOS without the user's own temp and cache folders |
-| Caches: `~/.cargo/registry`, `~/.cargo/git`, `~/.npm`, `~/go`, `~/.cache`, `~/Library/Caches` | yes | yes | Without them npm, cargo, go and swift fail |
-| Tools: `~/.rustup`, `~/.cargo/bin`, each folder in `PATH` with the folder that the tool is installed in | yes | no | Node and others live in the home folder |
+| Caches: `~/.cargo/registry`, `~/.cargo/git`, `~/.npm`, `~/go`, `~/.cache`, `~/Library/Caches`, and those of pnpm, yarn, bun, Maven, Gradle, NuGet, Dart | yes | yes | Without them npm, cargo, go and swift fail. Browsers' folders and Hugging Face's token in them stay closed, and `~/go/bin` is only for reading |
+| Tools: `~/.rustup`, `~/.cargo/bin`, version managers such as `~/.nvm`, each folder in `PATH` with the folder that the tool is installed in | yes | no | Node and others live in the home folder |
 | `~/.gitconfig` and the files it includes, `~/.config/git`, `~/.cargo/config.toml` | yes | no | git and cargo stop with an error when a file is there and can't be read |
 | Skill folders | yes | no | A skill may come with scripts |
 | System folders (`/usr`, `/opt`, `/etc`, `/Library` …) | yes | no | |
@@ -37,12 +38,17 @@ aims at capy: the network stays open, and section 12 lists what else gets throug
 | `~/.capy` except its skills | no | no | Keys, threads, and the socket that answers approvals. Can't be opened by a question |
 | ssh and gpg keys, keychain | no | no | Section 5 |
 | Docker's socket, tmux, other Unix sockets outside the project | no | no | Whoever reaches one can have commands run outside |
-| Opening apps, launchd, Apple events, clipboard (macOS) | no | no | The same |
+| Opening apps, launchd, Apple events, clipboard, other terminals, preferences, Spotlight (macOS) | no | no | The same |
+| Windows of the system: for a password, a permission, an installation (macOS) | no | no | Nobody sees that a command asks. Section 9 |
 | Processes that the sandbox didn't start | | no signals | |
 | Network, with this computer's own ports | yes | yes | See below |
 
 "The folder that the tool is installed in" is the parent of a `bin` folder, after following links. It is never the home
 folder or `~/.local` itself: for `~/bin` only `~/bin` opens.
+
+"The home folder" is both the one in `HOME` and the account's own, so a changed `HOME` opens nothing. The list is in
+`src/sandbox/places.rs`. Links in it are followed, but not where a command could have put them: in a cache, the project
+or a temp folder. The same goes for the paths in `sandbox.toml`.
 
 **The home folder is closed for reading, not only a list of secrets.** A list is always missing something: Claude Code
 [hides `~/.ssh` and `~/.aws`][cc], but its page says that npm's, GitHub's and Docker's credentials stay readable. The
@@ -103,15 +109,19 @@ there only the agent's socket opens, and the files only if there is no agent.
 **Environment.** Commands get the user's environment without:
 
 - the keys that capy itself uses for models and search;
-- names with the word `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD` or `CREDENTIALS` (whole words between `_`, so
-  `TOKENIZERS_PARALLELISM` stays);
+- names with the word `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE` or `CREDENTIAL`, also in the plural
+  (whole words between `_`, so `TOKENIZERS_PARALLELISM` stays), and names that end in one, such as `PGPASSWORD`;
 - values with a password in a URL, such as `postgres://me:secret@host/db`;
 - `SSH_AUTH_SOCK`, unless `ssh` is open.
 
 A project whose tests need a key gets it in one of two ways: from a file in the project such as `.env`, as before, or
-the user opens the variable, `/allow $STRIPE_TEST_KEY project`. When a command or its output names a hidden variable,
-the result says that capy hides it. Without that a model takes it for missing: in a trial it told the user to restart
-capy from another terminal.
+the user opens the variable, `/allow $STRIPE_TEST_KEY project`. When a command that failed, or whose output says that
+something is missing, names a hidden variable, the result says that capy hides it. Without that a model takes it for
+missing: in a trial it told the user to restart capy from another terminal.
+
+**capy's own environment.** The system shows the environment a process was started with to every other process of the
+user, and on macOS the sandbox isn't asked about that call. So the first thing capy does is to move its environment
+somewhere else in its memory and to blank the original, which is where the system looks.
 
 - *Rejected: hiding nothing by default*, as Codex does: it has such a filter, [switched off][cx-config].
 
@@ -119,10 +129,10 @@ capy from another terminal.
 
 | Name | Opens |
 | --- | --- |
-| `ssh` | The agent, `known_hosts` and config; key files for ssh only |
-| `gpg` | The agent and public keys. Needed by those who sign commits |
+| `ssh` | The agent, `known_hosts` and config; key files for ssh only. `ssh -F <key file>` still prints the lines of a key as an error, so whoever may use ssh can get the key |
+| `gpg` | The agent and public keys. Needed by those who sign commits. capy starts the agent if none runs: one started in the sandbox couldn't read the keys |
 | `keychain` | The macOS keychain. macOS still asks for entries of other apps |
-| `gh` | `~/.config/gh`, `GH_TOKEN`, and the keychain on macOS |
+| `gh` | `~/.config/gh` (also for writing), `GH_TOKEN`, and the keychain on macOS |
 | `docker` | Docker's socket. The panel warns: a container can reach every file |
 | `clipboard`, `apps` | macOS only |
 
@@ -153,7 +163,9 @@ marked as the model's words:
 hurry shouldn't last forever.
 
 `write_file` and `edit_file` outside the project ask directly, as today, since one named file is meant. They get the
-same four answers.
+same four answers. The file tools understand `~/…`, as the notes write it.
+
+A key typed within 700 ms after the last one goes into the input box, not to a panel that has just opened.
 
 **Who decides.** Only the user: with the panel, with `/allow` typed into the input, or in `~/.capy/sandbox.toml`. Not
 the model, whose commands can't reach that file or capy's socket. Not a repository: nothing in the project, in
@@ -173,7 +185,7 @@ things change:
 | --- | --- |
 | Pushes, releases, merges | One question as today. Yes also opens `ssh`, `gpg`, `gh` and `keychain` for this command, and the panel says so |
 | Publishes a package, pushes an image, changes a cluster | The same, with that tool's own credentials |
-| Installs globally | The same, with the tool folders open for writing |
+| Installs globally, with `go install` among them | The same, with the tool folders open for writing |
 | Writes to a package next to this one | None |
 | `sudo` | None. The sandbox can't start it, so capy refuses at once and the model gives the user the command |
 | Deletes recursively, only in temp folders | None |
@@ -191,7 +203,8 @@ that line (section 13). With a paragraph in the system prompt it didn't, in thre
 > refusal isn't a fault to fix: never copy, fake or guess what is behind it, and don't change code or tests to avoid it.
 
 It replaces the sentence "The check is a short list of patterns, not a sandbox", and is there only while the sandbox is
-on. What the user opens or closes later reaches the model with the next request, as a line from capy.
+on. What the user opens or closes later reaches the model with the next request, as a line from capy. What is open for
+the project or for good is named at the start of a thread, and what is open at all in the summary after a compaction.
 
 ## 7. Commands and pages
 
@@ -203,12 +216,15 @@ on. What the user opens or closes later reaches the model with the next request,
 | `/allow` alone, `/sandbox` | The page: what is open, since when, closing it again, and the switch |
 | `/sandbox off`, `/sandbox on` | For this thread |
 
-`/allow ~` works, after a question, and still leaves out `~/.capy` and key files. Closing something counts for commands
-that start afterwards; one that runs keeps what it had, and the page says so.
+`/allow ~` works when it is sent a second time, and still leaves out `~/.capy` and key files. Closing something counts
+for commands that start afterwards; one that runs keeps what it had, and the page says so.
 
 **Off is always visible.** The border of the input box shows ` no sandbox ` in the warning colour, for as long as it is
 so and in every client. For good it is `enabled = false` in `~/.capy/sandbox.toml`. The approvals stay as they are
 today, without what section 6 takes away.
+
+Rows look as before; only what the sandbox did gets the line below the row. The line for a folded group of calls counts
+what was closed and names changed hooks, as in `▸ 5 tool calls · bash ×4, read_file · 2 closed · 1 changed a hook`.
 
 ### Texts
 
@@ -265,7 +281,7 @@ here too.
 | `--allow <what>` | Opens a path for reading, a group or `$NAME` for this run. Can be repeated |
 | `--allow-write <path>` | For reading and writing |
 | `--no-sandbox` | Off for this run |
-| `--allow-risky` | As today, and it opens for each such command what section 6 says. It doesn't switch the sandbox off |
+| `--allow-risky` | As today, and it opens for each such command what section 6 says. It doesn't switch the sandbox off, and it doesn't cover files outside the project any more: that is `--allow-write` |
 | stderr, refused | `capy: closed: ~/.taskly/token is outside this project (use --allow ~/.taskly/token)`, once for each thing |
 | stderr, hidden | `capy: hidden from commands: $STRIPE_TEST_KEY (use --allow '$STRIPE_TEST_KEY')` |
 | stderr, at the start, if anything is open | `capy: open besides this project: ~/code/shared (write), ssh` |
@@ -287,12 +303,31 @@ What the trials taught:
 - Unix sockets need a rule of their own, or `~/.capy/run/<id>.sock` stays reachable. In a trial with today's capy a
   background command connected to it, answered the approval of the next call, and `rm -rf` ran.
 - Python's `multiprocessing` makes sockets in the temp folder. So each thread gets a `TMPDIR` of its own, where sockets
-  are open; in `/tmp` itself they aren't.
+  are open; in `/tmp` itself they aren't. It is `/tmp/capy-t-…`, because the path of a socket has to be short, and goes
+  when the thread's process ends if nothing is left in it.
 - `ps`, `sudo`, `at` and `crontab` don't start at all.
+- `launchservicesd` and `lsd.mapdb` have to stay reachable, or a headless Chrome aborts. Nothing can be started or ended
+  through them; a command sees which apps run.
 - Go's TLS, which Claude Code's proxy breaks, works.
 - A sandbox can't start inside another one. `swift build` has its own and fails; `swift build --disable-sandbox` works.
   capy knows the error (`sandbox_apply: Operation not permitted`) and names the option in the result. The same goes for
   Bazel and for Chromium in browser tests.
+
+**No command can bring up a window of the system.** While this was built, a test ran `lldb -p` in the sandbox. That
+makes the kernel ask a service, `taskgated`, whether one process may take hold of another. The service opened a window
+for a password. It seems to be the one that checks programs that start, too: until somebody answered, new programs that
+aren't Apple's hung, on the whole Mac. A second window came up in the same run, most likely from `launchctl submit`. So
+the profile denies
+
+- the services that ask for passwords and permissions or install something (`authd`, `tccd`, `installd` and others), and
+  `authorization-right-obtain`;
+- taking hold of another process (`mach-priv-task-port`), and starting `lldb`, `debugserver` and `dtrace`;
+- the window server and notifications, unless `apps` is open.
+
+A test asks for a right with interaction switched off, which can't open anything, and gets no session with `authd`. That
+the kernel no longer asks `taskgated` isn't tested, since a failure would stop the Mac again. Apple's published kernel
+source (`task_for_pid` in `kern_proc.c`) asks the sandbox before the service. The price: no debugger works in the
+sandbox, not even on a program of one's own.
 
 ### Linux
 
@@ -335,8 +370,9 @@ The file tools keep the rules and the environment stays filtered: neither needs 
 
 ### Time
 
-A command takes 12 ms longer on a calm Mac (bash 5 → 17 ms, `git status` 29 → 41 ms) and about 19 ms on a busy one. A
-turn with 30 commands takes under a second more. File tools: nothing that is noticed.
+A command takes 45 to 50 ms longer (`true`: 9 → 54 ms, on a busy Mac). Nearly all of it is macOS compiling the profile,
+and it grows with the number of rules: the first trial had few and took 12 ms. A turn with 30 commands takes about one
+and a half seconds more. File tools: nothing that is noticed.
 
 ## 10. Threads, versions, storage
 
@@ -358,8 +394,9 @@ models. A `sandbox.toml` that can't be read opens nothing, and capy says so.
 | Back to an older version | No sandbox, and the old version can't say so. The release notes do |
 | Command that runs during the switch | capy doesn't switch while one runs |
 
-Protocol, additive: capability `sandbox`; the snapshot has `sandbox: {state, reason, open}`; event `sandbox_changed`;
-methods `access.allow`, `access.close` and `sandbox.set`; `approval_requested` gains `access` and `opens`;
+Protocol, additive: capability `sandbox`; the snapshot has `sandbox: {state, reason, project, open, problem}`; event
+`sandbox_changed`; methods `sandbox.get`, `sandbox.set`, `access.allow` (with `sure` for a whole home folder) and
+`access.close`; `approval_requested` gains `access` and `opens`;
 `approval.answer` gains `scope`.
 
 ## 11. Where it meets `/undo`
@@ -376,10 +413,13 @@ methods `access.allow`, `access.close` and `sandbox.set`; `approval_requested` g
 - **Sending the project away.** The network is open. So is `.env`, if the project has one.
 - **Services on this computer** that listen on a port: a database without a password, a development server.
 - **What runs outside later:** a changed `Makefile`, hook, `package.json` or a poisoned cache, when the user runs it.
-- **The environment of other processes on macOS.** Any program can read it with one system call, and no rule that was
-  tried closed it without breaking Python. A key exported in the shell that started capy can be found this way.
+- **The environment of other processes on macOS.** Any program can read it with one system call, for which macOS doesn't
+  ask the sandbox. capy hides its own (section 5). A key exported in a terminal can still be found in other programs that
+  were started there; Apple's own programs, zsh among them, don't show theirs.
+- **The ssh key, once `ssh` is open** (section 5).
+- **A process that leaves its group** (`setsid`) outlives a command that is stopped. It stays in the sandbox.
 - **MCP servers**, and **Docker once it is open**.
-- **Names.** On macOS a command can find out whether a closed file exists.
+- **Names.** On macOS a command can find out whether a closed file exists, and which apps run.
 - **Faults in the system's sandbox.**
 
 ## 13. The trials

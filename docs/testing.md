@@ -240,6 +240,19 @@ cargo test --locked
 scripts/test-upgrade.sh
 ```
 
+The sandbox is only on macOS so far, and so are its tests: `tests/sandbox.rs`,
+`tests/daemon/sandboxed.rs` and part of `src/sandbox/tests.rs`. None can start
+inside another sandbox. The tests then print `not tested: no sandbox can start
+here` and pass, so look for that line (`-- --nocapture`) before you trust a run.
+
+A test of the sandbox must be harmless **if the sandbox fails**. Never let one do
+something that could open a window of the system or ask for a password: attach a
+debugger, `sudo`, `launchctl submit`, `osascript`, `security` with a prompt.
+Once a debugger was tried on a process outside, macOS asked for a password, and
+until somebody answered, no program that isn't Apple's could start on that Mac.
+Ask in a way that shows nothing instead, such as whether a service can be looked
+up, or leave it untested and say so.
+
 Two differences that tests have failed over:
 
 - The temporary directory has a short path on Linux and a long one on macOS, so

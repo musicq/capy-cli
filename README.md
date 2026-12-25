@@ -98,6 +98,13 @@ and tries again by itself, for about 13 minutes. A line above the input box
 counts down; Esc stops it. After that your message is still in the thread, and
 "continue" picks it up.
 
+On macOS, commands and file tools stay inside your project: the rest of your
+home folder, your keys and other projects are closed until you open them, when
+capy asks or with `/allow`. `/sandbox` shows what is open. The network isn't
+closed, so this doesn't stop a command from sending your project away;
+[SANDBOX.md](SANDBOX.md) says what else it doesn't protect from. Linux has no
+sandbox yet.
+
 When a thread gets long, capy replaces what the model has of it with a summary,
 by itself when the model's context window is nearly full or on `/compact`.
 Everything stays on screen.
@@ -109,8 +116,10 @@ anything that would ask for approval unless you pass `--allow-risky`.
 ## Documentation
 
 - [CONFIG.md](CONFIG.md): models, keys, skills, MCP servers, threads, updates
+- [SANDBOX.md](SANDBOX.md): what commands can reach, opening more, and the limits
 - [HEADLESS.md](HEADLESS.md): `capy -p`, output formats and exit codes
 - [docs/testing.md](docs/testing.md): running and writing tests
 - [docs/release.md](docs/release.md): making a release
 - [docs/design/daemon.md](docs/design/daemon.md): design of threads, background processes and updates
 - [docs/design/compaction.md](docs/design/compaction.md): design of compaction
+- [docs/design/sandbox.md](docs/design/sandbox.md): design of the sandbox
