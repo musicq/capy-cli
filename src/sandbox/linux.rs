@@ -119,6 +119,7 @@ pub fn ways() -> Vec<Way> {
             pinned: &[],
             temps: &[],
             closed_file: None,
+            no_network: false,
         };
         let mut command = way.command(&nothing, "/bin/sh".as_ref());
         command.args(["-c", ":"]).stdin(Stdio::null());
@@ -174,6 +175,8 @@ pub struct Reach<'a> {
     pub temps: &'a [PathBuf],
     /// A file that nobody can read, to put over closed ones
     pub closed_file: Option<&'a Path>,
+    /// For what capy runs itself. Landlock knows only TCP, and that from Linux 6.7 on
+    pub no_network: bool,
 }
 
 impl Way {
@@ -316,6 +319,8 @@ const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
 /// Making and removing whatever can be in a folder
 const CHANGE_DIR: u64 = 0b1_1111_1111 << 4;
+/// Serving and connecting
+const TCP: u64 = 0b11;
 /// Moving and linking to another folder
 const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
@@ -363,6 +368,12 @@ pub fn closes_nameless_sockets(way: Way) -> bool {
         Way::Bubblewrap => landlock_version(),
     };
     scopes(version) != 0
+}
+
+/// Also when this system's Landlock is asked for less than it can do: bubblewrap always does
+#[cfg(test)]
+pub fn closes_tcp() -> bool {
+    landlock_version() >= 4 || landlock_version() < LEAST
 }
 
 fn create(ruleset: &Ruleset) -> io::Result<OwnedFd> {
@@ -459,7 +470,11 @@ fn landlock(version: i32, reach: &Reach) -> io::Result<Option<OwnedFd>> {
     }
     let ruleset = create(&Ruleset {
         files: handled,
-        net: 0,
+        net: if reach.no_network && version >= 4 {
+            TCP
+        } else {
+            0
+        },
         scoped: scopes(version),
     })?;
 
@@ -546,6 +561,9 @@ fn view(reach: &Reach) -> Vec<OsString> {
     args.path("--ro-bind", root, root);
     args.0
         .extend(["--dev", "/dev", "--proc", "/proc"].map(Into::into));
+    if reach.no_network {
+        args.0.push("--unshare-net".into());
+    }
     // bubblewrap makes the other devices itself
     for path in cards() {
         args.path("--dev-bind-try", &path, &path);

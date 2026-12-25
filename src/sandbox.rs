@@ -1187,6 +1187,7 @@ impl Plan {
                     pinned: &self.pinned,
                     temps: &self.temps,
                     closed_file: closed_file.as_deref(),
+                    no_network: false,
                 };
                 way.command(&reach, program.as_ref())
             }

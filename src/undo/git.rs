@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
@@ -72,9 +72,13 @@ impl Problem {
 }
 
 /// git, without anything from capy's environment that would send it somewhere else. `write`: the only folder that it may
-/// change
-fn plain(write: Option<&Path>) -> Command {
-    let mut git = closed_in(write);
+/// change. It works in `at`
+fn plain(at: &Path, write: Option<&Path>) -> Command {
+    with_settings(closed_in(at, write), at)
+}
+
+fn with_settings(mut git: Command, at: &Path) -> Command {
+    git.current_dir(at);
     for (name, _) in std::env::vars_os() {
         if name.as_bytes().starts_with(b"GIT_") {
             git.env_remove(name);
@@ -96,13 +100,14 @@ fn plain(write: Option<&Path>) -> Command {
 }
 
 /// It runs in a sandbox of its own, where the system has one, also when commands don't. The settings above are the first
-/// wall against whatever a project makes git do, and this is the second
+/// wall against whatever a project makes git do, and this is the second. It leads a process group, so that all of it can be
+/// stopped
 #[cfg(target_os = "macos")]
-fn closed_in(write: Option<&Path>) -> Command {
+fn closed_in(_at: &Path, write: Option<&Path>) -> Command {
     use crate::sandbox::{macos, rules::Rule};
     let program = program().unwrap_or(Path::new("git"));
     if macos::works().is_err() {
-        return Command::new(program);
+        return in_a_group(program);
     }
     let real = write.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
     let rules: Vec<Rule> = real.iter().map(|dir| Rule::open(dir, true)).collect();
@@ -110,21 +115,72 @@ fn closed_in(write: Option<&Path>) -> Command {
         rules: &rules,
         sockets: &[],
         no_sockets: &[],
+        own_agent: None,
         keys: &[],
         pinned: &[],
         groups: &[],
         above: &[],
     };
-    let mut git = Command::new(macos::PROGRAM);
+    let mut git = in_a_group(Path::new(macos::PROGRAM));
     git.arg("-p")
         .arg(profile.text() + "(deny network*)\n")
         .arg(program);
     git
 }
 
-#[cfg(not(target_os = "macos"))]
-fn closed_in(_write: Option<&Path>) -> Command {
-    Command::new("git")
+#[cfg(target_os = "linux")]
+fn closed_in(at: &Path, write: Option<&Path>) -> Command {
+    use crate::sandbox::linux::{self, Way};
+    // The first that works here, for git without a network as well
+    static WAY: LazyLock<Option<Way>> = LazyLock::new(|| {
+        let way = linux::find().ok()?;
+        let mut ask = held(way, Path::new("/"), None);
+        let answer = ask.arg("version").stdin(Stdio::null()).output();
+        let works = answer.is_ok_and(|answer| answer.status.success());
+        if !works {
+            tracing::info!("git for /undo runs without a sandbox: {way:?} doesn't start it");
+        }
+        works.then_some(way)
+    });
+    match *WAY {
+        Some(way) => held(way, at, write),
+        None => in_a_group(Path::new("git")),
+    }
+}
+
+/// It leads a session of its own, which is a process group too
+#[cfg(target_os = "linux")]
+fn held(way: crate::sandbox::linux::Way, at: &Path, write: Option<&Path>) -> Command {
+    use crate::sandbox::{linux::Reach, rules::Rule};
+    let real = write.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    let rules: Vec<Rule> = real.iter().map(|dir| Rule::open(dir, true)).collect();
+    // bubblewrap leaves out what is in `/run`, but some systems have other disks there: `/run/media/name/disk`
+    let in_run = at
+        .ancestors()
+        .find(|dir| dir.parent() == Some(Path::new("/run")));
+    let pinned: Vec<PathBuf> = in_run.iter().map(|dir| dir.to_path_buf()).collect();
+    let reach = Reach {
+        rules: &rules,
+        sockets: &[],
+        no_sockets: &[],
+        own_agent: None,
+        pinned: &pinned,
+        temps: &[],
+        closed_file: None,
+        no_network: true,
+    };
+    way.command(&reach, "git".as_ref())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn closed_in(_at: &Path, _write: Option<&Path>) -> Command {
+    in_a_group(Path::new("git"))
+}
+
+fn in_a_group(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.process_group(0);
+    command
 }
 
 /// On a Mac `/usr/bin/git` only looks for the real one, which takes longer than most questions. And without the developer
@@ -160,21 +216,14 @@ fn program() -> Option<&'static Path> {
 
 /// git as the project has it, for questions only
 pub fn in_project(dir: &Path) -> Command {
-    let mut git = plain(None);
-    git.current_dir(dir);
-    git
+    plain(dir, None)
 }
 
 /// A new git folder of capy's own
 pub fn init(dir: &Path) -> Command {
-    let mut git = plain(Some(dir));
-    git.current_dir(dir).env("GIT_DEFAULT_HASH", "sha1").args([
-        "init",
-        "-q",
-        "--bare",
-        "--template=",
-        ".",
-    ]);
+    let mut git = plain(dir, Some(dir));
+    git.env("GIT_DEFAULT_HASH", "sha1")
+        .args(["init", "-q", "--bare", "--template=", "."]);
     git
 }
 
@@ -246,7 +295,7 @@ impl Project {
 }
 
 fn version() -> Command {
-    let mut git = plain(None);
+    let mut git = plain(Path::new("/"), None);
     git.arg("version");
     git
 }
@@ -261,9 +310,8 @@ pub struct Own {
 
 impl Own {
     pub fn git(&self) -> Command {
-        let mut git = plain(Some(&self.dir));
-        git.current_dir(&self.top)
-            .env("GIT_DIR", &self.dir)
+        let mut git = plain(&self.top, Some(&self.dir));
+        git.env("GIT_DIR", &self.dir)
             .env("GIT_WORK_TREE", &self.top)
             .env("GIT_INDEX_FILE", self.dir.join("index"));
         for setting in [
@@ -321,11 +369,11 @@ fn quoted(path: &Path) -> OsString {
     OsString::from_vec(quoted)
 }
 
+/// `git` leads a process group: see [`closed_in`]
 fn spawn(git: &mut Command) -> Result<Child, Problem> {
     git.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     git.spawn().map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => Problem::NotInstalled,
         _ => Problem::Failed(e.to_string()),
@@ -503,39 +551,70 @@ mod tests {
         assert_eq!(quoted(Path::new("/a:b\"c")), "\"/a:b\\\"c\"");
     }
 
+    /// With each sandbox that works here
+    fn in_each(test: impl Fn(&dyn Fn(&Path, Option<&Path>) -> Command)) {
+        #[cfg(target_os = "macos")]
+        if crate::sandbox::macos::works().is_ok() {
+            test(&plain);
+        }
+        #[cfg(target_os = "linux")]
+        for way in crate::sandbox::linux::ways() {
+            eprintln!("with {}", way.name());
+            test(&|at, write| with_settings(held(way, at, write), at));
+        }
+    }
+
     /// Whatever a project gets git to do: it changes nothing outside the record, and reaches nobody
     #[test]
-    #[cfg(target_os = "macos")]
     fn it_can_write_only_into_the_record() {
-        if crate::sandbox::macos::works().is_err() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (own, other) = (dir.path().join("own"), dir.path().join("other"));
-        std::fs::create_dir(&own).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        let until = &Until::within(READ);
-        let run = |write: Option<&Path>, script: &str| {
-            let mut git = plain(write);
-            git.current_dir(dir.path())
-                .args(["-c", &format!("alias.x=!{script}"), "x"]);
-            output(git, None, until)
-        };
-        assert!(run(Some(&own), "echo a > own/a").is_ok());
-        assert_eq!(std::fs::read(own.join("a")).unwrap(), b"a\n");
-        assert!(run(Some(&own), "echo a > other/a").is_err());
-        assert!(run(None, "echo a > own/b").is_err());
-        assert!(run(Some(&own), "echo a > a").is_err());
-        assert!(!other.join("a").exists() && !own.join("b").exists());
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = server.local_addr().unwrap().port();
-        let call = format!("bash -c 'echo > /dev/tcp/127.0.0.1/{port}'");
-        assert!(run(None, &call).is_err());
+        in_each(|git| {
+            let dir = tempfile::tempdir().unwrap();
+            let (own, other) = (dir.path().join("own"), dir.path().join("other"));
+            std::fs::create_dir(&own).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            let until = &Until::within(READ);
+            let run = |write: Option<&Path>, script: &str| {
+                let mut git = git(dir.path(), write);
+                git.args(["-c", &format!("alias.x=!{script}"), "x"]);
+                output(git, None, until)
+            };
+            assert!(run(Some(&own), "echo a > own/a").is_ok());
+            assert_eq!(std::fs::read(own.join("a")).unwrap(), b"a\n");
+            assert!(run(Some(&own), "echo a > other/a").is_err());
+            assert!(run(None, "echo a > own/b").is_err());
+            assert!(run(Some(&own), "echo a > a").is_err());
+            assert!(!other.join("a").exists() && !own.join("b").exists());
+            // Landlock knows the network from Linux 6.7 on
+            #[cfg(target_os = "linux")]
+            if !crate::sandbox::linux::closes_tcp() {
+                return;
+            }
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let call = format!("bash -c 'echo > /dev/tcp/127.0.0.1/{port}'");
+            assert!(run(None, &call).is_err());
+        });
+    }
+
+    /// All that it started goes with it, also from a sandbox
+    #[test]
+    fn a_slow_git_is_stopped_with_what_it_started() {
+        in_each(|git| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut slow = git(dir.path(), Some(dir.path()));
+            slow.args(["-c", "alias.x=!touch began; sleep 5; touch ended #", "x"]);
+            let until = Until::within(Duration::from_secs(2));
+            let since = Instant::now();
+            assert_eq!(output(slow, None, &until), Err(Problem::Slow));
+            assert!(dir.path().join("began").exists());
+            std::thread::sleep(Duration::from_secs(6).saturating_sub(since.elapsed()));
+            assert!(!dir.path().join("ended").exists());
+        });
     }
 
     #[test]
     fn a_slow_program_is_stopped() {
-        let mut slow = Command::new("bash");
+        let mut slow = in_a_group(Path::new("bash"));
         slow.args(["-c", "sleep 600 & sleep 600"]);
         let since = Instant::now();
         let answer = output(slow, None, &Until::within(Duration::from_millis(50)));

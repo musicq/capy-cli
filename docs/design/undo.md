@@ -98,7 +98,8 @@ looks again: if something changed since the question, it asks again.
   remains.
 - A file that a command brought from another folder (`mv ../notes.md .`) is older than the command, and its text is
   nowhere else. It stays: `it is older than the command`. Also when the command changed it as well, which its time of
-  birth tells.
+  birth tells. But `mv` from another disk makes a copy, and with bubblewrap each folder opened with `/allow` is like
+  one. If the command also changed that copy, it looks new and goes with the undo. `/redo` brings it back.
 - What the user saves right after a command, while capy still looks at the folder, isn't the command's: the time of the
   last change, which programs can't set, lies after its end. When a later command deletes that file, there is nothing
   that is surely the user's to bring back, but the panel names it.
@@ -342,9 +343,19 @@ What `sandbox.md` leaves to this design, and how the two work together:
 
 - **capy's git calls for the record run in a sandbox of their own**, also when it is switched off for commands. Only
   the git folder of this record is open for writing, and the network is closed. The settings of these calls already keep
-  the project's git config from running anything, so this is a second wall. Where the system has no sandbox (Linux for
-  now, or capy inside another one), they run without it.
-- **Commands can't reach or forge the record**, as `~/.capy` is closed to them. Without a sandbox they can.
+  the project's git config from running anything, so this is a second wall. On Linux it is the way that commands get as
+  well (`sandbox.md`, section 9): Landlock, bubblewrap or an older Landlock. Landlock closes TCP only, and that from
+  Linux 6.7 on; bubblewrap closes all of the network. Each git call takes 1.5 ms longer with Landlock and 7 ms with
+  bubblewrap. Where the system has no sandbox (neither of them, or capy inside another one), git runs without it.
+- **Commands can't reach or forge the record**, as `~/.capy` is closed to them. It is so on macOS, with Landlock from
+  Linux 7.1 on, and with bubblewrap. **They still can:**
+  - without a sandbox: they can read, change and delete all of it.
+  - with an older Landlock (Linux 6.2 to 7.0, without bubblewrap), through a program outside that does something for
+    them: systemd (`systemd-run --user`), Docker. What the command does itself is refused.
+  - in part with any Landlock: a command can change times and permissions of files in the record, but not their
+    content. If git can't read it then, files stay as they are, and nothing wrong is put back.
+  - in part before Linux 6.12 without bubblewrap: a command can end capy or its git with a signal. The step then has no
+    end, as after a crash, and its files stay.
 - **An undo can't be led astray.** A command that outlives its task could put a link in the place of a folder just when
   capy writes there, to a place that is closed to itself. So capy holds the folder open that it looked at, and does
   everything in there.
@@ -356,6 +367,11 @@ What `sandbox.md` leaves to this design, and how the two work together:
   there. They can be huge, and other programs write there. The line `Not checked: …` covers them.
 - **A refused call is no step.** A file tool that the rules stop leaves no record, nor does a command that isn't
   started. One that meets something closed on its way is a step like others, with what it did change.
+- **What a command leaves running.** With Landlock and on macOS it goes on alone, and a file that it still writes stays:
+  it changed after the command. With bubblewrap the command isn't over before all of that is, so it is all in the
+  record.
+- **A folder with something closed in it.** With Landlock commands can't make anything directly in it. capy can, so an
+  undo brings back what a command deleted there.
 - **What the user opened stays open** after an undo. It was their decision, and `/sandbox` shows it.
 - **`rm -rf` in the project still asks.** The record doesn't have ignored files, such as `.env` or a local database, and
   it can be switched off by its limits. It could go for files that are all in the record, later.
