@@ -816,14 +816,22 @@ fn a_missing_key_is_found_before_there_is_a_thread() {
     assert_eq!(without_key(&["--resume", id, "--detach"]), "");
     assert_eq!(std::fs::read_to_string(&journal).unwrap(), before);
 
-    // For Claude there may be a login. Only a request can tell
-    let mut capy = sandbox.capy(&["go", "-m", "anthropic/claude-haiku-5-5"]);
-    let output = capy.env("PATH", "/usr/bin:/bin").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("ant auth login"),
-        "{}",
+    // For Claude there may be a login, if there is an `ant`. Only a request can tell
+    let claude = |path: &str| {
+        let mut capy = sandbox.capy(&["go", "-m", "anthropic/claude-haiku-5-5"]);
+        let output = capy.env("PATH", path).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
         stderr(&output)
-    );
+    };
+    let error = claude("/usr/bin:/bin");
+    assert!(error.contains("no API key for anthropic"), "{error}");
+    assert_eq!(sandbox.threads().len(), 1);
+    let bin = sandbox.home.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("ant"), "#!/bin/sh\nexit 1\n").unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(bin.join("ant"), mode).unwrap();
+    let error = claude(&format!("{}:/usr/bin:/bin", bin.display()));
+    assert!(error.contains("ant auth login"), "{error}");
     assert_eq!(sandbox.threads().len(), 2);
 }

@@ -5,6 +5,8 @@
 //! The session registry owns the strings for both built-ins and user-defined models
 //! so background tasks can borrow either for as long as a request takes.
 
+use std::path::Path;
+
 use serde::Deserialize;
 
 /// One adapter per protocol so compatible providers can share the same request and stream handling.
@@ -170,9 +172,22 @@ impl Model {
 
     /// Only the Anthropic provider can use the signed-in account. Other services
     /// that speak Messages shouldn't receive the user's ant login token.
+    /// Whether ant is signed in takes too long to ask here.
     pub fn can_use_ant(&self) -> bool {
-        self.provider == "anthropic" && self.api == Api::AnthropicMessages
+        self.provider == "anthropic" && self.api == Api::AnthropicMessages && ant_installed()
     }
+}
+
+/// Whether there is an `ant` to run. In tests always, whatever the developer has
+fn ant_installed() -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    cfg!(test) || std::env::split_paths(&path).any(|dir| is_program(&dir.join("ant")))
+}
+
+fn is_program(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = file.metadata();
+    meta.is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Give each registry a fresh table so config overrides leave the defaults intact.

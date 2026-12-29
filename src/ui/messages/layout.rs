@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::markdown;
 use super::{Message, Role};
+use crate::llm::{NoKey, Variable};
 use crate::sandbox::notes::{self, is_row};
 use crate::subagent::Step;
 use crate::tools::ACCESS_ROW;
@@ -20,7 +21,7 @@ use crate::ui::highlight::{self, Palette};
 use crate::ui::tasks::{AgentText, TaskText};
 use crate::ui::theme::{
     ACCENT, DETAIL_TEXT, DIFF_ADD, DIFF_DEL, ERROR, MUTED, TOOL, TOOL_DIM, TOOL_DONE, TOOL_NAME,
-    TOOL_OK, USER_TEXT, WARNING,
+    TOOL_OK, USER_TEXT, WARNING, WATER,
 };
 use syntect::parsing::SyntaxReference;
 
@@ -153,6 +154,7 @@ impl Document {
                 Role::Undo => render_undo(&mut builder, &msg.text),
                 Role::Agent(_) => render_agent(&mut builder, msg),
                 Role::Divider => render_divider(&mut builder, msg),
+                Role::NoKey(no_key) => render_no_key(&mut builder, no_key),
                 Role::Warning => render_warning(&mut builder, &msg.text, WARNING),
                 Role::Error => render_warning(&mut builder, &msg.text, ERROR),
                 Role::Task(task) => render_task(&mut builder, task),
@@ -347,6 +349,77 @@ fn render_warning(builder: &mut MessageBuilder, text: &str, color: Color) {
     let (mark, rest) = text.split_once(' ').unwrap_or(("", text));
     let first = [Part::Text(format!("{mark} "), style)];
     builder.paragraph(&[(rest.to_string(), style)], &first, &[]);
+}
+
+/// How to get a key, before anybody has typed. What can be typed as it is has a colour
+fn render_no_key(builder: &mut MessageBuilder, no_key: &NoKey) {
+    let plain = |text: &str| (text.to_string(), Style::new());
+    let quiet = Style::new().fg(TOOL_DIM);
+    let typed = |text: String| (text, Style::new().fg(WATER));
+    let these = match no_key.variables.len() {
+        1 => "this",
+        _ => "one of these",
+    };
+    let next = format!("et {these}, then start capy again:");
+    let model = &no_key.model;
+    match &no_key.works {
+        Some(works) => {
+            let has_none = format!("capy has no key for {model}.");
+            builder.paragraph(&[plain(&has_none)], &[], &[]);
+            let found = plain(" works now: capy found a key for it.");
+            builder.paragraph(&[typed(format!("/model {works}")), found], &[], &[]);
+            builder.push_line(Vec::new(), true);
+            builder.paragraph(&[plain(&format!("Or s{next}"))], &[], &[]);
+        }
+        None if no_key.variables.len() == 1 => {
+            let text = format!("capy has no key for {model}. S{next}");
+            builder.paragraph(&[plain(&text)], &[], &[]);
+        }
+        None => {
+            let text = format!("capy needs a key for a model. S{next}");
+            builder.paragraph(&[plain(&text)], &[], &[]);
+        }
+    }
+    builder.push_line(Vec::new(), true);
+
+    let indent = |cells: usize| Part::Decor(" ".repeat(cells), Style::new());
+    let export = |variable: &Variable| format!("export {}=…", variable.name);
+    let variables = &no_key.variables;
+    let widest = variables.iter().map(|v| export(v).width()).max();
+    let column = widest.unwrap_or(0) + 4;
+    let room = |page: &str| 2 + column + "from ".len() + page.width() <= builder.width;
+    let one_line = variables.iter().filter_map(|v| v.page).all(room);
+    for variable in variables {
+        let export = export(variable);
+        let gap = column - export.width();
+        let (text, style) = typed(export);
+        let mut line = vec![indent(2), Part::Text(text, style)];
+        if let Some(page) = variable.page.filter(|_| one_line) {
+            line.push(indent(gap));
+            line.push(Part::Text(format!("from {page}"), quiet));
+        }
+        builder.push_line(line, true);
+        // The bare address below it, which fits in 40 columns
+        if let Some(page) = variable.page.filter(|_| !one_line) {
+            builder.paragraph(&[(page.to_string(), quiet)], &[indent(2)], &[indent(2)]);
+        }
+    }
+    builder.push_line(Vec::new(), true);
+    if let Some(claude) = no_key.ant {
+        let runs = [
+            plain("After "),
+            typed("ant auth login".into()),
+            plain(" Claude needs none: "),
+            typed(format!("/model {claude}")),
+        ];
+        builder.paragraph(&runs, &[], &[]);
+    }
+    let runs = [
+        plain(&format!("A key can also be in {}. ", no_key.config)),
+        typed("/config".into()),
+        plain(" shows what capy found."),
+    ];
+    builder.paragraph(&runs, &[], &[]);
 }
 
 pub const AGENT_TITLE: Style = Style::new().add_modifier(Modifier::BOLD);
@@ -839,6 +912,7 @@ impl MessageBuilder {
             Role::Notice | Role::Undo | Role::Divider | Role::Warning | Role::Error => {
                 (("  ", Style::new()), ("  ", Style::new()))
             }
+            Role::NoKey(_) => (("● ", Style::new().fg(WARNING)), ("  ", Style::new())),
             Role::Page | Role::Task(_) => (("", Style::new()), ("", Style::new())),
         };
         MessageBuilder {
@@ -1067,6 +1141,104 @@ pub(crate) mod tests {
         let closed = "Closed: ~/a is outside this project · /allow ~/a";
         let doc = Document::build(&[tool(&format!("bash  ls ~/a\n{closed}"), true)], 60);
         assert_eq!(text(&doc)[1], format!("  └ {closed}"));
+    }
+
+    fn no_key(
+        works: Option<&str>,
+        ant: bool,
+        variables: &[(&str, Option<&'static str>)],
+    ) -> Message {
+        let variable = |(name, page): &(&str, Option<&'static str>)| Variable {
+            name: name.to_string(),
+            page: *page,
+        };
+        let no_key = NoKey {
+            model: "deepseek/deepseek-flash".into(),
+            variables: variables.iter().map(variable).collect(),
+            works: works.map(str::to_string),
+            ant: ant.then_some("anthropic/claude-opus-5-6"),
+            config: "~/.capy/config.toml".into(),
+        };
+        Message::new(Role::NoKey(no_key), "")
+    }
+
+    fn help_lines(help: &[Message], width: u16) -> Vec<String> {
+        let lines = text(&Document::build(help, width)).into_iter();
+        lines.map(|line| line.trim_end().to_string()).collect()
+    }
+
+    const DEEPSEEK: (&str, Option<&str>) =
+        ("DEEPSEEK_API_KEY", Some("platform.deepseek.com/api_keys"));
+    const CLAUDE: (&str, Option<&str>) = (
+        "ANTHROPIC_API_KEY",
+        Some("platform.claude.com/settings/keys"),
+    );
+
+    #[test]
+    fn help_without_a_key_fits_wide_and_narrow_screens() {
+        let help = [no_key(None, false, &[DEEPSEEK, CLAUDE])];
+        // 80 columns, without the margins and the scrollbar
+        assert_eq!(
+            help_lines(&help, 77),
+            [
+                "● capy needs a key for a model. Set one of these, then start capy again:",
+                "",
+                "    export DEEPSEEK_API_KEY=…     from platform.deepseek.com/api_keys",
+                "    export ANTHROPIC_API_KEY=…    from platform.claude.com/settings/keys",
+                "",
+                "  A key can also be in ~/.capy/config.toml. /config shows what capy found.",
+                "",
+            ]
+        );
+        assert_eq!(
+            help_lines(&help, 37),
+            [
+                "● capy needs a key for a model. Set",
+                "  one of these, then start capy",
+                "  again:",
+                "",
+                "    export DEEPSEEK_API_KEY=…",
+                "    platform.deepseek.com/api_keys",
+                "    export ANTHROPIC_API_KEY=…",
+                "    platform.claude.com/settings/keys",
+                "",
+                "  A key can also be in",
+                "  ~/.capy/config.toml. /config shows",
+                "  what capy found.",
+                "",
+            ]
+        );
+    }
+
+    #[test]
+    fn help_without_a_key_names_the_quickest_way_first() {
+        let claude = "anthropic/claude-opus-5-6";
+        let help = [no_key(Some(claude), false, &[DEEPSEEK])];
+        let lines = help_lines(&help, 77);
+        assert_eq!(
+            lines[..4],
+            [
+                "● capy has no key for deepseek/deepseek-flash.",
+                "  /model anthropic/claude-opus-5-6 works now: capy found a key for it.",
+                "",
+                "  Or set this, then start capy again:",
+            ]
+        );
+        let help = [no_key(None, true, &[DEEPSEEK])];
+        let lines = help_lines(&help, 77).join("\n");
+        assert!(
+            lines.contains("deepseek-flash. Set this, then start capy"),
+            "{lines}"
+        );
+        let ant = "\n  After ant auth login Claude needs none: /model anthropic/claude-opus-5-6\n";
+        assert!(lines.contains(ant), "{lines}");
+        // A service capy doesn't know
+        let help = [no_key(None, false, &[("X_KEY", None)])];
+        let lines = help_lines(&help, 77);
+        assert!(
+            lines.contains(&"    export X_KEY=…".to_string()),
+            "{lines:?}"
+        );
     }
 
     #[test]

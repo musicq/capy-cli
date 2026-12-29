@@ -373,6 +373,16 @@ impl Registry {
         })
     }
 
+    /// Whether it's only there because nobody has chosen one
+    pub(super) fn is_default(&self, model: &Model) -> bool {
+        self.startup_why.is_some() && model.name() == self.startup
+    }
+
+    /// The file as messages name it
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
     /// For a run that nobody watches, before it uses the startup model: whether the file's `model` and `effort` exist.
     /// It could run for hours on another model than its owner thinks. `model` and `effort` are the flags, which can
     /// make the file's irrelevant

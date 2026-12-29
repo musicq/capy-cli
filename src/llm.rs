@@ -10,6 +10,7 @@ mod config;
 mod entries;
 mod http;
 mod model;
+mod no_key;
 mod openai;
 mod retry;
 /// The test provider behind CAPY_TEST_LLM_SCRIPT (docs/testing.md). Public so in-process tests can make scripted models
@@ -23,6 +24,7 @@ pub use http::{Refusal, WebApi, refusal, short_reason};
 #[cfg(test)]
 pub use model::DEFAULT_MODEL;
 pub use model::{Api, Model, Price};
+pub use no_key::{NoKey, Variable};
 pub use retry::{GaveUp, RetryInfo, Tries, Until, in_words, trouble};
 pub use stream::{EventStream, StreamEvent};
 pub use types::*;

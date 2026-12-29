@@ -85,7 +85,11 @@ None of these messages shows a value, because that can be a key.
 3. DeepSeek checks `DEEPSEEK_API_KEY`. Anthropic checks `ANTHROPIC_API_KEY`
    and then `CLAUDE_API_KEY`. Either works without a config file.
 4. For the Anthropic provider using the Messages API, Capy then tries the
-   account signed in with `ant auth login` when sending a request.
+   account signed in with `ant auth login` when sending a request, if there is
+   an `ant` in your `PATH`. It isn't asked before, because that takes a while.
+
+When the model you start with has no key, the start screen says how to get one,
+and which other model has one.
 
 Use only trusted endpoints. Overriding a built-in provider's `base_url`
 directs its credentials and conversation to that URL. To use independent

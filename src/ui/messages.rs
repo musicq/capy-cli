@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::header::Header;
 use super::tasks::TaskText;
+use crate::llm::NoKey;
 pub use layout::wrap;
 use layout::{Document, TextPos, Toggle, VisualLine};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
@@ -40,6 +41,8 @@ pub enum Role {
     Undo,
     /// The conversation before it was replaced by a summary for the model. The summary is the detail
     Divider,
+    /// The model has no key, and nobody has said anything yet: how to get one. Above everything else
+    NoKey(NoKey),
     /// Something didn't work
     Warning,
     /// The conversation can't go on like this. `⚠` and what to do, in red
@@ -263,6 +266,7 @@ impl MessageList {
                     Role::Notice => "notice",
                     Role::Undo => "undo",
                     Role::Divider => "divider",
+                    Role::NoKey(_) => "no key",
                     Role::Warning => "warning",
                     Role::Error => "error",
                     Role::Task(_) | Role::Page => "page",
@@ -309,10 +313,41 @@ impl MessageList {
         self.messages.extend(messages);
     }
 
-    /// The lines about undos go with the next turn
+    /// Whether the thread has messages, not only this screen
+    pub fn has_conversation(&self) -> bool {
+        self.messages.iter().any(|msg| !msg.local)
+    }
+
+    /// Help for a model without a key, above the other messages, or None when it is no use any more. Only while there is
+    /// no conversation: it moves the messages. Returns whether it changed
+    pub fn set_no_key(&mut self, no_key: Option<NoKey>) -> bool {
+        let shown = match self.messages.first().map(|msg| &msg.role) {
+            Some(Role::NoKey(shown)) => Some(shown),
+            _ => None,
+        };
+        if shown == no_key.as_ref() {
+            return false;
+        }
+        if shown.is_some() {
+            self.messages.remove(0);
+        }
+        self.changed();
+        if let Some(no_key) = no_key {
+            let mut msg = Message::new(Role::NoKey(no_key), "");
+            msg.local = true;
+            self.messages.insert(0, msg);
+            // Its beginning, on a screen that is too small for all of it
+            self.keep_top = Some(0);
+            self.reveal = Some(0);
+        }
+        true
+    }
+
+    /// The lines about undos go with the next turn, and so does the help for the first one
     pub fn drop_undone(&mut self) {
         let before = self.messages.len();
-        self.messages.retain(|msg| !matches!(msg.role, Role::Undo));
+        let stays = |msg: &Message| !matches!(msg.role, Role::Undo | Role::NoKey(_));
+        self.messages.retain(stays);
         if self.messages.len() != before {
             self.changed();
         }
@@ -863,11 +898,11 @@ impl Widget for &mut MessageList {
             self.scroll_up = self.max_scroll().saturating_sub(top);
         }
         if let Some(index) = self.reveal.take()
-            && let Some(first) = doc.lines.iter().position(|line| line.msg == index)
-            && let Some(last) = doc.lines.iter().rposition(|line| line.msg == index)
+            && let Some(rows) = doc.rows_of(index)
         {
-            let end = (last + 1).saturating_sub(area.height.into());
-            let top = usize::from(self.top()).max(end.min(first)) as u16;
+            // The empty line after it doesn't have to show
+            let end = (rows.end - 1).saturating_sub(area.height.into());
+            let top = usize::from(self.top()).max(end.min(rows.start)) as u16;
             self.scroll_up = self.max_scroll().saturating_sub(top);
         }
         if let Some(scroll) = self.restore_scroll.take() {

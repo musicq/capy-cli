@@ -501,6 +501,8 @@ struct App {
     replayed_until: Option<u64>,
     /// Warnings that were shown, so that another process for the same config does not say them again
     warned: Vec<String>,
+    /// The models and whether they have a key, while the thread has no messages
+    keys: Vec<session::ModelRow>,
     /// The loaded skills' names and descriptions, for the command popup
     skills: Vec<SkillInfo>,
     /// What the user sent before in this project, for Up/Down in the input box. Not the conversation (the session has it)
@@ -599,6 +601,8 @@ enum Sent {
     Take,
     /// What the open page shows
     Refresh,
+    /// Which models have a key, for the start screen
+    Keys,
     /// What `/undo` would do. `again`: after it was something else
     UndoPreview {
         again: bool,
@@ -863,6 +867,7 @@ impl App {
             thread: None,
             replayed_until: None,
             warned: Vec::new(),
+            keys: Vec::new(),
             skills: Vec::new(),
             inputs,
             model,
@@ -906,10 +911,41 @@ impl App {
     fn adopt(&mut self) {
         self.link = LinkState::Up;
         self.waiting.clear();
+        self.keys.clear();
         self.capabilities = self.client.capabilities.clone();
         self.show(self.client.snapshot.clone());
         self.receive_events();
+        // Tests would see the developer's keys
+        if !cfg!(test) && !self.messages.has_conversation() {
+            self.ask_for_keys();
+        }
         self.update_header();
+    }
+
+    /// Ask the thread's process which models have a key: it is the one that needs them
+    fn ask_for_keys(&mut self) {
+        if let Ok(reply) = self.client.start(&Command::ModelsList) {
+            self.waiting.push((Sent::Keys, reply));
+        }
+    }
+
+    /// The start screen says it when the current model has no key, before somebody types a long message for nothing
+    /// Returns whether that changed
+    fn update_no_key(&mut self) -> bool {
+        let row = self.keys.iter().find(|row| self.model.is(&row.model));
+        let missing = row.is_some_and(|row| row.key == session::KeyStatus::Missing);
+        let new = self.running.is_none() && !self.messages.has_conversation();
+        let model = llm::REGISTRY.find(&self.model.name());
+        let no_key = model.filter(|_| missing && new).map(|model| {
+            llm::REGISTRY.no_key(model, |other| {
+                let same = |row: &&session::ModelRow| {
+                    (&row.model.provider, &row.model.id) == (&other.provider, &other.id)
+                };
+                let row = self.keys.iter().find(same);
+                row.is_some_and(|row| row.key == session::KeyStatus::Found)
+            })
+        });
+        self.messages.set_no_key(no_key)
     }
 
     /// Start the screen over from a snapshot. The thread's events follow
@@ -1239,7 +1275,8 @@ impl App {
                 .map(|(id, _)| id.short()),
             frame: self.splash.frame(),
         };
-        self.messages.set_header(header)
+        let changed = self.messages.set_header(header);
+        self.update_no_key() || changed
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -1846,6 +1883,7 @@ impl App {
             // It was sent just now
             (Sent::Take, Err(e)) => self.toast.show(ToastKind::Error, e.message),
             (Sent::Refresh, Ok(response)) => self.on_refresh(response),
+            (Sent::Keys, Ok(Response::Models { models })) => self.keys = models,
             // It couldn't be opened for that long. The question stays
             (Sent::Answer { .. }, Err(e)) if e.code == ErrorCode::InvalidParams => {
                 self.toast.show(ToastKind::Error, e.message);
