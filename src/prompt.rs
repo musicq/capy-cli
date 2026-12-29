@@ -693,6 +693,9 @@ fn parse_bash_version(stdout: &str) -> Option<String> {
 }
 
 fn detect_git(cwd: &Path) -> Option<GitInfo> {
+    if !may_be_in_git(cwd) {
+        return None;
+    }
     let git = |args: &[&str]| {
         let mut git = Sandbox::quiet_command(cwd, "git");
         start::output(git.args(args).current_dir(cwd))
@@ -735,6 +738,16 @@ fn detect_git(cwd: &Path) -> Option<GitInfo> {
         root,
         head: GitHead::Branch(branch),
     })
+}
+
+/// Whether asking git makes sense: starting it takes 40 ms in the sandbox, and it is asked twice before it is sure that
+/// there is no repository. Where git itself looks there is a `.git`, or this is a folder like it, which has a `HEAD`
+fn may_be_in_git(cwd: &Path) -> bool {
+    let has = |dir: &Path, name| dir.join(name).symlink_metadata().is_ok();
+    std::env::var_os("GIT_DIR").is_some()
+        || cwd
+            .ancestors()
+            .any(|dir| has(dir, ".git") || has(dir, "HEAD"))
 }
 
 fn parse_git_rev_parse(stdout: &str) -> Option<(String, String)> {
@@ -1228,6 +1241,20 @@ mod tests {
         let guidance = discover_guidance(&tree.0, Some(&own), 1000, WalkLimits::default());
         assert_eq!(guidance.included.len(), 1);
         assert!(guidance.included[0].own);
+    }
+
+    #[test]
+    fn git_is_asked_only_where_there_could_be_a_repository() {
+        let tree = TempTree::new("may-be-in-git");
+        let below = tree.0.join("a/b");
+        fs::create_dir_all(&below).unwrap();
+        assert!(!may_be_in_git(&below));
+        // A worktree or a submodule has a file there
+        fs::write(tree.0.join(".git"), "gitdir: elsewhere").unwrap();
+        assert!(may_be_in_git(&below));
+        fs::remove_file(tree.0.join(".git")).unwrap();
+        fs::write(tree.0.join("a/HEAD"), "ref: refs/heads/main").unwrap();
+        assert!(may_be_in_git(&below));
     }
 
     #[test]
