@@ -71,8 +71,13 @@ pub async fn run(arguments: &Value, model: &'static Model, plan: &Plan) -> anyho
     let read = tokio::task::spawn_blocking(move || {
         let mut file = BufReader::new(plan.open_file(&path)?);
         // The name says nothing: a screenshot can be called `shot` and a web page `logo.png`
-        if let Some(kind) = picture(file.fill_buf()?) {
+        let start = file.fill_buf()?;
+        if let Some(kind) = picture(start) {
             return look(file, &path, kind, model);
+        }
+        if let Some((what, hint)) = not_text(start) {
+            let size = size(file.get_ref().metadata()?.len());
+            bail!("{what} ({size}){hint}");
         }
         Ok(Read {
             text: read_lines(file, args.offset, args.limit)?,
@@ -91,6 +96,40 @@ fn picture(start: &[u8]) -> Option<&'static str> {
         Some("JPEG")
     } else {
         None
+    }
+}
+
+/// What a file that begins like this is, if it can't be read, and what to do about it. Named so that the model takes another way at once
+/// and doesn't try the same with an offset
+fn not_text(start: &[u8]) -> Option<(&'static str, &'static str)> {
+    let pictures = ". Only PNG and JPEG can be opened";
+    if start.starts_with(b"%PDF-") {
+        Some(("it is a PDF", ""))
+    } else if start.starts_with(b"GIF87a") || start.starts_with(b"GIF89a") {
+        Some(("it is a GIF picture", pictures))
+    } else if start.starts_with(b"RIFF") && start.get(8..12) == Some(b"WEBP") {
+        Some(("it is a WebP picture", pictures))
+    } else if start.starts_with(b"\xff\xfe") || start.starts_with(b"\xfe\xff") {
+        // The mark that Windows programs put in front
+        Some((
+            "it is text in UTF-16",
+            ". Only UTF-8 can be read: `iconv -f UTF-16 -t UTF-8` converts it",
+        ))
+    } else if start.contains(&0) {
+        // As git and grep tell them apart: no text has a zero byte
+        Some(("it isn't a text file", ""))
+    } else {
+        None
+    }
+}
+
+/// `2.1 MB`
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        1_000..1_000_000 => format!("{:.1} kB", bytes as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.1} GB", bytes as f64 / 1e9),
     }
 }
 
@@ -145,7 +184,10 @@ fn read_lines(
     let mut read_on = 0;
     let at_end = loop {
         let wanted = !full && number + 1 >= start;
-        let mut line = Line::default();
+        let mut line = Line {
+            number: number + 1,
+            ..Line::default()
+        };
         let end = loop {
             // Only text that isn't returned counts: a line's rest, or what comes behind the last one
             let left = match full || line.is_cut() {
@@ -230,6 +272,7 @@ enum End {
 /// A line that comes in pieces, of which only the beginning is kept
 #[derive(Default)]
 struct Line {
+    number: usize,
     start: String,
     chars: usize,
     /// The first bytes of a character whose others are in the next piece
@@ -252,9 +295,9 @@ impl Line {
             Err(e) if e.error_len().is_none() => {
                 let (text, half) = bytes.split_at(e.valid_up_to());
                 self.half = half.to_vec();
-                std::str::from_utf8(text).map_err(|_| not_utf8())?
+                std::str::from_utf8(text).map_err(|_| self.not_utf8())?
             }
-            Err(_) => return Err(not_utf8()),
+            Err(_) => return Err(self.not_utf8()),
         };
         if keep {
             let room = MAX_LINE_CHARS.saturating_sub(self.chars);
@@ -265,6 +308,15 @@ impl Line {
             self.ends_with_return = text.ends_with('\r');
         }
         Ok(())
+    }
+
+    /// Without zero bytes at the start it is most likely text of another kind
+    fn not_utf8(&self) -> io::Error {
+        let why = format!(
+            "line {} isn't UTF-8. If the file is text in Latin-1, `iconv -f ISO-8859-1 -t UTF-8` converts it",
+            self.number
+        );
+        io::Error::new(io::ErrorKind::InvalidData, why)
     }
 
     fn is_empty(&self) -> bool {
@@ -279,7 +331,7 @@ impl Line {
     fn check(&self, end: End) -> io::Result<()> {
         match self.half.is_empty() || end == End::GivenUp {
             true => Ok(()),
-            false => Err(not_utf8()),
+            false => Err(self.not_utf8()),
         }
     }
 
@@ -306,13 +358,6 @@ impl Line {
         }
         Ok(self.start)
     }
-}
-
-fn not_utf8() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "stream did not contain valid UTF-8",
-    )
 }
 
 #[cfg(test)]
@@ -363,6 +408,61 @@ mod tests {
         assert_eq!(
             error,
             "cannot read bomb.png: the image is too large: 50000×50000"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_text_is_named_as_what_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let error = async |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let error = run(&json!({"path": path})).await.unwrap_err();
+            let error = format!("{error:#}");
+            let start = format!("cannot read {}: ", path.display());
+            error.strip_prefix(&start).unwrap().to_string()
+        };
+        let mut program = b"\x7fELF\x02\x01\x01".to_vec();
+        program.resize(2_100_000, 0);
+        assert_eq!(error(&program).await, "it isn't a text file (2.1 MB)");
+        assert_eq!(
+            error(b"%PDF-1.7\n%\xe2\xe3").await,
+            "it is a PDF (12 bytes)"
+        );
+        for (start, kind) in [
+            (&b"GIF89a\x01"[..], "GIF"),
+            (b"RIFF\x24\0\0\0WEBPVP8 ", "WebP"),
+        ] {
+            let error = error(start).await;
+            assert!(
+                error.starts_with(&format!("it is a {kind} picture (")),
+                "{error}"
+            );
+        }
+        for wide in [&b"\xff\xfeh\0i\0"[..], b"\xfe\xff\0h\0i"] {
+            let error = error(wide).await;
+            assert!(
+                error.starts_with("it is text in UTF-16 (6 bytes). Only UTF-8"),
+                "{error}"
+            );
+        }
+        let error = error(b"one\ncaf\xe9 au lait\n").await;
+        assert!(
+            error.starts_with("line 2 isn't UTF-8. If the file is text in Latin-1"),
+            "{error}"
+        );
+        // What only looks like one of them is read
+        std::fs::write(&path, "RIFF\n%PDF-1.7\n\u{feff}\n").unwrap();
+        let text = run(&json!({"path": path})).await.unwrap().text;
+        assert_eq!(text, "1\tRIFF\n2\t%PDF-1.7\n3\t\u{feff}\n");
+    }
+
+    #[test]
+    fn sizes_are_short() {
+        let sizes = [999, 1_000, 48_211, 2_100_000, 4_294_967_296].map(size);
+        assert_eq!(
+            sizes,
+            ["999 bytes", "1.0 kB", "48.2 kB", "2.1 MB", "4.3 GB"]
         );
     }
 

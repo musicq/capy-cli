@@ -256,7 +256,9 @@ So are the characters that turn the direction of writing around.
   conversation when the user switches to such a model becomes a note, as one from an MCP server does; it doesn't stop
   the next message like a pasted one, which is part of what the user asked. A file over 50 MB or a picture over 50
   megapixels isn't opened, pasted or read: 50,000 × 50,000 pixels of one colour are a small file and 10 GB in memory.
-- Another file that isn't text is named as what it is, instead of the UTF-8 error.
+- Another file that isn't text is named as what it is, instead of the UTF-8 error: `cannot read data.bin: it isn't a
+  text file (2.1 MB)`. PDF, GIF, WebP and text in UTF-16 are known by their first bytes. Text in Latin-1 can't be told
+  from other old encodings, so capy says which line isn't UTF-8 and how to convert the file if it is Latin-1.
 - One call returns at most 30,000 characters, in whole lines, and says with which `offset` to go on:
   `... (showing lines 1-812 of 5000; use offset=813 to read more)`. A line over 2,000 characters is cut and says so:
   `… [line cut: 2,000 of 48,211 characters]`. The file goes through in pieces, so its size costs no memory. After what
