@@ -183,7 +183,7 @@ async fn welcome_carries_the_version_and_the_snapshot() {
         welcome["capabilities"],
         json!([
             "images", "skills", "mcp", "tasks", "waiting", "compact", "agents", "sandbox", "undo",
-            "diff"
+            "diff", "command"
         ])
     );
     let thread = &welcome["thread"];
