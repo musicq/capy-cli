@@ -353,7 +353,7 @@ did. Only between turns. No request is made.
 
 - `edit_file` finds several lines in a file with CRLF, and writes the file's own line ends. In a file with both, the
   lines that are replaced decide. A `\r` that the model writes is taken as it is: that is how it can change line ends.
-- `529 <unknown status code>` loses the second part.
+- `529 <unknown status code>` loses the second part, also where the web tools and the updater name a status.
 - Tests in `src/ui/history.rs` leave folders behind.
 
 ## 13. The project

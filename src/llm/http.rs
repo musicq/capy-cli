@@ -231,6 +231,19 @@ impl Hints {
     }
 }
 
+/// `502 Bad Gateway`, and only the number of one without a name: by itself it says `520 <unknown status code>`
+pub fn status_text(status: reqwest::StatusCode) -> String {
+    let name = match status.as_u16() {
+        // Not one of HTTP's own, but several providers use it
+        529 => Some("Overloaded"),
+        _ => status.canonical_reason(),
+    };
+    match name {
+        Some(name) => format!("{} {name}", status.as_u16()),
+        None => status.as_u16().to_string(),
+    }
+}
+
 /// A server's error answer. `body` says what is wrong, mostly in JSON
 pub(super) fn refused(
     provider: &str,
@@ -239,13 +252,8 @@ pub(super) fn refused(
     hints: Hints,
 ) -> anyhow::Error {
     let code = status.as_u16();
-    // Not one of HTTP's own, but several providers use it
-    let name = match code {
-        529 => Some("Overloaded"),
-        _ => status.canonical_reason(),
-    };
-    let name = name.map(|name| format!(" {name}")).unwrap_or_default();
-    let message = format!("{provider} returned {code}{name}: {body}");
+    let named = status_text(status);
+    let message = format!("{provider} returned {named}: {body}");
     if let Some(why) = known(code, body) {
         return Refused { why, message }.into();
     }
@@ -257,7 +265,7 @@ pub(super) fn refused(
     let said = said(body).or_else(plain).map(|said| first_words(&said));
     let detail = match said.filter(|said| !said.is_empty()) {
         Some(said) => format!("{code}: {said}"),
-        None => format!("{code}{name}"),
+        None => named,
     };
     Trouble {
         kind,
@@ -409,6 +417,14 @@ mod tests {
         // An address that is none
         let error = send(client().post("nowhere"), &model).await.unwrap_err();
         assert!(super::super::retry::trouble(&error).is_none(), "{error:#}");
+    }
+
+    #[test]
+    fn a_status_without_a_name_is_only_its_number() {
+        let text = |code| status_text(reqwest::StatusCode::from_u16(code).unwrap());
+        assert_eq!(text(502), "502 Bad Gateway");
+        assert_eq!(text(529), "529 Overloaded");
+        assert_eq!(text(520), "520");
     }
 
     #[test]

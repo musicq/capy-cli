@@ -138,7 +138,8 @@ pub(crate) async fn fetch(
         return Ok(None);
     }
     if !response.status().is_success() {
-        return Err(anyhow!("the release server answered {}", response.status()));
+        let status = crate::llm::status_text(response.status());
+        return Err(anyhow!("the release server answered {status}"));
     }
     if response
         .content_length()

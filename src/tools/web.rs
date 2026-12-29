@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::time::{sleep, timeout};
 
-use crate::llm::WebApi;
+use crate::llm::{WebApi, status_text};
 
 static CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
@@ -44,7 +44,8 @@ pub async fn post<T: DeserializeOwned>(api: &WebApi, tool: &str, body: Value) ->
             }
             // Never include raw proxy errors or response bodies, which can echo credentials.
             if attempt == 2 || !retry(status) {
-                bail!("DeepSeek {tool} returned {status}: {}", reason(status));
+                let named = status_text(status);
+                bail!("DeepSeek {tool} returned {named}: {}", reason(status));
             }
             drop(response);
             sleep(Duration::from_millis(250 << attempt)).await;

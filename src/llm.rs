@@ -20,7 +20,7 @@ mod stream;
 mod types;
 
 pub use config::{CompactionConfig, Notify, REGISTRY, Registry, TuiConfig};
-pub use http::{Refusal, WebApi, refusal, short_reason};
+pub use http::{Refusal, WebApi, refusal, short_reason, status_text};
 #[cfg(test)]
 pub use model::DEFAULT_MODEL;
 pub use model::{Api, Model, Price};

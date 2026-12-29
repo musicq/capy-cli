@@ -271,7 +271,8 @@ async fn download(url: &str, size: u64, sha256: &str, dest: &Path) -> anyhow::Re
         .await
         .map_err(|e| anyhow!("{}", without_url(&e)))?;
     if !response.status().is_success() {
-        bail!("the release download answered {}", response.status());
+        let status = crate::llm::status_text(response.status());
+        bail!("the release download answered {status}");
     }
     if response.content_length().is_some_and(|len| len > limit) {
         return Err(Rejected::TooLarge { limit }.into());
