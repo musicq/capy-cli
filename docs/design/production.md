@@ -253,8 +253,10 @@ So are the characters that turn the direction of writing around.
 - `read_file` opens PNG and JPEG, by content and not by name, made smaller like pasted ones. The text beside it says
   `shot.png: PNG, 1440×900`. A model that can't see gets an error that says so. Another file that isn't text is named
   as what it is, instead of the UTF-8 error.
-- One call returns at most 30,000 characters, in whole lines, and says with which `offset` to go on. A line that was cut
-  says so and how long it is.
+- One call returns at most 30,000 characters, in whole lines, and says with which `offset` to go on:
+  `... (showing lines 1-812 of 5000; use offset=813 to read more)`. A line over 2,000 characters is cut and says so:
+  `… [line cut: 2,000 of 48,211 characters]`. The file goes through in pieces, so its size costs no memory. After what
+  is returned, capy reads on for 16 MB at most to count; when that isn't the end, the number of lines is left out.
 - Without `at` in the config, capy compacts at 80% of the window, but not later than 400,000 tokens. Who sets `at` gets
   exactly that. An 800,000-token thread costs twice as much per request, and answers don't get better there.
 

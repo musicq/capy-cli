@@ -418,8 +418,7 @@ A real check with each provider before the release of step 2, with a key the own
 DeepSeek thread go on after a compaction with thinking and tools, that the summary request reads from the cache, and
 what DeepSeek answers to a request that is too long.
 
-Later, if it is needed: writing the summary ahead of time in the background, as OpenCode does, so that nobody waits. A
-total limit for `read_file`, which can return up to 4 million characters today.
+Later, if it is needed: writing the summary ahead of time in the background, as OpenCode does, so that nobody waits.
 
 ## 12. What others do
 
