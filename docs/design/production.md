@@ -264,7 +264,8 @@ So are the characters that turn the direction of writing around.
   `… [line cut: 2,000 of 48,211 characters]`. The file goes through in pieces, so its size costs no memory. After what
   is returned, capy reads on for 16 MB at most to count; when that isn't the end, the number of lines is left out.
 - Without `at` in the config, capy compacts at 80% of the window, but not later than 400,000 tokens. Who sets `at` gets
-  exactly that. An 800,000-token thread costs twice as much per request, and answers don't get better there.
+  exactly that. An 800,000-token thread costs twice as much per request, and answers don't get better there. Clients
+  get the mark in percent, rounded down. `/config` says `at 400,000 tokens, or 80% of a smaller window`.
 
 ## 10. The input box
 

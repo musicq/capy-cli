@@ -170,7 +170,7 @@ change yours.
 ### Long threads and scripts
 
 When a thread gets long, capy replaces what the model has of it with a summary,
-by itself when the model's context window is nearly full or on `/compact`.
+by itself (at 400,000 tokens, or 80% of a smaller context window) or on `/compact`.
 Everything stays on screen.
 
 `capy -p` denies

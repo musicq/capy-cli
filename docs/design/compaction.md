@@ -5,7 +5,7 @@ that no longer fits the model's context window, every request fails.
 
 Compaction replaces the conversation so far with a **checkpoint**: one message with a summary, the user's own words and
 the last part of the conversation as text. The model goes on from there. Nothing is deleted: the journal and the screen
-keep every message. `/compact` does it on request, and capy does it by itself when the window is nearly full.
+keep every message. `/compact` does it on request, and capy does it by itself when the conversation gets long.
 
 The session does the work (sections 1 to 8), and clients only show it. Section 9 is what the TUI makes of it. Section 12
 compares other agents, whose proven parts this design uses. Provider facts were checked on 2026-12-23.
@@ -15,19 +15,23 @@ compares other agents, whose proven parts this design uses. Provider facts were 
 | Trigger | When | Condition |
 | --- | --- | --- |
 | `manual` | `/compact`, while no reply runs | the thread has something to compact |
-| `auto` | before a model request, also in the middle of a turn | the window is known and at least 80% full |
+| `auto` | before a model request, also in the middle of a turn | the window is known, and it holds 400,000 tokens or is 80% full |
 | `overflow` | the provider refused a request as too long, or the window filled up during a reply | `auto` isn't false; once per request; the window may be unknown |
 
 ```toml
 [compaction]
 auto = true   # false: only /compact. A request that is too long then fails with a message that says so
-at = 80       # percent of the context window, 10 to 95
+at = 80       # percent of the context window, 10 to 95. Without this line: 80, but at most 400,000 tokens
 
 [[models]]
 context_window = 200000   # tokens. Without it: no percentage and no automatic compaction
 ```
 
-A percentage fits every window size. capy versions from before this refuse a config file with keys they don't know and
+A percentage fits every window size, but 80% of a million tokens is late: a request with 800,000 costs twice as much as
+one with 400,000, and answers don't get better there. So without `at` there is also a number. Clients get the mark as a
+percentage of the window, rounded down: 40 for a million, and 57 for 700,000, where 58 would never be reached.
+
+capy versions from before this refuse a config file with keys they don't know and
 start with the built-in settings, so capy never writes these keys itself.
 
 The check is before a request, not after a reply: the conversation is complete then (every tool call has its result),
@@ -358,7 +362,8 @@ the second part to cost. Without room for both, only the percentage is shown.
 
 An estimate has a `~` in front. With `auto = false` or automatic compaction stopped, the colours use 80%. An unknown
 window shows no percentage, only the count. The card on hover gains a first line: `context 412,000 of 1,000,000 ·
-compacts at 80%`, or `context 412,000 · window unknown`.
+compacts at 80%`, or `context 412,000 · window unknown`. (Since the model's name moved to the input box's border, only
+the card says how full the window is, and the colours are gone.)
 
 The percentage isn't a third view of the meter: the view is saved when capy restarts into another version, and an older
 version would refuse the file and lose the draft.
@@ -448,6 +453,7 @@ Where the decisions come from:
 | Decision | Follows | Why, or why not |
 | --- | --- | --- |
 | 80%, set as a percentage | OpenCode and Codex in kind | They wait longer (85%, 90%). 80% leaves small windows room for a tool result and the summary |
+| At most 400,000 tokens without `at` | – | What each request costs, see section 1 |
 | Check between requests | pi, OpenCode | Codex too, as far as read |
 | The thread's model, normal request plus instructions | OpenCode, Codex | The cache. pi's text request is capy's second way, as in OpenCode |
 | Fixed headings, updating the old summary | pi, OpenCode | Anthropic: [first make sure that nothing is missing, then shorten][a-context]. The wording has to be tested on real threads |

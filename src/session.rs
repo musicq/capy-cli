@@ -762,7 +762,7 @@ pub struct ContextInfo {
     /// None: nobody said how large it is
     #[serde(default)]
     pub window: Option<u64>,
-    /// The percentage at which capy compacts by itself. None: it doesn't
+    /// The percentage at which capy compacts by itself, rounded down. None: it doesn't
     #[serde(default)]
     pub at: Option<u32>,
 }

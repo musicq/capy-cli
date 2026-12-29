@@ -146,16 +146,33 @@ pub struct DaemonConfig {
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompactionConfig {
-    /// Summarize the conversation when the model's context window is nearly full. False: only on `/compact`.
-    /// Default: true.
+    /// Summarize the conversation when it gets long. False: only on `/compact`. Default: true.
     pub auto: bool,
-    /// How full that is, in percent of the window. Default: 80.
-    pub at: u32,
+    /// How long that is, in percent of the model's context window. Default: 80, but at most 400,000 tokens.
+    pub at: Option<u32>,
 }
 
 impl Default for CompactionConfig {
     fn default() -> Self {
-        Self { auto: true, at: 80 }
+        Self {
+            auto: true,
+            at: None,
+        }
+    }
+}
+
+impl CompactionConfig {
+    const PERCENT: u32 = 80;
+    /// A longer thread costs more with every request, and the answers don't get better. Only for who hasn't set `at`
+    const MOST_TOKENS: u64 = 400_000;
+
+    /// The tokens in a window of this size at which capy compacts
+    pub fn limit(self, window: u64) -> u64 {
+        let percent = |at: u32| window.saturating_mul(at.into()).div_ceil(100);
+        match self.at {
+            Some(at) => percent(at),
+            None => percent(Self::PERCENT).min(Self::MOST_TOKENS),
+        }
     }
 }
 
@@ -518,17 +535,29 @@ impl Registry {
             ("Web tools", web),
             ("Threads kept", threads),
         ];
+        use crate::ui::usage_meter::format_count;
         let window = self.find(&self.startup).and_then(|m| m.context_window);
         let compaction = match (self.compaction, window) {
             (config, _) if !config.auto => "only `/compact` (`[compaction] auto = false`)".into(),
-            (config, Some(window)) => {
-                let window = crate::ui::usage_meter::format_count(window);
-                format!("at {}% of the context window ({window} tokens)", config.at)
+            (config, window) => {
+                let when = match config.at {
+                    Some(at) => format!("at {at}% of the context window"),
+                    None => format!(
+                        "at {} tokens, or {}% of a smaller window",
+                        format_count(CompactionConfig::MOST_TOKENS),
+                        CompactionConfig::PERCENT
+                    ),
+                };
+                match window {
+                    Some(window) if config.at.is_some() => {
+                        format!("{when} ({} tokens)", format_count(window))
+                    }
+                    Some(_) => when,
+                    None => {
+                        format!("{when} (unknown for the startup model: set `context_window`)")
+                    }
+                }
             }
-            (config, None) => format!(
-                "at {}% of the context window (unknown for the startup model: set `context_window`)",
-                config.at
-            ),
         };
         facts.push(("Compaction", compaction));
         if let Some(warning) = &self.warning {
@@ -680,7 +709,11 @@ fn deepseek(models: &mut [Model]) -> &mut Model {
 impl Config {
     /// Merge entries before checking the startup name so a custom model can be the default.
     fn build(self) -> Result<BuiltConfig, Mistake> {
-        if !(10..=95).contains(&self.compaction.at) {
+        if self
+            .compaction
+            .at
+            .is_some_and(|at| !(10..=95).contains(&at))
+        {
             return Err(Mistake::new(
                 &[&["compaction", "at"]],
                 "[compaction] at is a percentage from 10 to 95",
@@ -1484,21 +1517,38 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn compaction_is_automatic_at_80_percent_unless_the_file_says_otherwise() {
+    fn compaction_starts_at_a_share_of_the_window_and_at_a_number_only_by_default() {
+        let limits =
+            |config: CompactionConfig| [100_000, 500_000, 1_000_000].map(|w| config.limit(w));
+        let default = CompactionConfig::default();
+        assert_eq!(limits(default), [80_000, 400_000, 400_000]);
+        // Who sets 80 gets 80
+        let at = |at| CompactionConfig {
+            at: Some(at),
+            ..default
+        };
+        assert_eq!(limits(at(80)), [80_000, 400_000, 800_000]);
+        assert_eq!(limits(at(10)), [10_000, 50_000, 100_000]);
+    }
+
+    #[test]
+    fn compaction_is_automatic_unless_the_file_says_otherwise() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let default = CompactionConfig { auto: true, at: 80 };
+        let default = CompactionConfig {
+            auto: true,
+            at: None,
+        };
         let custom = "model = \"x/y\"\n[[models]]\nprovider = \"x\"\nid = \"y\"\napi = \"openai\"\n\
                       base_url = \"https://x.example\"\napi_key_env = \"X_KEY\"\n";
         for (text, expected, described) in [
-            (
-                "",
-                default,
-                "at 80% of the context window (1,000,000 tokens)",
-            ),
+            ("", default, "at 400,000 tokens, or 80% of a smaller window"),
             (
                 "[compaction]\nat = 60\n",
-                CompactionConfig { at: 60, ..default },
+                CompactionConfig {
+                    at: Some(60),
+                    ..default
+                },
                 "at 60% of the context window (1,000,000 tokens)",
             ),
             (
@@ -1512,12 +1562,12 @@ pub(super) mod tests {
             (
                 custom,
                 default,
-                "unknown for the startup model: set `context_window`",
+                "80% of a smaller window (unknown for the startup model: set `context_window`)",
             ),
             (
                 &format!("{custom}context_window = 32000\n"),
                 default,
-                "at 80% of the context window (32,000 tokens)",
+                "at 400,000 tokens, or 80% of a smaller window",
             ),
         ] {
             fs::write(&path, text).unwrap();

@@ -451,20 +451,24 @@ command says what to take special care of: `/compact keep the API decisions`.
 Esc cancels it, and the thread is as before. Messages you send meanwhile wait
 until it is done.
 
-Capy also does it by itself when the window is nearly full, before the next
-request, also in the middle of a long task. The work then goes on.
+Capy also does it by itself when the conversation gets long, before the next
+request, also in the middle of a long task. The work then goes on. That is at
+400,000 tokens, or at 80% of the model's context window when that is less: a
+longer thread costs more with every request, and the answers don't get better.
 
 ```toml
 [compaction]
 auto = true    # false: only /compact
-at = 80        # how full the window may get, in percent (10 to 95)
+at = 80        # how full the window may get, in percent (10 to 95).
+               # With this line it is exactly that, also above 400,000 tokens
 ```
 
-The percentage turns yellow 20 points before that, and red at it. For a custom
-model without `context_window`, capy compacts when the service says that the
-conversation is too long. If the summary fails, capy says so, goes on without
-it, and tries again a little later. When compacting doesn't free enough any
-more, it stops doing it by itself and says that too.
+The card over the token count says how full the window is, and at how many
+percent of it capy compacts. For a custom model without `context_window`, capy
+compacts when the service says that the conversation is too long. If the
+summary fails, capy says so, goes on without it, and tries again a little
+later. When compacting doesn't free enough any more, it stops doing it by
+itself and says that too.
 
 Leave `[compaction]` and `context_window` out of the file if you also use a capy
 from before this: it doesn't know them and ignores the whole file then.

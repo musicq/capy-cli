@@ -117,10 +117,11 @@ impl Session {
         Some((window, self.used().0.saturating_mul(100) / window.max(1)))
     }
 
-    /// The percentage for automatic compaction, while there is any
-    fn trigger(&self) -> Option<u32> {
+    /// The tokens at which the next automatic compaction comes, while there is any
+    fn limit(&self) -> Option<u64> {
         let on = self.compaction.auto && !self.auto.stopped;
-        on.then_some(self.compaction.at)
+        let window = self.running_model().context_window.filter(|_| on)?;
+        Some(self.compaction.limit(window))
     }
 
     fn due(&self) -> Due {
@@ -146,12 +147,13 @@ impl Session {
         if full && self.replaced(Trigger::Overflow) >= compact::LEAST_TO_REPLACE {
             return Due::Compaction(Trigger::Overflow);
         }
-        let Some((at, (window, percent))) = self.trigger().zip(self.fullness()) else {
+        let Some((limit, (window, percent))) = self.limit().zip(self.fullness()) else {
             return Due::Nothing;
         };
+        let reached = self.used().0 >= limit && percent >= self.auto.next;
         // With little to replace, what fills the window is something else
         let least = compact::LEAST_TO_REPLACE.max(window / 10);
-        match percent >= self.auto.next.max(at.into()) && self.replaced(Trigger::Auto) >= least {
+        match reached && self.replaced(Trigger::Auto) >= least {
             true => Due::Compaction(Trigger::Auto),
             false => Due::Nothing,
         }
@@ -396,10 +398,8 @@ impl Session {
         }
         self.full = false;
         self.auto = Auto::default();
-        let trigger_tokens = |(window, _): (u64, u64)| window * u64::from(self.compaction.at) / 100;
-        let enough = self
-            .fullness()
-            .is_none_or(|fullness| tokens_after * 2 <= trigger_tokens(fullness));
+        let window = self.running_model().context_window;
+        let enough = window.is_none_or(|w| tokens_after * 2 <= self.compaction.limit(w));
         if trigger != Trigger::Manual && !enough {
             self.auto.stopped = true;
             self.warn(
@@ -461,11 +461,15 @@ impl Session {
 
     pub(super) fn context(&self) -> ContextInfo {
         let (used, estimated) = self.used();
+        let window = self.running_model().context_window;
+        // Rounded down: rounded up it would be a percentage that is never reached
+        let percent = |(limit, window): (u64, u64)| (limit * 100 / window.max(1)) as u32;
+        let at = self.limit().zip(window).map(percent);
         ContextInfo {
             used,
             estimated,
-            window: self.running_model().context_window,
-            at: self.trigger(),
+            window,
+            at,
         }
     }
 

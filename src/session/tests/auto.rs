@@ -43,7 +43,10 @@ fn start(lines: &[serde_json::Value], window: Option<u64>, config_: CompactionCo
     Harness::new(config)
 }
 
-const ON: CompactionConfig = CompactionConfig { auto: true, at: 80 };
+const ON: CompactionConfig = CompactionConfig {
+    auto: true,
+    at: None,
+};
 const OFF: CompactionConfig = CompactionConfig { auto: false, ..ON };
 const WINDOW: Option<u64> = Some(100_000);
 
@@ -180,7 +183,7 @@ fn it_can_be_off_or_at_another_size() {
     let events = say(&mut h, "two");
     assert!(triggers(&events).is_empty());
     assert_eq!(at(&events), None);
-    let at = CompactionConfig { at: 40, ..ON };
+    let at = CompactionConfig { at: Some(40), ..ON };
     let mut h = start(&[talk(41_000), summary(), talk(10_000)], WINDOW, at);
     say(&mut h, "one");
     assert_eq!(triggers(&say(&mut h, "two")), [Trigger::Auto]);
@@ -188,6 +191,29 @@ fn it_can_be_off_or_at_another_size() {
     let mut h = start(&[talk(990_000), talk(990_000)], None, ON);
     say(&mut h, "one");
     assert!(triggers(&say(&mut h, "two")).is_empty());
+}
+
+#[test]
+fn a_large_window_is_not_filled_unless_the_file_says_so() {
+    // 400,000 tokens are 57.1% of it
+    let window = Some(700_000);
+    // Large enough to be worth it: a tenth of the window
+    let long = |tokens: u64| json!({"events": [{"text": "and so on ".repeat(20_000)}, {"usage": {"input": tokens, "output": 0}}]});
+    let lines = [long(398_000), long(400_000), summary(), talk(10_000)];
+    let mut h = start(&lines, window, ON);
+    say(&mut h, "one");
+    let events = say(&mut h, "two");
+    assert!(triggers(&events).is_empty());
+    // Not 58: it would never get there
+    assert_eq!(at(&events), Some(57));
+    assert_eq!(triggers(&say(&mut h, "three")), [Trigger::Auto]);
+
+    let exact = CompactionConfig { at: Some(80), ..ON };
+    let mut h = start(&[long(550_000), talk(550_000)], window, exact);
+    say(&mut h, "one");
+    let events = say(&mut h, "two");
+    assert!(triggers(&events).is_empty());
+    assert_eq!(at(&events), Some(80));
 }
 
 #[test]

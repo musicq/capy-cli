@@ -95,10 +95,10 @@ is a usage error.
 
 ## Long runs
 
-A run compacts by itself when the model's context window is nearly full, like
-the TUI ("Long threads" in [CONFIG.md](CONFIG.md)). `--verbose` prints a line
-for it, `stream-json` has an event. `-p "/compact"` doesn't do it: no built-in
-command works with `-p`.
+A run compacts by itself when the conversation gets long, like the TUI ("Long
+threads" in [CONFIG.md](CONFIG.md)). `--verbose` prints a line for it,
+`stream-json` has an event. `-p "/compact"` doesn't do it: no built-in command
+works with `-p`.
 
 ## Approvals
 

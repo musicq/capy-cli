@@ -88,6 +88,8 @@ fn a_reopened_thread_knows_it_until_the_model_changes() {
     let other = ContextInfo {
         estimated: true,
         window: Some(1_000_000),
+        // 400,000 tokens
+        at: Some(40),
         ..known
     };
     assert_eq!(info, other);
