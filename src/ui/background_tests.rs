@@ -270,6 +270,11 @@ fn with_an_older_process_a_message_still_has_to_wait() {
         assert_eq!(app.toast.text(), Some(OLD_PROCESS));
         assert_eq!(draft(&app), "more");
     }
+    // `capy -c "more"`
+    app.input.set_draft(input::Draft::default());
+    app.type_and_send("more");
+    assert_eq!(app.toast.text(), Some(OLD_PROCESS));
+    assert_eq!(draft(&app), "more");
     app.input.set_draft(input::Draft::default());
     typed(&mut app, "/tasks");
     key(&mut app, KeyCode::Enter);

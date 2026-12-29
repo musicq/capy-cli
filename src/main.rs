@@ -44,7 +44,17 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     sandbox::env::conceal();
     // Usage errors print clap's message and exit 2; --help and --version exit 0
-    let cli = Cli::parse();
+    let args: Vec<_> = std::env::args_os().collect();
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(e) => {
+            if let Some(problem) = cli::without_quotes(&args) {
+                headless::say(problem);
+                return Exit::Usage.into();
+            }
+            e.exit()
+        }
+    };
     // First, so the prompt snapshot, git detection and every tool see the new directory
     if let Some(dir) = &cli.cd
         && let Err(e) = cli::enter(dir)
@@ -68,17 +78,28 @@ fn main() -> ExitCode {
         }
         Some(cli::Command::Daemon(args)) => return daemon::run(args),
         Some(cli::Command::Attach(args)) => {
-            return tui(Launch::Attach(args.id.clone()), args.restore_ui.clone());
+            return tui(
+                Launch::Attach(args.id.clone()),
+                args.restore_ui.clone(),
+                None,
+            );
         }
         None => {}
     }
     if cli.print {
         return print(&cli).into();
     }
-    tui(cli.launch(), cli.restore_ui)
+    match cli.message(&args) {
+        Ok(message) => tui(cli.launch(), cli.restore_ui, message),
+        Err(e) => {
+            headless::say(e);
+            Exit::Usage.into()
+        }
+    }
 }
 
-fn tui(launch: Launch, restore: Option<PathBuf>) -> ExitCode {
+/// `message`: what it sends once it is open
+fn tui(launch: Launch, restore: Option<PathBuf>, message: Option<String>) -> ExitCode {
     // Before anything is started: a cron job must not leave a background process behind
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         headless::say("the TUI needs a terminal. For scripts there is capy -p");
@@ -91,7 +112,7 @@ fn tui(launch: Launch, restore: Option<PathBuf>) -> ExitCode {
         headless::say(problem);
         return Exit::Usage.into();
     }
-    match ui::run(launch, restore) {
+    match ui::run(launch, restore, message) {
         Ok(code) => code,
         Err(e) => {
             headless::say(e);

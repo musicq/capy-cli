@@ -120,8 +120,13 @@ pub(crate) fn is_builtin_command(slash_name: &str) -> bool {
 }
 
 /// The TUI: draws one session and sends it what the user does. `launch` says which thread it opens with.
-/// `restore`: the state file of the version that restarted into this one (see restart.rs)
-pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
+/// `restore`: the state file of the version that restarted into this one (see restart.rs). `message`: sent as soon as
+/// the thread is there
+pub fn run(
+    launch: Launch,
+    restore: Option<PathBuf>,
+    message: Option<String>,
+) -> io::Result<ExitCode> {
     crash::catch();
     let registry = &*llm::REGISTRY;
     let settings = registry.threads();
@@ -239,6 +244,12 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
     signals::watch(screen::give_back)?;
     if pick && let Err(e) = app.open_threads() {
         app.toast.show(ToastKind::Error, e);
+    }
+    match message {
+        // The chosen thread gets it
+        Some(message) if pick => app.after_choice = Some(message),
+        Some(message) => app.type_and_send(&message),
+        None => {}
     }
     if let Some(state) = restored {
         app.restore_ui(state);
@@ -501,6 +512,8 @@ struct App {
     replayed_until: Option<u64>,
     /// Warnings that were shown, so that another process for the same config does not say them again
     warned: Vec<String>,
+    /// `capy -r` with a message: waits until a thread is chosen
+    after_choice: Option<String>,
     /// The models and whether they have a key, while the thread has no messages
     keys: Vec<session::ModelRow>,
     /// The loaded skills' names and descriptions, for the command popup
@@ -867,6 +880,7 @@ impl App {
             thread: None,
             replayed_until: None,
             warned: Vec::new(),
+            after_choice: None,
             keys: Vec::new(),
             skills: Vec::new(),
             inputs,
@@ -1154,6 +1168,9 @@ impl App {
             if self.take_held() {
                 redraw = true;
             }
+            if self.send_after_choice() {
+                redraw = true;
+            }
             if self.turn.tick(&mut self.messages) {
                 redraw = true;
             }
@@ -1382,6 +1399,32 @@ impl App {
     fn submit(&mut self, submission: Submission, mode: WaitMode) {
         self.inputs.record(&submission.text);
         self.send(submission, mode);
+    }
+
+    /// A message from the command line, as if it had been typed and Enter pressed. When it can't be sent it stays in the
+    /// input box
+    fn type_and_send(&mut self, message: &str) {
+        self.splash.skip();
+        self.input.paste(message);
+        if let Some(submission) = self.input.submit() {
+            self.submit(submission, WaitMode::Steer);
+        }
+    }
+
+    /// Once the page of threads is closed: the message for the chosen one. Without a choice it is only in the input box,
+    /// because nobody asked for a new thread. Returns whether something happened
+    fn send_after_choice(&mut self) -> bool {
+        if self.page.is_some() {
+            return false;
+        }
+        let Some(message) = self.after_choice.take() else {
+            return false;
+        };
+        match self.thread {
+            Some(_) => self.type_and_send(&message),
+            None => self.input.paste(&message),
+        }
+        true
     }
 
     /// The command popup's rows for the input box as it is now, and whether it's open. Empty = closed: the text

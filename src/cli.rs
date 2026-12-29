@@ -1,4 +1,5 @@
-//! The command line. `capy` alone opens the TUI; `capy -p` runs one task headless (see headless.rs).
+//! The command line. `capy` alone opens the TUI, `capy "fix the failing test"` opens it and sends that; `capy -p` runs
+//! one task headless (see headless.rs).
 //!
 //! Parsing is clap's derive API: the struct below is the whole interface, and clap generates `--help`,
 //! `--version` and the usage errors (exit code 2) from it. The flags that only make sense for a headless run
@@ -6,11 +7,13 @@
 //! The rest of this file turns the raw strings into checked values; it takes the registry and stdin as
 //! arguments so tests can drive it without a config file or a real terminal
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
+use crate::config_file;
 use crate::llm::{Model, Registry};
 
 #[derive(Parser, Debug)]
@@ -30,9 +33,10 @@ pub struct Cli {
     #[arg(short = 'p', long = "print")]
     pub print: bool,
 
-    /// The task for -p. Omit it or pass `-` to read it from stdin. When stdin is piped and a
-    /// prompt is given too, stdin is appended to the prompt
-    #[arg(value_name = "PROMPT", requires = "print")]
+    /// What to do, in quotes. The TUI opens and sends it; one word alone needs `--` before it. With -p it is the task:
+    /// omit it or pass `-` to read it from stdin. When stdin is piped and a prompt is given too, stdin is appended to
+    /// the prompt
+    #[arg(value_name = "PROMPT")]
     pub prompt: Option<String>,
 
     /// Model for this run, e.g. anthropic/claude-opus-5-5 (not saved to the config)
@@ -178,10 +182,51 @@ impl Cli {
     pub fn launch(&self) -> Launch {
         match self.resume.as_deref() {
             Some("") => Launch::Pick,
+            Some(_) if self.behind_resume().is_some() => Launch::Pick,
             Some(id) => Launch::Resume(id.to_string()),
             None if self.continue_thread => Launch::Continue,
             None => Launch::New,
         }
+    }
+
+    /// `capy -r "fix the test"`: clap takes the message for the id, but no id has a space
+    fn behind_resume(&self) -> Option<&str> {
+        let text = self.resume.as_deref()?;
+        let message = !self.print && self.prompt.is_none() && text.trim().contains(' ');
+        message.then_some(text)
+    }
+
+    /// The message that the TUI sends when it opens. `args`: the command line, which says whether there was a `--`.
+    ///
+    /// One word is more likely a mistyped command, and sending that would cost money. A sentence in Chinese or Japanese
+    /// has no spaces, and no command is written like that
+    pub fn message(&self, args: &[OsString]) -> Result<Option<String>, String> {
+        let Some(text) = self.behind_resume().or(self.prompt.as_deref()) else {
+            return Ok(None);
+        };
+        let word = text.trim();
+        if word.is_empty() {
+            return Err("empty prompt".into());
+        }
+        // Behind `--` there is only the message
+        let meant = args.iter().rev().nth(1).is_some_and(|arg| arg == "--");
+        if meant || !word.is_ascii() || word.contains(char::is_whitespace) {
+            return Ok(Some(text.to_string()));
+        }
+        let cli = Self::command();
+        let commands = cli.get_subcommands().filter(|c| !c.is_hide_set());
+        let hint = match config_file::nearest(word, commands.map(|c| c.get_name())) {
+            Some(command) => format!(" Did you mean \"capy {command}\"?"),
+            None => String::new(),
+        };
+        // The other arguments may need quotes: name only the part that changes
+        let send = match args.len() {
+            2 => format!("capy -- {word}"),
+            _ => format!("-- {word} (at the end)"),
+        };
+        Err(format!(
+            "no command \"{word}\".{hint} To send it as a message: {send}"
+        ))
     }
 }
 
@@ -193,6 +238,23 @@ pub enum OutputFormat {
     Json,
     /// One JSON event per line as things happen, ending with the result object
     StreamJson,
+}
+
+/// What to say about a command line that clap refuses because the message in it has no quotes: `capy fix the test`. clap
+/// takes the second word for a subcommand and says that
+pub fn without_quotes(args: &[OsString]) -> Option<String> {
+    let args: Option<Vec<&str>> = args.iter().skip(1).map(|arg| arg.to_str()).collect();
+    let args = args?;
+    let flags = args.iter().take_while(|arg| matches!(**arg, "-p" | "-c"));
+    let (flags, words) = args.split_at(flags.count());
+    let is_command = |word: &&str| Cli::command().find_subcommand(word).is_some();
+    let message = words.len() > 1 && !words.iter().any(|word| word.starts_with('-'));
+    if !message || words.first().is_some_and(is_command) {
+        return None;
+    }
+    let flags: String = flags.iter().map(|flag| format!("{flag} ")).collect();
+    let words = words.join(" ");
+    Some(format!("a message needs quotes: capy {flags}\"{words}\""))
 }
 
 /// Change into `-C <dir>`. Must run before anything reads the working directory (the prompt snapshot, git, tools)
@@ -399,8 +461,7 @@ mod tests {
     #[test]
     fn headless_flags_need_print_and_bad_values_are_usage_errors() {
         for args in [
-            &["hello"][..],
-            &["-m", "deepseek/deepseek-flash"],
+            &["-m", "deepseek/deepseek-flash"][..],
             &["--effort", "high"],
             &["--output-format", "json"],
             &["--allow-risky"],
@@ -502,6 +563,79 @@ mod tests {
         let cli = parse(&["-p", "threads"]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.prompt.as_deref(), Some("threads"));
+    }
+
+    fn message(args: &[&str]) -> Result<Option<String>, String> {
+        let line: Vec<OsString> = ["capy"].iter().chain(args).map(OsString::from).collect();
+        parse(args).unwrap().message(&line)
+    }
+
+    #[test]
+    fn a_message_for_the_tui() {
+        let sent = |args: &[&str]| message(args).unwrap();
+        assert_eq!(sent(&[]), None);
+        assert_eq!(sent(&["-r", "0193"]), None);
+        let fix = Some("fix the test".to_string());
+        for (args, launch) in [
+            (&["fix the test"][..], Launch::New),
+            (&["-C", "/tmp", "fix the test"], Launch::New),
+            (&["-c", "fix the test"], Launch::Continue),
+            (&["fix the test", "-c"], Launch::Continue),
+            (
+                &["-r", "0193", "fix the test"],
+                Launch::Resume("0193".into()),
+            ),
+            (&["fix the test", "-r"], Launch::Pick),
+            // clap takes this for the id
+            (&["-r", "fix the test"], Launch::Pick),
+        ] {
+            assert_eq!(sent(args), fix, "{args:?}");
+            assert_eq!(parse(args).unwrap().launch(), launch, "{args:?}");
+        }
+        // With -p it stays what it was
+        let cli = parse(&["-p", "-r", "fix the test"]).unwrap();
+        assert_eq!(cli.launch(), Launch::Resume("fix the test".into()));
+        assert_eq!(message(&["  "]).unwrap_err(), "empty prompt");
+    }
+
+    #[test]
+    fn one_word_is_a_mistyped_command() {
+        assert_eq!(
+            message(&["thread"]).unwrap_err(),
+            "no command \"thread\". Did you mean \"capy threads\"? To send it as a message: capy -- thread"
+        );
+        assert_eq!(
+            message(&["hello"]).unwrap_err(),
+            "no command \"hello\". To send it as a message: capy -- hello"
+        );
+        // Hidden, so no hint
+        assert!(!message(&["daemons"]).unwrap_err().contains("Did you mean"));
+        assert_eq!(
+            message(&["-r", "0193", "continue"]).unwrap_err(),
+            "no command \"continue\". To send it as a message: -- continue (at the end)"
+        );
+        for args in [&["--", "thread"][..], &["-c", "--", "thread"]] {
+            assert_eq!(message(args).unwrap().as_deref(), Some("thread"));
+        }
+        // No command looks like this, and there is nowhere to put a space
+        let chinese = message(&["修复失败的测试"]).unwrap();
+        assert_eq!(chinese.as_deref(), Some("修复失败的测试"));
+    }
+
+    #[test]
+    fn a_message_without_quotes_is_told_from_other_mistakes() {
+        let said = |args: &[&str]| {
+            assert!(parse(args).is_err(), "{args:?}");
+            let line: Vec<OsString> = ["capy"].iter().chain(args).map(OsString::from).collect();
+            without_quotes(&line)
+        };
+        let quotes = |line: &str| Some(format!("a message needs quotes: capy {line}"));
+        assert_eq!(said(&["fix", "the", "test"]), quotes("\"fix the test\""));
+        let expected = quotes("-p \"fix the test\"");
+        assert_eq!(said(&["-p", "fix", "the", "test"]), expected);
+        assert_eq!(said(&["threads", "remove"]), None);
+        assert_eq!(said(&["--nope"]), None);
+        assert_eq!(said(&["fix", "--nope"]), None);
     }
 
     #[test]

@@ -56,6 +56,8 @@ cd ~/code/app
 capy
 ```
 
+Or give it the first message right away: `capy "fix the failing test"`.
+
 One key is enough. Capy starts with `deepseek/deepseek-flash` if it has a key for
 it, otherwise with `anthropic/claude-opus-5-6`. Type `/model` to switch, and capy
 remembers your choice. `/config` shows which keys it found.
@@ -68,6 +70,7 @@ Capy keeps its files in `~/.capy`. Set `CAPY_HOME` to use another directory.
 
 ```sh
 capy                 # start a new thread in this directory
+capy "fix the test"  # the same, and send this message; also with -c and -r. One word: capy -- word
 capy -c              # continue this project's most recent thread
 capy -r              # choose a thread to resume; `capy -r ID` opens one directly
 capy attach ID       # open a thread from any directory, also while it is running

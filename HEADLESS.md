@@ -44,7 +44,10 @@ run takes place there and the window shows it. While a reply is running, or if
 the other capy runs without background processes, the run is refused with exit
 code 1.
 
-The headless flags need `-p`. Without it, `capy --model x` is a usage error.
+Without `-p`, `capy "fix the failing test"` opens the TUI and sends the message
+there, also with `-c` and `-r`. Only the TUI refuses one word alone: `capy thread`
+is more likely a mistyped command (exit code 2); `capy -- thread` sends it. The
+other headless flags need `-p`: without it, `capy --model x` is a usage error.
 
 When stdin is not a terminal and a prompt is given, Capy reads stdin to the
 end before starting. If the caller's stdin is a pipe that never closes, pass
