@@ -162,11 +162,15 @@ impl Sandbox {
         assert_eq!(seqs, events);
     }
 
-    /// The only thread there is
+    /// The only thread there is. Its folder comes a moment before its journal, and without that it is none yet
     fn thread(&self) -> String {
         wait_for("a thread", || {
             let entry = fs::read_dir(self.home.join("threads")).ok()?.next()?;
-            Some(entry.unwrap().file_name().into_string().unwrap())
+            let folder = entry.unwrap();
+            let journal = fs::read_to_string(folder.path().join("journal.jsonl")).ok()?;
+            journal
+                .contains('\n')
+                .then(|| folder.file_name().into_string().unwrap())
         })
     }
 }
