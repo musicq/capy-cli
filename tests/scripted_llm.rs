@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::{Value, json};
 
+#[path = "shared/leftovers.rs"]
+mod leftovers;
+
 struct Sandbox {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     home: PathBuf,
     work: PathBuf,
     script: PathBuf,
@@ -28,7 +31,7 @@ impl Sandbox {
         let script_path = dir.path().join("script.jsonl");
         std::fs::write(&script_path, script).unwrap();
         Self {
-            _dir: dir,
+            dir,
             home,
             work,
             script: script_path,
@@ -63,6 +66,12 @@ impl Sandbox {
             )
         });
         (output, result)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        leftovers::clear(&self.home.join(".capy"), self.dir.path());
     }
 }
 

@@ -179,12 +179,13 @@ fn trim(path: &Path, keep: &[&str]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
-    /// A fresh temp directory per test; the real home is never touched
-    fn temp_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("capy-history-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir.join("nested").join("history.jsonl")
+    /// A file in a new folder, which goes when the first value does. The real home is never touched
+    fn temp_file() -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("history.jsonl");
+        (dir, path)
     }
 
     fn line(project: &str, text: &str) -> String {
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn records_and_appends() {
-        let path = temp_file("append");
+        let (_dir, path) = temp_file();
         let mut history = History::load(Some(path.clone()), Path::new("/p/a"));
         assert!(history.entries().is_empty());
         history.record("first");
@@ -226,7 +227,7 @@ mod tests {
 
     #[test]
     fn loads_only_this_project_and_skips_bad_lines() {
-        let path = temp_file("filter");
+        let (_dir, path) = temp_file();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let content = [
             line("/p/a", "a1"),
@@ -249,7 +250,7 @@ mod tests {
 
     #[test]
     fn keeps_the_last_500() {
-        let path = temp_file("cap");
+        let (_dir, path) = temp_file();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let content: Vec<String> = (0..600).map(|i| line("/p", &format!("e{i}"))).collect();
         fs::write(&path, content.join("\n")).unwrap();
@@ -265,7 +266,7 @@ mod tests {
 
     #[test]
     fn trims_a_long_file() {
-        let path = temp_file("trim");
+        let (_dir, path) = temp_file();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let content: Vec<String> = (0..TRIM_ABOVE + 1)
             .map(|i| line("/p", &format!("e{i}")))
@@ -293,7 +294,7 @@ mod tests {
         assert_eq!(files, 1);
 
         // At the limit exactly: left alone
-        let path = temp_file("no-trim");
+        let (_dir, path) = temp_file();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let content: Vec<String> = (0..TRIM_ABOVE)
             .map(|i| line("/p", &format!("e{i}")))
@@ -312,17 +313,18 @@ mod tests {
     }
 
     /// A fake home with an old ~/.wren history (plus another file that must stay put)
-    fn wren_home(name: &str) -> PathBuf {
-        let home = temp_file(name).parent().unwrap().to_path_buf();
+    fn wren_home() -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
         fs::create_dir_all(home.join(".wren")).unwrap();
         fs::write(home.join(".wren").join("history.jsonl"), line("/p", "old")).unwrap();
         fs::write(home.join(".wren").join("other"), "keep").unwrap();
-        home
+        (dir, home)
     }
 
     #[test]
     fn moves_wren_history_over() {
-        let home = wren_home("migrate");
+        let (_dir, home) = wren_home();
         migrate_from_wren(&home, &path_in(&home));
         let history = History::load(Some(path_in(&home)), Path::new("/p"));
         assert_eq!(history.entries(), ["old"]);
@@ -342,7 +344,7 @@ mod tests {
 
     #[test]
     fn never_overwrites_capy_history() {
-        let home = wren_home("migrate-existing");
+        let (_dir, home) = wren_home();
         fs::create_dir_all(home.join(".capy")).unwrap();
         fs::write(path_in(&home), line("/p", "new")).unwrap();
         migrate_from_wren(&home, &path_in(&home));
@@ -354,10 +356,9 @@ mod tests {
         assert!(home.join(".wren").join("history.jsonl").exists());
 
         // No old history at all: nothing is created
-        let empty = temp_file("migrate-none").parent().unwrap().to_path_buf();
-        fs::create_dir_all(&empty).unwrap();
-        migrate_from_wren(&empty, &path_in(&empty));
-        assert!(!empty.join(".capy").exists());
+        let empty = tempfile::tempdir().unwrap();
+        migrate_from_wren(empty.path(), &path_in(empty.path()));
+        assert!(!empty.path().join(".capy").exists());
 
         // copy_new refuses to replace a file
         assert!(copy_new(&home.join(".wren").join("history.jsonl"), &path_in(&home)).is_err());
@@ -369,7 +370,7 @@ mod tests {
 
     #[test]
     fn capy_home_decides_where_history_lives() {
-        let home = wren_home("capy-home");
+        let (_dir, home) = wren_home();
         let capy = home.join("elsewhere");
         let old = home.join(".wren").join("history.jsonl");
         let env = |path: &Path| Some(path.as_os_str().to_owned());
@@ -415,7 +416,7 @@ mod tests {
         assert_eq!(history.entries(), ["x"]);
 
         // The path's parent is a file, so the directory can't be created: still works in memory
-        let blocker = temp_file("blocked");
+        let (_dir, blocker) = temp_file();
         fs::create_dir_all(blocker.parent().unwrap()).unwrap();
         fs::write(&blocker, "").unwrap();
         let mut history = History::load(Some(blocker.join("history.jsonl")), Path::new("/p"));

@@ -34,6 +34,8 @@ mod first_start;
 mod given_back;
 #[path = "thin_client/input_box.rs"]
 mod input_box;
+#[path = "shared/leftovers.rs"]
+mod leftovers;
 
 /// Far more than anything here takes, also on a busy machine
 const SOON: Duration = Duration::from_secs(60);
@@ -180,8 +182,13 @@ impl Drop for Sandbox {
                 && command_line(pid).contains(id)
             {
                 kill(pid, Signal::KILL);
+                let start = Instant::now();
+                while command_line(pid).contains(id) && start.elapsed() < SOON {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
+        leftovers::clear(&self.home, self.dir.path());
     }
 }
 

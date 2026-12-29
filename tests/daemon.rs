@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "shared/leftovers.rs"]
+mod leftovers;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "daemon/sandboxed.rs"]
 mod sandboxed;
@@ -184,8 +186,13 @@ impl Drop for Sandbox {
                 && command_line(pid).contains(id)
             {
                 kill(pid, rustix::process::Signal::KILL);
+                let start = Instant::now();
+                while command_line(pid).contains(id) && start.elapsed() < SOON {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
+        leftovers::clear(&self.home, self.dir.path());
     }
 }
 
