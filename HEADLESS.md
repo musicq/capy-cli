@@ -48,7 +48,8 @@ The headless flags need `-p`. Without it, `capy --model x` is a usage error.
 
 When stdin is not a terminal and a prompt is given, Capy reads stdin to the
 end before starting. If the caller's stdin is a pipe that never closes, pass
-`< /dev/null`.
+`< /dev/null`. After two seconds stderr says what Capy is waiting for:
+`capy: waiting for stdin to end; without input for the prompt use < /dev/null`.
 
 ## Watching a run
 

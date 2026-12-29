@@ -28,11 +28,16 @@ mod update;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use clap::Parser;
 
 use cli::{Cli, Launch};
 use headless::Exit;
+
+/// When to say that `capy -p` waits for stdin
+const STDIN_HINT: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     #[cfg(unix)]
@@ -124,6 +129,7 @@ fn print(cli: &Cli) -> Exit {
     }
     let stdin = io::stdin();
     // Until its end is read, a signal just ends the process
+    let hint = (!stdin.is_terminal() && cli::adds_stdin(cli.prompt.as_deref())).then(waiting_hint);
     let prompt = match cli::read_prompt(
         cli.prompt.as_deref(),
         stdin.is_terminal(),
@@ -132,6 +138,7 @@ fn print(cli: &Cli) -> Exit {
         Ok(prompt) => prompt,
         Err(e) => return usage(e),
     };
+    drop(hint);
 
     let start = cli.detach || (daemons && daemon::wanted_for_print());
     if start && store.is_none() {
@@ -200,6 +207,18 @@ fn print(cli: &Cli) -> Exit {
         serve: daemons && registry.threads().persist,
     };
     headless::run(options, thread, prompt, registry.warning.as_deref())
+}
+
+/// Say what capy waits for when stdin is still open after a while. Not when what this returns is dropped before: a pipe
+/// that nobody closes looks like a run that hangs
+fn waiting_hint() -> mpsc::Sender<()> {
+    let (ended, waiting) = mpsc::channel();
+    std::thread::spawn(move || {
+        if waiting.recv_timeout(STDIN_HINT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            headless::say("waiting for stdin to end; without input for the prompt use < /dev/null");
+        }
+    });
+    ended
 }
 
 /// The model's own copy of an effort level, if it has that level

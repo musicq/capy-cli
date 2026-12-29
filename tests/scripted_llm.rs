@@ -1,7 +1,8 @@
 //! Run the real binary against the scripted test provider (CAPY_TEST_LLM_SCRIPT), with no network and no key.
 //! Every run gets an empty HOME and workspace in a temporary directory, so nothing touches the real ~/.capy.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -707,4 +708,37 @@ fn with_nohup_a_run_survives_the_terminal() {
     std::fs::write(sandbox.work.join("go"), "").unwrap();
     until("Still here.");
     assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn a_stdin_that_stays_open_is_told_and_then_read() {
+    let sandbox = Sandbox::new(
+        r#"{"expect":{"last_user_contains":"<stdin>\nthe log\n</stdin>"},"events":[{"text":"Read."}]}"#,
+    );
+    let start = |args: &[&str]| {
+        let mut capy = sandbox.capy(args);
+        capy.stdin(Stdio::piped());
+        let mut child = piped(capy);
+        let err = BufReader::new(child.stderr.take().unwrap());
+        (child, err)
+    };
+    let hint = "capy: waiting for stdin to end; without input for the prompt use < /dev/null\n";
+    let (mut child, mut err) = start(&["explain"]);
+    let mut line = String::new();
+    err.read_line(&mut line).unwrap();
+    assert_eq!(line, hint);
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"the log\n").unwrap();
+    drop(stdin);
+    let mut rest = String::new();
+    err.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(stdout(&output), "Read.\n");
+
+    // Nothing has started yet, so a signal just ends it
+    let (mut child, mut err) = start(&["explain"]);
+    err.read_line(&mut line).unwrap();
+    kill_process(pid(child.id()), Signal::TERM).unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(15));
 }

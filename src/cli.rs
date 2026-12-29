@@ -203,6 +203,11 @@ pub fn enter(dir: &Path) -> Result<(), String> {
     std::env::set_current_dir(dir).map_err(|e| format!("--cd {}: {e}", dir.display()))
 }
 
+/// Whether stdin is only an addition: PROMPT has the task
+pub fn adds_stdin(arg: Option<&str>) -> bool {
+    arg.is_some_and(|arg| arg != "-" && !arg.trim().is_empty())
+}
+
 /// Work out the task text from the PROMPT argument and stdin.
 ///
 /// - no PROMPT or `-`: the whole of stdin is the prompt (refused when stdin is a terminal: nobody would know to type)
