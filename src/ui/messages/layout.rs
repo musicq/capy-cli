@@ -700,6 +700,7 @@ fn render_fold(builder: &mut MessageBuilder, run: &[Message], expanded: bool) {
     for (start, word) in [
         (notes::CLOSED, "closed"),
         (notes::CHANGED_ROW, "changed a hook"),
+        (notes::IN_PIPE_ROW, "failed in a pipe"),
     ] {
         let is_one = |msg: &&Message| tool_parts(msg).1.starts_with(start);
         let count = run.iter().filter(is_one).count();

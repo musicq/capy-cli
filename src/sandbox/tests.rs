@@ -397,6 +397,21 @@ fn end(runtime: &tokio::runtime::Runtime, run: tokio::task::JoinHandle<Exit>) ->
     runtime.block_on(end).expect("it isn't over").unwrap()
 }
 
+/// Bash says it through a pipe of its own, which each way has to let through
+#[test]
+fn a_part_of_a_pipe_that_failed_is_told_from_the_sandbox() {
+    in_each(|world, sandbox| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _inside = runtime.enter();
+        let (shell, run) = start(world, sandbox, "(echo no; exit 101) | tail -5");
+        let exit = end(&runtime, run);
+        let output = shell.output().text(100);
+        assert_eq!((output.as_str(), exit), ("no\n", Exit::Code(0)));
+        let hidden = "[capy: exit code 0, but (echo no; exit 101) in this pipe ended with 101]";
+        assert_eq!(shell.notes(&output, exit), [hidden]);
+    });
+}
+
 /// What nobody waits for goes on, and what still holds the output counts as running
 #[test]
 fn a_command_is_over_when_its_shell_ends_and_what_it_left_running_goes_on() {

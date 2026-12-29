@@ -176,7 +176,13 @@ guess here is an omission, never a ✓ that isn't true.
 **A pipe hides a failure.** `cargo test | tail -5` ends with 0. Bash knows the status of every part, so capy asks for it
 when the command ends. A part that failed makes the check ✗, and the model reads
 `exit code 0, but cargo test in this pipe ended with 101`. SIGPIPE (141) in a part that isn't the last is no failure:
-that is `head` having enough. The exit code itself stays what it is.
+that is `head` having enough. Nor is 1 from `grep`, `diff`, `cmp` or `test`: that is an answer. The exit code itself
+stays what it is.
+
+Bash says it through a trap (`EXIT`) in front of the command, on its first line, into a pipe of its own. It is there only
+for a command that ends with a pipe and has nothing that capy can't take apart (`if`, loops, heredocs, functions, a trap of
+its own, `set -v`): a mistake in the first line would show the trap in bash's message. So the command does what it did
+without. Tried with 4,000 random commands, with bash 3.2 and 5.2.
 
 **`/diff`** shows the changes since before the last turn that changed something, file by file, as they are now, with
 three lines around each. `/diff all` goes back to the start of the thread. It is made when asked for, from the copies

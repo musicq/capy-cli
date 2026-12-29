@@ -1,4 +1,5 @@
-//! What capy adds to a result when something was closed: `[capy: … is closed: …]`.
+//! What capy adds to a result when something was closed: `[capy: … is closed: …]`. Or when a command failed and its exit
+//! code doesn't say so.
 //!
 //! The model reads it, the row of the call is made from it, and `capy -p` reports it. The system doesn't say what it
 //! refused, so [`about`] looks for paths next to its errors and asks the rules about each. A command can print anything,
@@ -17,6 +18,7 @@ const START: &str = "[capy: ";
 const NAMED: usize = 3;
 const CHANGED: &str = " was changed. It runs outside the sandbox when the user next does this: ";
 const NOT_RUN: &str = " can't work in the sandbox";
+const IN_PIPE: &str = " in this pipe ended with ";
 
 /// A note in a result, for the screen and for `capy -p`
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,8 @@ pub enum Note {
     NotRun(String),
     /// What a command changed that runs outside, and when: "when you …"
     Changed(String, String),
+    /// A part of a pipe that failed although the command didn't, and its exit code
+    InPipe(String, String),
 }
 
 impl fmt::Display for Closed {
@@ -111,6 +115,11 @@ pub fn changed(watch: &Watch) -> Vec<String> {
     changed.iter().take(NAMED).map(line).collect()
 }
 
+/// The command ended with 0, but this part of its last pipe didn't
+pub fn failed_in_pipe(what: &str, code: i32) -> String {
+    format!("{START}exit code 0, but {what}{IN_PIPE}{code}]")
+}
+
 /// The notes in a result
 pub fn parse(result: &str) -> Vec<Note> {
     result.lines().filter_map(parse_line).collect()
@@ -128,6 +137,10 @@ fn parse_line(line: &str) -> Option<Note> {
     if let Some((what, rest)) = text.split_once(CHANGED) {
         let (when, _) = rest.split_once(". ")?;
         return Some(Note::Changed(what.to_string(), when.to_string()));
+    }
+    if let Some(rest) = text.strip_prefix("exit code 0, but ") {
+        let (what, code) = rest.rsplit_once(IN_PIPE)?;
+        return Some(Note::InPipe(what.to_string(), code.to_string()));
     }
     let (write, (what, rest)) = match text.split_once(" is closed for writing: ") {
         Some(parts) => (true, parts),
@@ -175,10 +188,13 @@ impl Note {
             Self::Changed(what, when) => {
                 format!("{CHANGED_ROW}{what}, which runs outside the sandbox when you {when}")
             }
+            Self::InPipe(what, code) => format!("{IN_PIPE_ROW}{what}, exit code {code}"),
         }
     }
 }
 
+/// How the row of a command starts whose exit code hides that a part of it failed
+pub const IN_PIPE_ROW: &str = "Failed in the pipe: ";
 /// How the row of something closed starts
 pub const CLOSED: &str = "Closed: ";
 /// And of a changed hook
@@ -194,6 +210,7 @@ pub fn is_row(text: &str) -> bool {
         "Hidden from commands: ",
         "Not run: ",
         CHANGED_ROW,
+        IN_PIPE_ROW,
     ]
     .iter()
     .any(|start| text.starts_with(start))
@@ -639,6 +656,11 @@ mod tests {
         assert_eq!(
             parse(&changed)[0].row(false),
             "Changed .git/hooks/pre-push, which runs outside the sandbox when you push"
+        );
+        assert_eq!(
+            parse("1 passed\n[capy: exit code 0, but cargo test in this pipe ended with 101]")[0]
+                .row(false),
+            "Failed in the pipe: cargo test, exit code 101"
         );
         for note in [Ask::User, Ask::Report, Ask::Nobody] {
             assert_eq!(parse(&hidden_line("K", note)).len(), 1);

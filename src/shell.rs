@@ -16,11 +16,14 @@
 //! A command that wants to ask something on the terminal (`sudo`, `ssh`) would wait for ever: the terminal is capy's, so
 //! the kernel suspends whoever else reads from it. That is noticed, and ends the command. In a background process there
 //! is no terminal, and such commands fail by themselves.
+//!
+//! `cargo test | tail` ends with the exit code of `tail`. Bash knows the others too, and says them when it exits
+//! ([`Statuses`]).
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{PipeReader, Read as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
@@ -39,6 +42,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 use crate::sandbox::{Plan, hooks, notes};
+use crate::tools;
 
 /// How much of the output is kept in memory: enough for the 30,000 characters a tool result may have
 const TAIL_BYTES: usize = 128 * 1024;
@@ -72,6 +76,61 @@ pub struct Shell {
     hooks: hooks::Watch,
     /// What the sandbox's own program printed: why it couldn't start bash
     trouble: Mutex<Option<PipeReader>>,
+    /// If the command ends with a pipe
+    statuses: Mutex<Option<Statuses>>,
+}
+
+/// The statuses of the last pipe in a command, from bash itself. They come through a pipe of their own, so nothing of it is in
+/// the output
+struct Statuses {
+    pipe: tools::Pipe,
+    from: PipeReader,
+    /// Once they are read
+    said: String,
+}
+
+/// Commands use low numbers for files of their own, and bash itself those from 10 on
+const FIRST_FD: i32 = 90;
+/// Bytes of the statuses that are read
+const MAX_STATUSES: u64 = 4096;
+
+impl Statuses {
+    /// What bash runs, and where it writes. None: nobody asks, and the command runs as it is
+    fn ask(command: &str) -> Option<(Self, String, OwnedFd)> {
+        let pipe = tools::Pipe::of(command)?;
+        let (from, to) = std::io::pipe().ok()?;
+        let to = rustix::io::fcntl_dupfd_cloexec(to, FIRST_FD).ok()?;
+        let n = to.as_raw_fd();
+        // On the first line of the command, so that the lines in bash's messages keep their numbers. The braces keep it out
+        // of what `set -x` prints. With a trap, the bash of macOS catches SIGPIPE, and `echo "$x" | head -1` prints an error.
+        // The two for PIPE give it back what it had before
+        let command = format!(
+            "trap : PIPE; trap '{{ builtin echo \"${{PIPESTATUS[@]}}\" >&{n}; }} 2>/dev/null' EXIT; trap - PIPE; {command}"
+        );
+        let said = String::new();
+        Some((Self { pipe, from, said }, command, to))
+    }
+
+    /// Bash has exited. What it left running may have the pipe too, so this takes only what is there
+    fn read(&mut self) {
+        let _ = rustix::io::ioctl_fionbio(&self.from, true);
+        let mut said = Vec::new();
+        let _ = (&self.from).take(MAX_STATUSES).read_to_end(&mut said);
+        // A part of the pipe that bash itself runs may say something before the end
+        let said = String::from_utf8_lossy(&said);
+        self.said = said.lines().last().unwrap_or_default().to_string();
+    }
+}
+
+/// Let the new process have this under the number it has here. Only that one: other programs that start now don't get it
+fn pass_on(bash: &mut tokio::process::Command, fd: OwnedFd) {
+    // SAFETY: one system call between fork and exec
+    unsafe {
+        bash.pre_exec(move || {
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())?;
+            Ok(())
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
@@ -135,10 +194,17 @@ impl Shell {
         // moment would hold this one's pipe open for as long as it runs
         let mut all = lock(&ALL);
         let (reader, writer) = std::io::pipe().context("could not start bash")?;
+        let (statuses, text, to) = match Statuses::ask(&command.text) {
+            Some((statuses, text, to)) => (Some(statuses), Some(text), Some(to)),
+            None => (None, None, None),
+        };
         let (mut bash, trouble) = command
             .plan
-            .bash_into(&command.text, writer)
+            .bash_into(text.as_ref().unwrap_or(&command.text), writer)
             .context("could not start bash")?;
+        if let Some(to) = to {
+            pass_on(&mut bash, to);
+        }
         bash.current_dir(dir).stdin(Stdio::null());
         if !command.plan.is_session() {
             bash.process_group(0);
@@ -153,6 +219,7 @@ impl Shell {
             script: command,
             hooks,
             trouble: Mutex::new(trouble),
+            statuses: Mutex::new(statuses),
         });
         all.retain(|other| other.strong_count() > 0);
         all.push(Arc::downgrade(&shell));
@@ -162,11 +229,17 @@ impl Shell {
         Ok((shell, Pipe(reader)))
     }
 
-    /// What capy has to say about the sandbox once the command is over, each a line
+    /// What capy has to say about the pipe and the sandbox once the command is over, each a line
     pub fn notes(&self, output: &str, exit: Exit) -> Vec<String> {
         let Script { text, plan } = &self.script;
         let mut lines = notes::about(plan, text, output, exit != Exit::Code(0));
         lines.extend(notes::changed(&self.hooks));
+        let statuses = lock(&self.statuses);
+        let failed = statuses.as_ref().and_then(|s| s.pipe.failed(&s.said));
+        // Any other exit code says by itself that something went wrong
+        if let Some((what, code)) = failed.filter(|_| exit == Exit::Code(0)) {
+            lines.push(notes::failed_in_pipe(what, code));
+        }
         lines
     }
 
@@ -200,6 +273,9 @@ impl Shell {
             let mut said = Vec::new();
             let _ = trouble.take(MAX_TROUBLE).read_to_end(&mut said);
             self.output().push(&said);
+        }
+        if let Some(statuses) = lock(&self.statuses).as_mut() {
+            statuses.read();
         }
         exit
     }
@@ -547,6 +623,98 @@ pub mod tests {
         let (shell, run) = start("exec >/dev/null 2>&1; sleep 0.2; exit 4");
         assert_eq!(run.await.unwrap(), Exit::Code(4));
         assert_eq!(shell.output().text(100), "");
+    }
+
+    #[tokio::test]
+    async fn a_part_of_a_pipe_that_failed_is_told() {
+        let notes = async |command: &str| {
+            let (shell, over) = start(command);
+            let exit = over.await.unwrap();
+            let output = shell.output().text(1000);
+            (output.clone(), exit, shell.notes(&output, exit))
+        };
+        let hidden = "[capy: exit code 0, but (echo no; exit 101) in this pipe ended with 101]";
+        assert_eq!(
+            notes("(echo no; exit 101) 2>&1 | tail -5").await,
+            ("no\n".into(), Exit::Code(0), vec![hidden.into()])
+        );
+        for command in [
+            // The exit code says it already
+            "(exit 3) | (exit 4)",
+            "set -o pipefail; (exit 3) | cat",
+            // It had enough, or this is its answer
+            "yes | head -1",
+            "grep nothing /dev/null | cat",
+            // Another one came after it
+            "(exit 3) | cat; true",
+            "true | cat",
+        ] {
+            let (_, _, notes) = notes(command).await;
+            assert_eq!(notes, [""; 0], "{command}");
+        }
+        // One that goes on in the background has the pipe too, and nobody waits for it
+        let sleep = long_sleep();
+        let command = format!("nohup {sleep} >/dev/null 2>&1 & (exit 3) | cat");
+        let (_, _, notes) = notes(&command).await;
+        assert_eq!(notes.len(), 1);
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", &sleep])
+            .status();
+    }
+
+    /// Nothing about a command is another way because of the line in front of it
+    #[tokio::test]
+    async fn asking_for_the_statuses_changes_nothing() {
+        // These are left alone
+        let others = [
+            "echo a | cat \\",
+            "echo a | cat\necho a | cat )",
+            "f() {\n nosuch\n}\nf\necho a | cat",
+            "cat <<X | cat\n$LINENO\nX",
+            "echo() { printf no; }; false | true",
+            "echo a | | cat",
+            "trap 'echo b' EXIT; echo a | cat",
+        ];
+        assert!(
+            others
+                .iter()
+                .all(|command| Statuses::ask(command).is_none())
+        );
+        let asked = [
+            "echo $? $0 $LINENO $# \"$@\" $- | cat",
+            "nosuch | cat\nnosuch | cat\necho $LINENO | cat",
+            "echo a | cat # comment",
+            "set -e; false; echo a | cat",
+            "set -eu; echo $x | cat; echo b | cat",
+            "set -x; echo a | cat",
+            "echo a | exit 5",
+            "exit 5; echo a | cat",
+            "echo a | (exit 300)",
+            "sleep 0 | kill -9 $$",
+            "kill -TERM $$; echo a | cat",
+            "exec 2>&1; nosuch | cat",
+            "IFS=0; false | true",
+            "x=$(seq 100000); echo \"$x\" | head -1",
+            "readonly x=1; x=2; echo a | cat",
+            "echo a | time cat 2>/dev/null",
+            "ulimit -n 50; echo a | cat",
+        ];
+        for command in asked.into_iter().chain(others) {
+            let (shell, over) = start(command);
+            let exit = over.await.unwrap();
+            let output = shell.output().text(10_000);
+            let (reader, writer) = std::io::pipe().unwrap();
+            let mut bash = std::process::Command::new("bash");
+            bash.args(["-c", command]).stdin(Stdio::null());
+            bash.stdout(writer.try_clone().unwrap()).stderr(writer);
+            let mut child = bash.spawn().unwrap();
+            drop(bash);
+            let expected = std::io::read_to_string(reader).unwrap();
+            let code = child.wait().unwrap().code();
+            let code = code.map_or(Exit::Signal, Exit::Code);
+            assert_eq!((output, exit), (expected, code), "{command}");
+        }
+        assert!(asked.iter().all(|command| Statuses::ask(command).is_some()));
     }
 
     #[tokio::test(flavor = "multi_thread")]

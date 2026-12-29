@@ -238,7 +238,7 @@ fn closed(call: &ToolCall, result: &ToolResult) -> Vec<Refused> {
                 all.extend(others.iter().map(|other| refused(other, write, &never)));
             }
             Note::Hidden(name) => all.push(refused(&name, false, &None)),
-            Note::NotRun(_) | Note::Changed(..) => {}
+            Note::NotRun(_) | Note::Changed(..) | Note::InPipe(..) => {}
         }
     }
     all

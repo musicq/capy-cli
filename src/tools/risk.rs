@@ -11,6 +11,7 @@
 //! appears anywhere in it: when unsure, ask. It's a list of patterns, not a sandbox: that is sandbox.rs, and what it stops
 //! anyway isn't asked about ([`risk_in_sandbox`])
 
+use std::ops::Range;
 use std::path::Path;
 
 use serde_json::Value;
@@ -39,7 +40,7 @@ pub fn risk_in_sandbox(call: &ToolCall, workspace_root: &Path, plan: &Plan) -> O
         "write_file" | "edit_file" if plan.has_rules() => None,
         "bash" if plan.is_on() => {
             let command = call.arguments.get("command").and_then(Value::as_str)?;
-            let Ok(segments) = Reader::read(command) else {
+            let Ok(Reader { segments, .. }) = Reader::read(command) else {
                 return raw_risk(&without_sudo(command)).map(|reason| Risk { reason });
             };
             let harmless = |segment: &Segment| is_harmless(command, &segment.words, plan);
@@ -63,7 +64,7 @@ pub fn by_sandbox(call: &ToolCall, plan: &Plan) -> Option<String> {
     }
     let command = call.arguments.get("command").and_then(Value::as_str)?;
     // In one that can't be read, the word may be data. It fails by itself if it isn't
-    let segments = Reader::read(command).ok()?;
+    let segments = Reader::read(command).ok()?.segments;
     let mut words = segments
         .iter()
         .filter(|s| !looks_up(&s.words))
@@ -158,22 +159,47 @@ fn inside(path: &str, workspace_root: &Path, cwd: &Path) -> bool {
 // ===================== bash: reading the command =====================
 
 /// One simple command: its words after quote removal
-struct Segment {
-    words: Vec<String>,
+pub(super) struct Segment {
+    pub words: Vec<String>,
+    /// Where it is in [`Reader::chars`], without the blanks around it
+    pub at: Range<usize>,
     /// Its output goes to the next segment through |
     piped: bool,
     /// It runs inside $( ), backticks or <( ): its output becomes part of another command
     nested: bool,
 }
 
+/// What stands between the simple commands, for parts.rs. Only of the command itself: what runs in $( ) isn't here
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    /// The segment with this index
+    Command(usize),
+    /// |
+    Pipe,
+    /// |&
+    PipeBoth,
+    /// &&
+    And,
+    /// ||
+    Or,
+    /// &
+    Background,
+    Semicolon,
+    Newline,
+    /// ( and ), at this character
+    Open(usize),
+    Close(usize),
+}
+
 /// The command couldn't be read the way the shell would; fall back to the raw text
-struct Unreadable;
+pub(super) struct Unreadable;
 
 /// A small reader for the subset of shell syntax that matters here. It doesn't run or expand anything
-struct Reader {
-    chars: Vec<char>,
+pub(super) struct Reader {
+    pub chars: Vec<char>,
     i: usize,
-    segments: Vec<Segment>,
+    pub segments: Vec<Segment>,
+    pub marks: Vec<Mark>,
 }
 
 /// The words and segment being collected by one level of the reader
@@ -182,6 +208,8 @@ struct Pending {
     words: Vec<String>,
     word: String,
     in_word: bool,
+    /// From the first character of the first word to after the last one so far
+    at: Range<usize>,
 }
 
 impl Pending {
@@ -192,17 +220,6 @@ impl Pending {
         }
     }
 
-    fn end_segment(&mut self, segments: &mut Vec<Segment>, piped: bool, nested: bool) {
-        self.end_word();
-        if !self.words.is_empty() {
-            segments.push(Segment {
-                words: std::mem::take(&mut self.words),
-                piped,
-                nested,
-            });
-        }
-    }
-
     fn push(&mut self, c: char) {
         self.word.push(c);
         self.in_word = true;
@@ -210,14 +227,34 @@ impl Pending {
 }
 
 impl Reader {
-    fn read(command: &str) -> Result<Vec<Segment>, Unreadable> {
+    pub fn read(command: &str) -> Result<Self, Unreadable> {
         let mut reader = Reader {
             chars: command.chars().collect(),
             i: 0,
             segments: Vec::new(),
+            marks: Vec::new(),
         };
         reader.until(None, false)?;
-        Ok(reader.segments)
+        Ok(reader)
+    }
+
+    fn end_segment(&mut self, p: &mut Pending, piped: bool, nested: bool) {
+        p.end_word();
+        if !p.words.is_empty() {
+            self.mark(Mark::Command(self.segments.len()), nested);
+            self.segments.push(Segment {
+                words: std::mem::take(&mut p.words),
+                at: std::mem::take(&mut p.at),
+                piped,
+                nested,
+            });
+        }
+    }
+
+    fn mark(&mut self, mark: Mark, nested: bool) {
+        if !nested {
+            self.marks.push(mark);
+        }
     }
 
     fn peek(&self, ahead: usize) -> Option<char> {
@@ -230,17 +267,18 @@ impl Reader {
         // ( ) subshells opened at this level, so their ) doesn't end a $( )
         let mut depth = 0;
         loop {
+            let before = self.i;
             let Some(c) = self.peek(0) else {
                 if end.is_some() || depth > 0 {
                     return Err(Unreadable);
                 }
-                p.end_segment(&mut self.segments, false, nested);
+                self.end_segment(&mut p, false, nested);
                 return Ok(());
             };
             match c {
                 c if Some(c) == end && depth == 0 => {
                     self.i += 1;
-                    p.end_segment(&mut self.segments, false, nested);
+                    self.end_segment(&mut p, false, nested);
                     return Ok(());
                 }
                 ' ' | '\t' => {
@@ -315,16 +353,35 @@ impl Reader {
                     } else {
                         1
                     };
-                    p.end_segment(&mut self.segments, !or, nested);
+                    let both = !or && self.i == before + 2;
+                    self.end_segment(&mut p, !or, nested);
+                    let mark = match (or, both) {
+                        (true, _) => Mark::Or,
+                        (_, true) => Mark::PipeBoth,
+                        _ => Mark::Pipe,
+                    };
+                    self.mark(mark, nested);
+                }
+                '&' if self.peek(1) == Some('&') => {
+                    self.i += 2;
+                    self.end_segment(&mut p, false, nested);
+                    self.mark(Mark::And, nested);
                 }
                 ';' | '&' | '\n' => {
                     self.i += 1;
-                    p.end_segment(&mut self.segments, false, nested);
+                    self.end_segment(&mut p, false, nested);
+                    let mark = match c {
+                        ';' => Mark::Semicolon,
+                        '&' => Mark::Background,
+                        _ => Mark::Newline,
+                    };
+                    self.mark(mark, nested);
                 }
                 '(' => {
                     self.i += 1;
                     depth += 1;
-                    p.end_segment(&mut self.segments, false, nested);
+                    self.end_segment(&mut p, false, nested);
+                    self.mark(Mark::Open(before), nested);
                 }
                 ')' => {
                     if depth == 0 {
@@ -332,12 +389,19 @@ impl Reader {
                     }
                     self.i += 1;
                     depth -= 1;
-                    p.end_segment(&mut self.segments, false, nested);
+                    self.end_segment(&mut p, false, nested);
+                    self.mark(Mark::Close(before), nested);
                 }
                 _ => {
                     self.i += 1;
                     p.push(c);
                 }
+            }
+            if p.in_word {
+                if p.at.is_empty() {
+                    p.at.start = before;
+                }
+                p.at.end = self.i;
             }
         }
     }
@@ -385,7 +449,7 @@ impl Reader {
 
 /// Commands that run the rest of their words as another command. Their own options vary (xargs -n 1, timeout 10,
 /// nice -n 5), so instead of parsing each one, every later word is tried as the start of the command
-const WRAPPERS: &[&str] = &[
+pub(super) const WRAPPERS: &[&str] = &[
     "command",
     "exec",
     "nohup",
@@ -402,11 +466,11 @@ const KEYWORDS: &[&str] = &[
     "{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until",
 ];
 /// Programs that run code fed to them on stdin
-const INTERPRETERS: &[&str] = &[
+pub(super) const INTERPRETERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node",
 ];
 /// Shells whose -c string is checked as a command of its own
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
+pub(super) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
 /// How deep bash -c "…" and eval "…" are followed
 const MAX_DEPTH: usize = 4;
 /// The depth passed when matching raw text: bash -c and eval aren't followed, their words are already in the text
@@ -417,7 +481,7 @@ fn bash_risk(command: &str, depth: usize) -> Option<&'static str> {
     if depth > MAX_DEPTH {
         return Some("runs deeply nested shell code");
     }
-    let Ok(segments) = Reader::read(command) else {
+    let Ok(Reader { segments, .. }) = Reader::read(command) else {
         return raw_risk(command);
     };
     segments_risk(segments, depth)
@@ -485,7 +549,7 @@ fn segment_risk(words: &[String], depth: usize) -> Option<&'static str> {
 }
 
 /// The program a segment runs, past assignments, keywords, wrappers and their options; for the download rule
-fn command_name(words: &[String]) -> Option<&str> {
+pub(super) fn command_name(words: &[String]) -> Option<&str> {
     let mut after_wrapper = false;
     for word in words {
         let skip = is_assignment(word)
@@ -504,7 +568,7 @@ fn command_name(words: &[String]) -> Option<&str> {
 }
 
 /// FOO=1 before a command
-fn is_assignment(word: &str) -> bool {
+pub(super) fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()
             && !name.starts_with(|c: char| c.is_ascii_digit())
@@ -513,7 +577,7 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// /bin/rm runs rm
-fn basename(word: &str) -> &str {
+pub(super) fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -529,7 +593,7 @@ fn has(args: &[String], word: &str) -> bool {
 }
 
 /// The first word that isn't an option
-fn first_plain(args: &[String]) -> Option<&str> {
+pub(super) fn first_plain(args: &[String]) -> Option<&str> {
     args.iter()
         .map(String::as_str)
         .find(|a| !a.starts_with('-'))
