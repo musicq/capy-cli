@@ -67,7 +67,7 @@ use crate::tasks::{TaskInfo, TaskState};
 use crate::thread::command::Live;
 use crate::thread::{ThreadId, ThreadStore};
 use approval::{ApprovalPrompt, Choice};
-use attention::{Attention, Now};
+use attention::{Attention, Channel, How, Now};
 use clipboard::Clipboard;
 use command_popup::CommandPopup;
 use commands::Item;
@@ -490,7 +490,7 @@ struct App {
     input: InputBox,
     /// The mouse pointer currently requested from the terminal; only re-sent when it changes
     pointer: Pointer,
-    /// The title of the window
+    /// The title of the window, and notifications
     attention: Attention,
     clipboard: Clipboard,
     /// The notification in the top right corner ("Copied")
@@ -871,11 +871,12 @@ impl App {
         } else {
             Updates::new(crate::update::Context::new(), runtime.handle())
         };
+        let channel = Channel::of(|name| std::env::var(name).ok());
         let mut app = App {
             messages: MessageList::default(),
             input: InputBox::default(),
             pointer: Pointer::default(),
-            attention: Attention::new(llm::REGISTRY.tui()),
+            attention: Attention::new(llm::REGISTRY.tui(), channel),
             clipboard: Clipboard::default(),
             toast: Toast::default(),
             exit: false,
@@ -944,7 +945,7 @@ impl App {
         self.update_header();
         let project = &self.client.snapshot.project_dir;
         let project = attention::project_name(project, self.home.as_deref());
-        self.attention.attached(project);
+        self.attention.attached(project, self.now(), Instant::now());
     }
 
     /// What the thread does, for somebody who isn't looking
@@ -956,9 +957,16 @@ impl App {
         }
     }
 
-    /// Bring the window's title up to date
+    /// What the terminal has to hear now: another title, or that the user is wanted
+    fn news(&mut self, at: Instant) -> String {
+        let now = self.now();
+        let approval = self.running.as_ref().and_then(|r| r.approval.as_ref());
+        let question = || approval.map_or_else(String::new, |a| a.prompt.question());
+        self.attention.follow(now, question, at)
+    }
+
     fn call_user(&mut self) -> io::Result<()> {
-        let said = self.attention.follow(self.now());
+        let said = self.news(Instant::now());
         if said.is_empty() {
             return Ok(());
         }
@@ -1236,6 +1244,8 @@ impl App {
                         Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
                         Event::Mouse(mouse) => self.on_mouse(mouse)?,
                         Event::Paste(text) => self.on_paste(text),
+                        Event::FocusGained => self.attention.front(true),
+                        Event::FocusLost => self.attention.front(false),
                         _ => {}
                     }
                     true
@@ -1283,6 +1293,7 @@ impl App {
             reconnecting,
             self.updates.next_wakeup(),
             self.splash.next_frame(),
+            self.attention.next(Instant::now()),
         ]
         .into_iter()
         .flatten()
@@ -2300,6 +2311,12 @@ impl App {
         self.link = LinkState::Down;
         if self.running.take().is_some() {
             self.turn.done(&mut self.messages);
+            // Somebody ended its process: that is known
+            let how = match &down {
+                Down::Stopped(_) => How::Cancelled,
+                Down::Failed(_) | Down::Gone => How::Failed,
+            };
+            self.attention.ended(how, Instant::now());
         }
         let what = match &down {
             Down::Stopped(_) => "The process running this thread has ended",
@@ -2432,6 +2449,14 @@ impl App {
                 changes,
                 ..
             } => {
+                let how = match outcome {
+                    Outcome::Completed => How::Done,
+                    Outcome::Cancelled => How::Cancelled,
+                    Outcome::Failed | Outcome::Interrupted => How::Failed,
+                };
+                if !replayed {
+                    self.attention.ended(how, Instant::now());
+                }
                 let compact = self.running.as_ref().is_some_and(|running| running.compact);
                 match outcome {
                     Outcome::Completed if compact => self.turn.done(messages),
@@ -2979,6 +3004,9 @@ fn usage_display_names(totals: &[(UsageModel, Usage)]) -> Vec<String> {
 #[cfg(test)]
 #[path = "ui/agent_tests.rs"]
 mod agent_tests;
+#[cfg(test)]
+#[path = "ui/attention_tests.rs"]
+mod attention_tests;
 #[cfg(test)]
 #[path = "ui/background_tests.rs"]
 mod background_tests;

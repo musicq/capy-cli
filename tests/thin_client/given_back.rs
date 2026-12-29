@@ -18,8 +18,8 @@ read line; fg > /dev/null; echo "[ended with $?]"
 read line; fg > /dev/null; echo "[ended with $?]"
 read line"#;
 
-/// Turned on while the TUI runs: the alternate screen, the mouse, paste
-const MODES: [&str; 5] = ["?1049", "?1000", "?1003", "?1006", "?2004"];
+/// Turned on while the TUI runs: the alternate screen, the mouse, focus, paste
+const MODES: [&str; 6] = ["?1049", "?1000", "?1003", "?1006", "?1004", "?2004"];
 
 /// A TUI under a shell
 struct Shell {

@@ -163,14 +163,29 @@ impl Default for CompactionConfig {
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TuiConfig {
+    /// When capy calls the user, with a notification or the bell. Default: "unfocused".
+    pub notify: Notify,
     /// Show in the title of the window or tab what the thread does. Default: true.
     pub title: bool,
 }
 
 impl Default for TuiConfig {
     fn default() -> Self {
-        Self { title: true }
+        Self {
+            notify: Notify::Unfocused,
+            title: true,
+        }
     }
+}
+
+/// `[tui] notify`
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    /// While the terminal says that its window or tab isn't in front
+    Unfocused,
+    Always,
+    Off,
 }
 
 impl Default for DaemonConfig {
@@ -528,6 +543,14 @@ impl Registry {
             let why = "off (`[daemon] enabled = false`)";
             facts.push(("Background processes", why.to_string()));
         }
+        let notify = match self.tui.notify {
+            Notify::Unfocused => None,
+            Notify::Always => {
+                Some("also while the window is in front (`[tui] notify = \"always\"`)")
+            }
+            Notify::Off => Some("off (`[tui] notify = \"off\"`)"),
+        };
+        facts.extend(notify.map(|notify| ("Notifications", notify.to_string())));
         if !self.tui.title {
             facts.push(("Window title", "off (`[tui] title = false`)".into()));
         }
@@ -1412,6 +1435,39 @@ pub(super) mod tests {
         fs::write(&path, "[daemon]\nenabled = 'no'\n").unwrap();
         let registry = Registry::load(Some(&path));
         assert!(registry.daemon().enabled && registry.warning.is_some());
+    }
+
+    #[test]
+    fn notifications_can_be_turned_off_or_be_there_always() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (text, notify, described) in [
+            ("", Notify::Unfocused, None),
+            ("[tui]\nnotify = 'unfocused'", Notify::Unfocused, None),
+            (
+                "[tui]\nnotify = 'always'",
+                Notify::Always,
+                Some("*Notifications*  also while the window is in front"),
+            ),
+            (
+                "[tui]\nnotify = 'off'",
+                Notify::Off,
+                Some("*Notifications*  off (`[tui] notify = \"off\"`)"),
+            ),
+        ] {
+            fs::write(&path, text).unwrap();
+            let registry = Registry::load(Some(&path));
+            assert_eq!(registry.warning, None);
+            assert_eq!(registry.tui().notify, notify);
+            let config = registry.describe();
+            assert_eq!(config.contains("*Notifications*"), described.is_some());
+            assert!(config.contains(described.unwrap_or_default()), "{config}");
+        }
+        fs::write(&path, "[tui]\nnotify = 'never'").unwrap();
+        let registry = Registry::load(Some(&path));
+        let problem = registry.problem().unwrap();
+        let says = r#"line 2: tui.notify has to be one of "unfocused", "always", "off""#;
+        assert!(problem.ends_with(says), "{problem}");
     }
 
     #[test]

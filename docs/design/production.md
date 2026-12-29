@@ -218,9 +218,21 @@ The numbers and the check are made once, at the end of the turn, and are in the 
 | A turn is over, after 10 seconds or more | `capy · api-server` | `api-server: done`, or `api-server: failed` |
 
 Only while the terminal says that its window or tab isn't in front (focus reports, mode 1004). One that doesn't say it
-counts as in front. The notification is OSC 9 where that is known to work (iTerm2, Ghostty, WezTerm, kitty) and a bell
-everywhere else, tmux included: that marks the tab. The state stands first because tabs cut off the end. The old title
-comes back when capy leaves.
+counts as in front; tmux says it only with `focus-events on`. The state stands first because tabs cut off the end. The old
+title comes back when capy leaves.
+
+The notification is OSC 9 where that is known to work: [iTerm2][osc9-iterm], [Ghostty][osc9-ghostty],
+[WezTerm][osc9-wezterm] and [kitty][osc9-kitty], known by `TERM` (`xterm-kitty`, `xterm-ghostty`, the only one that ssh
+passes on), else by `TERM_PROGRAM`, else by `KITTY_WINDOW_ID` or `WEZTERM_PANE`. Everywhere else it is a bell, also in tmux,
+screen and Zellij: that marks the tab. Codex has [the same list][osc9-codex] and Warp, whose own documentation doesn't say
+it. A text that starts with a number and a semicolon is something else in iTerm2, Ghostty and kitty: `4;` is a progress
+bar. So the text of a project whose name starts with a digit begins with `capy · `.
+
+A question is told at once, with the first line of what the panel asks, 100 characters at most. The end of a turn is
+told a second later, if no other turn has started by then: a message that waited, or the report of a task. Turns that
+follow each other like that count as one, from the start of the first. The length is what decides, not whether somebody
+was away all the time: 10 seconds are easier to explain. Nothing is told of a turn that the user cancelled, nor of what happened before this window
+was attached: a question that was open already is only in the title.
 
 ```toml
 [tui]
@@ -230,8 +242,8 @@ title = true
 
 The old title is kept on the terminal's own stack (`CSI 22;2t`, `CSI 23;2t`), as [Vim][vim-title] does. Codex empties the
 title instead. A few terminals read these two and have no stack, WezTerm for one, and there the last title stays until
-the shell sets another. So the last one is the folder's name, which is never wrong, like Vim's `titleold`. The project's name
-is that of its folder, for a git repository its top one, and `~` for the home folder.
+the shell sets another. So the last one is the folder's name, which is never wrong, like Vim's `titleold`. The project's
+name is that of its folder, for a git repository its top one, and `~` for the home folder.
 
 Control characters are taken out of everything that goes into these sequences: a branch or a command can contain some.
 So are the characters that turn the direction of writing around.
@@ -301,5 +313,10 @@ newcomer needs to work on capy itself.
 
 [amp-keys]: https://ampcode.com/docs/cli/keybindings
 [cargo-unused]: https://doc.rust-lang.org/nightly/nightly-rustc/src/cargo/util/toml/mod.rs.html
+[osc9-iterm]: https://iterm2.com/documentation-escape-codes.html
+[osc9-ghostty]: https://ghostty.org/docs/vt/osc/9
+[osc9-wezterm]: https://wezterm.org/escape-sequences.html
+[osc9-kitty]: https://sw.kovidgoyal.net/kitty/desktop-notifications/
+[osc9-codex]: https://github.com/openai/codex/blob/main/codex-rs/tui/src/terminal_capabilities.rs
 [vim-title]: https://vimhelp.org/term.txt.html#t_ST
 [rustsec]: https://rustsec.org/

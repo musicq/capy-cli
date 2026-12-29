@@ -154,6 +154,12 @@ impl ApprovalPrompt {
         }
     }
 
+    /// What is asked, for a notification: the panel's first line. A command says by itself that it is one
+    pub fn question(&self) -> String {
+        let title = self.title.strip_prefix("bash  ").unwrap_or(&self.title);
+        format!("{}{title}", self.verb)
+    }
+
     /// Keys. Returns Some(choice) when a choice is made.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Choice> {
         let last = self.options.len() - 1;

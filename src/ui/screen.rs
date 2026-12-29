@@ -13,8 +13,9 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::queue;
 use ratatui::crossterm::style::ResetColor;
@@ -148,6 +149,8 @@ fn turn_on(out: &mut impl Write, keyboard: bool, title: bool) -> io::Result<()> 
     // Have the terminal send mouse events (including the wheel) to us instead of handling them itself.
     // Side effect: the terminal's native drag selection is taken over; in Zed hold Shift while dragging to select text
     queue!(out, EnableMouseCapture)?;
+    // The terminal says when its window or tab comes to the front and when it leaves it (attention.rs)
+    queue!(out, EnableFocusChange)?;
     // Without this, pasted text arrives as plain key presses, and newlines in it would send like Enter.
     // With bracketed paste on, the terminal wraps the whole paste in a pair of markers and crossterm gets one
     // Event::Paste(the whole text)
@@ -165,7 +168,12 @@ fn turn_off(out: &mut impl Write, keyboard: bool, title: bool) -> io::Result<()>
         let name = attention::project_name(&dir, super::home_dir().as_deref());
         write!(out, "{}\x1b[23;2t", attention::set_title(&name))?;
     }
-    queue!(out, DisableBracketedPaste, DisableMouseCapture)?;
+    queue!(
+        out,
+        DisableBracketedPaste,
+        DisableFocusChange,
+        DisableMouseCapture
+    )?;
     // The alternate screen has flags of its own, so this comes before leaving it
     if keyboard {
         queue!(out, PopKeyboardEnhancementFlags)?;

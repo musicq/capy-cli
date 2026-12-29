@@ -468,7 +468,7 @@ Leave `[compaction]` and `context_window` out of the file if you also use a capy
 from before this: it doesn't know them and ignores the whole file then.
 Such a capy also sends the whole conversation of a compacted thread again.
 
-## Window title
+## Title and notifications
 
 While Capy runs, the title of the window or tab says what the thread does:
 `capy · api-server` when nothing runs, `working · api-server` during a reply, and
@@ -476,10 +476,24 @@ While Capy runs, the title of the window or tab says what the thread does:
 project's folder. Your old title comes back when Capy ends; a terminal that can't
 bring it back shows the folder's name until your shell sets another one.
 
+While you are in another window or tab, Capy calls you when it asks something, and
+when a reply is over that took 10 seconds or more: `api-server needs you: git push
+origin main`, `api-server: done`, `api-server: failed`. It doesn't for a reply that
+you cancelled, nor between replies that follow each other.
+
+iTerm2, Ghostty, WezTerm and kitty show this as a notification of the system, if
+you allow it there. Every other terminal gets the bell, which most of them turn
+into a mark on the tab.
+
 ```toml
 [tui]
-title = true    # false: capy leaves the title alone
+notify = "unfocused"   # "always": also while the window is in front; "off": never
+title = true           # false: capy leaves the title alone
 ```
+
+Your terminal has to say whether its window is in front. One that doesn't counts as
+in front, so there is nothing until you set `"always"`. tmux says it only with
+`set -g focus-events on` in `~/.tmux.conf`; in tmux it is always the bell.
 
 ## Background processes
 
