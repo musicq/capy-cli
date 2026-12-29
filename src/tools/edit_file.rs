@@ -3,8 +3,10 @@
 //! It matches exact text rather than line numbers: line numbers shift as edits happen, while text
 //! that no longer matches fails loudly instead of editing the wrong place. Every edit in a call is
 //! matched against the original file and applied all-or-nothing, so a broken edit never leaves a
-//! half-edited file behind.
+//! half-edited file behind. Only line ends are not compared: a model writes `\n` and doesn't see that a file has `\r\n`,
+//! which the edited lines then get too.
 
+use std::borrow::Cow;
 use std::io::ErrorKind;
 
 use anyhow::{anyhow, bail};
@@ -102,7 +104,64 @@ struct Span<'a> {
     edit_index: usize,
     start: usize,
     end: usize,
-    new_string: &'a str,
+    new_string: Cow<'a, str>,
+}
+
+/// The file with `\n` at every line's end, as a model writes text: it doesn't see that the file has `\r\n`
+struct Flat<'a> {
+    text: Cow<'a, str>,
+    /// Where a `\r` was left out: positions in `text`, ascending
+    returns: Vec<usize>,
+}
+
+impl<'a> Flat<'a> {
+    fn new(original: &'a str) -> Self {
+        let mut returns = Vec::new();
+        let mut parts = original.split("\r\n");
+        let mut text = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            returns.push(text.len());
+            text.push('\n');
+            text.push_str(part);
+        }
+        let text = match returns.is_empty() {
+            true => Cow::Borrowed(original),
+            false => Cow::Owned(text),
+        };
+        Self { text, returns }
+    }
+
+    /// The same place in the file. That of a line's end is before its `\r`
+    fn in_file(&self, position: usize) -> usize {
+        position + self.returns.partition_point(|&r| r < position)
+    }
+}
+
+/// `new` with the line ends that `original` has at `start..end`, which it replaces: the first line gets the end of the
+/// first line there, and so on. A file whose lines end in both ways stays as it is around the edit
+fn with_line_ends_of<'a>(original: &str, start: usize, end: usize, new: &'a str) -> Cow<'a, str> {
+    if !new.contains('\n') || !original.contains("\r\n") {
+        return Cow::Borrowed(new);
+    }
+    let end_at = |newline: usize| match original[..newline].ends_with('\r') {
+        true => "\r\n",
+        false => "\n",
+    };
+    // Within one line: as that line ends, and the last one of a file like the one before
+    let nearest = original[end..].find('\n').map(|n| end + n);
+    let nearest = nearest.or_else(|| original[..start].rfind('\n'));
+    let mut line_end = nearest.map_or("\n", end_at);
+    let mut replaced = original[start..end].match_indices('\n');
+    let mut parts = new.split('\n');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        if let Some((newline, _)) = replaced.next() {
+            line_end = end_at(start + newline);
+        }
+        out.push_str(line_end);
+        out.push_str(part);
+    }
+    Cow::Owned(out)
 }
 
 #[derive(Debug)]
@@ -199,6 +258,7 @@ fn apply_edits(original: &str, edits: &[Edit], path: &str) -> anyhow::Result<Edi
 
     let mut errors = Vec::new();
     let mut spans = Vec::new();
+    let flat = Flat::new(original);
 
     for (i, edit) in edits.iter().enumerate() {
         let prefix = edit_prefix(i, edits.len());
@@ -213,14 +273,15 @@ fn apply_edits(original: &str, edits: &[Edit], path: &str) -> anyhow::Result<Edi
             continue;
         }
 
-        let matches: Vec<(usize, &str)> = original.match_indices(&edit.old_string).collect();
+        // Who writes a `\r` means it: to change a file's line ends, for example
+        let is_literal = edit.old_string.contains('\r') || edit.new_string.contains('\r');
+        let text = if is_literal { original } else { &flat.text };
+        let matches: Vec<(usize, &str)> = text.match_indices(&edit.old_string).collect();
         if matches.is_empty() {
-            errors.push(not_found_error(&prefix, original, &edit.old_string, path));
+            errors.push(not_found_error(&prefix, &flat.text, &edit.old_string, path));
         } else if matches.len() > 1 && !edit.replace_all {
-            let mut lines: Vec<usize> = matches
-                .iter()
-                .map(|(pos, _)| line_of(original, *pos))
-                .collect();
+            let mut lines: Vec<usize> =
+                matches.iter().map(|(pos, _)| line_of(text, *pos)).collect();
             // `match_indices` yields matches in ascending byte order, so `lines` is already sorted.
             lines.dedup();
             let line_word = if lines.len() == 1 { "line" } else { "lines" };
@@ -232,11 +293,20 @@ fn apply_edits(original: &str, edits: &[Edit], path: &str) -> anyhow::Result<Edi
             ));
         } else {
             for (pos, matched) in matches {
+                let end = pos + matched.len();
+                let (start, end, new_string) = match is_literal {
+                    true => (pos, end, Cow::Borrowed(edit.new_string.as_str())),
+                    false => {
+                        let (start, end) = (flat.in_file(pos), flat.in_file(end));
+                        let new = with_line_ends_of(original, start, end, &edit.new_string);
+                        (start, end, new)
+                    }
+                };
                 spans.push(Span {
                     edit_index: i,
-                    start: pos,
-                    end: pos + matched.len(),
-                    new_string: &edit.new_string,
+                    start,
+                    end,
+                    new_string,
                 });
             }
         }
@@ -286,12 +356,12 @@ fn apply_edits(original: &str, edits: &[Edit], path: &str) -> anyhow::Result<Edi
         let inner = span
             .new_string
             .strip_suffix('\n')
-            .unwrap_or(span.new_string);
+            .unwrap_or(&span.new_string);
         let end_line = start_line + count_newlines(inner);
         push_merged_range(&mut changed_lines, (start_line, end_line));
 
-        new_content.push_str(span.new_string);
-        current_line += count_newlines(span.new_string);
+        new_content.push_str(&span.new_string);
+        current_line += count_newlines(&span.new_string);
         cursor = span.end;
     }
     new_content.push_str(&original[cursor..]);
@@ -332,7 +402,8 @@ fn format_errors(path: &str, errors: &[String]) -> anyhow::Error {
     anyhow!(out)
 }
 
-/// Only runs on the error path: checks the most common ways an LLM's `old_string` misses the file.
+/// Only runs on the error path: checks the most common ways an LLM's `old_string` misses the file. `original` has `\n` at
+/// every line's end.
 fn not_found_error(prefix: &str, original: &str, old: &str, path: &str) -> String {
     if original.is_empty() {
         return format!(
@@ -343,7 +414,7 @@ fn not_found_error(prefix: &str, original: &str, old: &str, path: &str) -> Strin
     if let Some((sample, stripped)) = detect_line_number_prefixes(old) {
         let shown = sample.replace('\t', r"\t");
         if !stripped.is_empty()
-            && let Some(pos) = original.find(&stripped)
+            && let Some(pos) = original.find(&*Flat::new(&stripped).text)
         {
             let line = line_of(original, pos);
             return format!(
@@ -359,10 +430,11 @@ fn not_found_error(prefix: &str, original: &str, old: &str, path: &str) -> Strin
     }
 
     match find_trimmed_line_match(original, old) {
-        Some(NearMiss::CrlfFile) => {
+        Some(NearMiss::LineEnds { start, end }) => {
+            let loc = format_line_span(start, end);
             return format!(
-                "{prefix}old_string was not found in {path}. Hint: {path} uses CRLF (\\r\\n) \
-                 line endings, which edit_file does not support yet. Use write_file to rewrite the file."
+                "{prefix}old_string was not found in {path}. Hint: it matches at {loc} except for the \
+                 line ends. Write \\n in old_string and new_string: edit_file keeps the file's own line ends."
             );
         }
         Some(NearMiss::TrailingNewline { start, end }) => {
@@ -396,7 +468,11 @@ fn not_found_error(prefix: &str, original: &str, old: &str, path: &str) -> Strin
 }
 
 enum NearMiss {
-    CrlfFile,
+    /// Only possible with a `\r` in `old_string`
+    LineEnds {
+        start: usize,
+        end: usize,
+    },
     TrailingNewline {
         start: usize,
         end: usize,
@@ -441,7 +517,7 @@ fn split_line_number_prefix(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Slide a trimmed-line window over `original` to spot indentation, trailing-newline, or CRLF
+/// Slide a trimmed-line window over `original` to spot indentation, trailing-newline, or line-end
 /// mismatches. `str::lines()` strips `\r\n` (and ignores a trailing newline difference at EOF), so
 /// when every line in a matching window is identical modulo a trailing `\r`, report the line-ending
 /// cause instead of a misleading indentation hint.
@@ -468,8 +544,8 @@ fn find_trimmed_line_match(original: &str, old: &str) -> Option<NearMiss> {
                 orig.strip_suffix('\r').unwrap_or(orig) != want.strip_suffix('\r').unwrap_or(want)
             });
             let Some(diff_offset) = diff_offset else {
-                if original.contains("\r\n") {
-                    return Some(NearMiss::CrlfFile);
+                if old.contains('\r') {
+                    return Some(NearMiss::LineEnds { start, end });
                 }
                 if old.ends_with('\n') && !original.ends_with('\n') {
                     return Some(NearMiss::TrailingNewline { start, end });
@@ -1031,22 +1107,14 @@ mod tests {
              Match tabs, spaces, and indentation exactly."
         );
 
-        // CRLF file: report CRLF instead of a misleading indentation hint (including trailing \r)
-        let err = apply_edits("a\r\nb\r\n", &[edit("a\nb", "a\nB")], "win.txt")
+        // A `\r` is meant as it is written, and this file has none
+        let err = apply_edits("a\nb\n", &[edit("a\r\nb", "a\r\nB")], "unix.txt")
             .unwrap_err()
             .to_string();
         assert_eq!(
             err,
-            "old_string was not found in win.txt. Hint: win.txt uses CRLF (\\r\\n) \
-             line endings, which edit_file does not support yet. Use write_file to rewrite the file."
-        );
-        let err = apply_edits("a\r\nb\r", &[edit("a\nb", "a\nB")], "win.txt")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            err,
-            "old_string was not found in win.txt. Hint: win.txt uses CRLF (\\r\\n) \
-             line endings, which edit_file does not support yet. Use write_file to rewrite the file."
+            "old_string was not found in unix.txt. Hint: it matches at lines 1-2 except for the \
+             line ends. Write \\n in old_string and new_string: edit_file keeps the file's own line ends."
         );
 
         // Trailing newline mismatch at EOF: report that directly instead of an indentation hint
@@ -1058,6 +1126,60 @@ mod tests {
             "old_string was not found in eof.txt. Hint: old_string matches at lines 1-2 \
              and differs from eof.txt only in a trailing newline at the end of the file. \
              Remove the trailing newline from old_string."
+        );
+    }
+
+    #[test]
+    fn a_file_keeps_its_own_line_ends() {
+        let edited = |file: &str, edits: &[Edit]| apply_edits(file, edits, "f").unwrap();
+        for (file, old, new, after) in [
+            // Several lines, more than before, fewer, and none
+            ("a\r\nb\r\nc\r\n", "a\nb", "A\nx\nB", "A\r\nx\r\nB\r\nc\r\n"),
+            ("a\r\nb\r\nc\r\n", "a\nb\n", "ab\n", "ab\r\nc\r\n"),
+            ("a\r\nb\r\nc\r\n", "\nb", "", "a\r\nc\r\n"),
+            // One line becomes two, also the last one, which has no end
+            ("a\r\nb\r\n", "a", "a\nx", "a\r\nx\r\nb\r\n"),
+            ("a\r\nb", "b", "b\nx\n", "a\r\nb\r\nx\r\n"),
+            // Two lines become one, without a `\r` that stays
+            ("a\r\nb\r\n", "\n", " ", "a b "),
+            // Both ways in one file: as it is where the edit is
+            ("a\r\nb\nc\nd\r\n", "b\nc", "b\nx\nc", "a\r\nb\nx\nc\nd\r\n"),
+            ("a\nb\r\nc\r\nd\n", "b\nc", "B\nC", "a\nB\r\nC\r\nd\n"),
+            ("a\r\nb\nc\r\n", "a\nb\nc", "A\nB\nC", "A\r\nB\nC\r\n"),
+            ("a\nb\r\n", "b", "b\nc", "a\nb\r\nc\r\n"),
+            // Everything else stays byte for byte: a BOM, a `\r` that ends no line
+            (
+                "\u{feff}a\r\nb\rc\r\r\n",
+                "a\nb",
+                "A\nB",
+                "\u{feff}A\r\nB\rc\r\r\n",
+            ),
+            // Text of several bytes
+            ("é\r\n漢\r\n😀", "漢\n😀", "漢\n字", "é\r\n漢\r\n字"),
+            // Who writes a `\r` gets what is written
+            ("a\r\nb\r\n", "a\r\n", "a\n", "a\nb\r\n"),
+            ("a\nb\n", "a\n", "a\r\n", "a\r\nb\n"),
+        ] {
+            let all = [edit_all(old, new)];
+            assert_eq!(edited(file, &all).new_content, after, "{old:?} in {file:?}");
+        }
+        // Several edits, and the lines that changed
+        let edits = [edit("d\ne", "D"), edit("a\nb", "a\nx\nb")];
+        let out = edited("a\r\nb\r\nc\r\nd\r\ne\r\n", &edits);
+        assert_eq!(out.new_content, "a\r\nx\r\nb\r\nc\r\nD\r\n");
+        assert_eq!(out.changed_lines, [(1, 3), (5, 5)]);
+        // The same text with different line ends is there twice
+        let error = apply_edits("a\r\nb\r\na\nb\n", &[edit("a\nb", "x")], "f").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("matches 2 times in f (lines 1, 3)")
+        );
+        // The end of the file is still no line's end
+        let error = apply_edits("a\r\nb", &[edit("a\nb\n", "x\n")], "f").unwrap_err();
+        assert!(
+            error.to_string().contains("only in a trailing newline"),
+            "{error}"
         );
     }
 

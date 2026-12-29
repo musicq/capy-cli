@@ -351,7 +351,8 @@ did. Only between turns. No request is made.
 
 ## 12. Small faults
 
-- `edit_file` finds several lines in a file with CRLF, and writes the file's own line ends.
+- `edit_file` finds several lines in a file with CRLF, and writes the file's own line ends. In a file with both, the
+  lines that are replaced decide. A `\r` that the model writes is taken as it is: that is how it can change line ends.
 - `529 <unknown status code>` loses the second part.
 - Tests in `src/ui/history.rs` leave folders behind.
 
