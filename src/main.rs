@@ -8,6 +8,7 @@ mod config_file;
 mod daemon;
 mod doctor;
 mod exec;
+mod group;
 mod headless;
 mod info;
 mod llm;

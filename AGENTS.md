@@ -37,7 +37,7 @@ env -i PATH="$PATH" TERM="$TERM" HOME="$(mktemp -d)" CAPY_NO_UPDATE=1 CAPY_TEST_
 | `src/daemon/`, `src/client.rs`, `src/proto.rs` | Background processes, their clients, and the protocol between them |
 | `src/ui/` | The terminal interface; colours only from `theme.rs` |
 | `src/headless.rs` | `capy -p` |
-| `src/shell.rs`, `src/tasks.rs`, `src/start.rs` | Commands, background tasks, and starting any program |
+| `src/shell.rs`, `src/tasks.rs`, `src/start.rs`, `src/group.rs` | Commands, background tasks, starting any program, and killing it |
 | `src/update/`, `install.sh`, `examples/release_manifest.rs` | Updates and signed releases |
 | `tests/` | The real binary, with made-up homes |
 | `docs/design/` | Why it is as it is. When the code goes another way, change the text in the same commit |

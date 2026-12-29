@@ -32,12 +32,12 @@ use rmcp::service::{Peer, RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientHandler, ServiceExt};
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Map, Value};
 use tokio::io::AsyncBufReadExt;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
+use crate::group;
 use crate::info::{BREAK, code};
 use crate::llm::{ToolCall, ToolResult, ToolSpec};
 pub use config::{Approval, ServerConfig, Transport};
@@ -184,11 +184,10 @@ pub async fn shutdown() {
     global().shutdown().await
 }
 
-/// Kill the stdio servers without waiting for anything: for a process that has to end now
+/// Kill the stdio servers without giving them time: for a process that has to end now
 pub fn kill_all() {
-    for server in &global().servers {
-        kill_group(*lock(&server.pid));
-    }
+    let servers = global().servers.iter();
+    kill_groups(servers.filter_map(|server| *lock(&server.pid)));
 }
 
 /// Connect the servers again after `shutdown`, for a restart that didn't happen
@@ -495,7 +494,7 @@ impl Mcp {
                     let closed = service.close_with_timeout(SHUTDOWN_GRACE).await;
                     let mut pid = lock(&server.pid);
                     if !matches!(closed, Ok(Some(_))) {
-                        kill_group(*pid);
+                        kill_groups(*pid);
                     }
                     // Another process can get the id of one that is gone
                     *pid = None;
@@ -785,11 +784,14 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// Last resort when a server won't stop: kill its whole process group
-fn kill_group(pid: Option<u32>) {
-    if let Some(group) = pid.and_then(|pid| Pid::from_raw(pid.try_into().ok()?)) {
-        let _ = kill_process_group(group, Signal::KILL);
+/// Last resort when servers won't stop: kill their whole process groups. rmcp may have waited for one meanwhile. Then
+/// that one gets no second signal
+fn kill_groups(pids: impl IntoIterator<Item = u32>) {
+    let groups: Vec<_> = pids.into_iter().filter_map(group::of).collect();
+    for &group in &groups {
+        group::kill(group);
     }
+    group::kill_rest_within(&groups, group::REST);
 }
 
 #[cfg(test)]

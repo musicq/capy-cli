@@ -132,14 +132,7 @@ pub fn run_within(mut command: Command, limit: Duration) -> Result<String, Strin
         }
     };
     let Some(status) = status else {
-        let group = i32::try_from(child.id())
-            .ok()
-            .and_then(rustix::process::Pid::from_raw);
-        if let Some(group) = group {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        crate::group::end(&mut child);
         return Err("doesn't answer".into());
     };
     let text = String::from_utf8_lossy(&text.unwrap_or_default()).into_owned();

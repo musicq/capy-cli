@@ -15,8 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process_group};
-
 /// The longest that reading one content may take
 const READ: Duration = super::recorder::patience(10);
 
@@ -386,12 +384,9 @@ struct Running(Child);
 impl Drop for Running {
     fn drop(&mut self) {
         // Not waited for yet, so the number is still its own
-        if matches!(self.0.try_wait(), Ok(None))
-            && let Some(group) = Pid::from_raw(self.0.id() as i32)
-        {
-            let _ = kill_process_group(group, Signal::KILL);
+        if matches!(self.0.try_wait(), Ok(None)) {
+            crate::group::end(&mut self.0);
         }
-        let _ = self.0.wait();
     }
 }
 

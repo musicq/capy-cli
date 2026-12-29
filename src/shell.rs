@@ -8,7 +8,8 @@
 //! the server does, but `nohup server > log &` leaves it to itself.
 //!
 //! A background task is asked to stop first ([`Shell::stop_gently`]), so that a conversion can finish its file, and
-//! killed when it doesn't.
+//! killed when it doesn't. What is killed gets a second signal once bash has exited ([`group`]). A command that ends by
+//! itself gets none: what it left in the background stays.
 //!
 //! The group only ever gets a signal while bash hasn't been waited for. Until then the kernel gives its pid, which is
 //! the group's id, to nobody else, so a signal can't hit a stranger.
@@ -42,7 +43,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 use crate::sandbox::{Plan, hooks, notes};
-use crate::tools;
+use crate::{group, tools};
 
 /// How much of the output is kept in memory: enough for the 30,000 characters a tool result may have
 const TAIL_BYTES: usize = 128 * 1024;
@@ -147,9 +148,15 @@ static ALL: Mutex<Vec<Weak<Shell>>> = Mutex::new(Vec::new());
 /// Kill them all, and start no other: for a process that exits without taking its time
 pub fn stop_all() {
     let all = lock(&ALL);
-    for shell in all.iter().filter_map(Weak::upgrade) {
+    let shells: Vec<_> = all.iter().filter_map(Weak::upgrade).collect();
+    for shell in &shells {
         shell.stop();
     }
+    // Nobody else waits for them while these are locked
+    let children: Vec<_> = shells.iter().map(|shell| lock(&shell.child)).collect();
+    let groups = children.iter().filter_map(|child| leader(child.as_ref()?));
+    group::kill_rest_within(&groups.collect::<Vec<_>>(), group::REST);
+    drop(children);
     // It stays locked. A turn that still goes on would start its next command
     std::mem::forget(all);
 }
@@ -298,7 +305,7 @@ impl Shell {
 
     fn is_kept_from_terminal(&self) -> bool {
         let child = lock(&self.child);
-        let Some(pid) = child.as_ref().and_then(group) else {
+        let Some(pid) = child.as_ref().and_then(leader) else {
             return false;
         };
         let look = WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
@@ -335,15 +342,23 @@ impl Shell {
     }
 
     /// Polled under the lock, so that nobody sends the group a signal once its id is free. None: not yet, some of it
-    /// is still stopping
+    /// is still stopping, or bash itself after it was killed
     async fn reap(&self) -> Option<Exit> {
         poll_fn(|cx| {
             let mut child = lock(&self.child);
             let Some(running) = child.as_mut() else {
                 return Poll::Ready(Some(Exit::Signal));
             };
-            if *self.stop.borrow() == Stop::Asked && group(running).is_some_and(is_alive) {
-                return Poll::Ready(None);
+            let stop = *self.stop.borrow();
+            match leader(running) {
+                Some(group) if stop == Stop::Asked && is_alive(group) => return Poll::Ready(None),
+                Some(group) if stop == Stop::Killed => match group::has_exited(group) {
+                    // Not `wait` below: it would free the id as soon as bash exits
+                    Ok(false) => return Poll::Ready(None),
+                    Ok(true) => group::kill(group),
+                    Err(_) => {}
+                },
+                _ => {}
             }
             // The child itself remembers who waits for it, so a new future for every poll is fine
             let Poll::Ready(status) = pin!(running.wait()).as_mut().poll(cx) else {
@@ -389,20 +404,29 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        // tokio waits for the child then
         self.stop();
+        let Some(child) = lock(&self.child).take() else {
+            return;
+        };
+        // Whoever drops it can't wait. If there is no thread for it, tokio still waits for the child
+        let rest = move || {
+            if let Some(group) = leader(&child) {
+                group::kill_rest(group);
+            }
+        };
+        let _ = std::thread::Builder::new()
+            .name("stopped".into())
+            .spawn(rest);
     }
 }
 
-/// The command's process group
-fn group(child: &Child) -> Option<Pid> {
-    child
-        .id()
-        .and_then(|pid| Pid::from_raw(pid.try_into().ok()?))
+/// The command's bash, whose id is that of the group too. None: it has been waited for
+fn leader(child: &Child) -> Option<Pid> {
+    group::of(child.id()?)
 }
 
 fn send(child: Option<&Child>, signal: Signal) {
-    if let Some(group) = child.and_then(group) {
+    if let Some(group) = child.and_then(leader) {
         // Fails when all of it has exited already
         let _ = kill_process_group(group, signal);
     }
@@ -743,6 +767,19 @@ pub mod tests {
             eventually(shape, || !is_running(&sleep));
             assert_eq!(shell.output().text(10), "go\n");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_being_started_when_it_was_killed_assert_killed_too() {
+        // Nobody waits for the command yet, so its group is still there. For one that is dropped there is no such test:
+        // nothing can come in between its two signals
+        let (shell, pipe) = Shell::spawn("sleep 1000; true", Path::new(".")).unwrap();
+        let bash = leader(lock(&shell.child).as_ref().unwrap()).unwrap();
+        assert!(shell.stop());
+        let late = group::tests::Late::join(bash);
+        assert_eq!(shell.run(pipe).await, Exit::Signal);
+        late.assert_killed();
+        assert!(!shell.stop());
     }
 
     #[tokio::test(flavor = "multi_thread")]
