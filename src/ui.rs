@@ -14,6 +14,7 @@ mod pointer;
 mod restart;
 mod retry;
 mod sandbox;
+mod screen;
 mod tasks;
 mod terminal;
 mod theme;
@@ -31,19 +32,15 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ratatui::Frame;
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEvent,
-    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{
-    BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement,
-};
+use ratatui::crossterm::queue;
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
-use ratatui::{DefaultTerminal, Frame};
 use unicode_width::UnicodeWidthStr;
 
 use crate::attachment::{self, Attachment};
@@ -249,6 +246,12 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
             ),
         );
     }
+    // A panic's message is for the terminal as it was
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        screen::give_back();
+        print(panic);
+    }));
     let result = loop {
         let result = in_terminal(&mut app);
         if result.is_err() || !app.is_restarting() {
@@ -273,36 +276,9 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
 
 /// Take over the terminal, run the App until it exits, and give the terminal back
 fn in_terminal(app: &mut App) -> io::Result<()> {
-    ratatui::run(|terminal| {
-        // In normal mode the terminal sends the same byte for Enter and Shift+Enter, so the program can't tell them apart.
-        // Terminals that support the kitty keyboard protocol (kitty, Ghostty, WezTerm, recent iTerm2...) can turn on
-        // "disambiguate" mode, so Shift+Enter carries SHIFT. It must be turned off before exiting, to restore the terminal
-        let enhanced = supports_keyboard_enhancement().unwrap_or(false);
-        if enhanced {
-            execute!(
-                io::stdout(),
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )?;
-        }
-        // Have the terminal send mouse events (including the wheel) to us instead of handling them itself.
-        // Side effect: the terminal's native drag selection is taken over; in Zed hold Shift while dragging to select text
-        execute!(io::stdout(), EnableMouseCapture)?;
-        // Without this, pasted text arrives as plain key presses, and newlines in it would send like Enter.
-        // With bracketed paste on, the terminal wraps the whole paste in a pair of markers and crossterm gets one
-        // Event::Paste(the whole text)
-        execute!(io::stdout(), EnableBracketedPaste)?;
-
-        let result = app.run(terminal);
-
-        // Hand the pointer shape back to the terminal too
-        Pointer::Reset.apply()?;
-        execute!(io::stdout(), DisableBracketedPaste)?;
-        execute!(io::stdout(), DisableMouseCapture)?;
-        if enhanced {
-            execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
-        }
-        result
-    })
+    let result = screen::take().and_then(|mut terminal| app.run(&mut terminal));
+    screen::give_back();
+    result
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -1044,7 +1020,7 @@ impl App {
         Ok(())
     }
 
-    fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+    fn run(&mut self, terminal: &mut screen::Terminal) -> io::Result<()> {
         let mut events = TerminalEvents::start(self.runtime.handle());
         let result = self.run_loop(terminal, &mut events);
         // Before the terminal is given back: the reader must not take what is typed after this
@@ -1057,7 +1033,7 @@ impl App {
     /// is due
     fn run_loop(
         &mut self,
-        terminal: &mut DefaultTerminal,
+        terminal: &mut screen::Terminal,
         events: &mut TerminalEvents,
     ) -> io::Result<()> {
         // Whether to redraw this round. Every draw makes ratatui show and move the cursor again, so don't draw when
@@ -2638,10 +2614,11 @@ impl App {
 /// After the start marker the terminal holds off refreshing the screen until the end marker, then shows the whole frame at once.
 /// Without it the terminal may refresh halfway through a frame, with the cursor still where the message area was being written, so it jumps and flickers.
 /// Terminals that don't support it ignore both sequences
-fn draw(terminal: &mut DefaultTerminal, render: impl FnOnce(&mut Frame)) -> io::Result<()> {
-    execute!(io::stdout(), BeginSynchronizedUpdate)?;
+fn draw(terminal: &mut screen::Terminal, render: impl FnOnce(&mut Frame)) -> io::Result<()> {
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
     let result = terminal.draw(render).map(|_| ());
-    execute!(io::stdout(), EndSynchronizedUpdate)?;
+    queue!(terminal.backend_mut(), EndSynchronizedUpdate)?;
+    io::Write::flush(terminal.backend_mut())?;
     result
 }
 

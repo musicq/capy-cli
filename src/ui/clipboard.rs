@@ -10,6 +10,8 @@ use std::io::{self, Write};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
+use super::screen::Out;
+
 #[derive(Default)]
 pub struct Clipboard {
     /// Created on the first copy and kept afterwards: on Linux the clipboard content belongs to the program that created it,
@@ -49,7 +51,7 @@ impl Clipboard {
 
 /// OSC 52 format: ESC ] 52 ; c ; <base64-encoded text> BEL. c means the system clipboard
 fn copy_osc52(text: &str) -> io::Result<()> {
-    let mut out = io::stdout();
+    let mut out = Out::default();
     write!(out, "\x1b]52;c;{}\x07", STANDARD.encode(text))?;
     out.flush()
 }

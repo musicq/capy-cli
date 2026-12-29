@@ -3,6 +3,8 @@
 
 use std::io::{self, Write};
 
+use super::screen::Out;
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Pointer {
     /// Unspecified, leave it to the terminal (sends an empty OSC 22)
@@ -30,10 +32,15 @@ impl Pointer {
         }
     }
 
-    /// Write the escape sequence that switches the pointer: ESC ] 22 ; name ESC \
+    /// Switch the pointer
     pub fn apply(self) -> io::Result<()> {
-        let mut out = io::stdout();
-        write!(out, "\x1b]22;{}\x1b\\", self.css_name())?;
+        let mut out = Out::default();
+        self.write(&mut out)?;
         out.flush()
+    }
+
+    /// Write the escape sequence that switches it: ESC ] 22 ; name ESC \
+    pub fn write(self, out: &mut impl Write) -> io::Result<()> {
+        write!(out, "\x1b]22;{}\x1b\\", self.css_name())
     }
 }

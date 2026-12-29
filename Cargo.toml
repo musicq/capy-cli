@@ -54,7 +54,8 @@ uuid = { version = "1.29.3", features = ["v7", "serde"] }
 # execv for a daemon that becomes its next version (daemon/upgrade.rs). rmcp has it anyway
 # and the account's home folder (sandbox.rs)
 nix = { version = "0.32", default-features = false, features = ["process", "user"] }
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "stdio"] }
+# termios and event (poll) for giving the terminal back (ui/screen.rs)
+rustix = { version = "1.1.6", default-features = false, features = ["std", "event", "fs", "process", "stdio", "termios"] }
 
 [dev-dependencies]
 minisign = "0.11"

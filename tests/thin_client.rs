@@ -22,6 +22,9 @@ use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 use serde_json::{Value, json};
 
+#[path = "thin_client/given_back.rs"]
+mod given_back;
+
 /// Far more than anything here takes, also on a busy machine
 const SOON: Duration = Duration::from_secs(60);
 const ROWS: u16 = 34;
@@ -238,37 +241,43 @@ struct Tui {
     screen: Arc<Mutex<Screen>>,
     /// Every byte so far
     output: Arc<Mutex<Vec<u8>>>,
+    /// The end that programs have, so that the terminal stays when they are gone
+    terminal: Option<File>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Start the command in a new pseudo-terminal. Our end of it, and the command's
+fn in_terminal(mut command: Command) -> (Process, File, File) {
+    let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&ours).unwrap();
+    unlockpt(&ours).unwrap();
+    let path = PathBuf::from(ptsname(&ours, Vec::new()).unwrap().into_string().unwrap());
+    let theirs = File::options().read(true).write(true).open(path).unwrap();
+    let size = Winsize {
+        ws_row: ROWS,
+        ws_col: COLUMNS,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    tcsetwinsize(&theirs, size).unwrap();
+    let end = || Stdio::from(OwnedFd::from(theirs.try_clone().unwrap()));
+    command.stdin(end()).stdout(end()).stderr(end());
+    // Its own session with this as its terminal, or crossterm would talk to the one `cargo test` runs in.
+    // SAFETY: only system calls between fork and exec
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+            Ok(())
+        });
+    }
+    let process = Process(command.spawn().unwrap());
+    (process, File::from(ours), theirs)
+}
+
 impl Tui {
-    fn start(mut command: Command) -> Self {
-        let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-        grantpt(&ours).unwrap();
-        unlockpt(&ours).unwrap();
-        let path = PathBuf::from(ptsname(&ours, Vec::new()).unwrap().into_string().unwrap());
-        let theirs = File::options().read(true).write(true).open(path).unwrap();
-        let size = Winsize {
-            ws_row: ROWS,
-            ws_col: COLUMNS,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        tcsetwinsize(&theirs, size).unwrap();
-        let end = || Stdio::from(OwnedFd::from(theirs.try_clone().unwrap()));
-        command.stdin(end()).stdout(end()).stderr(end());
-        // Its own session with this as its terminal, or crossterm would talk to the one `cargo test` runs in.
-        // SAFETY: only system calls between fork and exec
-        unsafe {
-            command.pre_exec(|| {
-                rustix::process::setsid()?;
-                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
-                Ok(())
-            });
-        }
-        let process = Process(command.spawn().unwrap());
-        drop((theirs, command));
-        let mut output = File::from(ours);
+    fn start(command: Command) -> Self {
+        let (process, mut output, terminal) = in_terminal(command);
         let keyboard = output.try_clone().unwrap();
         let mut answers = output.try_clone().unwrap();
         let screen = Arc::new(Mutex::new(Screen::default()));
@@ -291,6 +300,7 @@ impl Tui {
             keyboard,
             screen,
             output: bytes,
+            terminal: Some(terminal),
             reader: Some(reader),
         }
     }
@@ -333,12 +343,18 @@ impl Tui {
     /// Press Ctrl+C; what is on the terminal afterwards
     fn quit(mut self) -> String {
         self.press("\x03");
-        let code = self.process.ended();
-        // Ends only when nobody has the terminal any more, a daemon neither
-        self.reader.take().unwrap().join().unwrap();
-        let text = self.text().trim().to_string();
+        let (code, text) = self.ended();
         assert_eq!(code, Some(0), "{text}");
         text
+    }
+
+    /// Wait for the end. The exit code, and what is on the terminal afterwards
+    fn ended(&mut self) -> (Option<i32>, String) {
+        let code = self.process.ended();
+        self.terminal = None;
+        // Ends only when nobody has the terminal any more, a daemon neither
+        self.reader.take().unwrap().join().unwrap();
+        (code, self.text().trim().to_string())
     }
 }
 
