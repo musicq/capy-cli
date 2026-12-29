@@ -1,7 +1,6 @@
 //! The folders that are open or closed for every project (docs/design/sandbox.md, section 2).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use super::rules::{Rule, Why, real, real_unless_planted};
@@ -233,16 +232,31 @@ fn system_temps() -> &'static [PathBuf] {
             .iter()
             .filter_map(|dir| Path::new(dir).canonicalize().ok())
             .collect();
-        if cfg!(target_os = "macos") {
-            for name in ["DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"] {
-                let output = crate::start::output(Command::new("/usr/bin/getconf").arg(name));
-                let dir = output.ok().filter(|output| output.status.success());
-                let dir = dir.map(|output| String::from_utf8_lossy(&output.stdout).trim().into());
-                temps.extend(dir.and_then(|dir: PathBuf| dir.canonicalize().ok()));
-            }
+        #[cfg(target_os = "macos")]
+        {
+            use nix::libc::{_CS_DARWIN_USER_CACHE_DIR, _CS_DARWIN_USER_TEMP_DIR};
+            let own = [_CS_DARWIN_USER_TEMP_DIR, _CS_DARWIN_USER_CACHE_DIR].map(system_dir);
+            temps.extend(own.into_iter().flatten());
         }
         temps
     })
+}
+
+/// What `getconf` prints for the name, without the 3 ms that starting it takes
+#[cfg(target_os = "macos")]
+fn system_dir(name: nix::libc::c_int) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut path = [0u8; nix::libc::PATH_MAX as usize];
+    // SAFETY: it writes no more than the length it is told, and ends what it writes with a zero
+    let length = unsafe { nix::libc::confstr(name, path.as_mut_ptr().cast(), path.len()) };
+    // With the zero. None at all is an error, and more than there is room for is a path that was cut
+    if length == 0 || length > path.len() {
+        return None;
+    }
+    Path::new(std::ffi::OsStr::from_bytes(&path[..length - 1]))
+        .canonicalize()
+        .ok()
 }
 
 impl Places {
@@ -430,6 +444,23 @@ pub fn last(facts: &Facts) -> Vec<Rule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_system_names_the_same_folders_as_getconf() {
+        use nix::libc::{_CS_DARWIN_USER_CACHE_DIR, _CS_DARWIN_USER_TEMP_DIR};
+
+        for (name, id) in [
+            ("DARWIN_USER_TEMP_DIR", _CS_DARWIN_USER_TEMP_DIR),
+            ("DARWIN_USER_CACHE_DIR", _CS_DARWIN_USER_CACHE_DIR),
+        ] {
+            let mut getconf = std::process::Command::new("/usr/bin/getconf");
+            let output = crate::start::output(getconf.arg(name)).unwrap();
+            let printed = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+            assert!(printed.is_absolute(), "{name}");
+            assert_eq!(system_dir(id), printed.canonicalize().ok(), "{name}");
+        }
+    }
 
     #[test]
     fn the_folder_of_a_tool_is_never_a_folder_with_other_things() {
