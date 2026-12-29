@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use super::header::Header;
 use super::tasks::TaskText;
 use crate::llm::NoKey;
-pub use layout::wrap;
+use crate::thread::journal::Changes;
 use layout::{Document, TextPos, Toggle, VisualLine};
+pub use layout::{Runs, cut, wrap};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
 use selection::{ClickCounter, Hit, Selection};
 
@@ -39,6 +40,8 @@ pub enum Role {
     Notice,
     /// What `/undo` or `/redo` did, as undo.rs says it. Gone with the next turn
     Undo,
+    /// What the turn above it changed. It has no text: how much is shown depends on the width (ui/changes.rs)
+    Changes(Changes),
     /// The conversation before it was replaced by a summary for the model. The summary is the detail
     Divider,
     /// The model has no key, and nobody has said anything yet: how to get one. Above everything else
@@ -265,6 +268,7 @@ impl MessageList {
                     Role::Agent(_) => "agent",
                     Role::Notice => "notice",
                     Role::Undo => "undo",
+                    Role::Changes(_) => "changes",
                     Role::Divider => "divider",
                     Role::NoKey(_) => "no key",
                     Role::Warning => "warning",
@@ -290,6 +294,13 @@ impl MessageList {
         // A new message jumps back to the bottom
         self.scroll_up = 0;
         self.messages.len() - 1
+    }
+
+    /// What the turn above changed. Whoever reads further up stays there
+    pub fn push_changes(&mut self, changes: Changes) {
+        let top = (self.scroll_up > 0).then(|| self.top());
+        self.push(Role::Changes(changes), String::new());
+        self.keep_top = top;
     }
 
     /// What became of a background task

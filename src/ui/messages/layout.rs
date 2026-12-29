@@ -17,6 +17,7 @@ use crate::llm::{NoKey, Variable};
 use crate::sandbox::notes::{self, is_row};
 use crate::subagent::Step;
 use crate::tools::ACCESS_ROW;
+use crate::ui::changes;
 use crate::ui::highlight::{self, Palette};
 use crate::ui::tasks::{AgentText, TaskText};
 use crate::ui::theme::{
@@ -152,6 +153,11 @@ impl Document {
             match &msg.role {
                 Role::Notice => render_notice(&mut builder, &msg.text),
                 Role::Undo => render_undo(&mut builder, &msg.text),
+                Role::Changes(changes) => {
+                    let row = changes::row(changes, builder.width).into_iter();
+                    let parts = row.map(|(text, style)| Part::Text(text, style));
+                    builder.push_line(parts.collect(), true);
+                }
                 Role::Agent(_) => render_agent(&mut builder, msg),
                 Role::Divider => render_divider(&mut builder, msg),
                 Role::NoKey(no_key) => render_no_key(&mut builder, no_key),
@@ -458,7 +464,7 @@ fn render_agent(builder: &mut MessageBuilder, msg: &Message) {
 }
 
 /// The text in at most so many cells
-fn cut(text: &str, width: usize) -> String {
+pub fn cut(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }
@@ -910,9 +916,12 @@ impl MessageBuilder {
             // Tool call: a diamond on the first line, results indented below
             Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
             Role::Agent(_) => (("◆ ", Style::new().fg(ACCENT)), ("  ", Style::new())),
-            Role::Notice | Role::Undo | Role::Divider | Role::Warning | Role::Error => {
-                (("  ", Style::new()), ("  ", Style::new()))
-            }
+            Role::Notice
+            | Role::Undo
+            | Role::Changes(_)
+            | Role::Divider
+            | Role::Warning
+            | Role::Error => (("  ", Style::new()), ("  ", Style::new())),
             Role::NoKey(_) => (("● ", Style::new().fg(WARNING)), ("  ", Style::new())),
             Role::Page | Role::Task(_) => (("", Style::new()), ("", Style::new())),
         };

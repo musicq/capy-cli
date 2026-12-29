@@ -23,7 +23,7 @@ fn panel(app: &mut App) -> Option<String> {
     Some(rows[top..].join("\n"))
 }
 
-fn take_back(app: &mut App) {
+pub(super) fn take_back(app: &mut App) {
     run(app, "/undo");
     app.undo.panel.as_mut().expect("the panel").settle();
     app.typed = None;

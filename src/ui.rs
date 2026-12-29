@@ -1,4 +1,5 @@
 mod approval;
+mod changes;
 mod clipboard;
 mod command_popup;
 mod commands;
@@ -2378,6 +2379,7 @@ impl App {
                 outcome,
                 error,
                 reason,
+                changes,
                 ..
             } => {
                 let compact = self.running.as_ref().is_some_and(|running| running.compact);
@@ -2410,6 +2412,9 @@ impl App {
                         }
                         self.turn.done(messages);
                     }
+                }
+                if let Some(changes) = changes {
+                    messages.push_changes(*changes);
                 }
                 self.running = None;
             }

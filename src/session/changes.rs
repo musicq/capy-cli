@@ -134,6 +134,35 @@ fn checked(check: &Check, ended: Option<Ended>, tasks: &Tasks) -> Checked {
     }
 }
 
+/// The words of the line under the turn, for the screen and for `capy -p`
+impl Changes {
+    pub fn files_text(&self) -> String {
+        let least = if self.at_least { "at least " } else { "" };
+        let s = if self.files == 1 { "" } else { "s" };
+        format!("{least}{} file{s} changed", self.files)
+    }
+
+    /// `+42` and `−7`. None: no file has lines, or only its rights changed
+    pub fn lines_text(&self) -> Option<(String, String)> {
+        let has_some = self.added + self.removed > 0;
+        has_some.then(|| (format!("+{}", self.added), format!("−{}", self.removed)))
+    }
+
+    /// The check, and how it went
+    pub fn check_text(&self) -> (String, &'static str) {
+        let Some(check) = &self.check else {
+            return ("no test or build ran".into(), "");
+        };
+        let how = match check.ok {
+            Some(true) => " ✓",
+            Some(false) => " ✗",
+            None if check.running => ", running",
+            None => ", result unknown",
+        };
+        (check.command.clone(), how)
+    }
+}
+
 impl Session {
     /// What the running turn did, now that it ends. None: nothing that is known, or it takes too long to find out
     pub(super) async fn changes(&mut self) -> Option<Changes> {

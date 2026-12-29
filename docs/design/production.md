@@ -163,6 +163,9 @@ After a turn that changed files there is one line, and `/diff` opens the changes
 1 file changed  +3 −1 · after the last change: no test or build ran · /diff
 ```
 
+In a narrow window it stays one line: `/diff` goes first, then `after the last change:` becomes `then`, then the check goes,
+then the numbers.
+
 **The files** come from the steps that `/undo` records, so they include what commands changed. For each file it is the
 state before the turn's first step against the state after its last. What the user or git changed doesn't count, also
 when it happened between two steps. A file without a copy (over 10 MB) or that isn't text counts as a file without
