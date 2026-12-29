@@ -3,13 +3,13 @@
 //! Models only accept image formats like PNG / JPEG, not raw pixels: the clipboard gives RGBA, which has to be encoded first.
 //! An image in the request is just a base64 string, put straight into UserContent::Image
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageFormat, ImageReader};
 
 use crate::session::ImageIn;
 
@@ -17,6 +17,11 @@ use crate::session::ImageIn;
 const MAX_SIDE: u32 = 1568;
 /// Raw image at most this big. Anthropic's limit is 5MB per image; above that, PNG becomes JPEG
 const MAX_BYTES: usize = 5 * 1024 * 1024;
+/// A larger file isn't read
+pub const MAX_FILE: u64 = 50 * 1024 * 1024;
+/// A picture of more pixels isn't decoded: a small file can hold 50,000 × 50,000 of one colour, which take 10 GB in
+/// memory. Photos of 48 megapixels are fine
+const MAX_PIXELS: u64 = 50_000_000;
 
 /// An image attached to a user message
 #[derive(Debug, Clone)]
@@ -70,21 +75,52 @@ pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<Attachm
 
 /// Image file -> attachment
 pub fn from_file(path: &Path) -> anyhow::Result<Attachment> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let format = image::guess_format(&bytes).context("this is not an image")?;
+    let cannot_read = || format!("cannot read {}", path.display());
+    let file = std::fs::File::open(path).with_context(cannot_read)?;
+    let bytes = read_limited(file).with_context(cannot_read)?;
+    from_bytes(&bytes)
+}
+
+/// All of an image file, unless it is too large
+pub fn read_limited(from: impl Read) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // One byte more than allowed tells a file that is too large from one that just fits
+    from.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        bail!("the image file is larger than {} MB", MAX_FILE >> 20);
+    }
+    Ok(bytes)
+}
+
+/// Width and height of an image that isn't too large to decode. They are in its first bytes, so this decodes nothing yet
+pub fn size(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+    let (width, height) = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_dimensions()
+        .context("could not decode the image")?;
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        bail!("the image is too large: {width}×{height}");
+    }
+    Ok((width, height))
+}
+
+/// The content of an image file -> attachment
+pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Attachment> {
+    let format = image::guess_format(bytes).context("this is not an image")?;
     let mime = match format {
         ImageFormat::Png => "image/png",
         ImageFormat::Jpeg => "image/jpeg",
-        _ => bail!("only PNG and JPEG are supported: {}", path.display()),
+        _ => bail!("only PNG and JPEG are supported"),
     };
-    let image = image::load_from_memory_with_format(&bytes, format)
+    let (width, height) = size(bytes)?;
+    let image = ImageReader::with_format(Cursor::new(bytes), format)
+        .decode()
         .context("could not decode the image")?;
-    let (width, height) = (image.width(), image.height());
     // Send it as is when size and dimensions are fine: re-encoding a JPEG photo makes it bigger and takes time
     if width.max(height) <= MAX_SIDE && bytes.len() <= MAX_BYTES {
         return Ok(Attachment {
             mime,
-            data: STANDARD.encode(&bytes),
+            data: STANDARD.encode(bytes),
             width,
             height,
         });
@@ -172,7 +208,7 @@ fn is_image_file(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A file in the temp directory; the name includes the process id so tests don't collide
@@ -180,7 +216,7 @@ mod tests {
         std::env::temp_dir().join(format!("capy-attachment-{}-{name}", std::process::id()))
     }
 
-    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+    pub(crate) fn png_bytes(width: u32, height: u32) -> Vec<u8> {
         let rgba = vec![255u8; (width * height * 4) as usize];
         to_bytes(
             &DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width, height, rgba).unwrap()),
@@ -228,6 +264,34 @@ mod tests {
         let attachment = from_file(&path).unwrap();
         assert_eq!(attachment.width, 1568);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A small file that says it holds a picture of this size
+    pub(crate) fn png_that_says(width: u32, height: u32) -> Vec<u8> {
+        let mut png = png_bytes(1, 1);
+        // The first block: its length and name (8 bytes) follow the file's own 8, then the two numbers
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        // The checksum over the block's name and content
+        let mut crc = u32::MAX;
+        for byte in &png[12..29] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 * (crc & 1));
+            }
+        }
+        png[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn a_picture_that_would_fill_the_memory_is_not_decoded() {
+        let error = from_bytes(&png_that_says(50_000, 50_000)).unwrap_err();
+        assert_eq!(error.to_string(), "the image is too large: 50000×50000");
+        // Checked by its content: here that says one pixel, so the size is no reason
+        assert!(from_bytes(&png_that_says(1, 1)).is_ok());
+        let error = read_limited(std::io::repeat(0)).unwrap_err();
+        assert_eq!(error.to_string(), "the image file is larger than 50 MB");
     }
 
     #[test]

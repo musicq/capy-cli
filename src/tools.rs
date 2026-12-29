@@ -57,6 +57,8 @@ pub struct Host {
     pub root: PathBuf,
     pub tasks: Tasks,
     pub kit: Kit,
+    /// The model that calls them. A sub-agent has its own
+    pub model: &'static Model,
     /// The title of the sub-agent whose turn this is
     pub agent: Option<String>,
     /// What the tools can reach
@@ -103,6 +105,7 @@ impl Host {
             root: root.into(),
             tasks,
             kit: Kit::Full(&REGISTRY, REGISTRY.startup()),
+            model: REGISTRY.startup(),
             agent: None,
             sandbox: Sandbox::none(),
             steps: None,
@@ -204,8 +207,15 @@ pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
     }
     let plan = &host.sandbox.plan();
     let call = &from_home(call, plan);
+    let mut images = Vec::new();
     let result = match call.name.as_str() {
-        "read_file" => read_file::run(&call.arguments, plan).await,
+        "read_file" => {
+            let read = read_file::run(&call.arguments, host.model, plan).await;
+            read.map(|read| {
+                images.extend(read.picture);
+                read.text
+            })
+        }
         "ls" => ls::run(&call.arguments, plan).await,
         "glob" => glob::run(&call.arguments, plan).await,
         "grep" => grep::run(&call.arguments, plan).await,
@@ -224,7 +234,7 @@ pub async fn run(call: &ToolCall, host: &Host) -> ToolResult {
             call_id: call.id.clone(),
             content,
             is_error: false,
-            images: Vec::new(),
+            images,
         },
         Err(e) => ToolResult {
             call_id: call.id.clone(),
@@ -398,6 +408,9 @@ pub fn summarize(call: &ToolCall, result: &ToolResult) -> String {
         return format!("✗ {first}");
     }
     match call.name.as_str() {
+        "read_file" if !result.images.is_empty() => read_file::picture_size(&result.content)
+            .unwrap_or("1 image")
+            .to_string(),
         // Every line of file content is "line number\tcontent"; the trailing note line doesn't count
         "read_file" => {
             let lines = result.content.lines().filter(|line| line.contains('\t'));

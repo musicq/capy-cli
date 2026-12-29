@@ -2526,6 +2526,7 @@ impl Session {
             root,
             tasks,
             kit,
+            model: running.model,
             agent,
             sandbox,
             steps: recorder.map(|recorder| Steps {

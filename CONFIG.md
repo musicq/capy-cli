@@ -47,6 +47,8 @@ price = { input = 1.0, output = 5.0, cache_read = 0.1, cache_write = 1.25 }
 
 Replace `some/model` with the endpoint's model ID. Capy splits names at
 the first slash, so the example is selected with `/model openrouter/some/model`.
+A model with `vision = false` gets no pictures: Capy refuses a message with one, and
+`read_file` says that the model can't see them.
 
 ### Mistakes in this file
 

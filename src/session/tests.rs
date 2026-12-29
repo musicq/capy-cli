@@ -18,6 +18,7 @@ mod changes;
 mod compaction;
 mod context;
 mod diff;
+mod pictures;
 mod refusals;
 mod retry;
 mod undo;

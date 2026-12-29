@@ -1,15 +1,18 @@
-//! read_file: read a text file and return it with line numbers.
+//! read_file: read a text file and return it with line numbers, or a picture for the model to look at.
 //!
-//! The file goes through in pieces and only what is returned stays in memory: it can be a log of several gigabytes.
+//! A text file goes through in pieces and only what is returned stays in memory: it can be a log of several gigabytes.
 
+use std::fs::File;
 use std::io::{self, BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::bail;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::parse_args;
-use crate::llm::ToolSpec;
+use crate::attachment::{self, Attachment};
+use crate::llm::{Image, Model, ToolSpec};
 use crate::sandbox::Plan;
 use crate::ui::usage_meter::format_count;
 
@@ -28,7 +31,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "read_file".to_string(),
         description: format!(
-            "Read a text file. Returns the content with line numbers (`<number>\\t<line>`); \
+            "Read a text file, or look at a PNG or JPEG picture. Returns the content with line numbers (`<number>\\t<line>`); \
              the numbers are not part of the file. At most {MAX_LINES} lines and {MAX_CHARS} characters per call: \
              use offset and limit to read long files in parts. Lines are cut after {MAX_LINE_CHARS} characters."
         ),
@@ -52,16 +55,78 @@ struct Args {
     limit: Option<usize>,
 }
 
-pub async fn run(arguments: &Value, plan: &Plan) -> anyhow::Result<String> {
+/// What the model gets of a file
+#[derive(Debug)]
+pub struct Read {
+    pub text: String,
+    /// A picture's text only says what it is
+    pub picture: Option<Image>,
+}
+
+/// `model` is the one that asks: it may not be able to see
+pub async fn run(arguments: &Value, model: &'static Model, plan: &Plan) -> anyhow::Result<Read> {
     let args: Args = parse_args(arguments)?;
     let (path, plan) = (PathBuf::from(&args.path), plan.clone());
-    // Doesn't block the runtime's threads
+    // Doesn't block the runtime's threads: a large picture takes a second to decode
     let read = tokio::task::spawn_blocking(move || {
-        let file = BufReader::new(plan.open_file(&path)?);
-        Ok(read_lines(file, args.offset, args.limit)?)
+        let mut file = BufReader::new(plan.open_file(&path)?);
+        // The name says nothing: a screenshot can be called `shot` and a web page `logo.png`
+        if let Some(kind) = picture(file.fill_buf()?) {
+            return look(file, &path, kind, model);
+        }
+        Ok(Read {
+            text: read_lines(file, args.offset, args.limit)?,
+            picture: None,
+        })
     });
     read.await?
         .map_err(|e| super::unless_closed(e, || format!("cannot read {}", args.path)))
+}
+
+/// The kind of picture that begins with these bytes, if capy can send it
+fn picture(start: &[u8]) -> Option<&'static str> {
+    if start.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("PNG")
+    } else if start.starts_with(b"\xff\xd8\xff") {
+        Some("JPEG")
+    } else {
+        None
+    }
+}
+
+fn look(file: BufReader<File>, path: &Path, kind: &str, model: &Model) -> anyhow::Result<Read> {
+    if !model.vision {
+        bail!(
+            "{} can't see pictures. Go on without it, or say that this needs a model with vision",
+            model.id
+        );
+    }
+    let bytes = attachment::read_limited(file)?;
+    let (width, height) = attachment::size(&bytes)?;
+    let Attachment {
+        mime,
+        data,
+        width: sent_width,
+        height: sent_height,
+    } = attachment::from_bytes(&bytes)?;
+    let mut text = format!("{}: {kind}, {width}×{height}", path.display());
+    // Whoever measures in the picture has to know
+    if (sent_width, sent_height) != (width, height) {
+        text += &format!(", made smaller to {sent_width}×{sent_height}");
+    }
+    Ok(Read {
+        text,
+        picture: Some(Image {
+            mime: mime.to_string(),
+            data,
+        }),
+    })
+}
+
+/// `1440×900` for the row of a picture
+pub fn picture_size(text: &str) -> Option<&str> {
+    let (_, about) = text.rsplit_once(": ")?;
+    about.split(", ").nth(1)
 }
 
 /// Take the lines [offset, offset + limit) and prefix each with its line number
@@ -253,9 +318,65 @@ fn not_utf8() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attachment::tests::{png_bytes, png_that_says};
 
-    async fn run(args: &Value) -> anyhow::Result<String> {
-        super::run(args, &Plan::none()).await
+    async fn run(args: &Value) -> anyhow::Result<Read> {
+        run_as(args, true).await
+    }
+
+    async fn run_as(args: &Value, vision: bool) -> anyhow::Result<Read> {
+        let mut model = crate::llm::scripted::model("{}").unwrap();
+        model.vision = vision;
+        super::run(args, Box::leak(Box::new(model)), &Plan::none()).await
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_known_by_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = async |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let read = run(&json!({"path": path, "offset": 3})).await;
+            let folder = format!("{}/", dir.path().display());
+            read.map(|read| (read.text.replace(&folder, ""), read.picture))
+                .map_err(|e| format!("{e:#}").replace(&folder, ""))
+        };
+        let (text, picture) = read("a: b, c.txt", &png_bytes(3, 2)).await.unwrap();
+        assert_eq!(text, "a: b, c.txt: PNG, 3×2");
+        assert_eq!(picture_size(&text), Some("3×2"));
+        assert_eq!(picture.unwrap().mime, "image/png");
+        let (text, picture) = read("wide", &png_bytes(3136, 4)).await.unwrap();
+        assert_eq!(text, "wide: PNG, 3136×4, made smaller to 1568×2");
+        assert_eq!(picture_size(&text), Some("3136×4"));
+        assert!(picture.is_some());
+        let (text, picture) = read("page.png", b"1\n2\n<html>\n").await.unwrap();
+        assert_eq!((text.as_str(), picture), ("3\t<html>\n", None));
+        // One that can't be sent is an error, not a request that every provider refuses from then on
+        let error = read("half.png", &png_bytes(3, 2)[..40]).await.unwrap_err();
+        assert!(
+            error.starts_with("cannot read half.png: could not decode the image"),
+            "{error}"
+        );
+        let error = read("bomb.png", &png_that_says(50_000, 50_000))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "cannot read bomb.png: the image is too large: 50000×50000"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_that_cannot_see_is_told_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, png_bytes(1, 1)).unwrap();
+        let error = run_as(&json!({"path": path}), false).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(" can't see pictures. Go on without it"),
+            "{error}"
+        );
     }
 
     fn lines(text: &str, offset: Option<usize>, limit: Option<usize>) -> String {
