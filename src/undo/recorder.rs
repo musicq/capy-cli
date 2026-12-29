@@ -203,6 +203,11 @@ impl Recorder {
         }
     }
 
+    /// Everything that it was told before is done. Steps may still be open
+    pub async fn catch_up(&self) {
+        self.ask(|_| ()).await;
+    }
+
     /// How much the steps changed. None: it takes longer than until then
     pub async fn count(&self, steps: Vec<Step>, until: Instant) -> Option<changes::Count> {
         let count = move |worker: &mut Worker| {
@@ -210,6 +215,16 @@ impl Recorder {
             changes::count(&steps, &worker.contents, until)
         };
         self.ask(count).await.flatten()
+    }
+
+    /// The steps with all their files, and the contents to read them
+    pub async fn whole(&self, steps: Vec<Step>) -> Option<(Vec<Step>, Contents)> {
+        self.ask(move |worker| {
+            let steps = worker.whole(steps);
+            let contents = worker.contents.again(worker.commands.blobs());
+            (steps, contents)
+        })
+        .await
     }
 
     /// What would go back

@@ -55,6 +55,13 @@ fn stretches(steps: &[Step]) -> BTreeMap<&FilePath, Vec<Stretch>> {
     files
 }
 
+/// Whether capy changed something that isn't again as it was
+pub fn changed(steps: &[Step]) -> bool {
+    // With so many files nobody has to look into the list
+    let has_more = |step: &Step| step.more.is_some() && !step.open && step.outside.is_none();
+    steps.iter().any(has_more) || !stretches(steps).is_empty()
+}
+
 /// None: it takes longer than until then
 pub fn count(steps: &[Step], contents: &Contents, until: Instant) -> Option<Count> {
     let files = stretches(steps);

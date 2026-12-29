@@ -67,6 +67,7 @@ use agents::Child;
 use background::Background;
 use changes::Work;
 use compaction::{Auto, Compacting, Gauge};
+pub use diff::Diff;
 pub use handover::{Announce, Carry, Freeze};
 pub use project::Projector;
 pub use undo::{How, STILL_WORKING, UndoPreview};
@@ -78,6 +79,7 @@ mod agents;
 mod background;
 mod changes;
 mod compaction;
+mod diff;
 mod handover;
 mod project;
 mod undo;
@@ -216,6 +218,13 @@ pub enum Command {
         #[serde(default)]
         undone: Option<u64>,
     },
+    /// What changed in the files since before the last turn that changed something, as they are now. `all`: since the
+    /// start of the thread. Works during a turn
+    #[serde(rename = "diff.get")]
+    DiffGet {
+        #[serde(default)]
+        all: bool,
+    },
     #[serde(rename = "ping")]
     Ping,
 }
@@ -246,6 +255,7 @@ pub const METHODS: &[&str] = &[
     "undo.preview",
     "undo.apply",
     "undo.redo",
+    "diff.get",
     "ping",
 ];
 
@@ -388,6 +398,9 @@ pub enum Response {
         /// How many MCP servers there are: the sandbox doesn't hold them
         #[serde(default)]
         mcp: usize,
+    },
+    Diff {
+        diff: Box<Diff>,
     },
     /// `daemon.upgrade` was accepted; it happens once the thread is idle
     Scheduled {
@@ -2039,6 +2052,16 @@ impl Session {
 
     async fn on_inbox(&mut self, message: Inbox) {
         match message {
+            // It takes long, and the turn goes on meanwhile
+            Inbox::Request {
+                command: Command::DiffGet { all },
+                reply,
+            } => match self.diff(all).await {
+                Ok(later) => drop(tokio::spawn(async move {
+                    let _ = reply.send(later.await);
+                })),
+                Err(e) => drop(reply.send(Err(e))),
+            },
             Inbox::Request { command, reply } => {
                 let result = self.on_command(command).await;
                 // The client may have given up waiting; nothing to do then
@@ -2152,6 +2175,7 @@ impl Session {
             Command::UndoPreview { turn } => self.preview_undo(turn).await,
             Command::UndoApply { turn, token } => self.undo(turn, token).await,
             Command::UndoRedo { undone } => self.redo(undone).await,
+            Command::DiffGet { all } => self.diff(all).await?.await,
             Command::Ping => Ok(Response::Empty {}),
         }
     }

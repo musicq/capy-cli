@@ -9,6 +9,7 @@
 pub mod changes;
 mod commands;
 pub mod contents;
+pub mod diff;
 pub mod disk;
 mod git;
 pub mod recorder;

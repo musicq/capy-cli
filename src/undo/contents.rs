@@ -28,6 +28,12 @@ impl Contents {
         Self { dir, blobs: None }
     }
 
+    /// The same, for another thread
+    pub fn again(&self, blobs: Option<Blobs>) -> Self {
+        let dir = self.dir.clone();
+        Self { dir, blobs }
+    }
+
     /// Whether it is here, and not only in git
     pub fn has(&self, id: &str) -> bool {
         self.dir.join(id).exists()

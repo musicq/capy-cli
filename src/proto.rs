@@ -155,9 +155,9 @@ pub struct Welcome {
 /// What this daemon can do beyond the bare protocol
 /// `tasks`: `task.list`, `task.output` and `task.stop`. `waiting`: `turn.steer`, `turn.queue`, `queue.list` and `queue.take`.
 /// `sandbox`: `access.allow`, `access.close`, `sandbox.get`, `sandbox.set`, and a `scope` in `approval.answer`
-/// `undo`: `undo.preview`, `undo.apply` and `undo.redo`
+/// `undo`: `undo.preview`, `undo.apply` and `undo.redo`. `diff`: `diff.get`
 pub const CAPABILITIES: &[&str] = &[
-    "images", "skills", "mcp", "tasks", "waiting", "compact", "agents", "sandbox", "undo",
+    "images", "skills", "mcp", "tasks", "waiting", "compact", "agents", "sandbox", "undo", "diff",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -486,6 +486,7 @@ mod tests {
                 token: "t".into(),
             },
             Command::UndoRedo { undone: Some(9) },
+            Command::DiffGet { all: true },
             Command::Ping,
         ];
         let mut methods = Vec::new();

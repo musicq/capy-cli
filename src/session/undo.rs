@@ -158,7 +158,7 @@ impl Past {
     }
 
     /// How the line on the screen names what goes
-    fn title(&self, turn: u64) -> String {
+    pub fn title(&self, turn: u64) -> String {
         let first = self.messages(turn).next();
         first
             .map(|m| journal::title_from(&m.shown))
@@ -166,7 +166,7 @@ impl Past {
     }
 
     /// The tool calls in this turn and later ones, and whether each went well. Those that never ran aren't here
-    fn calls(&self, turn: u64) -> Vec<(ToolCall, bool)> {
+    pub fn calls(&self, turn: u64) -> Vec<(ToolCall, bool)> {
         let mut ended = HashMap::new();
         for record in self.since(turn) {
             if let RecordBody::ToolResult(result) = &record.body {
@@ -191,7 +191,7 @@ impl Past {
     }
 
     /// The steps of commands in this turn and later ones, as they ended
-    fn commands(&self, turn: u64) -> Vec<&FileStep> {
+    pub fn commands(&self, turn: u64) -> Vec<&FileStep> {
         let mut commands: Vec<&FileStep> = Vec::new();
         for record in self.since(turn) {
             if let RecordBody::FileStep(step) = &record.body
@@ -207,7 +207,7 @@ impl Past {
     }
 
     /// What was done to files since this turn began. An undo is a step like others, so none is ever left out
-    fn steps_since(&self, turn: u64) -> Vec<Step> {
+    pub fn steps_since(&self, turn: u64) -> Vec<Step> {
         let start = self.records.iter().position(
             |record| matches!(record.body, RecordBody::TurnStarted { turn: of, .. } if of == turn),
         );
@@ -245,7 +245,10 @@ impl Past {
 }
 
 /// `stopped`: the background tasks that an undo of these stops
-fn steps(records: &[Record], stopped: &[u64]) -> Vec<Step> {
+pub(super) fn steps<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+    stopped: &[u64],
+) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     let mut calls: HashMap<(u64, &str), usize> = HashMap::new();
     for record in records {
@@ -384,6 +387,11 @@ impl Session {
             return;
         };
         recorder.clone().settle().await;
+        self.take_steps();
+    }
+
+    /// Record the steps that are ready
+    pub(super) fn take_steps(&mut self) {
         while let Some(news) = self
             .steps
             .as_mut()
@@ -526,7 +534,11 @@ impl Session {
     }
 
     /// Commands that nobody knows the changes of
-    fn unrecorded(&self, commands: &[&FileStep], calls: &[(ToolCall, bool)]) -> Option<Unrecorded> {
+    pub(super) fn unrecorded(
+        &self,
+        commands: &[&FileStep],
+        calls: &[(ToolCall, bool)],
+    ) -> Option<Unrecorded> {
         let known: HashSet<&str> = commands.iter().map(|step| step.call_id.as_str()).collect();
         let without = calls.iter().filter(|(call, went_well)| {
             call.name == "bash" && *went_well && !known.contains(call.id.as_str())
@@ -550,14 +562,14 @@ impl Session {
     }
 
     /// Background tasks may have changed something since the last step
-    async fn look_between(&mut self) {
+    pub(super) async fn look_between(&mut self) {
         if let Some((recorder, _)) = &self.steps {
             recorder.clone().look_between().await;
             self.settle_steps().await;
         }
     }
 
-    fn root(&self) -> PathBuf {
+    pub(super) fn root(&self) -> PathBuf {
         let root = self.prompt.workspace_root();
         root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
     }
