@@ -117,6 +117,21 @@ CAPY_VERSION=0.1.1-rc.1 CAPY_HOME=/tmp/rc-home HOME=/tmp/rc-home sh /tmp/rc/inst
 /tmp/rc-home/.local/bin/capy --version
 ```
 
+### With the first release
+
+README.md says that there is none. Put this in its place, above the way from source, and `capy update` back into
+its list of commands:
+
+> ```sh
+> curl -fsSL https://github.com/musicq/capy-cli/releases/latest/download/install.sh | sh
+> ```
+>
+> This puts capy in `~/.capy` and links it as `~/.local/bin/capy`, which must be on your `PATH`. Installed this way,
+> capy keeps itself up to date; a build installed with cargo it leaves alone.
+>
+> Use the script rather than downloading an archive in a browser: macOS marks browser downloads as quarantined and
+> blocks capy, which is not notarized. Files fetched by the script are not marked.
+
 ### Trying an update without a release
 
 `scripts/mock-update.sh` installs one version and updates it to the next from a local server, with a key made for

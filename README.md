@@ -3,6 +3,56 @@
 A coding agent in your terminal. You describe a task; capy reads and edits
 files, runs commands and reports back.
 
+```
+ ▎ fix the failing test
+
+ ● I'll run the test first.
+
+ ▸ 4 tool calls · bash ×2, read_file, edit_file
+
+ ● The test passes now. total left out the first price: it added up
+   prices[1:] instead of prices.
+
+   1 file changed  +1 −1 · after the last change: python3 -m unittest ✓ · /diff
+```
+
+## Install
+
+For macOS and Linux. There is no release yet, so you build it, with a recent
+stable [Rust](https://rustup.rs) and a C compiler (on macOS
+`xcode-select --install` brings one):
+
+```sh
+cargo install --locked --git https://github.com/musicq/capy-cli
+```
+
+Run the same command again to get a newer version.
+
+## The first task
+
+One key is enough. Then start capy in your project:
+
+```sh
+export ANTHROPIC_API_KEY=...   # Claude models
+export DEEPSEEK_API_KEY=...    # or DeepSeek models, and web search for every model
+cd ~/code/app
+capy "fix the failing test"
+```
+
+`capy` alone opens it without a first message. With a DeepSeek key it starts with
+`deepseek/deepseek-flash`, otherwise with `anthropic/claude-opus-5-6`; `/model`
+switches, and capy remembers your choice. If something doesn't work, `capy doctor`
+says what is missing.
+
+## What it can reach
+
+Commands and file tools stay inside your project: the rest of your home folder,
+your keys and other projects are closed until you open them. The network isn't
+closed, so a command could still send your project away;
+[SANDBOX.md](SANDBOX.md) says what else this doesn't protect from.
+
+## What it has
+
 - **Models:** Anthropic (Claude) and DeepSeek are built in. Other services
   with an OpenAI- or Anthropic-compatible API can be added in the config.
 - **Tools:** reading, writing and editing files, `ls`, `glob`, `grep` and
@@ -11,6 +61,8 @@ files, runs commands and reports back.
   key is set.
 - **MCP servers** and [Agent Skills](https://agentskills.io), including the
   skills you already have in `.claude/skills` and `.agents/skills`.
+- **Your instructions:** the `AGENTS.md` (or `CLAUDE.md`) of the project, and
+  `~/.capy/AGENTS.md` for every project.
 - **Threads:** conversations are saved on disk and run in the background, so you
   can quit, even in the middle of a reply, and pick them up later.
 - **Undo:** `/undo` takes back your last message and what capy did to the files,
@@ -19,55 +71,8 @@ files, runs commands and reports back.
   look things up in parallel and report back. They only read.
 - **Headless mode:** `capy -p` runs one task for scripts and other agents.
 
-## Install
-
-macOS and Linux, arm64 and x86_64:
-
-```sh
-curl -fsSL https://github.com/musicq/capy-cli/releases/latest/download/install.sh | sh
-```
-
-This puts capy in `~/.capy` and links it as `~/.local/bin/capy`, which must be
-on your `PATH`. Installed this way, capy keeps itself up to date.
-
-Use the script rather than downloading an archive in a browser: macOS marks
-browser downloads as quarantined and blocks capy, which is not notarized.
-Files fetched by the script are not marked.
-
-> No release has been published yet. Until the first one, build from source.
-
-From source, with a recent stable Rust toolchain:
-
-```sh
-cargo install --locked --git https://github.com/musicq/capy-cli
-```
-
-Capy doesn't update a build installed with cargo. Run the command again to get
-a newer one.
-
-## First run
-
-Set an API key and start capy in your project:
-
-```sh
-export DEEPSEEK_API_KEY=...    # DeepSeek models, and web search
-export ANTHROPIC_API_KEY=...   # Claude models
-cd ~/code/app
-capy
-```
-
-Or give it the first message right away: `capy "fix the failing test"`.
-
-One key is enough. Capy starts with `deepseek/deepseek-flash` if it has a key for
-it, otherwise with `anthropic/claude-opus-5-6`. Type `/model` to switch, and capy
-remembers your choice. `/config` shows which keys it found.
-[CONFIG.md](CONFIG.md) covers other key sources, custom models, MCP servers
-and skills.
-
-Capy follows the `AGENTS.md` (or `CLAUDE.md`) of your project. What you want in
-every project goes into `~/.capy/AGENTS.md`.
-
-Capy keeps its files in `~/.capy`. Set `CAPY_HOME` to use another directory.
+[CONFIG.md](CONFIG.md) covers keys, models and everything else that can be set.
+Capy keeps its files in `~/.capy`; set `CAPY_HOME` to use another directory.
 
 ## Usage
 
@@ -83,7 +88,6 @@ capy threads stop ID # end a running thread's background process
 capy -p "explain the failing test"        # run one task, print the answer and exit
 cat build.log | capy -p "why did this fail?"
 capy -p --detach "fix the failing test"   # the same in the background; prints the thread's id
-capy update          # install the newest release; also --check, --status and --rollback
 capy completions zsh # print the script that completes all this in your shell; also bash and fish
 capy doctor          # check what capy needs, when something doesn't work
 ```
@@ -94,10 +98,9 @@ of `~/.zshrc` (bash: the same with `bash` in `~/.bashrc`; zsh needs its
 `capy completions fish > ~/.config/fish/completions/capy.fish`.
 
 `capy doctor` prints a line for each thing that capy needs: `✓` is fine, `!`
-works but is worth a look, `✗` is broken, and then the exit code is 1. It
-changes nothing and uses no network. The page is made for a bug report: it has
-no keys, no addresses and nothing of your threads, only the names of your
-providers, models and MCP servers.
+works but is worth a look, `✗` is broken. It changes nothing and uses no network.
+The page is made for a bug report: no keys, no addresses and nothing of your
+threads is in it, only the names of your providers, models and MCP servers.
 
 When you quit, capy prints the command that opens the thread again. Quitting
 during a reply leaves the thread running, and the same command goes back to it.
@@ -138,12 +141,9 @@ and tries again by itself, for about 13 minutes. A line above the input box
 counts down; Esc stops it. After that your message is still in the thread, and
 "continue" picks it up.
 
-Commands and file tools stay inside your project: the rest of your home folder,
-your keys and other projects are closed until you open them, when capy asks or
-with `/allow`. `/sandbox` shows what is open. The network isn't closed, so this
-doesn't stop a command from sending your project away; [SANDBOX.md](SANDBOX.md)
-says what else it doesn't protect from. On Linux before 7.1 it is only complete
-with bubblewrap installed.
+When something outside the project is needed, capy asks; `/allow` opens it before
+that, and `/sandbox` shows what is open. On Linux before 7.1 the sandbox is only
+complete with bubblewrap installed.
 
 ### Keys
 
@@ -226,15 +226,16 @@ When a thread gets long, capy replaces what the model has of it with a summary,
 by itself (at 400,000 tokens, or 80% of a smaller context window) or on `/compact`.
 Everything stays on screen.
 
-`capy -p` denies
-anything that would ask for approval unless you pass `--allow-risky`.
-`capy --help` lists every flag.
+`capy -p` denies anything that would ask for approval unless you pass
+`--allow-risky`. [HEADLESS.md](HEADLESS.md) has the output formats and exit codes,
+and `capy --help` lists every flag.
 
 ## Documentation
 
 - [CONFIG.md](CONFIG.md): models, keys, your own instructions, skills, MCP servers, threads, updates
 - [SANDBOX.md](SANDBOX.md): what commands can reach, opening more, and the limits
 - [HEADLESS.md](HEADLESS.md): `capy -p`, output formats and exit codes
+- [CHANGELOG.md](CHANGELOG.md): what is new
 - [docs/testing.md](docs/testing.md): running and writing tests
 - [docs/release.md](docs/release.md): making a release
 - [docs/design/daemon.md](docs/design/daemon.md): design of threads, background processes and updates
