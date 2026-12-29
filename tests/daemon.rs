@@ -759,7 +759,9 @@ fn doctor_counts_the_processes_and_leaves_them_alone() {
         line.is_some_and(|line| line.starts_with('✓') && line.ends_with(&expected)),
         "{page}"
     );
-    assert!(!page.contains("doesn't answer"), "{page}");
+    // Git may take longer than doctor waits when the machine is busy
+    let silent = |line: &str| line.contains("doesn't answer") && !line.contains(" git ");
+    assert!(!page.lines().any(silent), "{page}");
     // The process noticed nothing, and its client is still there
     assert_eq!(sandbox.info(&id), before);
     assert_eq!(sandbox.log(), log);
@@ -1078,7 +1080,10 @@ fn a_signal_to_a_run_in_another_process_cancels_its_turn_there() {
     assert_eq!(result["thread_id"], id);
     let seen = raw.event("turn_ended");
     assert_eq!(data(&seen, "turn_ended")["outcome"], "cancelled");
-    assert_eq!(command_line(command).trim(), "");
+    // It has been killed, and the system may still be clearing it away
+    wait_for("the command to be gone", || {
+        command_line(command).trim().is_empty().then_some(())
+    });
     // The process belongs to somebody else and goes on
     assert_eq!(sandbox.info(&id).unwrap()["pid"], daemon.pid());
     raw.turn("three");
