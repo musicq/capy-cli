@@ -608,6 +608,18 @@ fn a_half_sorted_index_isnt_trusted_by_the_next_capy() {
     assert_eq!(content, b"one\r\n");
 }
 
+/// Its git says on stderr that a folder of the project isn't there, and goes on
+#[test]
+fn a_git_that_complains_still_gives_the_contents() {
+    let p = Place::with_git();
+    p.put("a", "1\n");
+    p.commit("1");
+    let borrowed = p.root.join(".git/objects/info/alternates");
+    fs::write(borrowed, "/a/clone/that/was/deleted\n").unwrap();
+    let difference = step(&p, &mut p.store(), || p.put("a", "2\n"));
+    assert_eq!(shown(&p, &difference), ["a: 1 -> 2"]);
+}
+
 #[test]
 fn a_look_that_takes_too_long_ends() {
     let p = Place::with_git();

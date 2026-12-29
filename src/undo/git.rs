@@ -371,10 +371,10 @@ fn quoted(path: &Path) -> OsString {
 }
 
 /// `git` leads a process group: see [`closed_in`]
-fn spawn(git: &mut Command) -> Result<Child, Problem> {
+fn spawn(git: &mut Command, complaints: Stdio) -> Result<Child, Problem> {
     git.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(complaints);
     crate::start::spawn(git).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => Problem::NotInstalled,
         _ => Problem::Failed(e.to_string()),
@@ -393,10 +393,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Running {
-    fn start(git: &mut Command) -> Result<Self, Problem> {
+    fn start(git: &mut Command, complaints: Stdio) -> Result<Self, Problem> {
         // Until it is in the list: stop_all has to find it, or keep it from starting
         let mut all = lock(&ALL);
-        let child = Arc::new(Mutex::new(spawn(git)?));
+        let child = Arc::new(Mutex::new(spawn(git, complaints)?));
         all.retain(|other| other.strong_count() > 0);
         all.push(Arc::downgrade(&child));
         Ok(Self(child))
@@ -449,7 +449,7 @@ fn stop(all: &All) {
 
 /// What it prints, if it succeeds in time
 pub fn output(mut git: Command, input: Option<&[u8]>, until: &Until) -> Result<Vec<u8>, Problem> {
-    let running = Running::start(&mut git)?;
+    let running = Running::start(&mut git, Stdio::piped())?;
     let mut stdin = running.child().stdin.take().expect("piped");
     let mut stdout = running.child().stdout.take().expect("piped");
     let stderr = running.child().stderr.take().expect("piped");
@@ -555,9 +555,9 @@ impl Batch {
     fn start(own: &Own) -> Result<Self, Problem> {
         let mut git = own.git_with_project();
         git.args(["cat-file", "--batch"]);
-        let running = Running::start(&mut git)?;
-        // Nobody reads what it complains about
-        drop(running.child().stderr.take());
+        // Nobody reads what it complains about. Not a pipe that is closed: git would end by its first word, and it says
+        // some about things that don't matter here
+        let running = Running::start(&mut git, Stdio::null())?;
         let ask = running.child().stdin.take().expect("piped");
         let mut stdout = BufReader::new(running.child().stdout.take().expect("piped"));
         let (tell, answers) = sync_channel(1);
@@ -682,7 +682,7 @@ mod tests {
         let start = |script: &str| {
             let mut git = in_a_group(Path::new("bash"));
             Running(Arc::new(Mutex::new(
-                spawn(git.args(["-c", script])).unwrap(),
+                spawn(git.args(["-c", script]), Stdio::null()).unwrap(),
             )))
         };
         let (runs, over) = (start("sleep 600 & sleep 600"), start(""));
