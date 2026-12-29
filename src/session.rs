@@ -65,6 +65,7 @@ use crate::undo::recorder::{News, Recorder, Records, Steps};
 use access::Access;
 use agents::Child;
 use background::Background;
+pub use changes::AFTER;
 use changes::Work;
 use compaction::{Auto, Compacting, Gauge};
 pub use diff::Diff;

@@ -134,8 +134,20 @@ fn checked(check: &Check, ended: Option<Ended>, tasks: &Tasks) -> Checked {
     }
 }
 
+/// In front of the check
+pub const AFTER: &str = "after the last change: ";
+
 /// The words of the line under the turn, for the screen and for `capy -p`
 impl Changes {
+    /// All of it, where there is room
+    pub fn line(&self) -> String {
+        let lines = self.lines_text();
+        let lines = lines.map(|(added, removed)| format!("  {added} {removed}"));
+        let (what, how) = self.check_text();
+        let files = self.files_text() + &lines.unwrap_or_default();
+        format!("{files} · {AFTER}{what}{how}")
+    }
+
     pub fn files_text(&self) -> String {
         let least = if self.at_least { "at least " } else { "" };
         let s = if self.files == 1 { "" } else { "s" };

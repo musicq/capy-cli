@@ -28,7 +28,7 @@ capy -p "summarise the last commit" --output-format json | jq -r .result
 | `--allow-write <PATH>` | Open a path for reading and writing. Can be repeated. |
 | `--no-sandbox` | Run without the sandbox. |
 | `--max-turns <n>` | Stop with an error before model request `n + 1`. |
-| `--verbose` | In text mode, print progress on stderr: tool calls as one-liners, their result summaries, and text the model writes alongside tool calls. |
+| `--verbose` | In text mode, print progress on stderr: tool calls as one-liners, their result summaries, text the model writes alongside tool calls, and at the end what changed in the files. |
 | `-c`, `--continue` | Continue the newest thread of the project instead of starting a new one. If the project has none, the run starts a new thread and stderr says so. |
 | `-r`, `--resume <ID>` | Continue the thread with this id, or a unique prefix of it (as `capy threads` shows them). An unknown or ambiguous id, or no id at all, is a usage error. |
 | `--detach` | Run the task in a background process, print the thread's id and exit (see [Detached runs](#detached-runs)). |
@@ -180,6 +180,7 @@ One object at the end, on a single line:
   "usage": { "input": 812, "output": 95, "cache_read": 10240, "cache_write": 0 },
   "cost_usd": 0.000419,
   "duration_ms": 5123,
+  "changes": { "files": 3, "added": 42, "removed": 7, "check": { "command": "cargo test", "ok": true } },
   "is_error": false,
   "thread_id": "0193c4a2-7f1e-7b3c-9d2e-4f5a6b7c8d9e"
 }
@@ -189,6 +190,8 @@ One object at the end, on a single line:
 - `usage` is in tokens, summed over the run.
 - `cost_usd` is an estimate from list prices. It is left out when the model's prices don't cover every token type used.
 - `effort` is `null` for models without effort levels.
+- `changes` is what the run changed in the files, as capy recorded it and not as the model tells it: how many files, and how many lines were added and removed. It is left out when no change is known: nothing changed, the thread isn't saved, or capy couldn't record it. With `"at_least": true` something couldn't be recorded, so there may be more.
+- `changes.check` is the last command after the last change that looks like a test, a build or a check, and `null` when none ran. `ok` is `true` only when it ended with 0 and a failure would have been seen; `cargo test | tail -5` is `false` when the tests failed. It is `null` when that can't be told, as after `cargo test; ls`, and while the command still runs in the background (then with `"running": true`).
 - `thread_id` is the full id of the run's thread, for a later `--resume`. It is left out when the thread was not saved (`persist = false`, or the write failed).
 - When `is_error` is `true`, `error` holds the message, e.g. `"stopped: reached --max-turns 3"` or `"interrupted"`. `result` is still the last reply text.
 

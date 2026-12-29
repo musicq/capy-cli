@@ -837,3 +837,49 @@ fn a_missing_key_is_found_before_there_is_a_thread() {
     assert!(error.contains(help), "{error}");
     assert_eq!(sandbox.threads().len(), 2);
 }
+
+/// Three runs: a pipe that hides a failure, a check of which nobody can tell, and none. And one that changes nothing
+#[test]
+fn the_result_has_what_changed_and_whether_a_check_ran() {
+    let run = |command: &str| {
+        let write = json!({"path": "new.txt", "content": "one\ntwo\n"});
+        let call = |id: &str, name: &str, arguments: Value| {
+            let call = json!({"id": id, "name": name, "arguments": arguments});
+            json!({"events": [{"tool_call": call}]}).to_string()
+        };
+        let script = [
+            call("c1", "write_file", write),
+            call("c2", "bash", json!({"command": command})),
+            json!({"events": [{"text": "All tests pass."}]}).to_string(),
+        ];
+        let sandbox = Sandbox::new(&script.join("\n"));
+        std::fs::write(sandbox.work.join("test.sh"), "exit $1\n").unwrap();
+        sandbox
+    };
+    let changes = |check: Value| json!({"files": 1, "added": 2, "removed": 0, "check": check});
+    for (command, check) in [
+        (
+            "bash test.sh 3 | cat",
+            json!({"command": "bash test.sh 3", "ok": false}),
+        ),
+        (
+            "bash test.sh 3; echo",
+            json!({"command": "bash test.sh 3", "ok": null}),
+        ),
+        ("cat new.txt", Value::Null),
+    ] {
+        let (_, result) = run(command).run_json("go");
+        assert_eq!(result["changes"], changes(check), "{command}: {result}");
+    }
+    let output = run("bash test.sh 0")
+        .capy(&["go", "--verbose"])
+        .output()
+        .unwrap();
+    let progress = String::from_utf8_lossy(&output.stderr);
+    let line = "1 file changed  +2 −0 · after the last change: bash test.sh 0 ✓\n";
+    assert!(progress.ends_with(line), "{progress}");
+
+    let sandbox = Sandbox::new(r#"{"events":[{"text":"Hello."}]}"#);
+    let (_, result) = sandbox.run_json("hello");
+    assert!(result.get("changes").is_none(), "{result}");
+}

@@ -44,6 +44,7 @@ use crate::session::{
     self, ApprovalPolicy, Command, KeyStatus, Level, Outcome, Response, Resume, Show, TurnSend,
 };
 use crate::signals;
+use crate::thread::journal::Changes;
 use crate::thread::{ThreadId, ThreadStore};
 use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, format_short, model_cost};
 
@@ -181,6 +182,8 @@ pub struct Run<'a, O: Write, E: Write> {
     reasons: HashMap<u64, String>,
     /// The thread, once it exists and is saved: the result names it so it can be continued
     thread: Option<ThreadId>,
+    /// What the turn changed
+    changes: Option<Changes>,
 }
 
 impl<'a, O: Write, E: Write> Run<'a, O, E> {
@@ -201,6 +204,7 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             closed: HashSet::new(),
             reasons: HashMap::new(),
             thread: None,
+            changes: None,
         }
     }
 
@@ -447,7 +451,18 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
                     let _ = writeln!(self.err, "  {summary}");
                 }
             }
-            session::Event::TurnEnded { error, outcome, .. } => {
+            session::Event::TurnEnded {
+                error,
+                outcome,
+                changes,
+                ..
+            } => {
+                self.changes = changes.as_deref().cloned();
+                if self.verbose()
+                    && let Some(changes) = &self.changes
+                {
+                    let _ = writeln!(self.err, "{}", changes.line());
+                }
                 self.error = error.clone().or(match outcome {
                     // A signal is handled in follow: this was someone else
                     Outcome::Cancelled => Some("the run was cancelled by another client".into()),
@@ -531,6 +546,7 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             },
             cost_usd,
             duration_ms: self.started.elapsed().as_millis() as u64,
+            changes: self.changes.as_ref().map(ChangesOut::from),
             is_error: self.error.is_some(),
             error: self.error.as_deref(),
             thread_id: self.thread.map(|id| id.to_string()),
@@ -610,6 +626,9 @@ enum Event<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
         duration_ms: u64,
+        /// What the run changed in the files
+        #[serde(skip_serializing_if = "Option::is_none")]
+        changes: Option<ChangesOut<'a>>,
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<&'a str>,
@@ -617,6 +636,42 @@ enum Event<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         thread_id: Option<String>,
     },
+}
+
+/// [`Changes`] with every field that a script asks for, also when nothing is known
+#[derive(Serialize)]
+struct ChangesOut<'a> {
+    files: usize,
+    added: u64,
+    removed: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    at_least: bool,
+    check: Option<CheckOut<'a>>,
+}
+
+#[derive(Serialize)]
+struct CheckOut<'a> {
+    command: &'a str,
+    ok: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    running: bool,
+}
+
+impl<'a> From<&'a Changes> for ChangesOut<'a> {
+    fn from(changes: &'a Changes) -> Self {
+        let check = changes.check.as_ref().map(|check| CheckOut {
+            command: &check.command,
+            ok: check.ok,
+            running: check.running,
+        });
+        Self {
+            files: changes.files,
+            added: changes.added,
+            removed: changes.removed,
+            at_least: changes.at_least,
+            check,
+        }
+    }
 }
 
 #[derive(Serialize)]

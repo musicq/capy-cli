@@ -11,7 +11,7 @@ use super::palette::{Page, TextPage};
 use super::theme::{ACCENT, DETAIL_TEXT, DIFF_ADD, DIFF_DEL, ERROR, TOOL_DIM};
 use super::toast::ToastKind;
 use super::{App, LinkState, RECONNECTING, Sent};
-use crate::session::{Command, CommandResult, Diff, Response};
+use crate::session::{AFTER, Command, CommandResult, Diff, Response};
 use crate::thread::journal::Changes;
 use crate::undo::diff::{DiffFile, Now};
 
@@ -22,8 +22,7 @@ const OLD_CANT_DIFF: &str = "This thread's background process is an older capy t
 
 /// What opens the page. In the row it looks like something to click when the mouse is over it
 pub const OPENS: &str = "/diff";
-const AFTER: &str = "after the last change: ";
-/// The same where there is little room
+/// Instead of [`AFTER`] where there is little room
 const THEN: &str = "then ";
 /// A command that is cut to less says nothing any more
 const LEAST: usize = 12;
