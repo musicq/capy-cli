@@ -643,6 +643,8 @@ impl Upgrader {
             args.push(fd.as_raw_fd().to_string().into());
         }
         let args = crate::exec::arguments(args)?;
+        // The next image looks for itself. Before `alone`, in the order in which a git starts
+        let _stopped = crate::undo::git::stop_all();
         // A program that starts meanwhile would get them too
         crate::start::alone(|| {
             let result = inheritable(&fds, true).and_then(|()| crate::exec::execv(&args));

@@ -8,14 +8,15 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use super::recorder::patience;
+use crate::group;
 
 /// The longest that reading one content may take
 const READ: Duration = Duration::from_secs(10);
@@ -381,23 +382,77 @@ fn spawn(git: &mut Command) -> Result<Child, Problem> {
 }
 
 /// Until it is dropped. Then nothing of it is left
-struct Running(Child);
+struct Running(Arc<Mutex<Child>>);
+
+/// Those of this process, also some that are over
+type All = Vec<Weak<Mutex<Child>>>;
+static ALL: Mutex<All> = Mutex::new(Vec::new());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Running {
+    fn start(git: &mut Command) -> Result<Self, Problem> {
+        // Until it is in the list: stop_all has to find it, or keep it from starting
+        let mut all = lock(&ALL);
+        let child = Arc::new(Mutex::new(spawn(git)?));
+        all.retain(|other| other.strong_count() > 0);
+        all.push(Arc::downgrade(&child));
+        Ok(Self(child))
+    }
+
+    fn child(&self) -> MutexGuard<'_, Child> {
+        lock(&self.0)
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
+        let mut child = self.child();
         // Not waited for yet, so the number is still its own
-        if matches!(self.0.try_wait(), Ok(None)) {
-            crate::group::end(&mut self.0);
+        if matches!(child.try_wait(), Ok(None)) {
+            group::end(&mut child);
         }
+    }
+}
+
+/// While this is there, no git runs for the record, and none starts
+pub struct Stopped(#[expect(dead_code, reason = "it is only held")] MutexGuard<'static, All>);
+
+/// For a process that ends, or becomes another program. A git that went on would write into the store while the next
+/// capy already uses it
+pub fn stop_all() -> Stopped {
+    let all = lock(&ALL);
+    stop(&all);
+    Stopped(all)
+}
+
+fn stop(all: &All) {
+    let running: Vec<_> = all.iter().filter_map(Weak::upgrade).collect();
+    // Nobody else waits for them while these are locked
+    let mut children: Vec<_> = running.iter().map(|child| lock(child)).collect();
+    let still = children.iter_mut().filter_map(|child| {
+        let runs = matches!(child.try_wait(), Ok(None));
+        group::of(child.id()).filter(|_| runs)
+    });
+    let groups: Vec<_> = still.collect();
+    for &group in &groups {
+        group::kill(group);
+    }
+    group::kill_rest_within(&groups, group::REST);
+    // After an exec nobody would ask for them any more
+    for child in &mut children {
+        let _ = child.try_wait();
     }
 }
 
 /// What it prints, if it succeeds in time
 pub fn output(mut git: Command, input: Option<&[u8]>, until: &Until) -> Result<Vec<u8>, Problem> {
-    let mut running = Running(spawn(&mut git)?);
-    let mut stdin = running.0.stdin.take().expect("piped");
-    let mut stdout = running.0.stdout.take().expect("piped");
-    let stderr = running.0.stderr.take().expect("piped");
+    let running = Running::start(&mut git)?;
+    let mut stdin = running.child().stdin.take().expect("piped");
+    let mut stdout = running.child().stdout.take().expect("piped");
+    let stderr = running.child().stderr.take().expect("piped");
     std::thread::scope(|scope| {
         scope.spawn(move || {
             // It may not want all of it
@@ -428,7 +483,8 @@ pub fn output(mut git: Command, input: Option<&[u8]>, until: &Until) -> Result<V
             return Err(Problem::Slow);
         }
         let status = loop {
-            match running.0.try_wait() {
+            let ended = running.child().try_wait();
+            match ended {
                 Ok(None) if !until.is_over() => std::thread::sleep(Duration::from_millis(1)),
                 Ok(status) => break status,
                 Err(e) => return Err(Problem::Failed(e.to_string())),
@@ -499,11 +555,11 @@ impl Batch {
     fn start(own: &Own) -> Result<Self, Problem> {
         let mut git = own.git_with_project();
         git.args(["cat-file", "--batch"]);
-        let mut running = Running(spawn(&mut git)?);
+        let running = Running::start(&mut git)?;
         // Nobody reads what it complains about
-        drop(running.0.stderr.take());
-        let ask = running.0.stdin.take().expect("piped");
-        let mut stdout = BufReader::new(running.0.stdout.take().expect("piped"));
+        drop(running.child().stderr.take());
+        let ask = running.child().stdin.take().expect("piped");
+        let mut stdout = BufReader::new(running.child().stdout.take().expect("piped"));
         let (tell, answers) = sync_channel(1);
         std::thread::spawn(move || {
             while let Ok(answer) = answer(&mut stdout) {
@@ -618,6 +674,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(500));
             assert!(!dir.path().join("ended").exists());
         });
+    }
+
+    #[test]
+    fn those_that_run_end_with_the_process() {
+        // A list of its own: the other tests have theirs running
+        let start = |script: &str| {
+            let mut git = in_a_group(Path::new("bash"));
+            Running(Arc::new(Mutex::new(
+                spawn(git.args(["-c", script])).unwrap(),
+            )))
+        };
+        let (runs, over) = (start("sleep 600 & sleep 600"), start(""));
+        let mut said = runs.child().stdout.take().unwrap();
+        over.child().wait().unwrap();
+        stop(&vec![
+            Arc::downgrade(&runs.0),
+            Weak::new(),
+            Arc::downgrade(&over.0),
+        ]);
+        // It ends when nothing of the group holds the pipe any more
+        assert_eq!(said.read_to_end(&mut Vec::new()).unwrap(), 0);
+        assert!(!runs.child().wait().unwrap().success());
+        assert!(over.child().wait().unwrap().success());
     }
 
     #[test]

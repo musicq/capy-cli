@@ -50,6 +50,13 @@ const STDIN_HINT: Duration = Duration::from_secs(2);
 fn main() -> ExitCode {
     #[cfg(unix)]
     sandbox::env::conceal();
+    let code = run();
+    // The first look for /undo may still go on, on its own thread. No other git starts until the process is gone
+    std::mem::forget(undo::git::stop_all());
+    code
+}
+
+fn run() -> ExitCode {
     // Usage errors print clap's message and exit 2; --help and --version exit 0
     let args: Vec<_> = std::env::args_os().collect();
     let cli = match Cli::try_parse_from(&args) {

@@ -142,10 +142,12 @@ async fn last(mut next: impl AsyncFnMut() -> u8) -> u8 {
     }
 }
 
-/// Kill the commands and MCP servers of this process, whatever its other threads do. It has to exit right after
+/// Kill the commands and MCP servers of this process, and git for the record, whatever its other threads do. It has to
+/// exit right after
 pub fn stop_children() {
     crate::shell::stop_all();
     crate::mcp::kill_all();
+    std::mem::forget(crate::undo::git::stop_all());
 }
 
 /// The App leaves by itself. A signal that comes now means that it takes too long

@@ -2,6 +2,7 @@
 //! Every run gets an empty HOME and workspace in a temporary directory, so nothing touches the real ~/.capy.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -589,6 +590,78 @@ fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The first look for /undo goes on beside the reply. This git waits in it, as one in a large project would. It ends with
+/// capy. After SIGKILL it can't, and the next capy works beside it
+#[test]
+fn a_run_that_ends_in_the_first_look_for_undo_does_the_next_one_no_harm() {
+    for killed in [false, true] {
+        let sandbox = Sandbox::new("");
+        let (model, go) = (
+            sandbox.dir.path().join("model"),
+            sandbox.dir.path().join("go"),
+        );
+        let git = sandbox.dir.path().join("bin/git");
+        let path = with_a_git_that_waits(&git, &go);
+        let script = json!({"events": [{"wait_for_file": model}, {"text": "Hello."}]});
+        std::fs::write(&sandbox.script, script.to_string()).unwrap();
+        let mut first = sandbox.capy(&["go"]);
+        let first = first.env("PATH", &path).stdout(Stdio::null());
+        let mut first = first.spawn().unwrap();
+        let id = wait_for("git", || {
+            let mut threads = sandbox.threads().into_iter();
+            let thread = threads.find(|thread| thread.join("undo/git/began").exists())?;
+            Some(thread.file_name()?.to_str()?.to_string())
+        });
+        if killed {
+            first.kill().unwrap();
+            first.wait().unwrap();
+        } else {
+            std::fs::write(&model, "").unwrap();
+            assert!(first.wait().unwrap().success());
+            wait_for("the end of git", || {
+                let all = Command::new("ps").args(["-A", "-o", "command="]).output();
+                let all = String::from_utf8_lossy(&all.unwrap().stdout).into_owned();
+                (!all.contains(git.to_str().unwrap())).then_some(())
+            });
+        }
+
+        std::fs::write(&go, "").unwrap();
+        let command = json!({"command": "echo x >> notes.txt"});
+        let call = json!({"id": "c1", "name": "bash", "arguments": command});
+        let script = [
+            json!({"events": [{"tool_call": call}]}).to_string(),
+            json!({"events": [{"text": "Done."}]}).to_string(),
+        ];
+        std::fs::write(&sandbox.script, script.join("\n")).unwrap();
+        let mut next = sandbox.capy(&["go on", "--resume", &id, "--output-format", "json"]);
+        let output = next.env("PATH", &path).output().unwrap();
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let changes = json!({"files": 1, "added": 1, "removed": 0, "check": null});
+        assert_eq!(result["changes"], changes, "killed: {killed}: {result}");
+    }
+}
+
+/// Makes it, and gives back the PATH with it. Only what looks at the project waits, until there is a file `go`
+fn with_a_git_that_waits(git: &Path, go: &Path) -> std::ffi::OsString {
+    let dir = git.parent().unwrap();
+    std::fs::create_dir(dir).unwrap();
+    // It may write only into the store. Without the store it ends, so that a failed test leaves nothing. Apple's
+    // /usr/bin/git complains that it can't keep a note of where the real one is, and capy closes that pipe
+    let text = r#"#!/bin/sh
+if [ -n "$GIT_INDEX_FILE" ] && [ ! -e 'GO' ]; then
+    : > "$GIT_DIR/began"
+    while [ ! -e 'GO' ] && [ -e "$GIT_DIR/began" ]; do sleep 0.05; done
+fi
+PATH="${PATH#*:}"
+exec git "$@" 2>/dev/null
+"#;
+    std::fs::write(git, text.replace("GO", go.to_str().unwrap())).unwrap();
+    std::fs::set_permissions(git, PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
+    std::env::join_paths(dirs).unwrap()
 }
 
 fn pid(id: u32) -> Pid {

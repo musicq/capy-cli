@@ -97,6 +97,8 @@ pub struct Restart {
 /// Replace this process with the command. Returns only if that failed
 pub fn exec(exe: &Path, args: &[OsString]) -> io::Error {
     let line = std::iter::once(exe.into()).chain(args.iter().cloned());
+    // The next program would neither know of them nor wait for them
+    let _stopped = crate::undo::git::stop_all();
     let result = crate::exec::arguments(line.collect()).and_then(|args| crate::exec::execv(&args));
     match result {
         Ok(never) => match never {},

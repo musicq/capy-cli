@@ -127,12 +127,26 @@ fn unusual(meta: &Metadata) -> Option<u32> {
     (!matches!(mode, 0o644 | 0o755)).then_some(mode)
 }
 
+/// An empty git folder. It is made beside its place and moved there when it is whole: a `git init` that is killed can
+/// leave a lock, or a folder that has a HEAD and no objects, and no git would work in it again
+fn make(dir: &Path, until: &Until) -> Result<(), Problem> {
+    let new = dir.with_extension("new");
+    let _ = fs::remove_dir_all(&new);
+    paths::create_private_dir_all(&new).map_err(|e| failed(&e))?;
+    output(init(&new), None, until)?;
+    let _ = fs::remove_dir_all(dir);
+    fs::rename(&new, dir).map_err(|e| failed(&e))
+}
+
+/// This is in the store while its index may still hold what only the project's git goes by. If capy ends then, however
+/// it does, the next one must not trust that index
+const UNFINISHED: &str = "unfinished";
+
 impl Store {
     /// The store in `dir`, for the files in and below `own.top`. Nothing is looked at yet
     pub fn open(own: Own, until: &Until) -> Result<Self, Problem> {
-        if !own.dir.join("HEAD").exists() {
-            paths::create_private_dir_all(&own.dir).map_err(|e| failed(&e))?;
-            output(init(&own.dir), None, until)?;
+        if !own.dir.join("HEAD").exists() || !own.dir.join("objects").exists() {
+            make(&own.dir, until)?;
         }
         // Whatever the project's attributes say, the bytes stay as they are
         let raw = "* -text -eol -filter -ident -working-tree-encoding\n";
@@ -141,6 +155,9 @@ impl Store {
         fs::write(info.join("attributes"), raw).map_err(|e| failed(&e))?;
         // A git that was killed. No other one works here: the thread is this process's
         let _ = fs::remove_file(own.dir.join("index.lock"));
+        if own.dir.join(UNFINISHED).exists() {
+            Self::forget_index(&own.dir);
+        }
         let mut store = Self {
             size: size_of(&own.dir.join("objects")),
             own,
@@ -211,6 +228,7 @@ impl Store {
             return Ok(());
         }
         let index = self.own.dir.join("index");
+        fs::write(self.own.dir.join(UNFINISHED), "").map_err(|e| failed(&e))?;
         if copy_with_time(&project.index, &index).is_err() {
             let _ = fs::remove_file(&index);
             return Ok(());
@@ -327,14 +345,17 @@ impl Store {
 
     /// How the files are now. It takes in what changed since the last time
     pub fn snapshot(&mut self, until: &Until) -> Result<Snapshot, Problem> {
-        match self.try_snapshot(until) {
+        let snapshot = match self.try_snapshot(until) {
             // A file went away in this moment, or can't be read any more
             Err(Problem::Failed(why)) => {
                 tracing::debug!("looking once more for /undo: {why}");
                 self.try_snapshot(until)
             }
             result => result,
-        }
+        }?;
+        // Not before: `again` is only in memory
+        let _ = fs::remove_file(self.own.dir.join(UNFINISHED));
+        Ok(snapshot)
     }
 
     fn try_snapshot(&mut self, until: &Until) -> Result<Snapshot, Problem> {

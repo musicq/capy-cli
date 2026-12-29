@@ -567,6 +567,47 @@ fn a_folder_without_git_and_one_that_is_too_large() {
     assert_eq!(store.snapshot(&until()).unwrap_err(), Problem::TooLarge);
 }
 
+/// What a killed `git init` was seen to leave
+#[test]
+fn a_store_that_was_only_half_made_is_made_again() {
+    for left in [
+        &["config", "config.lock"][..],
+        &["config", "HEAD.lock"],
+        &["config", "HEAD"],
+    ] {
+        let p = Place::with_git();
+        p.put("a", "1\n");
+        fs::create_dir(&p.own).unwrap();
+        for name in left {
+            fs::write(p.own.join(name), "").unwrap();
+        }
+        let difference = step(&p, &mut p.store(), || p.put("a", "2\n"));
+        assert_eq!(shown(&p, &difference), ["a: 1 -> 2"], "{left:?}");
+    }
+}
+
+/// capy ended while it still sorted out what the project's git had converted
+#[test]
+fn a_half_sorted_index_isnt_trusted_by_the_next_capy() {
+    let p = Place::with_git();
+    p.put(".gitattributes", "*.txt text eol=crlf\n");
+    p.put("a.txt", "one\r\n");
+    // Git reads a file again that is as new as the index
+    let file = fs::File::options().write(true).open(p.root.join("a.txt"));
+    let earlier = SystemTime::now() - Duration::from_secs(3600);
+    file.unwrap().set_modified(earlier).unwrap();
+    p.commit("1");
+    make(&p.own, &until()).unwrap();
+    let ended = Store::open(p.own(), &Until::within(Duration::ZERO));
+    assert_eq!(ended.err(), Some(Problem::Slow));
+    assert!(p.own.join("index").exists());
+
+    let difference = step(&p, &mut p.store(), || p.put("a.txt", "two\r\n"));
+    let before = difference.files[0].before.as_ref().unwrap();
+    let content = p.contents().get(before.id().unwrap()).unwrap();
+    assert_eq!(content, b"one\r\n");
+}
+
 #[test]
 fn a_look_that_takes_too_long_ends() {
     let p = Place::with_git();

@@ -11,7 +11,7 @@ mod commands;
 pub mod contents;
 pub mod diff;
 pub mod disk;
-mod git;
+pub mod git;
 pub mod recorder;
 pub mod rule;
 mod sha1;

@@ -190,6 +190,15 @@ deleted 7 days after the thread was last used, with the check for old threads th
 inside a store, so there is no `git gc` that can fail or leave gigabytes: OpenCode had [170 GB][oc-170], Codex's
 app [263 GB][cx-263].
 
+**When capy ends** while git still works, git ends too, with a second signal like commands (`src/group.rs`), and before a
+new version takes over the process. A git that went on would write into the store while the next capy already uses it. A
+capy that is killed can't do that. So the next one also copes with what is half done:
+
+- A new store is made beside its place and renamed. Of 1,500 `git init` that were killed in their first 9 ms, 164 left
+  something that capy couldn't use any more, for example a `config.lock`, or a `HEAD` without `objects`.
+- A file `unfinished` is there from the copy of the project's index to the end of the first look. With it, the index is
+  made again: it may still name converted contents.
+
 There is no setting. An older capy ignores a config file with a key that it doesn't know, and the limits above decide
 better than a switch that is found when the disk is full.
 
