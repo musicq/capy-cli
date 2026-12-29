@@ -97,6 +97,13 @@ Ctrl+G opens the message in your editor (`$VISUAL`, `$EDITOR` or `vi`). Save and
 close it, and the text is in the input box. If the editor ends with an error, the
 box stays as it was.
 
+Type `!` first to run a command yourself, such as `!cargo test`. It runs with
+`bash` in the project, in your terminal's environment, outside the sandbox and
+without a question, and has no terminal of its own (no `vim` or `sudo`). You see
+its output, and the model gets it with your next message; no request is made
+before. Esc or Ctrl+C stops it. It can't run during a reply, and `/undo` doesn't
+take back what it did. To send a message that begins with `!`, put a blank first.
+
 You can go on typing while capy works: Enter sends the message into the running
 reply (a command that is running moves to the background), Tab keeps it for
 afterwards, and Esc stops the reply. `/tasks` lists the commands and sub-agents

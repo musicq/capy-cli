@@ -163,6 +163,7 @@ impl Document {
                 }
                 Role::Diff(diff) => changes::render_page(&mut builder, diff),
                 Role::Agent(_) => render_agent(&mut builder, msg),
+                Role::Command(_) => render_tool(&mut builder, msg, false),
                 Role::Divider => render_divider(&mut builder, msg),
                 Role::NoKey(no_key) => render_no_key(&mut builder, no_key),
                 Role::Warning => render_warning(&mut builder, &msg.text, WARNING),
@@ -918,7 +919,7 @@ impl MessageBuilder {
             // Reply: a green dot on the first line, other lines indented to match
             Role::Assistant => (("● ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             // Tool call: a diamond on the first line, results indented below
-            Role::Tool => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
+            Role::Tool | Role::Command(_) => (("◆ ", Style::new().fg(TOOL)), ("  ", Style::new())),
             Role::Agent(_) => (("◆ ", Style::new().fg(ACCENT)), ("  ", Style::new())),
             Role::Notice
             | Role::Undo

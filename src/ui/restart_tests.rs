@@ -121,6 +121,7 @@ fn a_click_on_the_label_restarts_and_the_new_client_looks_the_same() {
     typed(&mut app, "look at ");
     app.input.set_draft(Draft {
         text: "look at [image 1]\nplease".into(),
+        shell: false,
         cursor: (0, 4),
         images: vec![Attachment {
             mime: "image/png",

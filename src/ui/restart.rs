@@ -25,6 +25,7 @@ use super::input::Draft;
 use super::messages::{Role, View};
 use super::toast::ToastKind;
 use super::usage_meter::UsageView;
+use super::user_command::WAIT_FOR_COMMAND;
 use super::{App, Host};
 use crate::attachment::Attachment;
 use crate::paths::{self, Home};
@@ -67,6 +68,9 @@ pub struct UiState {
     model: Option<(String, Option<String>)>,
     #[serde(default)]
     draft: String,
+    /// It is a command line, begun with `!`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shell: bool,
     /// Row and column in characters
     #[serde(default)]
     cursor: (usize, usize),
@@ -131,6 +135,9 @@ impl App {
 
     /// Why this client can't restart now
     fn cannot_restart(&self) -> Option<&'static str> {
+        if self.own_command.is_some() {
+            return Some(WAIT_FOR_COMMAND);
+        }
         // Only a background process keeps them while this one is replaced
         if matches!(self.host, Host::Embedded(_)) && self.leaving_stops_tasks() {
             let agents = self.tasks.iter().any(|task| task.agent.is_some());
@@ -205,6 +212,7 @@ impl App {
                 .is_none()
                 .then(|| (self.model.name(), self.model.effort.map(str::to_string))),
             draft: draft.text,
+            shell: draft.shell,
             cursor: draft.cursor,
             images: draft.images.iter().map(Attachment::to_wire).collect(),
             input_lines: draft.lines,
@@ -225,6 +233,7 @@ impl App {
             .collect();
         self.input.set_draft(Draft {
             text: state.draft,
+            shell: state.shell,
             cursor: state.cursor,
             images: images.unwrap_or_default(),
             lines: state.input_lines,

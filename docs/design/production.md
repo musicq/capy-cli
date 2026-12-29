@@ -297,6 +297,17 @@ was saved is in the box afterwards. An editor that fails changes nothing.
 the user's own command, so it runs without the sandbox and without a question, and `/undo` doesn't take back what it
 did. Only between turns. No request is made.
 
+- A `!` typed at the start of the text turns the box into a command line, with a green border and a green `!` in front.
+  Backspace at the start, or Esc, turns it back, and the text stays. Pasted text stays a message, whatever it begins
+  with. A message that begins with `!` needs a blank in front. In a command line there is no `/` or `@` list, and
+  nothing is attached. Arrow up brings a command back with its `!`.
+- `bash -c`, as for the model's commands, in the workspace root, and not the user's `$SHELL`: what the model reads must
+  mean what it would mean in its own. Without a terminal and without a time limit. Esc or Ctrl+C stops it.
+- Its row is like that of a bash call, but with the output open, at its end, and it is never folded away with others.
+- Enter during a reply says that the command has to wait, and the line stays. While a command runs, a message, another
+  command, `/undo` and `/update` have to wait in the same way. Nothing queues.
+- `/undo` treats a file that the command changed as any other that the user changed: it stays, and is named.
+- When capy is closed while one runs, it is stopped, and what it printed until then is kept.
 - The TUI runs it, not the background process. It has the environment of the user's terminal, and no other program can
   ask the background process to run something outside the sandbox. That one only gets the result: `thread.command` with
   `id`, `command`, `output`, `exit_code` and `ended` (what happened when there is no exit code), capability `command`.

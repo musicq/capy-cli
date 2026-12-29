@@ -1,6 +1,7 @@
 //! What the user runs themself with `!`
 
 use super::background::{open_gate, says};
+use super::undo_files::{Project, reply, stays};
 use super::*;
 use crate::session::UserCommand;
 
@@ -103,6 +104,25 @@ fn an_undo_leaves_the_command_and_the_model_is_told_again() {
     assert!(h.said().is_empty());
     h.say("third");
     assert_eq!(h.said(), [TOLD, "third", "Three."]);
+}
+
+#[test]
+fn an_undo_does_not_destroy_what_the_command_wrote() {
+    let p = Project::new();
+    p.put("both", "old\n");
+    let (mut h, _) = p.start(&[
+        reply(&[p.write("both", "new\n"), p.write("capys", "x\n")]),
+        says("ok"),
+    ]);
+    h.say("go");
+    p.put("both", "new\nmine\n");
+    p.put("made", "mine\n");
+    h.ran(ran("a", ""));
+    assert_eq!(stays(&h.preview()), [("both", "you changed it too")]);
+    h.undo();
+    assert_eq!(p.text("both").as_deref(), Some("new\nmine\n"));
+    assert_eq!(p.text("made").as_deref(), Some("mine\n"));
+    assert_eq!(p.text("capys"), None);
 }
 
 /// Another window, or the end of a background task, started the turn while the command ran

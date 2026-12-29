@@ -35,6 +35,9 @@ pub enum Role {
     Assistant,
     /// A tool call: what was called and how it went
     Tool,
+    /// A command that the user ran themself, by its id. Drawn like a tool call, but its output is open from the start,
+    /// and it is never folded away
+    Command(String),
     /// The sub-agent with this number, where the model started it: its title and how it is doing. It isn't folded, as
     /// it goes on after its turn
     Agent(u64),
@@ -278,6 +281,7 @@ impl MessageList {
                     Role::User => "user",
                     Role::Assistant => "assistant",
                     Role::Tool => "tool",
+                    Role::Command(_) => "command",
                     Role::Agent(_) => "agent",
                     Role::Notice => "notice",
                     Role::Undo => "undo",
@@ -499,6 +503,29 @@ impl MessageList {
             msg.text = text;
             self.layout = None;
         }
+    }
+
+    /// The row of a command that the user ran themself: its title and state, and what it printed. A new one goes to the
+    /// end
+    pub fn set_command(&mut self, id: &str, text: String, output: String, done: bool) {
+        let mut rows = self.messages.iter().rev();
+        let is_it = |msg: &Message| matches!(&msg.role, Role::Command(known) if known == id);
+        let index = match rows.position(is_it) {
+            Some(from_end) => self.messages.len() - 1 - from_end,
+            None => {
+                let index = self.push(Role::Command(id.to_string()), String::new());
+                let msg = &mut self.messages[index];
+                msg.expanded = true;
+                // At the end of the output, where the errors are
+                msg.detail_scroll = usize::MAX;
+                index
+            }
+        };
+        let msg = &mut self.messages[index];
+        msg.text = text;
+        msg.detail = Some(output).filter(|output| !output.trim().is_empty());
+        msg.done = done;
+        self.layout = None;
     }
 
     /// The call in this message started a sub-agent: from now on it is that one's row

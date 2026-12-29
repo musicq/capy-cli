@@ -23,6 +23,9 @@ const AUTO_MAX_LINES: u16 = 6;
 const BORDER_ROWS: u16 = 2;
 /// Lines per wheel notch, same as the message area
 const WHEEL_LINES: i16 = 3;
+/// In front of the text of a command line
+const SHELL_PROMPT: &str = "! ";
+const SHELL_PLACEHOLDER: &str = "Run a command yourself, outside the sandbox";
 
 /// The input box at the bottom: editing, wrapping and scrolling are left to ratatui-textarea; we only configure it and handle the real cursor
 pub struct InputBox {
@@ -47,6 +50,8 @@ pub struct InputBox {
     covered: bool,
     /// The first line is the command list's filter. Set by cover
     filtering: bool,
+    /// The text is a command to run: a `!` was typed in front of it. That isn't part of the text
+    shell: bool,
 }
 
 /// What take_command took, for put_back
@@ -95,6 +100,8 @@ impl AtWord {
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     pub text: String,
+    /// It is a command to run
+    pub shell: bool,
     /// Row and column, in characters
     pub cursor: (usize, usize),
     pub images: Vec<Attachment>,
@@ -116,21 +123,29 @@ impl Default for InputBox {
             before: None,
             covered: false,
             filtering: false,
+            shell: false,
         }
     }
+}
+
+/// The box around the text. A command line looks different, and has room for its `!`
+fn frame(shell: bool) -> Block<'static> {
+    let (border, left) = match shell {
+        true => (Style::new().fg(ACCENT), 1 + SHELL_PROMPT.len() as u16),
+        // Dark grey border, distinct from the default foreground of the text
+        false => (Style::new().dark_gray(), 1),
+    };
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        // 1 cell on each side, so the text doesn't touch the border
+        .padding(Padding::new(left, 1, 0, 0))
 }
 
 /// Create a configured, empty TextArea. Used at start-up and to clear the box after sending
 fn new_textarea() -> TextArea<'static> {
     let mut textarea = TextArea::default();
-    textarea.set_block(
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            // Dark grey border, distinct from the default foreground of the text
-            .border_style(Style::new().dark_gray())
-            // 1 cell on each side, so the text doesn't touch the border
-            .padding(Padding::horizontal(1)),
-    );
+    textarea.set_block(frame(false));
     // Wrap at word boundaries first; split by character only when a word is longer than the line
     textarea.set_wrap_mode(WrapMode::WordOrGlyph);
     // By default it draws a reversed block as the cursor; we use the terminal's real cursor instead, so clear the style
@@ -148,6 +163,10 @@ fn is_command(textarea: &TextArea) -> bool {
 impl InputBox {
     /// Make an edit, and remember the box from before it if that made the first line a command's
     fn edit<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
+        if self.shell {
+            self.before = None;
+            return edit(self);
+        }
         let was = (!is_command(&self.textarea)).then(|| self.textarea.clone());
         let result = edit(self);
         if !is_command(&self.textarea) {
@@ -162,6 +181,54 @@ impl InputBox {
     fn before(&self) -> Option<&TextArea<'static>> {
         let below = &self.textarea.lines()[1..];
         self.before.as_ref().filter(|b| &b.lines()[1..] == below)
+    }
+
+    /// Whether the text is a command to run
+    pub fn is_shell(&self) -> bool {
+        self.shell
+    }
+
+    /// Turn the box into a command line, or back. The text stays
+    pub fn set_shell(&mut self, shell: bool) {
+        self.shell = shell;
+        self.textarea.set_block(frame(shell));
+    }
+
+    /// The command, if there is one
+    pub fn shell_line(&self) -> Option<String> {
+        let text = self.textarea.lines().join("\n");
+        Some(text.trim().to_string()).filter(|text| self.shell && !text.is_empty())
+    }
+
+    /// Nothing is in the box any more, and it is an ordinary one
+    pub fn clear(&mut self) {
+        self.set_draft(Draft {
+            lines: self.manual_lines,
+            ..Draft::default()
+        });
+    }
+
+    /// A key at the very start of the text that turns the box into a command line, or back. Only what is typed counts:
+    /// pasted text may begin with anything. With an image in it the text is a message
+    fn switches_shell(&self, key: KeyEvent) -> Option<bool> {
+        let DataCursor(row, col) = self.textarea.cursor();
+        if (row, col) != (0, 0) || self.textarea.is_selecting() {
+            return None;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('!')
+                if !self.shell && !control && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let mut lines = self.textarea.lines().iter();
+                lines
+                    .all(|line| placeholder_ranges(line).is_empty())
+                    .then_some(true)
+            }
+            KeyCode::Backspace if self.shell => Some(false),
+            KeyCode::Char('h' | 'u' | 'w') if self.shell && control => Some(false),
+            _ => None,
+        }
     }
 
     /// For the next frame and the mouse. `covered`: the command palette is open, so the box looks empty. `filtering`:
@@ -214,6 +281,15 @@ impl InputBox {
             (false, false) => format!("{} {tokens}", submission.text),
         };
         self.images.extend(submission.images);
+        // Above a command it would be run with it
+        if self.shell {
+            let command = self.shell_line();
+            self.set_shell(false);
+            if let Some(command) = command {
+                self.textarea.select_all();
+                self.textarea.insert_str(format!("!{command}"));
+            }
+        }
         if self.is_empty() {
             return self.paste(&text);
         }
@@ -247,6 +323,10 @@ impl InputBox {
     }
 
     pub fn is_empty(&self) -> bool {
+        !self.shell && self.has_no_text()
+    }
+
+    fn has_no_text(&self) -> bool {
         self.textarea.lines().iter().all(String::is_empty)
     }
 
@@ -268,6 +348,7 @@ impl InputBox {
         let DataCursor(row, col) = textarea.cursor();
         Draft {
             text: textarea.lines().join("\n"),
+            shell: self.shell,
             cursor: (row, col),
             images: self.images.clone(),
             lines: self.manual_lines,
@@ -279,6 +360,7 @@ impl InputBox {
         self.browsing = None;
         self.before = None;
         self.textarea = new_textarea();
+        self.set_shell(draft.shell);
         self.textarea.insert_str(draft.text);
         let (row, col) = draft.cursor;
         // Jump stops at the ends of the text
@@ -293,7 +375,7 @@ impl InputBox {
     /// The first line, for a command in it. None if an image is part of it: then it's a message
     pub fn first_line(&self) -> Option<&str> {
         let line = &self.textarea.lines()[0];
-        placeholder_ranges(line).is_empty().then_some(line)
+        (!self.shell && placeholder_ranges(line).is_empty()).then_some(line)
     }
 
     /// The command list closes without a command: back to the box from before the "/". Returns false, and leaves the
@@ -372,15 +454,20 @@ impl InputBox {
         self.images.clear();
         self.textarea = new_textarea();
         self.before = None;
+        // A command is kept with its "!"
+        let entry = next.map(|index| history[index].as_str());
+        let command = entry.and_then(|entry| entry.strip_prefix('!'));
+        self.set_shell(command.is_some());
         match next {
             Some(index) => {
                 // Edited until the command list opens, it closes to the empty box this started from
                 self.before = Some(new_textarea());
                 // insert_str leaves the cursor at the end of the text
-                self.textarea.insert_str(&history[index]);
+                let text = command.unwrap_or(&history[index]);
+                self.textarea.insert_str(text);
                 self.browsing = Some(Browsing {
                     index,
-                    text: history[index].clone(),
+                    text: text.to_string(),
                 });
             }
             None => self.browsing = None,
@@ -390,6 +477,10 @@ impl InputBox {
 
     /// Handle a key. Returns what to send when Enter sends, otherwise None
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Submission> {
+        if let Some(shell) = self.switches_shell(key) {
+            self.set_shell(shell);
+            return None;
+        }
         self.edit(|input| input.edit_key(key))
     }
 
@@ -519,12 +610,15 @@ impl InputBox {
             .browsing
             .as_ref()
             .is_some_and(|b| b.text == lines.join("\n"));
-        (row == 0 && !browsing).then(|| lines[0].as_str())
+        (row == 0 && !browsing && !self.shell).then(|| lines[0].as_str())
     }
 
     /// The word with the cursor in it, if it begins with "@" at the start of a line or after a blank. After `@"` blanks
-    /// belong to it, up to the next quote
+    /// belong to it, up to the next quote. In a command "@" means something else
     pub fn at_word(&self) -> Option<AtWord> {
+        if self.shell {
+            return None;
+        }
         let DataCursor(row, col) = self.textarea.cursor();
         let line: Vec<char> = self.textarea.lines()[row].chars().collect();
         let begins = |at: &usize| line[*at] == '@' && (*at == 0 || line[*at - 1].is_whitespace());
@@ -589,6 +683,7 @@ impl InputBox {
         self.before = None;
         // mem::replace: put in a new empty TextArea and take out the old one whole (taking ownership)
         self.browsing = None;
+        self.shell = false;
         let old = std::mem::replace(&mut self.textarea, new_textarea());
         let raw = old.into_lines().join("\n");
         Some(parse_submission(raw, std::mem::take(&mut self.images)))
@@ -764,12 +859,25 @@ impl Widget for &mut InputBox {
             .textarea
             .block()
             .map_or(area, |block| block.inner(area));
-        color_placeholders(inner, buf);
+        if !self.shell {
+            color_placeholders(inner, buf);
+        } else if !self.covered
+            && inner.width > 0
+            && inner.height > 0
+            && self.textarea.scroll_offset().0 == 0
+        {
+            let x = inner.x - SHELL_PROMPT.len() as u16;
+            buf.set_string(x, inner.y, SHELL_PROMPT, Style::new().fg(ACCENT).bold());
+        }
         // TextArea's own placeholder starts a cell to the right of the text
-        if self.is_empty() && !self.covered && !inner.is_empty() {
+        if self.has_no_text() && !self.covered && !inner.is_empty() {
             let width = usize::from(inner.width);
             let style = Style::new().fg(MODEL_LABEL);
-            let text = truncate_description(self.placeholder, width);
+            let text = match self.shell {
+                true => SHELL_PLACEHOLDER,
+                false => self.placeholder,
+            };
+            let text = truncate_description(text, width);
             buf.set_stringn(inner.x, inner.y, text, width, style);
         }
 
@@ -1274,5 +1382,105 @@ mod tests {
         let sent = input.submit().unwrap();
         assert_eq!((sent.text.as_str(), sent.images.len()), ("only", 1));
         assert_eq!(sent.images[0].width, 2);
+    }
+
+    fn press(input: &mut InputBox, text: &str) {
+        for c in text.chars() {
+            input.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn an_exclamation_mark_typed_first_makes_a_command_line() {
+        let mut input = InputBox::default();
+        press(&mut input, "!ls !x");
+        assert!(input.is_shell() && !input.is_empty());
+        assert_eq!(text(&input), "ls !x");
+        assert_eq!(input.shell_line().as_deref(), Some("ls !x"));
+        // Nothing in it is for capy
+        input.set_draft(Draft {
+            text: "/bin/ls @src".into(),
+            shell: true,
+            cursor: (0, 12),
+            ..Draft::default()
+        });
+        assert_eq!((input.first_line(), input.command_line()), (None, None));
+        assert_eq!(input.at_word(), None);
+        // Backspace at the start takes the "!" away, and only that
+        input.textarea.move_cursor(CursorMove::Head);
+        input.handle_key(key(KeyCode::Backspace));
+        assert!(!input.is_shell());
+        assert_eq!(text(&input), "/bin/ls @src");
+        press(&mut input, "!");
+        assert!(input.is_shell());
+
+        // Elsewhere, and pasted, it is only a character
+        for typed in [false, true] {
+            let mut input = InputBox::default();
+            match typed {
+                true => press(&mut input, "wow!"),
+                false => input.paste("!rm\nand more"),
+            }
+            assert!(!input.is_shell() && input.shell_line().is_none());
+        }
+        // An image is for the model
+        let mut input = InputBox::default();
+        input.attach(image(1));
+        input.textarea.move_cursor(CursorMove::Head);
+        press(&mut input, "!");
+        assert_eq!(text(&input), "![image 1]");
+    }
+
+    #[test]
+    fn a_command_comes_back_with_its_exclamation_mark() {
+        let history = ["hello".to_string(), " !important".into(), "!ls -l".into()];
+        let mut input = InputBox::default();
+        assert!(input.recall(true, &history));
+        assert_eq!((text(&input).as_str(), input.is_shell()), ("ls -l", true));
+        assert!(input.recall(true, &history));
+        assert_eq!(
+            (text(&input).as_str(), input.is_shell()),
+            (" !important", false)
+        );
+        assert!(input.recall(false, &history));
+        assert!(input.is_shell());
+        assert!(input.recall(false, &history));
+        assert!(input.is_empty());
+    }
+
+    /// A message that wasn't sent goes above what is there, and nobody may run it
+    #[test]
+    fn a_message_that_comes_back_is_never_a_part_of_a_command() {
+        let mut input = InputBox::default();
+        press(&mut input, "!ls");
+        input.restore(Submission {
+            text: "fix it".into(),
+            images: Vec::new(),
+        });
+        assert!(!input.is_shell());
+        assert_eq!(text(&input), "fix it\n!ls");
+    }
+
+    #[test]
+    fn a_command_line_looks_different() {
+        let mut input = InputBox::default();
+        let draw = |input: &mut InputBox| {
+            let area = Rect::new(0, 0, 30, 5);
+            let mut buf = Buffer::empty(area);
+            input.render(area, &mut buf);
+            let row: String = (0..30).map(|x| buf[(x, 1)].symbol()).collect();
+            (row, buf[(0, 1)].fg, input.cursor_position(area).unwrap())
+        };
+        press(&mut input, "!");
+        let (row, border, cursor) = draw(&mut input);
+        assert_eq!(
+            (row.as_str(), border),
+            ("│ ! Run a command yourself,… │", ACCENT)
+        );
+        assert_eq!(cursor, Position::new(4, 1));
+        press(&mut input, "ls");
+        assert_eq!(draw(&mut input).0, "│ ! ls                       │");
+        input.set_shell(false);
+        assert_eq!(draw(&mut input).0, "│ ls                         │");
     }
 }

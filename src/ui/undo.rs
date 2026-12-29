@@ -19,6 +19,7 @@ use super::input::{Draft, Submission};
 use super::messages::{self, Message, Role};
 use super::theme::{ACCENT, TOOL_DIM, WARNING};
 use super::toast::ToastKind;
+use super::user_command::WAIT_FOR_COMMAND;
 use super::{App, Sent};
 use crate::attachment::Attachment;
 use crate::session::{
@@ -101,10 +102,11 @@ impl UndoView {
         let at = self.turns.get(first).map_or(messages.len(), |(_, at)| *at);
         let turns = self.turns.split_off(first);
         let gone = messages.split_off(at);
-        // What became of a task from before
+        // What became of a task from before, and what the user ran themself
         for message in &gone {
             let before = |task: u64| self.tasks.get(&task).is_none_or(|of| *of < turn);
-            if message.about.is_some_and(before) {
+            let is_users = matches!(message.role, Role::Command(_));
+            if is_users || message.about.is_some_and(before) {
                 messages.append(vec![message.clone()]);
             }
         }
@@ -788,10 +790,11 @@ impl App {
 
     /// Why `/undo` and `/redo` have to wait
     pub(super) fn cannot_undo_yet(&self) -> Option<&'static str> {
-        self.running.is_some().then_some(session::STILL_WORKING)
+        let command = self.own_command.as_ref().map(|_| WAIT_FOR_COMMAND);
+        command.or(self.running.is_some().then_some(session::STILL_WORKING))
     }
 }
 
 fn same(a: &Draft, b: &Draft) -> bool {
-    a.text == b.text && a.images.len() == b.images.len()
+    a.text == b.text && a.shell == b.shell && a.images.len() == b.images.len()
 }

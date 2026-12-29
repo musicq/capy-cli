@@ -68,7 +68,7 @@ use background::Background;
 pub use changes::AFTER;
 use changes::Work;
 use commands::Commands;
-pub use commands::UserCommand;
+pub use commands::{MAX_OUTPUT_CHARS, UserCommand};
 use compaction::{Auto, Compacting, Gauge};
 pub use diff::Diff;
 pub use handover::{Announce, Carry, Freeze};

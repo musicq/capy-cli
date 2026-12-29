@@ -19,7 +19,7 @@ use crate::thread::RecordBody;
 use crate::thread::journal::{UserMessage, title_from};
 
 /// As much as the model gets of a command of its own (tools/bash.rs)
-const MAX_OUTPUT_CHARS: usize = 30_000;
+pub const MAX_OUTPUT_CHARS: usize = 30_000;
 /// For the line that says how much was cut
 const CUT_NOTE_CHARS: usize = 100;
 

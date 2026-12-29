@@ -472,6 +472,11 @@ impl Output {
         keep_tail(&bytes, self.chars, max)
     }
 
+    /// How many characters it has printed in all
+    pub fn chars(&self) -> u64 {
+        self.chars
+    }
+
     /// Write everything from now on to `path` too, starting with what is in memory
     pub fn log_to(&mut self, path: PathBuf) -> std::io::Result<()> {
         let mut log = Log::create(path)?;

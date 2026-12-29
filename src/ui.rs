@@ -29,6 +29,7 @@ mod turn;
 mod undo;
 mod update;
 pub(crate) mod usage_meter;
+mod user_command;
 mod waiting;
 mod workspace;
 
@@ -554,6 +555,8 @@ struct App {
     runtime: tokio::runtime::Runtime,
     /// A turn is running. None = idle, a new message can be sent
     running: Option<RunningTurn>,
+    /// The command that the user runs themself
+    own_command: Option<user_command::Running>,
     /// The background tasks that run, by number
     tasks: Vec<TaskInfo>,
     /// The messages that wait, as the session last reported them (see waiting.rs)
@@ -641,6 +644,8 @@ enum Sent {
     },
     Undo,
     Redo,
+    /// What the user ran themself
+    UserRan,
     /// The page of `/diff` opens with it
     Diff,
 }
@@ -652,6 +657,8 @@ enum Status {
     /// What the turn does, for so many seconds
     Phase(Phase, u64),
     Compacting(u64),
+    /// The user's own command, for so many seconds
+    Command(u64),
 }
 
 /// A page of the command palette that is open
@@ -918,6 +925,7 @@ impl App {
             usage_meter: UsageMeter::default(),
             runtime,
             running: None,
+            own_command: None,
             tasks: Vec::new(),
             sandbox: None,
             unsure: None,
@@ -1090,6 +1098,7 @@ impl App {
     /// journal flushed and the thread released. A daemon goes on with its turn. Returns what to print
     fn leave(&mut self, end: End) -> Option<Goodbye> {
         self.receive_events();
+        self.leave_command();
         let saved = self
             .thread
             .filter(|(_, saved)| *saved)
@@ -1232,6 +1241,9 @@ impl App {
             if self.turn.tick(&mut self.messages) {
                 redraw = true;
             }
+            if self.update_command() {
+                redraw = true;
+            }
             if self.update_agents() {
                 redraw = true;
             }
@@ -1310,6 +1322,7 @@ impl App {
             self.next_autoscroll(),
             self.turn.next_second(),
             self.next_agent_second(),
+            self.next_command_look(),
             tasks::only(&self.tasks).map(|ms| Duration::from_millis(1000 - ms % 1000)),
             self.next_refresh(),
             reconnecting,
@@ -1337,7 +1350,9 @@ impl App {
             _ => {
                 let compacting = self.turn.compacting_seconds().map(Status::Compacting);
                 let phase = self.turn.phase();
-                compacting.or_else(|| phase.map(|(phase, s)| Status::Phase(phase.clone(), s)))
+                let turn = phase.map(|(phase, s)| Status::Phase(phase.clone(), s));
+                let command = self.command_seconds().map(Status::Command);
+                compacting.or(turn).or(command)
             }
         }
     }
@@ -1370,7 +1385,12 @@ impl App {
         }
         match key.code {
             // In raw mode the terminal doesn't turn Ctrl+C into an interrupt signal; it's an ordinary key: c + CONTROL
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit(),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                match self.own_command {
+                    Some(_) => self.stop_command(),
+                    None => self.quit(),
+                }
+            }
             _ if self.quitting.is_some() => {
                 if let Some(question) = &mut self.quitting {
                     let action = question.handle_key(key);
@@ -1417,8 +1437,10 @@ impl App {
             KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
                 self.edit = !self.filtering();
             }
-            // Esc while a turn is running: cancel
+            // The user's own command, or the running turn. Then the command line becomes a message again
+            KeyCode::Esc if self.own_command.is_some() => self.stop_command(),
             KeyCode::Esc if self.running.is_some() => self.cancel(),
+            KeyCode::Esc if self.input.is_shell() => self.input.set_shell(false),
             // Page the message area. TextArea also uses PageUp/PageDown to scroll itself by default, so intercept them here
             KeyCode::PageUp => self.messages.page_up(),
             KeyCode::PageDown => self.messages.page_down(),
@@ -1430,6 +1452,11 @@ impl App {
                     && self
                         .input
                         .recall(key.code == KeyCode::Up, self.inputs.entries()) => {}
+            KeyCode::Enter if key.modifiers.is_empty() && self.input.is_shell() => {
+                self.run_command_line();
+            }
+            // Nothing completes it, and a tab character is never meant
+            KeyCode::Tab if self.input.is_shell() => {}
             // A command doesn't send the box: what's below its line is a draft to keep. (Shift+Enter and Alt+Enter
             // are newlines)
             KeyCode::Enter
@@ -1469,7 +1496,13 @@ impl App {
 
     /// Send what the input box gave up. Recorded when sent, even if send then refuses it: it was typed and sent
     fn submit(&mut self, submission: Submission, mode: WaitMode) {
-        self.inputs.record(&submission.text);
+        // One that begins with "!" is a command there. It was sent, so it isn't one: the blank tells
+        let blank = if submission.text.starts_with('!') {
+            " "
+        } else {
+            ""
+        };
+        self.inputs.record(&format!("{blank}{}", submission.text));
         self.send(submission, mode);
     }
 
@@ -1703,6 +1736,7 @@ impl App {
         match command {
             Some(command) if command.name == commands::UPDATE => self.cannot_update_yet(),
             Some(command) if command.during_reply => None,
+            _ if self.own_command.is_some() => Some(user_command::WAIT_FOR_COMMAND),
             Some(command)
                 if matches!(command.name, commands::UNDO | commands::REDO) && !self.sending() =>
             {
@@ -1995,7 +2029,10 @@ impl App {
         if let Some(page) = self.shown_page() {
             return page.paste(&text);
         }
-        let paths = attachment::image_paths(&text);
+        let paths = match self.input.is_shell() {
+            true => Vec::new(),
+            false => attachment::image_paths(&text),
+        };
         if paths.is_empty() {
             match self.filtering() {
                 true => self.input.paste_into_filter(&text),
@@ -2029,6 +2066,10 @@ impl App {
 
     /// Attach an image to the input box, and say which number it is and how big
     fn attach(&mut self, image: Attachment) {
+        if self.input.is_shell() {
+            let text = "A command can't have an image";
+            return self.toast.show(ToastKind::Error, text);
+        }
         let size = format!("{}×{}", image.width, image.height);
         let number = self.input.attach(image);
         self.toast
@@ -2121,7 +2162,7 @@ impl App {
                     self.toast_error(opened);
                 }
             }
-            (Sent::Redo, Err(e)) => self.toast.show(ToastKind::Error, e.message),
+            (Sent::Redo | Sent::UserRan, Err(e)) => self.toast.show(ToastKind::Error, e.message),
             // The effects came as events
             _ => {}
         }
@@ -2455,7 +2496,7 @@ impl App {
                 self.turn
                     .compacted(messages, trigger, focus, summary, tokens);
             }
-            Event::UserCommand(_) => {}
+            Event::UserCommand(command) => user_command::show(messages, &command),
             // Not from the user: it tells the model what the lines about the ended tasks said
             Event::UserMessage { tasks, .. } if !tasks.is_empty() => {}
             Event::UserMessage {
@@ -3034,6 +3075,7 @@ fn status_title(status: Status) -> Line<'static> {
     let cancel = |seconds: u64| format!(" {seconds}s · esc to cancel ");
     let (word, rest) = match status {
         Status::Reconnecting => ("reconnecting…".to_string(), " ".to_string()),
+        Status::Command(seconds) => ("running".to_string(), cancel(seconds)),
         Status::Compacting(seconds) => ("compacting".to_string(), cancel(seconds)),
         Status::Phase(phase, seconds) => {
             let word = match phase {

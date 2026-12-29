@@ -125,3 +125,56 @@ fn an_editor_that_fails_changes_nothing_and_ctrl_c_is_its_own() {
     nothing_stays(&sandbox);
     tui.quit();
 }
+
+#[test]
+fn a_command_of_the_users_own_runs_in_their_environment() {
+    let sandbox = Sandbox::new(&[]);
+    let file = sandbox.work.join("notes.txt");
+    let write = json!({"path": file, "content": "first\nsecond\nthird\n"});
+    sandbox.script(&[
+        json!({"events": [{"tool_call": {"id": "w", "name": "write_file", "arguments": write}}]}),
+        json!({"events": [{"text": "Written."}]}),
+        json!({"expect": {"last_user_text": "and now?"}, "events": [{"text": "I saw it."}]}),
+    ]);
+    let mut capy = sandbox.capy(&[]);
+    // The background process is started by another capy, so it doesn't have this
+    capy.env("ONLY_HERE", "from my terminal");
+    let mut tui = open(capy);
+    tui.send("write notes");
+    tui.shows("Written.");
+    tui.shows(READY);
+
+    tui.press("!");
+    tui.shows("! Run a command yourself");
+    tui.press("echo \"$ONLY_HERE\"; echo mine >> notes.txt; ls nowhere\r");
+    tui.shows("from my terminal");
+    tui.shows("✗ exit code");
+    let id = sandbox.thread();
+    let told = |kind: &str| {
+        let journal = sandbox.journal(&id);
+        let of_kind = journal.into_iter().filter(|record| record["type"] == kind);
+        of_kind.collect::<Vec<_>>()
+    };
+    let ran = wait_for("the command in the thread", || told("user_command").pop());
+    let output = ran["output"].as_str().unwrap();
+    assert!(output.starts_with("from my terminal\n"), "{ran}");
+    tui.send("and now?");
+    tui.shows("I saw it.");
+    tui.shows(READY);
+    let messages = told("user_message");
+    let is_about_it = |message: &serde_json::Value| message.to_string().contains("$ echo ");
+    assert!(messages.iter().any(is_about_it), "{messages:?}");
+
+    // A second one is stopped with Esc, and Up brings it back
+    tui.press("!echo begin; sleep 60\r");
+    tui.shows("└ begin");
+    tui.shows("✻ running");
+    tui.press("\x1b");
+    tui.shows("✗ stopped by the user");
+    tui.press("\x1b[A");
+    tui.until("the command in the box", |text| {
+        text.matches("! echo begin; sleep 60").count() == 2
+    });
+    tui.press("\x15\x15");
+    tui.quit();
+}
