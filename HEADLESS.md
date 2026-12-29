@@ -28,7 +28,7 @@ capy -p "summarise the last commit" --output-format json | jq -r .result
 | `--allow-write <PATH>` | Open a path for reading and writing. Can be repeated. |
 | `--no-sandbox` | Run without the sandbox. |
 | `--max-turns <n>` | Stop with an error before model request `n + 1`. |
-| `--verbose` | In text mode, print progress on stderr: tool calls as one-liners, their result summaries, text the model writes alongside tool calls, and at the end what changed in the files. |
+| `--verbose` | In text mode, print progress on stderr: tool calls as one-liners, their result summaries, text the model writes alongside tool calls, how each sub-agent ended, and at the end what changed in the files. |
 | `-c`, `--continue` | Continue the newest thread of the project instead of starting a new one. If the project has none, the run starts a new thread and stderr says so. |
 | `-r`, `--resume <ID>` | Continue the thread with this id, or a unique prefix of it (as `capy threads` shows them). An unknown or ambiguous id, or no id at all, is a usage error. |
 | `--detach` | Run the task in a background process, print the thread's id and exit (see [Detached runs](#detached-runs)). |
@@ -92,6 +92,14 @@ With `--output-format json` or `stream-json` the output is one line:
 The process ends with the task. Approvals are decided as in any other headless
 run. If background processes are turned off or threads aren't saved, `--detach`
 is a usage error.
+
+## Sub-agents
+
+As in the TUI, the model can hand broad questions to sub-agents, which search
+and read at the same time and can't change anything. The run waits for them:
+when the model ends its reply while some still work, it goes on with their
+reports, and the last reply is the result. Whatever ends the run ends them too.
+Commands can't run in the background here.
 
 ## Long runs
 
@@ -178,6 +186,7 @@ One object at the end, on a single line:
   "effort": "high",
   "turns": 2,
   "tool_calls": 1,
+  "agents": 0,
   "usage": { "input": 812, "output": 95, "cache_read": 10240, "cache_write": 0 },
   "cost_usd": 0.000419,
   "duration_ms": 5123,
@@ -188,8 +197,9 @@ One object at the end, on a single line:
 ```
 
 - `turns` counts model requests, without those that summarize the conversation (see `compaction` below). `tool_calls` counts the tool calls the model made, including denied ones.
-- `usage` is in tokens, summed over the run.
-- `cost_usd` is an estimate from list prices. It is left out when the model's prices don't cover every token type used.
+- `agents` is how many [sub-agents](#sub-agents) were started. `turns`, `tool_calls` and `--max-turns` don't count what they do.
+- `usage` is in tokens, summed over the run and its sub-agents.
+- `cost_usd` is an estimate from list prices, each model's tokens at its own price. It is left out when the prices don't cover every token type used.
 - `effort` is `null` for models without effort levels.
 - `changes` is what the run changed in the files, as capy recorded it and not as the model tells it: how many files, and how many lines were added and removed. It is left out when no change is known: nothing changed, the thread isn't saved, or capy couldn't record it. With `"at_least": true` something couldn't be recorded, so there may be more.
 - `changes.check` is the last command after the last change that looks like a test, a build or a check, and `null` when none ran. `ok` is `true` only when it ended with 0 and a failure would have been seen; `cargo test | tail -5` is `false` when the tests failed. It is `null` when that can't be told, as after `cargo test; ls`, and while the command still runs in the background (then with `"running": true`).
@@ -227,6 +237,8 @@ result object above.
 | `tool_call` | `id`, `name`, `arguments` (the tool's JSON arguments) | For each call in a reply |
 | `approval` | `id`, `name`, `reason`, `decision` (`allowed` or `denied`) | A call needed approval |
 | `tool_result` | `id`, `name`, `is_error`, `summary` (the TUI's one-line summary, e.g. `12 lines`, `✗ <first error line>`) | A call finished, failed or was skipped |
+| `agent_started` | `id`, `title`, `kind` (`explore`), `model` | A sub-agent starts. What it does isn't printed |
+| `agent_ended` | `id`, `title`, `kind`, `state` (`finished`, `failed` or `stopped`), `partial` (it reached a limit, so its report isn't complete), `requests`, `usage`, `duration_ms`, `error` (only of a failed one) | It is over. `usage` is part of the result's |
 | `compaction` | `trigger` (`auto`, or `overflow` when the service said that the conversation is too long), `tokens_before`, `tokens_after` (an estimate) | The conversation was replaced by a summary to make room. `--max-turns` doesn't count it, `usage` and `cost_usd` do |
 | `retry` | `reason` (e.g. `Claude is overloaded`), `wait_ms`, `attempt`, `of` | The provider is busy or can't be reached, and capy asks again after the wait. It is the same request: no new `request` follows |
 | `result` | as in `json` | Once, last |

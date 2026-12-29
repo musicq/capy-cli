@@ -994,6 +994,43 @@ fn print_mode_says_the_same_with_and_without_a_daemon() {
 }
 
 #[test]
+fn a_run_waits_for_its_sub_agents_in_another_process_too() {
+    let sandbox = Sandbox::new(&[]);
+    let gate = sandbox.path("gate");
+    let start = json!({"id": "a1", "name": "agent", "arguments": {"title": "x", "prompt": "Look"}});
+    sandbox.script(&[
+        says("One."),
+        json!({"events": [{"tool_call": start}]}),
+        says("It looks."),
+        json!({"agent": "x", "events": [{"wait_for_file": gate}, {"text": "Here."}, {"usage": {"input": 7}}]}),
+        json!({"expect": {"last_user_contains": "Its report:\nHere."}, "events": [{"text": "Two."}]}),
+    ]);
+    // Somebody has the thread open, whose own sub-agents would start a turn when they end
+    let (id, _daemon) = sandbox.new_daemon(&[]);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    raw.turn("one");
+    let run = sandbox
+        .print(&["-c", "two", "--output-format", "json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    raw.until(|line| line["event"] == "reply" && line["data"]["text"] == "It looks.");
+    fs::write(&gate, "").unwrap();
+    let output = run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let result: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(
+        (&result["result"], &result["turns"]),
+        (&json!("Two."), &json!(3))
+    );
+    assert_eq!(
+        (&result["agents"], &result["usage"]["input"]),
+        (&json!(1), &json!(7))
+    );
+    assert_eq!(data(&raw.event("turn_ended"), "turn_ended")["turn"], 2);
+}
+
+#[test]
 fn print_mode_joins_a_lingering_daemon_and_leaves_it() {
     let sandbox = Sandbox::new(&[says("One."), says("Two.")]);
     let (id, daemon) = sandbox.new_daemon(&[]);

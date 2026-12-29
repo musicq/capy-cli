@@ -9,6 +9,9 @@
 //! can't be approved in this run, the model gets another request to adapt, and after 8 denials the turn fails.
 //! `--max-turns` is the session's `max_requests`.
 //!
+//! Sub-agents: the turn, and so the run, lasts until all of them have ended (session/agents.rs). What they use counts in
+//! the result; what they do isn't printed, only that they started and how they ended.
+//!
 //! Run is a plain state machine over session events writing to any `Write`, so tests feed it a session driven by
 //! scripted agent events; [`run`] wires it to a real session, stdout/stderr and the signals (signals.rs)
 //!
@@ -35,7 +38,7 @@ use crate::client::{self, Client, Down, Update};
 use crate::compact::Trigger;
 use crate::daemon::host;
 use crate::daemon::spawn::{self, Outdated};
-use crate::llm::{Model, RetryInfo, Usage, in_words};
+use crate::llm::{Model, Price, RetryInfo, Usage, in_words};
 use crate::prompt::SessionPrompt;
 use crate::proto::Hello;
 use crate::sandbox::{Group, Info, Opening, State, Until, tilde};
@@ -44,9 +47,11 @@ use crate::session::{
     self, ApprovalPolicy, Command, KeyStatus, Level, Outcome, Response, Resume, Show, TurnSend,
 };
 use crate::signals;
+use crate::subagent::AgentInfo;
+use crate::tasks::{TaskInfo, TaskState};
 use crate::thread::journal::Changes;
 use crate::thread::{ThreadId, ThreadStore};
-use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, format_short, model_cost};
+use crate::ui::usage_meter::{Cost, ModelUsage, format_short, total_cost};
 
 /// How long the process that has the thread may take to cancel the turn. The result has to be out before whoever sent
 /// the signal loses patience
@@ -172,7 +177,10 @@ pub struct Run<'a, O: Write, E: Write> {
     tool_calls: u32,
     /// Billed DeepSeek web searches and fetches, priced on top of the model's tokens
     web_requests: u64,
-    usage: Usage,
+    /// Tokens by model, as each has its price: sub-agents can have another one than the run
+    usage: Vec<(String, Price, Usage)>,
+    /// The sub-agents it started. A thread that others use too may have more: they aren't this run's
+    agents: HashSet<u64>,
     error: Option<String>,
     /// Tool names of the calls seen in replies, by id, to name their results
     calls: HashMap<String, String>,
@@ -198,7 +206,8 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             request: 0,
             tool_calls: 0,
             web_requests: 0,
-            usage: Usage::default(),
+            usage: Vec::new(),
+            agents: HashSet::new(),
             error: None,
             calls: HashMap::new(),
             closed: HashSet::new(),
@@ -356,15 +365,35 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
                 self.stream(&Event::Request { turn: self.turns });
             }
             session::Event::Usage {
+                model,
                 usage,
                 web_requests,
-                // This run starts no sub-agents. A thread it goes on with may still have some
-                agent: None,
+                price,
+                agent,
                 ..
-            } => {
-                self.usage.add(*usage);
+            } if agent.is_none_or(|id| self.agents.contains(&id)) => {
+                match self.usage.iter_mut().find(|(name, ..)| name == model) {
+                    Some((_, _, sum)) => sum.add(*usage),
+                    None => self.usage.push((model.clone(), *price, *usage)),
+                }
                 // A billed DeepSeek search or fetch: part of the run's cost
                 self.web_requests += web_requests;
+            }
+            session::Event::TaskStarted { task } => {
+                if let Some(agent) = &task.agent {
+                    self.agents.insert(task.id);
+                    self.stream(&Event::AgentStarted {
+                        id: task.id,
+                        title: &task.command,
+                        kind: &agent.kind,
+                        model: &agent.model,
+                    });
+                }
+            }
+            session::Event::TaskEnded { task } if self.agents.contains(&task.id) => {
+                if let Some(agent) = &task.agent {
+                    self.agent_ended(task, agent);
+                }
             }
             session::Event::Reply {
                 text,
@@ -479,6 +508,34 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
         false
     }
 
+    fn agent_ended(&mut self, task: &TaskInfo, agent: &AgentInfo) {
+        self.stream(&Event::AgentEnded {
+            id: task.id,
+            title: &task.command,
+            kind: &agent.kind,
+            state: match (task.state, &agent.error) {
+                (TaskState::Finished, None) => "finished",
+                (TaskState::Finished, Some(_)) => "failed",
+                _ => "stopped",
+            },
+            partial: agent.limit.is_some(),
+            requests: agent.requests,
+            usage: agent.usage.into(),
+            duration_ms: task.elapsed_ms.unwrap_or_default(),
+            error: agent.error.as_deref(),
+        });
+        if self.verbose() {
+            let _ = writeln!(
+                self.err,
+                "capy: agent {} {} · {} tokens: {}",
+                task.id,
+                one_line(&task.outcome()),
+                format_short(agent.usage.total()),
+                task.command
+            );
+        }
+    }
+
     /// Print the result and say how the process should exit
     pub fn finish(mut self) -> Exit {
         let exit = if self.error.is_some() {
@@ -522,14 +579,20 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
 
     /// The final object, for both json and stream-json
     fn result_event(&self) -> Event<'_> {
-        let usage = self.usage;
+        let mut usage = Usage::default();
+        for (_, _, of_model) in &self.usage {
+            usage.add(*of_model);
+        }
+        let models = self.usage.iter().map(|(name, price, usage)| ModelUsage {
+            name,
+            usage: *usage,
+            price: *price,
+        });
+        let models: Vec<ModelUsage<'_>> = models.collect();
         // Only a fully priced run gets a cost: a partial sum would look like the whole bill.
         // Rounded to a millionth of a cent so float noise doesn't show
-        let cost_usd = match model_cost(usage, self.options.model.price) {
-            Cost::Exact(usd) => {
-                let usd = usd + self.web_requests as f64 * WEB_REQUEST_USD;
-                Some((usd * 1e8).round() / 1e8)
-            }
+        let cost_usd = match total_cost(&models, self.web_requests) {
+            Cost::Exact(usd) => Some((usd * 1e8).round() / 1e8),
             _ => None,
         };
         Event::Result {
@@ -538,12 +601,8 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             effort: self.options.effort,
             turns: self.turns,
             tool_calls: self.tool_calls,
-            usage: UsageCounts {
-                input: usage.input,
-                output: usage.output,
-                cache_read: usage.cache_read,
-                cache_write: usage.cache_write,
-            },
+            agents: self.agents.len(),
+            usage: usage.into(),
             cost_usd,
             duration_ms: self.started.elapsed().as_millis() as u64,
             changes: self.changes.as_ref().map(ChangesOut::from),
@@ -609,6 +668,25 @@ enum Event<'a> {
         is_error: bool,
         summary: Option<&'a str>,
     },
+    AgentStarted {
+        id: u64,
+        title: &'a str,
+        kind: &'a str,
+        model: &'a str,
+    },
+    AgentEnded {
+        id: u64,
+        title: &'a str,
+        kind: &'a str,
+        state: &'a str,
+        /// It had to stop at a limit, so its report isn't all it was asked for
+        partial: bool,
+        requests: u32,
+        usage: UsageCounts,
+        duration_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a str>,
+    },
     /// `reason`, `wait_ms`, `attempt`, `of`
     Retry(&'a RetryInfo),
     Compaction {
@@ -622,6 +700,8 @@ enum Event<'a> {
         effort: Option<&'a str>,
         turns: u32,
         tool_calls: u32,
+        /// Sub-agents started. `usage` and `cost_usd` include them, `turns` and `tool_calls` don't
+        agents: usize,
         usage: UsageCounts,
         #[serde(skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
@@ -680,6 +760,17 @@ struct UsageCounts {
     output: u64,
     cache_read: u64,
     cache_write: u64,
+}
+
+impl From<Usage> for UsageCounts {
+    fn from(usage: Usage) -> Self {
+        Self {
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+        }
+    }
 }
 
 /// Serializing these plain structs can't fail
@@ -1079,15 +1170,15 @@ async fn follow<O: Write, E: Write>(
     };
     // Another client of the thread's daemon may have finished a turn since this one attached: that isn't ours
     let mut started = false;
+    let mut wanted = |event: &session::Event| {
+        started |= matches!(event, session::Event::TurnStarted { turn, .. } if *turn == own);
+        started || matches!(event, session::Event::ThreadStarted { .. })
+    };
     loop {
         tokio::select! {
             update = client.updates.recv() => match update {
                 Some(Update::Event(envelope)) => {
-                    started |= matches!(envelope.event,
-                        session::Event::TurnStarted { turn, .. } if turn == own);
-                    let wanted = started
-                        || matches!(envelope.event, session::Event::ThreadStarted { .. });
-                    if wanted && run.on_event(&envelope.event) {
+                    if wanted(&envelope.event) && run.on_event(&envelope.event) {
                         return run.finish();
                     }
                 },
@@ -1101,8 +1192,24 @@ async fn follow<O: Write, E: Write>(
             () = signals::wait() => {
                 // Like Esc in the TUI. The session stops the agent and waits until it has dropped what it held,
                 // killing a running shell command and all it started, before it replies
-                let cancel = client.request(Command::TurnCancel);
-                let _ = tokio::time::timeout(CANCELLING, cancel).await;
+                let stopped = async {
+                    if client.request(Command::TurnCancel).await.is_err() {
+                        return;
+                    }
+                    // What happened until then, like what the sub-agents used, belongs in the result
+                    while let Some(update) = client.updates.recv().await {
+                        match update {
+                            Update::Event(envelope) => {
+                                if wanted(&envelope.event) && run.on_event(&envelope.event) {
+                                    return;
+                                }
+                            }
+                            Update::Down(_) => return,
+                            _ => {}
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(CANCELLING, stopped).await;
                 return run.interrupted(signal_code());
             }
         }
@@ -1614,6 +1721,47 @@ mod tests {
         let result = &lines(&String::from_utf8(out).unwrap())[0];
         assert_eq!(result["error"], "interrupted");
         assert_eq!(result["is_error"], true);
+    }
+
+    #[test]
+    fn each_model_has_its_own_price_and_other_peoples_agents_do_not_count() {
+        let options = options(OutputFormat::Json);
+        let mut out = Vec::new();
+        let mut run = Run::new(&options, &mut out, io::sink());
+        let price = |usd: Option<f64>| Price {
+            input: usd,
+            ..Price::default()
+        };
+        let usage =
+            |model: &str, input: u64, usd: Option<f64>, agent: Option<u64>| session::Event::Usage {
+                model: model.into(),
+                id: model.into(),
+                usage: Usage {
+                    input,
+                    ..Usage::default()
+                },
+                web_requests: 0,
+                price: price(usd),
+                agent,
+            };
+        let started = json!({"id": 2, "command": "x", "call_id": "c", "state": "running", "started_ms": 0,
+                             "agent": AgentInfo::default()});
+        let started = serde_json::from_value(started).unwrap();
+        run.on_event(&session::Event::TaskStarted { task: started });
+        run.on_event(&usage("big", 1_000_000, Some(3.0), None));
+        run.on_event(&usage("small", 2_000_000, Some(0.5), Some(2)));
+        run.on_event(&usage("big", 1_000_000, Some(3.0), Some(2)));
+        // It was started in the TUI that has the thread
+        run.on_event(&usage("small", 5_000_000, Some(0.5), Some(1)));
+        let result = |run: &Run<'_, _, _>| -> Value {
+            serde_json::from_str(&to_line(&run.result_event())).unwrap()
+        };
+        let sum = result(&run);
+        assert_eq!((&sum["agents"], &sum["cost_usd"]), (&json!(1), &json!(7.0)));
+        assert_eq!(sum["usage"]["input"], 4_000_000);
+        // One model without a price: no sum that looks like the whole bill
+        run.on_event(&usage("own", 1, None, Some(2)));
+        assert!(result(&run).get("cost_usd").is_none());
     }
 
     #[test]

@@ -892,3 +892,169 @@ fn the_result_has_what_changed_and_whether_a_check_ran() {
     let (_, result) = sandbox.run_json("hello");
     assert!(result.get("changes").is_none(), "{result}");
 }
+
+/// The line in which the model starts sub-agents with these titles, besides other calls
+fn starts(titles: &[&str], other: Vec<Value>) -> String {
+    let start = |title: &&str| {
+        let arguments = json!({"title": title, "prompt": "Look"});
+        json!({"tool_call": {"id": title, "name": "agent", "arguments": arguments}})
+    };
+    let mut events: Vec<Value> = titles.iter().map(start).collect();
+    events.extend(other);
+    json!({"events": events}).to_string()
+}
+
+/// Read lines until one has this in it
+fn read_until(out: &mut impl BufRead, what: &str) -> String {
+    let mut all = String::new();
+    while !all.contains(what) {
+        let more = out.read_line(&mut all).unwrap();
+        assert!(more > 0, "no {what} in {all}");
+    }
+    all
+}
+
+#[test]
+fn a_run_lasts_until_its_sub_agents_have_ended() {
+    let sandbox = Sandbox::new("");
+    let gate = sandbox.work.join("gate");
+    let usage = json!({"usage": {"input": 1000, "output": 100}});
+    let script = [
+        starts(&["good", "bad"], vec![usage.clone()]),
+        json!({"events": [{"text": "They look."}, usage]}).to_string(),
+        json!({"agent": "good", "events": [{"wait_for_file": gate}, {"text": "It's in src."}, usage]}).to_string(),
+        json!({"agent": "bad", "events": [{"wait_for_file": gate}, usage],
+               "error": {"status": 401, "message": "no"}}).to_string(),
+        json!({"expect": {"last_user_contains": "Its report:\nIt's in src."}, "events": [{"text": "In src."}]}).to_string(),
+    ];
+    let run = |format: &[&str]| {
+        let _ = std::fs::remove_file(&gate);
+        std::fs::write(&sandbox.script, script.join("\n")).unwrap();
+        let mut args = vec!["where?"];
+        args.extend(format);
+        piped(sandbox.capy(&args))
+    };
+
+    let mut child = run(&["--output-format", "stream-json"]);
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut all = read_until(&mut out, "They look.");
+    std::fs::write(&gate, "").unwrap();
+    all.push_str(&read_until(&mut out, r#""type":"result""#));
+    assert!(child.wait().unwrap().success(), "{all}");
+    let lines: Vec<Value> = all
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let of_type = |name: &str| -> Vec<&Value> {
+        let lines = lines.iter().filter(|line| line["type"] == name);
+        lines.collect()
+    };
+    let started = json!({"type": "agent_started", "id": 1, "title": "good", "kind": "explore",
+                         "model": "test/scripted"});
+    assert_eq!(*of_type("agent_started")[0], started);
+    let mut ended: Vec<Value> = of_type("agent_ended").into_iter().cloned().collect();
+    ended.sort_by_key(|end| end["id"].as_u64());
+    let counts = json!({"input": 1000, "output": 100, "cache_read": 0, "cache_write": 0});
+    for (end, (title, state)) in ended
+        .iter_mut()
+        .zip([("good", "finished"), ("bad", "failed")])
+    {
+        assert_eq!(
+            (&end["title"], &end["state"]),
+            (&json!(title), &json!(state))
+        );
+        assert_eq!((&end["requests"], &end["usage"]), (&json!(1), &counts));
+        assert_eq!(end["partial"], false);
+        assert!(end["duration_ms"].is_u64());
+    }
+    assert!(ended[0].get("error").is_none());
+    assert!(
+        ended[1]["error"].as_str().unwrap().contains("401"),
+        "{}",
+        ended[1]
+    );
+    let result = lines.last().unwrap();
+    assert_eq!(result["result"], "In src.");
+    // Only the main agent's
+    assert_eq!(
+        (&result["turns"], &result["tool_calls"]),
+        (&json!(3), &json!(2))
+    );
+    // Everybody's
+    assert_eq!(
+        (&result["agents"], &result["usage"]["input"]),
+        (&json!(2), &json!(4000))
+    );
+    assert_eq!(result["cost_usd"], 0.0048);
+
+    let mut child = run(&["--verbose"]);
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut all = read_until(&mut err, "→ agent bad");
+    std::fs::write(&gate, "").unwrap();
+    err.read_to_string(&mut all).unwrap();
+    assert!(child.wait().unwrap().success(), "{all}");
+    assert!(all.contains("\n  started · agent 1\n"), "{all}");
+    assert!(
+        all.contains("capy: agent 1 finished after 0s · 1.1k tokens: good\n"),
+        "{all}"
+    );
+    assert!(all.contains("capy: agent 2 failed after 0s: "), "{all}");
+}
+
+#[test]
+fn what_ends_a_run_early_ends_its_sub_agents() {
+    let never = json!({"agent": "x", "events": [{"usage": {"input": 7}}, {"wait_for_file": "/nowhere/capy"}]});
+    let endless = json!({"command": "echo $$ > command.pid; sleep 600"});
+    let bash = json!({"tool_call": {"id": "c1", "name": "bash", "arguments": endless}});
+    let looks = r#"{"events":[{"text":"It looks."}]}"#;
+    let ended = |out: &str| {
+        let ends = out
+            .lines()
+            .filter(|line| line.contains(r#""type":"agent_ended""#));
+        let ends: Vec<Value> = ends
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(ends.len(), 1, "{out}");
+        assert_eq!(ends[0]["state"], "stopped");
+    };
+
+    // A signal, while the main agent runs a command and while it waits
+    for (script, waits) in [
+        (format!("{}\n{never}", starts(&["x"], vec![bash])), false),
+        (
+            format!("{}\n{looks}\n{never}", starts(&["x"], vec![])),
+            true,
+        ),
+    ] {
+        let sandbox = Sandbox::new(&script);
+        let mut child = piped(sandbox.capy(&["go", "--output-format", "stream-json"]));
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut all = match waits {
+            true => read_until(&mut out, "It looks."),
+            false => String::new(),
+        };
+        let command = (!waits).then(|| sandbox.pid_in("command.pid"));
+        kill_process(pid(child.id()), Signal::TERM).unwrap();
+        out.read_to_string(&mut all).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(143));
+        let result = assert_interrupted(&all);
+        assert_eq!(result["agents"], 1);
+        ended(&all);
+        assert!(command.is_none_or(|command| test_kill_process(command).is_err()));
+    }
+
+    let sandbox = Sandbox::new(&format!("{}\n{looks}\n{never}", starts(&["x"], vec![])));
+    let output = sandbox
+        .capy(&["go", "--max-turns", "2", "--output-format", "stream-json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let all = stdout(&output);
+    ended(&all);
+    let result: Value = serde_json::from_str(all.lines().last().unwrap()).unwrap();
+    assert_eq!(result["error"], "stopped: reached --max-turns 2");
+    assert_eq!(
+        (&result["result"], &result["turns"]),
+        (&json!("It looks."), &json!(2))
+    );
+}
