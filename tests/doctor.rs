@@ -245,9 +245,15 @@ fn a_git_that_hangs_is_given_up_and_ended() {
     let pid = world.path("pid");
     world.write(
         "bin/git",
-        &format!("#!/bin/sh\necho $$ > '{}'\nsleep 600\n", pid.display()),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = once ] && exit\necho $$ > '{}'\nsleep 600\n",
+            pid.display()
+        ),
     );
     world.chmod("bin/git", 0o755);
+    // macOS looks at a new program when it is started first. On a busy machine that takes longer than doctor waits
+    let once = Command::new(world.path("bin/git")).arg("once").status();
+    assert!(once.unwrap().success());
     let path = format!("{}:/usr/bin:/bin", world.path("bin").display());
     let page = page(&world.doctor().env("PATH", path).output().unwrap());
     assert_eq!(about(&page, "git"), ["✗ doesn't answer"]);

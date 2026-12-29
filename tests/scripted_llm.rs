@@ -994,11 +994,11 @@ fn a_run_lasts_until_its_sub_agents_have_ended() {
     err.read_to_string(&mut all).unwrap();
     assert!(child.wait().unwrap().success(), "{all}");
     assert!(all.contains("\n  started · agent 1\n"), "{all}");
-    assert!(
-        all.contains("capy: agent 1 finished after 0s · 1.1k tokens: good\n"),
-        "{all}"
-    );
-    assert!(all.contains("capy: agent 2 failed after 0s: "), "{all}");
+    // Seconds on a busy machine
+    let line = |start: &str| all.lines().find(|line| line.starts_with(start));
+    let good = line("capy: agent 1 finished after ").expect(&all);
+    assert!(good.ends_with("s · 1.1k tokens: good"), "{all}");
+    assert!(line("capy: agent 2 failed after ").is_some(), "{all}");
 }
 
 #[test]

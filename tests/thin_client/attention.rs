@@ -28,10 +28,17 @@ fn asking(command: &str) -> Value {
 
 #[test]
 fn the_title_says_what_the_thread_does_and_goes_away_with_capy() {
-    let sandbox = Sandbox::new(&[asking("git push origin main")]);
+    let sandbox = Sandbox::new(&[]);
+    let go = sandbox.path("go");
+    let mut reply = asking("git push origin main");
+    let events = reply["events"].as_array_mut().unwrap();
+    events.insert(0, json!({"wait_for_file": go}));
+    sandbox.script(&[reply]);
     let mut tui = sandbox.tui(&[]);
     wait_for_title(&tui, "capy · work");
     tui.send("push it");
+    wait_for_title(&tui, "working · work");
+    std::fs::write(&go, "").unwrap();
     wait_for_title(&tui, "needs you · work");
     tui.press("n");
     wait_for_title(&tui, "capy · work");
@@ -44,11 +51,15 @@ fn the_title_says_what_the_thread_does_and_goes_away_with_capy() {
         "capy · work",
         "working · work",
         "needs you · work",
-        "working · work",
         "capy · work",
         "work",
     ];
-    assert_eq!(titles(&output), expected);
+    let mut titles = titles(&output);
+    // The "no" ends the turn, and what is between them may be over before it is drawn
+    if titles.get(3).is_some_and(|title| title == "working · work") {
+        titles.remove(3);
+    }
+    assert_eq!(titles, expected);
     assert_eq!(output.matches("\x1b[22;2t").count(), 1);
     assert_eq!(output.matches("\x1b[23;2t").count(), 1);
 }
