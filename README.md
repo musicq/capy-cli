@@ -70,7 +70,7 @@ Capy keeps its files in `~/.capy`. Set `CAPY_HOME` to use another directory.
 
 ```sh
 capy                 # start a new thread in this directory
-capy "fix the test"  # the same, and send this message; also with -c and -r. One word: capy -- word
+capy "fix the test"  # the same, and send this message; also with -c and -r. One word: capy -- word, or capy -c word
 capy -m anthropic/claude-opus-5-6         # with this model, just for this thread; also --effort LEVEL
 capy -c              # continue this project's most recent thread
 capy -r              # choose a thread to resume; `capy -r ID` opens one directly

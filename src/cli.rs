@@ -33,7 +33,8 @@ pub struct Cli {
     #[arg(short = 'p', long = "print")]
     pub print: bool,
 
-    /// What to do, in quotes. The TUI opens and sends it; one word alone needs `--` before it. With -p it is the task:
+    /// What to do, in quotes. The TUI opens and sends it; one word alone needs `--` before it, but not with
+    /// -c or -r. With -p it is the task:
     /// omit it or pass `-` to read it from stdin. When stdin is piped and a prompt is given too, stdin is appended to
     /// the prompt
     #[arg(value_name = "PROMPT")]
@@ -209,7 +210,7 @@ impl Cli {
     /// The message that the TUI sends when it opens. `args`: the command line, which says whether there was a `--`.
     ///
     /// One word is more likely a mistyped command, and sending that would cost money. A sentence in Chinese or Japanese
-    /// has no spaces, and no command is written like that
+    /// has no spaces, and no command is written like that. Nor can a command follow `-c` or `-r`: `capy -c continue`
     pub fn message(&self, args: &[OsString]) -> Result<Option<String>, String> {
         let Some(text) = self.behind_resume().or(self.prompt.as_deref()) else {
             return Ok(None);
@@ -220,7 +221,10 @@ impl Cli {
         }
         // Behind `--` there is only the message
         let meant = args.iter().rev().nth(1).is_some_and(|arg| arg == "--");
-        if meant || !word.is_ascii() || word.contains(char::is_whitespace) {
+        // The first argument is where a command stands
+        let first = args.get(1).is_some_and(|arg| arg == text);
+        let behind_flag = (self.continue_thread || self.resume.is_some()) && !first;
+        if meant || behind_flag || !word.is_ascii() || word.contains(char::is_whitespace) {
             return Ok(Some(text.to_string()));
         }
         let cli = Self::command();
@@ -621,11 +625,17 @@ mod tests {
         // Hidden, so no hint
         assert!(!message(&["daemons"]).unwrap_err().contains("Did you mean"));
         assert_eq!(
-            message(&["-r", "0193", "continue"]).unwrap_err(),
-            "no command \"continue\". To send it as a message: -- continue (at the end)"
+            message(&["-C", "/tmp", "thread"]).unwrap_err(),
+            "no command \"thread\". Did you mean \"capy threads\"? To send it as a message: -- thread (at the end)"
         );
+        // The word stands where a command stands
+        assert!(message(&["thread", "-c"]).is_err());
         for args in [&["--", "thread"][..], &["-c", "--", "thread"]] {
             assert_eq!(message(args).unwrap().as_deref(), Some("thread"));
+        }
+        // No command can follow these
+        for args in [&["-c", "continue"][..], &["-r", "0193", "continue"]] {
+            assert_eq!(message(args).unwrap().as_deref(), Some("continue"));
         }
         // No command looks like this, and there is nowhere to put a space
         let chinese = message(&["修复失败的测试"]).unwrap();

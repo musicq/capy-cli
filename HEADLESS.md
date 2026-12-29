@@ -47,7 +47,8 @@ code 1.
 Without `-p`, `capy "fix the failing test"` opens the TUI and sends the message
 there, also with `-c` and `-r`. `-m` and `--effort` count for that thread, and
 aren't saved either. Only the TUI refuses one word alone: `capy thread` is more
-likely a mistyped command (exit code 2); `capy -- thread` sends it. The other
+likely a mistyped command (exit code 2); `capy -- thread` sends it. Behind `-c`
+or `-r` there can't be a command, so `capy -c continue` is sent. The other
 headless flags need `-p`: without it, `capy --verbose` is a usage error.
 
 When stdin is not a terminal and a prompt is given, Capy reads stdin to the

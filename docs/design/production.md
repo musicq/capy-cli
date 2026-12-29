@@ -152,7 +152,8 @@ known after asking it, and that is slow, so nothing claims that a key is missing
 threads first, and the chosen one gets it. `-m` and `--effort` count for it as they do for `-p`, without being saved. One
 word without a space is no message: `capy thread` is a typing mistake, and would cost money. It says `capy: no command
 "thread". Did you mean "capy threads"? To send it as a message: capy -- thread`. Only an ASCII word, because a sentence
-in Chinese or Japanese has no spaces.
+in Chinese or Japanese has no spaces. And only where a command could stand: none can follow `-c` or `-r`, so
+`capy -c continue` and `capy -r 0193 continue` are sent.
 
 ## 7. What really changed
 
