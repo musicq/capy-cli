@@ -82,7 +82,9 @@ yourself (bypass list). Whoever can push a `v*` tag can start the release workfl
 
 ## Making a release
 
-1. Bump `version` in `Cargo.toml`, run `cargo build` (updates `Cargo.lock`), commit, merge to `main`.
+1. Bump `version` in `Cargo.toml` and run `cargo build` (updates `Cargo.lock`). In `CHANGELOG.md` put
+   `## [0.4.0] - 2027-01-31` below `## [Unreleased]`, so that the entries are the new version's and `Unreleased` is
+   empty. Commit, merge to `main`.
 2. Tag and push: `git tag v0.4.0 && git push origin v0.4.0`.
 3. The Release workflow plans, builds the four archives on native runners (macOS arm64 and Intel, Ubuntu
    22.04 x86_64 and arm64 with `musl-tools`), then `release-manifest.yml`:
@@ -95,6 +97,10 @@ yourself (bypass list). Whoever can push a `v*` tag can start the release workfl
 4. dist's host job creates the GitHub Release with everything at once, so `latest.json` appears together with
    the archives. A tag with a pre-release suffix (`v0.4.0-rc.1`) makes a pre-release, which
    `releases/latest/download/…` (what capy checks) ignores.
+
+dist takes the notes of the release from `CHANGELOG.md`: the section with the version in its heading. Without one the
+release has no notes, and nothing fails. A pre-release without a section of its own gets that of its version
+(`0.4.0`), and if there is none either, `Unreleased`.
 
 Release notes must say so when a release bumps the thread journal format or drops a protocol version
 (design sections 3.4 and 4.3): rollback past such a release has limits.
