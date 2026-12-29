@@ -2,6 +2,7 @@ mod approval;
 mod clipboard;
 mod command_popup;
 mod commands;
+mod crash;
 mod goodbye;
 mod header;
 mod highlight;
@@ -121,6 +122,7 @@ pub(crate) fn is_builtin_command(slash_name: &str) -> bool {
 /// The TUI: draws one session and sends it what the user does. `launch` says which thread it opens with.
 /// `restore`: the state file of the version that restarted into this one (see restart.rs)
 pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
+    crash::catch();
     let registry = &*llm::REGISTRY;
     let settings = registry.threads();
     let store = ThreadStore::from_env(settings.persist);
@@ -252,12 +254,6 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
             ),
         );
     }
-    // A panic's message is for the terminal as it was
-    let print = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic| {
-        screen::give_back();
-        print(panic);
-    }));
     let result = loop {
         let result = in_terminal(&mut app);
         if result.is_err() || signals::came() || !app.is_restarting() {
@@ -901,7 +897,7 @@ impl App {
         self.turn = TurnView::default();
         self.undo = UndoView::default();
         self.page = None;
-        self.thread = snapshot.thread_id.map(|id| (id, true));
+        self.thread_is(snapshot.thread_id.map(|id| (id, true)));
         self.replayed_until = snapshot.last_seq;
         self.skills = snapshot.skills;
         self.model = CurrentModel::new(&snapshot.model);
@@ -928,6 +924,12 @@ impl App {
         for warning in snapshot.warnings {
             self.messages.push_local(Role::Assistant, warning);
         }
+    }
+
+    fn thread_is(&mut self, thread: Option<(ThreadId, bool)>) {
+        self.thread = thread;
+        let saved = thread.filter(|(_, saved)| *saved);
+        crash::thread_is(saved.and_then(|(id, _)| Some((self.host.store()?.clone(), id))));
     }
 
     /// What waits and what runs, from a snapshot
@@ -1063,6 +1065,7 @@ impl App {
         // nothing changed
         let mut redraw = true;
         let mut drawn = Instant::now();
+        let test_panic = crash::wanted_by_test();
         // The splash's clock starts now, right before the first draw
         self.splash.start();
         while !self.exit {
@@ -1104,6 +1107,10 @@ impl App {
             redraw = match next {
                 Next::Terminal(event) => {
                     match event? {
+                        Event::Key(key) if key.code == KeyCode::F(12) && test_panic.is_some() => {
+                            let place = test_panic.as_deref().unwrap_or_default();
+                            crash::test(place, terminal, &self.runtime);
+                        }
                         Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
                         Event::Mouse(mouse) => self.on_mouse(mouse)?,
                         Event::Paste(text) => self.on_paste(text),
@@ -1113,6 +1120,13 @@ impl App {
                 }
                 // The next round takes it in, and draws if there is anything to see
                 Next::Session => false,
+                Next::Panic => {
+                    if let Some(report) = crash::news() {
+                        let text = format!("A part of capy crashed. The report: {report}");
+                        self.toast.show(ToastKind::Error, text);
+                    }
+                    true
+                }
                 // Redraw if a notification is animating, auto-scroll is running or the status changed
                 Next::Timeout => {
                     self.toast.next_frame().is_some()
@@ -2113,7 +2127,7 @@ impl App {
             .is_some_and(|(seq, until)| seq <= until);
         let messages = &mut self.messages;
         match envelope.event {
-            Event::ThreadStarted { id, saved } => self.thread = Some((id, saved)),
+            Event::ThreadStarted { id, saved } => self.thread_is(Some((id, saved))),
             Event::Usage { .. } | Event::ModelChanged { .. } if replayed => {}
             Event::TurnStarted { turn, kind, .. } => {
                 self.undo.turn_started(turn, messages);

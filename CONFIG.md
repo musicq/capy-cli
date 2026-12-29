@@ -453,6 +453,9 @@ To go back to it:  capy -r 0193a5b2c4d1
   reply that was being written is lost; send a message to pick it up.
 - The log is `~/.capy/logs/daemon.log`. It never holds messages, tool output or
   keys.
+- If the TUI itself crashes, it says so and names a report,
+  `~/.capy/logs/crash-….txt`. The newest ten are kept. Read one before you send
+  it to anybody: its message can quote a piece of text.
 
 ```toml
 [daemon]

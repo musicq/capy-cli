@@ -13,7 +13,7 @@ use ratatui::crossterm::event::{Event, EventStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::signals;
+use super::{crash, signals};
 use crate::client::Client;
 
 /// A reader that takes this long to stop won't
@@ -25,6 +25,8 @@ pub enum Next {
     /// The client has something new
     Session,
     Timeout,
+    /// Another thread has panicked
+    Panic,
     /// Somebody wants this process to end
     Signal,
     /// The terminal is gone
@@ -74,6 +76,7 @@ impl TerminalEvents {
             () = signals::wait() => Next::Signal,
             // Then the user
             event = self.events.recv() => event.map_or(Next::Closed, Next::Terminal),
+            () = crash::wait() => Next::Panic,
             () = session => Next::Session,
             () = time => Next::Timeout,
         }

@@ -300,3 +300,111 @@ fn a_closed_window_stops_the_command() {
     sandbox.assert_interrupted();
     wait_for("the command to go", || is_gone(command).then_some(()));
 }
+
+const F12: &str = "\x1b[24~";
+
+impl Sandbox {
+    /// The only crash report
+    fn report(&self) -> PathBuf {
+        let files = fs::read_dir(self.home.join("logs")).unwrap();
+        let files = files.map(|file| file.unwrap().path());
+        let mut reports: Vec<PathBuf> = files
+            .filter(|path| path.to_string_lossy().contains("/crash-"))
+            .collect();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        reports.remove(0)
+    }
+
+    fn assert_report(&self) -> String {
+        let report = self.report();
+        assert_eq!(
+            report.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let text = fs::read_to_string(&report).unwrap();
+        assert!(
+            text.starts_with("Read this before you send it to anybody"),
+            "{text}"
+        );
+        for part in [
+            concat!("\ncapy ", env!("CARGO_PKG_VERSION"), "\n"),
+            "\nTerminal: xterm-256color\n",
+            "panicked at src/ui/crash.rs:",
+            ":\na test\n",
+            "capy::ui::crash::test",
+        ] {
+            assert!(text.contains(part), "no {part:?}: {text}");
+        }
+        // Neither the environment nor the conversation
+        for secret in ["CAPY_", "take your time", "Half of it"] {
+            assert!(!text.contains(secret), "{secret:?}: {text}");
+        }
+        report.display().to_string()
+    }
+}
+
+#[test]
+fn a_panic_gives_the_terminal_back_and_the_thread_goes_on() {
+    for place in ["loop", "draw", "twice"] {
+        let sandbox = Sandbox::new(&[]);
+        sandbox.script(&[
+            json!({"events": [{"text": "Half of it"}, {"wait_for_file": sandbox.path("go")}, {"text": " and the rest."}]}),
+        ]);
+        let mut capy = sandbox.capy(&[]);
+        capy.env("CAPY_TEST_PANIC", place);
+        let mut shell = Shell::open(&capy);
+        shell.tui.send("take your time");
+        shell.tui.shows("Half of it");
+        let id = sandbox.thread();
+        shell.tui.press(F12);
+        let text = shell.ends_with(101);
+        let message = format!(
+            "capy crashed. This is a mistake in capy. Your thread is saved.\n\
+             What happened:             {}\n\
+             To continue this thread:   {}\n",
+            sandbox.assert_report(),
+            sandbox.command(&id)
+        );
+        assert!(text.contains(&message), "{text}\n{message}");
+        // Nothing else, like the rest of a frame
+        assert!(text.trim_start().starts_with("capy crashed"), "{text}");
+        sandbox.open("go");
+        sandbox.tui(&["-c"]).shows("Half of it and the rest.");
+    }
+}
+
+#[test]
+fn a_panic_stops_the_commands_that_only_the_tui_has() {
+    for place in ["loop", "twice"] {
+        let sandbox = Sandbox::new(&[]);
+        let mut capy = sandbox.hosting(false, "sleep 600");
+        capy.env("CAPY_TEST_PANIC", place);
+        let mut shell = Shell::open(&capy);
+        shell.tui.send("start it");
+        let command = sandbox.command_pid();
+        shell.tui.press(F12);
+        let text = shell.ends_with(101);
+        assert!(text.contains(&sandbox.command(&sandbox.thread())), "{text}");
+        wait_for("the command to go", || is_gone(command).then_some(()));
+    }
+}
+
+#[test]
+fn a_panic_beside_the_loop_leaves_the_screen_alone() {
+    let sandbox = Sandbox::new(&[says("Hi.")]);
+    let mut capy = sandbox.capy(&[]);
+    capy.env("CAPY_TEST_PANIC", "task");
+    let mut shell = Shell::open(&capy);
+    shell.tui.press(F12);
+    shell.tui.shows("A part of capy crashed. The report:");
+    let report = PathBuf::from(sandbox.assert_report());
+    shell
+        .tui
+        .shows(report.file_name().unwrap().to_str().unwrap());
+    shell.assert_taken();
+    assert!(!shell.output().contains("panicked"));
+    shell.tui.send("hello");
+    shell.tui.shows("Hi.");
+    shell.tui.press("\x03");
+    shell.ends_with(0);
+}

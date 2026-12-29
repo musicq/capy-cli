@@ -69,7 +69,7 @@ works twice, and runs on every way out.
 | Quit, an error | As today |
 | SIGTERM, SIGHUP, SIGINT from outside | Leaves as Ctrl+C does, without a question, and exits with 128 + the signal. The thread goes on in its background process. One without a background process has its turn interrupted first, as after a crash |
 | A second signal, or 6 seconds after the first | Ends at once: the terminal, then the commands, then exit. Not a second SIGHUP: a window that is closed sends it twice, once the kernel and once the shell |
-| Panic in the main thread | The terminal first, then the message below. Exit 101 |
+| Panic in the main thread | The terminal first, then the message below. Exit 101, also when cleaning up panics again or takes over 5 seconds |
 | Panic in another thread or task | The screen stays as it is. The report is written, and a toast names it |
 | Ctrl+Z | The terminal is given back and capy suspends itself. `fg` draws everything again |
 
@@ -79,9 +79,10 @@ What happened:             ~/.capy/logs/crash-20261229-211530.txt
 To continue this thread:   capy -r 01a2c1f41a8a
 ```
 
-The report has the version, the system, the terminal, the panic's message and place, and a backtrace. A panic's message
-can quote a piece of text, so the file has mode 0600, stays here, and its first line says to read it before sending it
-to anybody. The newest ten are kept.
+The report has the version, the system, the terminal (`TERM` and the program's name, no other variable), the time in
+UTC as in its name, the panic's message and place, and a backtrace. A panic's message can quote a piece of text, so the
+file has mode 0600, stays here, and its first line says to read it before sending it to anybody. The newest ten are
+kept.
 
 Without a terminal on stdin or stdout: `capy: the TUI needs a terminal. For scripts there is capy -p`, exit 2.
 
