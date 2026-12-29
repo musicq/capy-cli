@@ -1086,6 +1086,8 @@ pub struct Status {
     pub saved: bool,
     /// Background tasks that run, or whose end the model is about to be told
     pub tasks: usize,
+    /// The model has no key. This process won't find one: it keeps the variables and the config that it started with
+    pub no_key: bool,
     /// Counts attaches, detaches and finished turns, so two of them in a row are seen even when nothing else differs
     pub activity: u64,
     /// The session ended in order. Its channel closing without this is a crash
@@ -1531,6 +1533,7 @@ impl Session {
             approval: None,
             saved: false,
             tasks: 0,
+            no_key: false,
             activity: 0,
             ended: false,
         });
@@ -1887,6 +1890,7 @@ impl Session {
                 .map(|approval| approval.info.approval_id),
             saved: self.projector.saved,
             tasks: self.background.open(),
+            no_key: key_status(self.model) == KeyStatus::Missing,
             activity: self.activity,
             ended: false,
         };

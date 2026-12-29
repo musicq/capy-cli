@@ -133,6 +133,7 @@ writers.
 | No user message yet, last client leaves | Exit at once. Nothing was written to `threads/`. |
 | Idle, at least one client attached | Stay. |
 | Idle, no client | Exit after `daemon.linger` (default 10 minutes). The thread stays resumable from disk. |
+| Idle, no client, its model has no key | Exit after 2 seconds: the user sets a key and comes back, and only a new process sees it. |
 | Idle, a background task runs, no client | Stay (saved threads only; see [background-tasks.md](background-tasks.md)). |
 | Turn running, no client | Keep running to the end of the turn, then start the linger timer. |
 | Approval pending, no client | Wait up to 24 hours, then deny and end the turn. `capy threads` shows "needs approval". |

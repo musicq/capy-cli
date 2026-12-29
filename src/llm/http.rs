@@ -83,15 +83,6 @@ impl Model {
         }
         key(self).map(|key| key.source)
     }
-
-    /// What to say when there is none. Names the sources we tried so the user knows what to fix
-    pub fn no_key(&self) -> String {
-        let names = self.env_names().collect::<Vec<_>>().join(", ");
-        format!(
-            "no API key for {}: checked config file and {names}",
-            self.provider
-        )
-    }
 }
 
 /// Get the key for a request. The Anthropic adapter can still try the signed-in account without one.
@@ -489,9 +480,7 @@ mod tests {
         let mut model = Model::new("custom", "test", Api::AnthropicMessages);
         model.api_key_env = Some("CAPY_TEST_UNSET_E9366AFD1E41".into());
         let message = api_key(&model).unwrap_err().to_string();
-        assert!(
-            message.contains("config file") && message.contains("CAPY_TEST_UNSET_E9366AFD1E41")
-        );
+        assert!(message.contains("CAPY_TEST_UNSET_E9366AFD1E41"));
         assert!(!message.contains("ANTHROPIC_API_KEY"));
     }
 

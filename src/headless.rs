@@ -683,7 +683,7 @@ pub fn check_key(options: &Options, resumed: Option<ThreadId>, detach: bool) -> 
     if session::key_status(options.model) != KeyStatus::Missing {
         return None;
     }
-    let problem = options.model.no_key();
+    let problem = options.model.no_key().to_string();
     if detach {
         // Its output is the thread's id, or nothing
         say(problem);
@@ -897,7 +897,7 @@ async fn get_ready(client: &Client, options: &Options) -> Result<(), String> {
         })
         && row.key == KeyStatus::Missing
     {
-        return Err(options.model.no_key());
+        return Err(options.model.no_key().to_string());
     }
     loop {
         let Response::Status(status) = request(Command::DaemonStatus).await? else {

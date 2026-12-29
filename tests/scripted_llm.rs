@@ -782,7 +782,8 @@ fn a_stdin_that_stays_open_is_told_and_then_read() {
 #[test]
 fn a_missing_key_is_found_before_there_is_a_thread() {
     let sandbox = Sandbox::new(r#"{"events":[{"text":"One."}]}"#);
-    let error = "no API key for deepseek: checked config file and DEEPSEEK_API_KEY";
+    let error = "no API key for deepseek/deepseek-flash. Set DEEPSEEK_API_KEY (from platform.deepseek.com/api_keys), \
+                 then start capy again. A key can also be in ~/.capy/config.toml";
     let without_key = |args: &[&str]| {
         let mut capy = sandbox.capy(&["go", "-m", "deepseek/deepseek-flash"]);
         // Not where `ant` could be
@@ -832,6 +833,7 @@ fn a_missing_key_is_found_before_there_is_a_thread() {
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(bin.join("ant"), mode).unwrap();
     let error = claude(&format!("{}:/usr/bin:/bin", bin.display()));
-    assert!(error.contains("ant auth login"), "{error}");
+    let help = "no API key for anthropic/claude-haiku-5-5, and `ant` has no login. Run `ant auth login` and try again.";
+    assert!(error.contains(help), "{error}");
     assert_eq!(sandbox.threads().len(), 2);
 }

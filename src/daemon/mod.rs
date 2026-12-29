@@ -484,6 +484,8 @@ enum Leave {
     NoClientCame,
     /// Nothing would be left to come back to
     NothingToKeep,
+    /// The user has read that a key is missing, sets one and opens the thread again: that needs a new process
+    NoKey,
     Lingered,
 }
 
@@ -492,6 +494,7 @@ impl Leave {
         match self {
             Leave::NoClientCame => "no client came",
             Leave::NothingToKeep => "the last client left and there is no saved thread",
+            Leave::NoKey => "idle with no client and no key for its model",
             Leave::Lingered => "idle with no client",
         }
     }
@@ -501,7 +504,7 @@ impl Due {
     fn wait(self, times: &Times) -> Duration {
         match self {
             Due::Leave(Leave::NoClientCame) => times.first_client,
-            Due::Leave(Leave::NothingToKeep) => times.linger.min(RETURN),
+            Due::Leave(Leave::NothingToKeep | Leave::NoKey) => times.linger.min(RETURN),
             Due::Leave(Leave::Lingered) => times.linger,
             Due::ExpireApproval(_) => times.approval,
         }
@@ -517,6 +520,7 @@ fn due(status: &Status, seen_client: bool) -> Option<(Due, u64)> {
             let leave = match (seen_client, status.saved) {
                 (false, _) => Leave::NoClientCame,
                 (true, false) => Leave::NothingToKeep,
+                (true, true) if status.no_key => Leave::NoKey,
                 (true, true) => Leave::Lingered,
             };
             Some((Due::Leave(leave), status.activity))
@@ -554,6 +558,7 @@ mod tests {
             approval: None,
             saved: true,
             tasks: 0,
+            no_key: false,
             activity: 4,
             ended: false,
         }
@@ -581,9 +586,15 @@ mod tests {
             leave(&unsaved, true),
             Some(Due::Leave(Leave::NothingToKeep))
         );
+        // Only a new process sees the key that the user sets now
+        let no_key = Status {
+            no_key: true,
+            ..status()
+        };
+        assert_eq!(leave(&no_key, true), Some(Due::Leave(Leave::NoKey)));
         let attended = Status {
             clients: 1,
-            ..status()
+            ..no_key
         };
         assert_eq!(due(&attended, true), None);
         let running = Status {

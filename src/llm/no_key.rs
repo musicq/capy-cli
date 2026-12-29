@@ -1,8 +1,10 @@
 //! What to do when a model has no key: where to get one, and which model has one already. The start screen says it
-//! before anybody has typed (ui/messages/layout.rs).
+//! before anybody has typed (ui/messages/layout.rs), and an error says the same in a few sentences.
 
-use super::config::Registry;
-use super::model::{DEFAULT_MODELS, Model, builtins};
+use std::fmt;
+
+use super::config::{REGISTRY, Registry};
+use super::model::{Api, DEFAULT_MODELS, Model, builtins};
 
 /// Where the providers hand out keys
 fn key_page(provider: &str) -> Option<&'static str> {
@@ -36,6 +38,44 @@ pub struct NoKey {
     pub config: String,
 }
 
+impl fmt::Display for Variable {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.name)?;
+        match self.page {
+            Some(page) => write!(f, " (from {page})"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The error of a message that couldn't be sent
+impl fmt::Display for NoKey {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let variables: Vec<String> = self.variables.iter().map(Variable::to_string).collect();
+        let (model, variables) = (&self.model, variables.join(" or "));
+        write!(f, "no API key for {model}. ")?;
+        if let Some(works) = &self.works {
+            write!(f, "{works} works now: capy found a key for it. Or set ")?;
+        } else if let Some(claude) = self.ant {
+            write!(f, "{claude} needs none after `ant auth login`. Or set ")?;
+        } else {
+            f.write_str("Set ")?;
+        }
+        let config = &self.config;
+        write!(
+            f,
+            "{variables}, then start capy again. A key can also be in {config}"
+        )
+    }
+}
+
+impl Model {
+    /// The same for a model of this process, with the keys that it has
+    pub fn no_key(&self) -> NoKey {
+        REGISTRY.no_key(self, |model| model.key_source().is_some())
+    }
+}
+
 impl Registry {
     /// What to do about `model`, which has no key. `works`: whether a model has one, in the process that would use it
     pub fn no_key(&self, model: &Model, works: impl Fn(&Model) -> bool) -> NoKey {
@@ -45,7 +85,12 @@ impl Registry {
             true => defaults().collect(),
             false => vec![model],
         };
-        let mut found = defaults().chain(&self.models).filter(|model| works(model));
+        // The test provider needs no key, but it's no way out either
+        let real = |model: &&Model| model.api != Api::Scripted;
+        let mut found = defaults()
+            .chain(&self.models)
+            .filter(real)
+            .filter(|model| works(model));
         let claude = DEFAULT_MODELS.into_iter().find(|name| {
             let model = self.find(name);
             model.is_some_and(Model::can_use_ant)
@@ -115,6 +160,30 @@ mod tests {
         // The page of the service itself has no keys for a proxy
         let proxied = chosen.find("deepseek/deepseek-flash").unwrap();
         assert_eq!(chosen.no_key(proxied, none).variables[0].page, None);
+    }
+
+    #[test]
+    fn an_error_says_what_to_do() {
+        let registry = registry("model = 'deepseek/deepseek-flash'");
+        let mut no_key = registry.no_key(registry.startup(), |_| false);
+        no_key.config = "~/.capy/config.toml".into();
+        no_key.ant = None;
+        let set = "et DEEPSEEK_API_KEY (from platform.deepseek.com/api_keys), then start capy again. \
+                   A key can also be in ~/.capy/config.toml";
+        let model = "no API key for deepseek/deepseek-flash.";
+        assert_eq!(no_key.to_string(), format!("{model} S{set}"));
+        no_key.ant = Some("anthropic/claude-opus-5-6");
+        assert_eq!(
+            no_key.to_string(),
+            format!(
+                "{model} anthropic/claude-opus-5-6 needs none after `ant auth login`. Or s{set}"
+            )
+        );
+        no_key.works = Some("x/y".into());
+        assert_eq!(
+            no_key.to_string(),
+            format!("{model} x/y works now: capy found a key for it. Or s{set}")
+        );
     }
 
     #[test]

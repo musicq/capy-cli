@@ -144,7 +144,8 @@ A key can also be in ~/.capy/config.toml. /config shows what capy found.
 ```
 
 It goes when a model with a key is chosen. A message sent anyway fails with the same help instead of the names of
-variables alone. For Claude, `ant auth login` is named too if `ant` is installed; whether it is signed in is only known
+variables alone. The thread's background process ends two seconds after its last window then: it would never see the key
+that the user sets now. For Claude, `ant auth login` is named too if `ant` is installed; whether it is signed in is only known
 after asking it, and that is slow, so nothing claims that a key is missing then.
 
 **`capy "fix the failing test"`** opens the TUI and sends that. Also with `-c` and `-r`, and `-m` and `--effort` count

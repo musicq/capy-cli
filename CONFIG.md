@@ -486,7 +486,9 @@ To go back to it:  capy -r 0193a5b2c4d1
 - An approval waits until you are back, up to 24 hours. Then it is denied.
 - An idle process without a window ends after 10 minutes. Until then it keeps
   the config, environment and MCP servers it was started with. To apply a change
-  to this file to a thread, stop the thread's process and open it again.
+  to this file to a thread, stop the thread's process and open it again. One
+  whose model has no key ends at once, so a key that you set counts when you
+  open the thread again.
 - If the process dies, capy starts another one and shows the thread again. A
   reply that was being written is lost; send a message to pick it up.
 - The log is `~/.capy/logs/daemon.log`. It never holds messages, tool output or

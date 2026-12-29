@@ -100,11 +100,11 @@ async fn authorize(
     request: reqwest::RequestBuilder,
     model: &Model,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
-    let missing = match http::api_key(model) {
+    match http::api_key(model) {
         Ok(key) => return Ok(request.header("x-api-key", key)),
-        Err(error) if model.can_use_ant() => error,
+        Err(_) if model.can_use_ant() => {}
         Err(error) => return Err(error),
-    };
+    }
     let output = tokio::process::Command::new("ant")
         .args(["auth", "print-credentials", "--access-token"])
         .output()
@@ -116,7 +116,14 @@ async fn authorize(
     {
         return Ok(request.bearer_auth(token.trim()));
     }
-    bail!("{missing}. No ant credentials available. Run `ant auth login`.")
+    // What ant itself says stays out of it: that could hold a part of a token
+    let name = model.name();
+    let variable = model.no_key().variables.first().map(ToString::to_string);
+    let variable = variable.unwrap_or_default();
+    bail!(
+        "no API key for {name}, and `ant` has no login. Run `ant auth login` and try again. \
+         Or set {variable}, then start capy again"
+    )
 }
 
 // ---- Unified types -> request JSON ----

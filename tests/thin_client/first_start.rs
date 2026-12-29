@@ -57,3 +57,29 @@ fn nobody_claims_that_a_key_is_missing_when_there_is_another_way() {
     assert_eq!(tui.quit(), "");
     assert!(!asked.exists());
 }
+
+#[test]
+fn a_message_without_a_key_says_what_to_do_and_that_works() {
+    let sandbox = Sandbox::new(&[]);
+    let mut tui = Tui::start(capy(&sandbox, &[]));
+    tui.shows("capy needs a key for a model.");
+    tui.send("hi");
+    tui.shows("no API key for deepseek/deepseek-flash. Set DEEPSEEK_API_KEY");
+    // The help above it has gone
+    tui.until("only the error", |text| !text.contains("capy needs a key"));
+    let id = sandbox.thread();
+    tui.quit();
+    // "Then start capy again": the thread's old process would still have no key
+    wait_for("the end of the process", || {
+        sandbox.info(&id).is_none().then_some(())
+    });
+    let mut command = capy(&sandbox, &["-c"]);
+    command.env("DEEPSEEK_API_KEY", "made-up");
+    let mut tui = Tui::start(command);
+    tui.shows("no API key for deepseek/deepseek-flash");
+    tui.press("/config\r");
+    tui.shows("env DEEPSEEK_API_KEY");
+    tui.press("\x1b");
+    tui.press("\x1b");
+    tui.quit();
+}
