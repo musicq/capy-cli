@@ -228,7 +228,13 @@ notify = "unfocused"   # or "always", "off"
 title = true
 ```
 
+The old title is kept on the terminal's own stack (`CSI 22;2t`, `CSI 23;2t`), as [Vim][vim-title] does. Codex empties the
+title instead. A few terminals read these two and have no stack, WezTerm for one, and there the last title stays until
+the shell sets another. So the last one is the folder's name, which is never wrong, like Vim's `titleold`. The project's name
+is that of its folder, for a git repository its top one, and `~` for the home folder.
+
 Control characters are taken out of everything that goes into these sequences: a branch or a command can contain some.
+So are the characters that turn the direction of writing around.
 
 ## 9. Pictures, large files, long threads
 
@@ -295,4 +301,5 @@ newcomer needs to work on capy itself.
 
 [amp-keys]: https://ampcode.com/docs/cli/keybindings
 [cargo-unused]: https://doc.rust-lang.org/nightly/nightly-rustc/src/cargo/util/toml/mod.rs.html
+[vim-title]: https://vimhelp.org/term.txt.html#t_ST
 [rustsec]: https://rustsec.org/

@@ -22,6 +22,8 @@ use rustix::pty::{grantpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 use serde_json::{Value, json};
 
+#[path = "thin_client/attention.rs"]
+mod attention;
 #[path = "thin_client/config.rs"]
 mod config;
 #[path = "thin_client/first_message.rs"]

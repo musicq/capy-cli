@@ -99,6 +99,7 @@ const SETTINGS: Known = Table(&[
         Table(&[("enabled", Value), ("follow_updates", Value)]),
     ),
     ("compaction", Table(&[("auto", Value), ("at", Value)])),
+    ("tui", Table(&[("title", Value)])),
 ]);
 
 /// How many unknown settings are named

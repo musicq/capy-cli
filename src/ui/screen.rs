@@ -27,6 +27,7 @@ use rustix::process::{Signal, kill_current_process_group};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
 
+use super::attention;
 use super::pointer::Pointer;
 use crate::signals::{self, TOGETHER};
 
@@ -41,13 +42,15 @@ const RAW: u8 = 1;
 const SCREEN: u8 = 2;
 /// The keyboard flags. Taking away what wasn't added would take the flags of the program that started capy
 const KEYBOARD: u8 = 4;
+/// The title of the window
+const TITLE: u8 = 8;
 
 /// How long to wait for a terminal that takes nothing more (Ctrl+S, a connection that hangs) when it is given back,
 /// and for being suspended
 const PATIENCE: Duration = Duration::from_millis(500);
 
-/// Take over the terminal. Also after an error, [`give_back`] has to follow
-pub fn take() -> io::Result<Terminal> {
+/// Take over the terminal. Also after an error, [`give_back`] has to follow. `title`: capy will set the window's title
+pub fn take(title: bool) -> io::Result<Terminal> {
     // Noted before it is done: undoing something that didn't happen is harmless, the other way round is not
     TAKEN.fetch_or(RAW, Ordering::SeqCst);
     enable_raw_mode()?;
@@ -60,7 +63,10 @@ pub fn take() -> io::Result<Terminal> {
     if keyboard {
         TAKEN.fetch_or(KEYBOARD, Ordering::SeqCst);
     }
-    turn_on(&mut out, keyboard)?;
+    if title {
+        TAKEN.fetch_or(TITLE, Ordering::SeqCst);
+    }
+    turn_on(&mut out, keyboard, title)?;
     out.flush()?;
     ratatui::Terminal::new(CrosstermBackend::new(out))
 }
@@ -71,7 +77,7 @@ pub fn give_back() {
     let taken = TAKEN.swap(0, Ordering::SeqCst);
     if taken & SCREEN != 0 {
         let mut off = Vec::new();
-        let _ = turn_off(&mut off, taken & KEYBOARD != 0);
+        let _ = turn_off(&mut off, taken & KEYBOARD != 0, taken & TITLE != 0);
         let _ = write_all(&off, Some(Instant::now() + PATIENCE));
     }
     // In the background these settings are the shell's, which has its own by now, and changing them would suspend us
@@ -127,7 +133,11 @@ pub fn wait_for_foreground(runtime: &Runtime) {
     }
 }
 
-fn turn_on(out: &mut impl Write, keyboard: bool) -> io::Result<()> {
+fn turn_on(out: &mut impl Write, keyboard: bool, title: bool) -> io::Result<()> {
+    // The terminal keeps the title it has now on a stack
+    if title {
+        write!(out, "\x1b[22;2t")?;
+    }
     // In normal mode the terminal sends the same byte for Enter and Shift+Enter, so the program can't tell them apart.
     // Terminals that support the kitty keyboard protocol (kitty, Ghostty, WezTerm, recent iTerm2...) can turn on
     // "disambiguate" mode, so Shift+Enter carries SHIFT
@@ -145,9 +155,16 @@ fn turn_on(out: &mut impl Write, keyboard: bool) -> io::Result<()> {
 }
 
 /// The reverse of [`turn_on`], and of what a frame may have left half done
-fn turn_off(out: &mut impl Write, keyboard: bool) -> io::Result<()> {
+fn turn_off(out: &mut impl Write, keyboard: bool, title: bool) -> io::Result<()> {
     queue!(out, EndSynchronizedUpdate, ResetColor)?;
     Pointer::Reset.write(out)?;
+    if title {
+        // The folder's name is what stays in a terminal without the stack, until the shell sets its own. Like Vim's
+        // 'titleold'. Without it the title would go on saying "working"
+        let dir = std::env::current_dir().unwrap_or_default();
+        let name = attention::project_name(&dir, super::home_dir().as_deref());
+        write!(out, "{}\x1b[23;2t", attention::set_title(&name))?;
+    }
     queue!(out, DisableBracketedPaste, DisableMouseCapture)?;
     // The alternate screen has flags of its own, so this comes before leaving it
     if keyboard {
@@ -226,10 +243,10 @@ mod tests {
 
     #[test]
     fn everything_that_is_turned_on_is_turned_off() {
-        for keyboard in [false, true] {
+        for (keyboard, title) in [(false, true), (true, false)] {
             let (mut on, mut off) = (Vec::new(), Vec::new());
-            turn_on(&mut on, keyboard).unwrap();
-            turn_off(&mut off, keyboard).unwrap();
+            turn_on(&mut on, keyboard, title).unwrap();
+            turn_off(&mut off, keyboard, title).unwrap();
             let [on, off] = [on, off].map(|bytes| String::from_utf8(bytes).unwrap());
             let modes: Vec<&str> = on
                 .split("\x1b[?")
@@ -242,6 +259,10 @@ mod tests {
             // The keyboard flags are a stack
             assert_eq!(on.contains("\x1b[>1u"), keyboard, "{on:?}");
             assert_eq!(off.contains("\x1b[<1u"), keyboard, "{off:?}");
+            // So are the titles
+            assert_eq!(on.contains("\x1b[22;2t"), title, "{on:?}");
+            assert_eq!(off.contains("\x1b[23;2t"), title, "{off:?}");
+            assert_eq!(off.contains("\x1b]2;"), title, "{off:?}");
         }
     }
 

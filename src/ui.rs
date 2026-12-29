@@ -1,4 +1,5 @@
 mod approval;
+mod attention;
 mod changes;
 mod clipboard;
 mod command_popup;
@@ -66,6 +67,7 @@ use crate::tasks::{TaskInfo, TaskState};
 use crate::thread::command::Live;
 use crate::thread::{ThreadId, ThreadStore};
 use approval::{ApprovalPrompt, Choice};
+use attention::{Attention, Now};
 use clipboard::Clipboard;
 use command_popup::CommandPopup;
 use commands::Item;
@@ -310,11 +312,13 @@ fn in_terminal(app: &mut App) -> io::Result<()> {
     if signals::came() {
         return Ok(());
     }
-    // Giving it back resets it
+    // Giving it back resets them
     app.pointer = Pointer::default();
+    app.attention.taken();
     // Before the terminal is taken: until somebody listens the signal stops this process right away
     let stops = screen::stops(&app.runtime)?;
-    let result = screen::take().and_then(|mut terminal| app.run(&mut terminal, stops));
+    let title = llm::REGISTRY.tui().title;
+    let result = screen::take(title).and_then(|mut terminal| app.run(&mut terminal, stops));
     screen::give_back();
     result
 }
@@ -486,6 +490,8 @@ struct App {
     input: InputBox,
     /// The mouse pointer currently requested from the terminal; only re-sent when it changes
     pointer: Pointer,
+    /// The title of the window
+    attention: Attention,
     clipboard: Clipboard,
     /// The notification in the top right corner ("Copied")
     toast: Toast,
@@ -567,6 +573,8 @@ struct App {
     splash: Splash,
     /// The working directory as the header shows it (home as ~). Fixed for the session
     header_dir: String,
+    /// The user's, for paths and names. Tests have their own
+    home: Option<PathBuf>,
     /// The working directory and git branch on the input box's bottom border
     workspace: WorkspaceLabel,
     /// The update watcher and the label `↑ 0.4.0`. Client side: it is about this executable, not the session
@@ -867,6 +875,7 @@ impl App {
             messages: MessageList::default(),
             input: InputBox::default(),
             pointer: Pointer::default(),
+            attention: Attention::new(llm::REGISTRY.tui()),
             clipboard: Clipboard::default(),
             toast: Toast::default(),
             exit: false,
@@ -908,6 +917,7 @@ impl App {
             splash,
             workspace,
             header_dir,
+            home,
             updates,
             update_hint: None,
             restart: None,
@@ -932,6 +942,29 @@ impl App {
             self.ask_for_keys();
         }
         self.update_header();
+        let project = &self.client.snapshot.project_dir;
+        let project = attention::project_name(project, self.home.as_deref());
+        self.attention.attached(project);
+    }
+
+    /// What the thread does, for somebody who isn't looking
+    fn now(&self) -> Now {
+        match self.running.as_ref().map(|running| &running.approval) {
+            None => Now::Idle,
+            Some(None) => Now::Working,
+            Some(Some(approval)) => Now::Asking(approval.id),
+        }
+    }
+
+    /// Bring the window's title up to date
+    fn call_user(&mut self) -> io::Result<()> {
+        let said = self.attention.follow(self.now());
+        if said.is_empty() {
+            return Ok(());
+        }
+        let mut out = screen::Out::default();
+        out.write_all(said.as_bytes())?;
+        out.flush()
     }
 
     /// Ask the thread's process which models have a key: it is the one that needs them
@@ -1184,6 +1217,7 @@ impl App {
             if self.update_header() {
                 redraw = true;
             }
+            self.call_user()?;
             if redraw {
                 draw(terminal, |frame| self.render(frame))?;
                 drawn = Instant::now();

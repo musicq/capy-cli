@@ -468,6 +468,19 @@ Leave `[compaction]` and `context_window` out of the file if you also use a capy
 from before this: it doesn't know them and ignores the whole file then.
 Such a capy also sends the whole conversation of a compacted thread again.
 
+## Window title
+
+While Capy runs, the title of the window or tab says what the thread does:
+`capy · api-server` when nothing runs, `working · api-server` during a reply, and
+`needs you · api-server` when Capy asks something. The name is that of the
+project's folder. Your old title comes back when Capy ends; a terminal that can't
+bring it back shows the folder's name until your shell sets another one.
+
+```toml
+[tui]
+title = true    # false: capy leaves the title alone
+```
+
 ## Background processes
 
 Each open thread runs in a background process of its own. The TUI only shows

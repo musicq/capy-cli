@@ -19,7 +19,7 @@ mod sse;
 mod stream;
 mod types;
 
-pub use config::{CompactionConfig, REGISTRY, Registry};
+pub use config::{CompactionConfig, REGISTRY, Registry, TuiConfig};
 pub use http::{Refusal, WebApi, refusal, short_reason};
 #[cfg(test)]
 pub use model::DEFAULT_MODEL;

@@ -75,6 +75,9 @@ impl Shell {
         assert_eq!(modes(&output), [""; 0]);
         // The cursor may have been hidden, and the pointer a hand
         assert!(output.contains("\x1b[?25h") && output.contains("\x1b]22;\x1b\\"));
+        // The title is on a stack
+        let titles = ["\x1b[22;2t", "\x1b[23;2t"].map(|how| output.matches(how).count());
+        assert!(titles[0] > 0 && titles[0] == titles[1], "{titles:?}");
         self.tui.text()
     }
 }

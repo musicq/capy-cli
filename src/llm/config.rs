@@ -69,6 +69,8 @@ pub struct Registry {
     daemon: DaemonConfig,
     /// `[compaction]`: when a long conversation is summarized
     compaction: CompactionConfig,
+    /// `[tui]`: what capy does with the terminal besides drawing
+    tui: TuiConfig,
 }
 
 /// Read the whole file before applying any settings so a bad entry can't leave a partial configuration.
@@ -98,6 +100,8 @@ struct Config {
     daemon: DaemonConfig,
     /// When a long conversation is summarized (`[compaction]`).
     compaction: CompactionConfig,
+    /// Settings of the TUI (`[tui]`).
+    tui: TuiConfig,
 }
 
 /// Skill discovery settings under `[skills]`.
@@ -155,6 +159,20 @@ impl Default for CompactionConfig {
     }
 }
 
+/// Settings of the TUI under `[tui]`.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuiConfig {
+    /// Show in the title of the window or tab what the thread does. Default: true.
+    pub title: bool,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self { title: true }
+    }
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -191,6 +209,7 @@ struct BuiltConfig {
     threads: ThreadsConfig,
     daemon: DaemonConfig,
     compaction: CompactionConfig,
+    tui: TuiConfig,
 }
 
 impl Registry {
@@ -230,6 +249,7 @@ impl Registry {
             threads: ThreadsConfig::default(),
             daemon: DaemonConfig::default(),
             compaction: CompactionConfig::default(),
+            tui: TuiConfig::default(),
         };
         registry.use_default(&has_key);
         let Some(path) = path else { return registry };
@@ -257,6 +277,7 @@ impl Registry {
                     threads,
                     daemon,
                     compaction,
+                    tui,
                 } = config;
                 warnings.extend(unknown);
                 registry.models = models;
@@ -265,6 +286,7 @@ impl Registry {
                 registry.threads = threads;
                 registry.daemon = daemon;
                 registry.compaction = compaction;
+                registry.tui = tui;
                 registry.status = "exists, loaded";
                 // Again: a key can be in the file too
                 registry.use_default(&has_key);
@@ -422,6 +444,11 @@ impl Registry {
         self.compaction
     }
 
+    /// `[tui]`
+    pub fn tui(&self) -> TuiConfig {
+        self.tui
+    }
+
     /// `[daemon] enabled`
     pub fn daemon(&self) -> DaemonConfig {
         self.daemon
@@ -500,6 +527,9 @@ impl Registry {
         if !self.daemon.enabled {
             let why = "off (`[daemon] enabled = false`)";
             facts.push(("Background processes", why.to_string()));
+        }
+        if !self.tui.title {
+            facts.push(("Window title", "off (`[tui] title = false`)".into()));
         }
         let width = facts
             .iter()
@@ -651,6 +681,7 @@ impl Config {
             threads: self.threads,
             daemon: self.daemon,
             compaction: self.compaction,
+            tui: self.tui,
         })
     }
 }
@@ -1381,6 +1412,19 @@ pub(super) mod tests {
         fs::write(&path, "[daemon]\nenabled = 'no'\n").unwrap();
         let registry = Registry::load(Some(&path));
         assert!(registry.daemon().enabled && registry.warning.is_some());
+    }
+
+    #[test]
+    fn the_title_can_be_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (text, title) in [("", true), ("[tui]\ntitle = false\n", false)] {
+            fs::write(&path, text).unwrap();
+            let registry = Registry::load(Some(&path));
+            assert_eq!(registry.warning, None);
+            assert_eq!(registry.tui().title, title);
+            assert_eq!(registry.describe().contains("*Window title*"), !title);
+        }
     }
 
     #[test]
