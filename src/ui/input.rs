@@ -184,6 +184,16 @@ impl InputBox {
         self.paste(text);
     }
 
+    /// Another text in place of all of it, which Ctrl+Z brings back. Images whose placeholders are still there stay
+    pub fn replace(&mut self, text: &str) {
+        if text != self.textarea.lines().join("\n") {
+            self.edit(|input| {
+                input.textarea.select_all();
+                input.textarea.insert_str(text);
+            });
+        }
+    }
+
     /// Attach an image to the input box: insert a [image N] placeholder at the cursor,
     /// editable like any other text, and deleting it means dropping the image. Returns the N in the placeholder
     pub fn attach(&mut self, image: Attachment) -> usize {
@@ -1244,5 +1254,25 @@ mod tests {
         input.textarea.move_cursor(CursorMove::End);
         input.insert_word("@a");
         assert_eq!(text(&input), "see @src/ui.rs and go@a ");
+    }
+
+    #[test]
+    fn a_text_in_place_of_another_keeps_its_images_and_can_be_undone() {
+        let mut input = InputBox::default();
+        input.paste("one ");
+        input.attach(image(1));
+        input.attach(image(2));
+        input.replace("two\n[image 2]");
+        assert_eq!(text(&input), "two\n[image 2]");
+        assert_eq!(cursor(&input), (1, 9));
+        while text(&input) != "one [image 1][image 2]" {
+            assert!(input.textarea.undo());
+        }
+        input.replace("");
+        assert!(input.is_empty());
+        input.replace("only [image 2]");
+        let sent = input.submit().unwrap();
+        assert_eq!((sent.text.as_str(), sent.images.len()), ("only", 1));
+        assert_eq!(sent.images[0].width, 2);
     }
 }

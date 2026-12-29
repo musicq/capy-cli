@@ -287,6 +287,12 @@ file itself if it needs it. Files are found in the background when an `@` is typ
 **Ctrl+G** opens the message in `$VISUAL`, `$EDITOR` or `vi`. The terminal is given back meanwhile (section 3), and what
 was saved is in the box afterwards. An editor that fails changes nothing.
 
+- The file is `message.md` in a folder of its own that only this user can open. The folder goes when the editor ends.
+- `[image 1]` stays what it is. An image whose placeholder is still there afterwards is still attached.
+- The editor runs in capy's process group, as it would under a shell. Ctrl+C is the editor's alone. Ctrl+Z suspends both.
+- The reply goes on meanwhile. What is typed and not read by the editor is dropped, so that it never lands in the box.
+- One newline at the end is cut: editors add it. Ctrl+Z in the box brings back the text from before.
+
 **`!`** at the start runs the rest as a command and puts it and its output into the thread, for the next message. It is
 the user's own command, so it runs without the sandbox and without a question, and `/undo` doesn't take back what it
 did. Only between turns. No request is made.

@@ -465,6 +465,31 @@ fn a_stop_signal_suspends_and_fg_draws_everything_again() {
     assert!(text.contains(&sandbox.to_continue(&id)), "{text}");
 }
 
+/// Ctrl+Z in the editor that Ctrl+G opened. If capy went on, the shell would never get the terminal
+#[test]
+fn an_editor_that_is_suspended_takes_capy_along() {
+    let sandbox = Sandbox::new(&[]);
+    let editor = sandbox.path("editor.sh");
+    let script =
+        "echo \"[editing]\"; while [ ! -e \"$GO\" ]; do sleep 0.02; done; echo edited > \"$1\"";
+    fs::write(&editor, script).unwrap();
+    let mut capy = sandbox.capy(&[]);
+    capy.env("GO", sandbox.path("go"));
+    capy.env("VISUAL", format!("sh {}", editor.display()));
+    let mut shell = Shell::open(&capy);
+    shell.tui.press("a draft\x07");
+    shell.tui.shows("[editing]");
+    assert_eq!(settings(&shell.tui), shell.before);
+    shell.tui.press("\x1a");
+    shell.ends_with(128 + Signal::TSTP.as_raw());
+    shell.tui.press("\n");
+    sandbox.open("go");
+    shell.tui.shows("edited");
+    shell.assert_taken();
+    shell.tui.press("\x03");
+    shell.ends_with(0);
+}
+
 /// The shell's `kill` wakes a suspended process with a second signal. It has no terminal then, and must not want one
 #[test]
 fn a_suspended_capy_can_be_ended() {

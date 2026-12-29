@@ -5,6 +5,7 @@ mod clipboard;
 mod command_popup;
 mod commands;
 mod crash;
+mod editor;
 mod file_popup;
 mod files;
 mod goodbye;
@@ -276,6 +277,10 @@ pub fn run(launch: Launch, restore: Option<PathBuf>, first: First) -> io::Result
             screen::suspend(&app.runtime);
             continue;
         }
+        if std::mem::take(&mut app.edit) {
+            app.edit_message();
+            continue;
+        }
         if !app.is_restarting() {
             break result;
         }
@@ -502,6 +507,8 @@ struct App {
     exit: bool,
     /// Leave the terminal until the shell continues this process (SIGTSTP)
     suspend: bool,
+    /// Leave the terminal to the user's editor, with the message
+    edit: bool,
 
     /// The session owns the conversation: the history sent to the model, the prompt snapshot, the skills, the
     /// model and its efforts, usage, the agent. The App only sends it commands and draws its events
@@ -889,6 +896,7 @@ impl App {
             toast: Toast::default(),
             exit: false,
             suspend: false,
+            edit: false,
             client,
             host,
             link: LinkState::Up,
@@ -1205,7 +1213,7 @@ impl App {
         let test_panic = crash::wanted_by_test();
         // The splash's clock starts now, right before the first draw
         self.splash.start();
-        while !self.exit && !self.suspend {
+        while !self.exit && !self.suspend && !self.edit {
             // Auto-scroll while drag-selecting at the edge runs on time: check every round whether it's due.
             // It's here rather than only when a timeout passed, because with the mouse moving events keep coming and the timeout never happens
             self.messages.on_tick();
@@ -1404,6 +1412,10 @@ impl App {
             // when the clipboard holds an image the terminal sends nothing, so we ask the system clipboard ourselves
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.paste_clipboard()
+            }
+            // The message in the user's editor. The command list's filter isn't one
+            KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
+                self.edit = !self.filtering();
             }
             // Esc while a turn is running: cancel
             KeyCode::Esc if self.running.is_some() => self.cancel(),

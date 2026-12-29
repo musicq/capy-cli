@@ -93,6 +93,10 @@ or Tab puts the path into your message. The list has what git doesn't ignore, up
 to 50,000 files. capy reads the file itself when it needs it. A PNG or JPEG is
 attached to the message instead.
 
+Ctrl+G opens the message in your editor (`$VISUAL`, `$EDITOR` or `vi`). Save and
+close it, and the text is in the input box. If the editor ends with an error, the
+box stays as it was.
+
 You can go on typing while capy works: Enter sends the message into the running
 reply (a command that is running moves to the background), Tab keeps it for
 afterwards, and Esc stops the reply. `/tasks` lists the commands and sub-agents

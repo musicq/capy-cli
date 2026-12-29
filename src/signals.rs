@@ -8,6 +8,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
@@ -28,6 +29,40 @@ static CAME: AtomicU8 = AtomicU8::new(0);
 static NEWS: Notify = Notify::const_new();
 /// The App is on its way out, so that there is nothing left to ask it
 static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// Whose Ctrl+C it is, see [`leave_interrupts`]
+static INTERRUPTS: Mutex<Interrupts> = Mutex::new(Interrupts::Ours);
+
+enum Interrupts {
+    Ours,
+    Theirs,
+    /// Theirs until then
+    Until(Instant),
+}
+
+/// As long as this lives, SIGINT is for another program that has the terminal: Ctrl+C reaches all of the group. A
+/// little longer even, as the one that ended it may be on its way to this process
+pub struct Left(());
+
+pub fn leave_interrupts() -> Left {
+    *INTERRUPTS.lock().unwrap_or_else(PoisonError::into_inner) = Interrupts::Theirs;
+    Left(())
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        let until = Interrupts::Until(Instant::now() + TOGETHER);
+        *INTERRUPTS.lock().unwrap_or_else(PoisonError::into_inner) = until;
+    }
+}
+
+fn is_ours() -> bool {
+    match *INTERRUPTS.lock().unwrap_or_else(PoisonError::into_inner) {
+        Interrupts::Ours => true,
+        Interrupts::Theirs => false,
+        Interrupts::Until(until) => Instant::now() > until,
+    }
+}
 
 /// From here on signals no longer end the process by themselves. `before_exit`: what to do first when it ends here
 pub fn watch(before_exit: fn()) -> io::Result<()> {
@@ -51,9 +86,15 @@ pub fn watch(before_exit: fn()) -> io::Result<()> {
                 None => std::future::pending().await,
             }
         };
+        let interrupt = async {
+            interrupt.recv().await;
+            while !is_ours() {
+                interrupt.recv().await;
+            }
+        };
         let kind = tokio::select! {
             _ = hangup => SignalKind::hangup(),
-            _ = interrupt.recv() => SignalKind::interrupt(),
+            () = interrupt => SignalKind::interrupt(),
             _ = terminate.recv() => SignalKind::terminate(),
         };
         // They are 1, 2 and 15
@@ -147,5 +188,15 @@ mod tests {
         assert_eq!(last(&[terminate, terminate, interrupt]).await, interrupt);
         assert_eq!(last(&[hangup, hangup, hangup, terminate]).await, terminate);
         assert!(came());
+    }
+
+    #[test]
+    fn an_interrupt_is_the_other_programs_while_it_runs_and_a_moment_longer() {
+        let left = leave_interrupts();
+        assert!(!is_ours());
+        drop(left);
+        assert!(!is_ours());
+        *INTERRUPTS.lock().unwrap() = Interrupts::Until(Instant::now() - TOGETHER);
+        assert!(is_ours());
     }
 }
