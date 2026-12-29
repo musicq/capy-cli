@@ -84,7 +84,11 @@ capy -p "explain the failing test"        # run one task, print the answer and e
 cat build.log | capy -p "why did this fail?"
 capy -p --detach "fix the failing test"   # the same in the background; prints the thread's id
 capy update          # install the newest release; also --check, --status and --rollback
+capy completions zsh # print the script that completes all this in your shell; also bash and fish
 ```
+
+For Tab to know capy's commands, put `eval "$(capy completions zsh)"` at the end of `~/.zshrc` (bash: the same with `bash`
+in `~/.bashrc`; zsh needs its `compinit` first). For fish: `capy completions fish > ~/.config/fish/completions/capy.fish`.
 
 When you quit, capy prints the command that opens the thread again. Quitting
 during a reply leaves the thread running, and the same command goes back to it.

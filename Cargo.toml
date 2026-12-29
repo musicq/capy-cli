@@ -15,6 +15,8 @@ anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 base64 = "0.22.1"
 clap = { version = "4.6.10", features = ["derive"] }
+# capy completions: the scripts for bash, zsh and fish, by clap's own authors. It brings no other crate
+clap_complete = "4.6.12"
 flate2 = "1"
 ignore = "0.4.35"
 # ratatui's crossterm, named here to turn on its EventStream (and futures-core to poll it): the TUI waits for the

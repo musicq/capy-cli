@@ -3,6 +3,7 @@ mod attachment;
 mod cli;
 mod client;
 mod compact;
+mod completions;
 mod config_file;
 mod daemon;
 mod exec;
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
             }
             return thread::command::run(args, registry.threads().keep_days);
         }
+        Some(cli::Command::Completions(args)) => return completions::run(args),
         Some(cli::Command::Daemon(args)) => return daemon::run(args),
         Some(cli::Command::Attach(args)) => {
             return tui(

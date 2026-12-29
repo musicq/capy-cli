@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
 
 use crate::config_file;
 use crate::llm::{Model, Registry};
@@ -59,7 +59,7 @@ pub struct Cli {
     pub output_format: OutputFormat,
 
     /// Change to DIR before anything else; it becomes the working directory and project
-    #[arg(short = 'C', long = "cd", value_name = "DIR")]
+    #[arg(short = 'C', long = "cd", value_name = "DIR", value_hint = ValueHint::DirPath)]
     pub cd: Option<PathBuf>,
 
     /// Run actions that would ask for approval in the TUI (by default -p denies them)
@@ -119,6 +119,8 @@ pub enum Command {
     Attach(AttachArgs),
     /// List this project's threads, newest first; stop, remove or prune them
     Threads(ThreadsArgs),
+    /// Print the script that lets your shell complete capy's commands and flags
+    Completions(crate::completions::CompletionsArgs),
     /// Host one thread in the background (started by capy itself, see daemon/mod.rs)
     #[command(hide = true)]
     Daemon(crate::daemon::DaemonArgs),
