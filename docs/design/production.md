@@ -356,6 +356,9 @@ did. Only between turns. No request is made.
 - `529 <unknown status code>` loses the second part, also where the web tools and the updater name a status.
 - A photo that is made smaller is turned upright, as its EXIF data says: the new file has none. The text of `read_file`
   then says `turned upright and made smaller to 1176×1568`. A small one goes as it is.
+- After a picture a process stays large on macOS, whose allocator keeps the freed blocks: 77 MB resident after one
+  screenshot instead of 8. capy asks it to give them back. 19 MB are left then, with the picture, which is part of the
+  conversation. (Activity Monitor's number goes from 20 to 6 MB.)
 - Tests in `src/ui/history.rs` leave folders behind. So do those that end capy with SIGKILL: `/tmp/capy-t-…`, which a
   process removes when it ends, and sometimes the test's own home, in which a dying process still writes.
 

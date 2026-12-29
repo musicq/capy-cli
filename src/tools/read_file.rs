@@ -143,6 +143,8 @@ fn look(file: BufReader<File>, path: &Path, kind: &str, model: &Model) -> anyhow
     let bytes = attachment::read_limited(file)?;
     let (width, height) = attachment::size(&bytes)?;
     let (sent, is_turned) = attachment::from_bytes(&bytes)?;
+    drop(bytes);
+    attachment::give_back_memory();
     let Attachment {
         mime,
         data,

@@ -71,11 +71,10 @@ pub fn label(width: u32, height: u32) -> String {
 pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<Attachment> {
     let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
         .context("the clipboard image data is invalid")?;
-    encode(
-        DynamicImage::ImageRgba8(image),
-        Orientation::NoTransforms,
-        true,
-    )
+    let image = DynamicImage::ImageRgba8(image);
+    let attachment = encode(image, Orientation::NoTransforms, true);
+    give_back_memory();
+    attachment
 }
 
 /// Image file -> attachment
@@ -83,7 +82,25 @@ pub fn from_file(path: &Path) -> anyhow::Result<Attachment> {
     let cannot_read = || format!("cannot read {}", path.display());
     let file = std::fs::File::open(path).with_context(cannot_read)?;
     let bytes = read_limited(file).with_context(cannot_read)?;
-    Ok(from_bytes(&bytes)?.0)
+    let (attachment, _) = from_bytes(&bytes)?;
+    drop(bytes);
+    give_back_memory();
+    Ok(attachment)
+}
+
+/// Decoding takes up to 200 MB for a moment. macOS' allocator keeps such blocks for the next one who wants as much, which
+/// is nobody: the process would stay that large. Call it when they are freed. musl, which capy is built with for Linux,
+/// gives them back by itself
+pub fn give_back_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: as declared in macOS' <malloc/malloc.h>. No zone means all of them, and 0 as much as there is. It
+        // touches only what is free, under the allocator's own locks
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+    }
 }
 
 /// All of an image file, unless it is too large
