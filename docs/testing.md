@@ -255,8 +255,8 @@ covered ([release.md](release.md)).
 ## Linux and macOS
 
 GitHub (`.github/workflows/ci.yml`) checks every push to `main` and every pull
-request on Linux only: format, lints, `cargo test` and `scripts/test-upgrade.sh`.
-macOS is covered by running the same on a Mac before a merge:
+request on Linux (x86_64) and macOS (arm64): format, lints, `cargo test` and
+`scripts/test-upgrade.sh`. The same by hand:
 
 ```sh
 cargo fmt --check
@@ -267,8 +267,15 @@ scripts/test-upgrade.sh
 
 The sandbox is tested in `tests/sandbox.rs`, `tests/daemon/sandboxed.rs` and
 `src/sandbox/tests.rs`. None can start inside another sandbox. The tests then
-print `not tested` and pass, so look for that (`-- --nocapture`) before you trust
-a run.
+print `not tested: …` and pass, so look for that before you trust a run.
+
+Every test that can't check something on a computer says it that way
+(`tests/shared/not_tested.rs`): the line is there without `--nocapture` too, and
+CI lists them in the summary of each job. `CAPY_TEST_MUST_SANDBOX` names the kinds
+of sandbox that have to work, with blanks between them (`bubblewrap`,
+`old-landlock`, `landlock`, `sandbox-exec`); one that doesn't start fails the
+tests then. CI sets it, so a sandbox that stopped working can't look like a
+computer that has none.
 
 On Linux these tests run once with each way that works on the machine. The real
 binary takes the one that `CAPY_TEST_SANDBOX` names, only together with a

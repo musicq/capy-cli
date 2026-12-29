@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 
 #[path = "shared/leftovers.rs"]
 mod leftovers;
+#[path = "shared/not_tested.rs"]
+mod not_tested;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "daemon/sandboxed.rs"]
 mod sandboxed;

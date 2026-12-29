@@ -7,6 +7,9 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "shared/not_tested.rs"]
+mod not_tested;
+
 struct World {
     _dir: tempfile::TempDir,
     home: PathBuf,
@@ -54,7 +57,7 @@ impl World {
                     eprintln!("with {way}");
                     test(&World::new(way));
                 }
-                _ => eprintln!("not tested with {way}: it can't start here ({state:?})"),
+                _ => not_tested::no_sandbox(way),
             }
         }
     }

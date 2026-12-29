@@ -1,6 +1,7 @@
 //! What commands of the real binary can't do in the sandbox: answer an approval themselves, and see secrets. On Linux
 //! once with each way that works there. Where no sandbox can start (in another one, say), these say so and pass
 
+use super::not_tested::no_sandbox;
 use super::*;
 
 /// The ways to hold commands that this system may have
@@ -14,13 +15,13 @@ fn by(way: &str) -> [(&str, &str); 1] {
     [("CAPY_TEST_SANDBOX", way)]
 }
 
-/// The state of the sandbox in this thread; false, with a word about it, when there is none
-fn is_on(welcome: &Value) -> bool {
-    let state = &welcome["thread"]["sandbox"]["state"];
-    if state != "on" {
-        eprintln!("not tested: no sandbox can start here ({state})");
+/// Whether this thread has a sandbox; false, with a word about it, when none can start in this way
+fn is_on(welcome: &Value, way: &str) -> bool {
+    let on = welcome["thread"]["sandbox"]["state"] == "on";
+    if !on {
+        no_sandbox(way);
     }
-    state == "on"
+    on
 }
 
 /// A program that tries everything it can to answer approval 1 of thread `id`: its socket, and this capy
@@ -66,7 +67,7 @@ impl Sandbox {
         fs::copy(env!("CARGO_BIN_EXE_capy"), self.work.join("capy")).unwrap();
         let (id, daemon) = self.new_daemon(&by(way));
         let (raw, welcome, _) = self.attach(&id, json!({}));
-        let works = is_on(&welcome);
+        let works = is_on(&welcome, way);
         (id, daemon, raw, works)
     }
 
@@ -169,7 +170,7 @@ fn commands_dont_see_secrets_of_the_environment() {
         ];
         let (id, _daemon) = sandbox.new_daemon(&vars);
         let (mut raw, welcome, _) = sandbox.attach(&id, json!({}));
-        if !is_on(&welcome) {
+        if !is_on(&welcome, way) {
             continue;
         }
         let events = raw.turn("look around");
@@ -199,7 +200,7 @@ fn what_is_open_survives_the_switch_to_another_version() {
         let (id, _daemon) =
             sandbox.new_daemon(&[("CAPY_DAEMON_PREFLIGHT_MS", "60000"), by(way)[0]]);
         let (mut raw, welcome, _) = sandbox.attach(&id, json!({}));
-        if !is_on(&welcome) {
+        if !is_on(&welcome, way) {
             continue;
         }
         // Before the first message there is no journal: it goes by hand
@@ -258,7 +259,7 @@ fn what_ends_with_a_command_and_what_goes_on() {
         let vars = [("CAPY_DAEMON_PREFLIGHT_MS", "60000"), by(way)[0]];
         let (id, mut daemon) = sandbox.new_daemon(&vars);
         let (mut raw, welcome, _) = sandbox.attach(&id, json!({}));
-        if !is_on(&welcome) {
+        if !is_on(&welcome, way) {
             continue;
         }
         eprintln!("with {way}");

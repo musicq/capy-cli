@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::SystemTime;
 
+#[path = "shared/not_tested.rs"]
+mod not_tested;
+
 struct World {
     dir: tempfile::TempDir,
 }
@@ -215,7 +218,7 @@ fn it_answers_without_a_home_a_folder_or_any_program() {
 #[test]
 fn a_folder_that_cannot_be_written_is_a_problem() {
     if is_root() {
-        println!("not tested: root can write everywhere");
+        not_tested::not_tested("root can write everywhere");
         return;
     }
     let world = World::with_config("");

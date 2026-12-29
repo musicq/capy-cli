@@ -12,6 +12,9 @@ mod headless;
 mod info;
 mod llm;
 mod mcp;
+#[cfg(test)]
+#[path = "../tests/shared/not_tested.rs"]
+mod not_tested;
 mod paths;
 mod prompt;
 mod proto;

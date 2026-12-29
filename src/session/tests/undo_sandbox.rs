@@ -139,11 +139,12 @@ mod with_the_system {
             Harness::new(config)
         };
         #[cfg(target_os = "macos")]
-        if Sandbox::new(std::path::Path::new("/"), Facts::default()).is_on() {
-            test(&|p, lines| start(p, lines, Sandbox::new(&p.root, facts(p))));
+        match Sandbox::new(std::path::Path::new("/"), Facts::default()).is_on() {
+            true => test(&|p, lines| start(p, lines, Sandbox::new(&p.root, facts(p)))),
+            false => crate::not_tested::no_sandbox("sandbox-exec"),
         }
         #[cfg(target_os = "linux")]
-        for way in crate::sandbox::linux::ways() {
+        for way in crate::sandbox::linux::ways_or_say_so() {
             eprintln!("with {}", way.name());
             test(&|p, lines| start(p, lines, Sandbox::by(way, &p.root, facts(p))));
         }

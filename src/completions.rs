@@ -142,7 +142,7 @@ mod tests {
         let mut child = match child {
             Ok(child) => child,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                println!("not tested: there is no {program}");
+                crate::not_tested::not_tested(format_args!("no {program} here"));
                 return None;
             }
             Err(e) => panic!("{program}: {e}"),

@@ -1,6 +1,6 @@
-# Checks every push to main and every pull request: format, lints, tests, and the
-# two-binary daemon upgrade tests (scripts/test-upgrade.sh, see docs/testing.md).
-# On Linux only: macOS is covered by running the same locally before a merge.
+# Checks every push to main and every pull request, on Linux and on macOS: format, lints, tests, and the
+# two-binary daemon upgrade tests (scripts/test-upgrade.sh, see docs/testing.md). Much of capy is different on the
+# two, the sandbox above all, so neither stands for the other.
 name: CI
 
 on:
@@ -20,7 +20,17 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    name: test (${{ matrix.runner }})
+    strategy:
+      # What fails on one system says nothing about the other
+      fail-fast: false
+      matrix:
+        include:
+          # Its kernel has the older Landlock. The newer one needs Linux 7.1
+          - { runner: ubuntu-22.04, sandboxes: bubblewrap old-landlock }
+          - { runner: macos-latest, sandboxes: sandbox-exec }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
@@ -29,11 +39,28 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install what the tests can use
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes bubblewrap zsh fish
       - name: Format
         run: cargo fmt --check
       - name: Lints
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests
-        run: cargo test --locked
+        # With `bash` GitHub sets pipefail, so tee doesn't hide a failure
+        shell: bash
+        run: cargo test --locked 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+        env:
+          CAPY_TEST_MUST_SANDBOX: ${{ matrix.sandboxes }}
+      - name: What was not tested
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "What the tests couldn't check on ${{ matrix.runner }}:"
+            echo '```'
+            grep -o 'not tested: .*' "$RUNNER_TEMP/tests.txt" | sort | uniq -c || echo nothing
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upgrade tests
         run: sh scripts/test-upgrade.sh

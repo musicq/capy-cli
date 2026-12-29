@@ -32,7 +32,7 @@ fn folder() -> tempfile::TempDir {
 /// where the tests run in a sandbox themselves
 fn in_each(test: impl Fn(&World, &Sandbox)) {
     #[cfg(target_os = "linux")]
-    let sandboxes = linux::ways().into_iter().map(|way| {
+    let sandboxes = linux::ways_or_say_so().into_iter().map(|way| {
         eprintln!("with {}", way.name());
         let world = World::new();
         let sandbox = Sandbox::by(way, &world.project, world.facts());
@@ -48,8 +48,8 @@ fn in_each(test: impl Fn(&World, &Sandbox)) {
         test(&world, &sandbox);
         tested += 1;
     }
-    if tested == 0 {
-        eprintln!("not tested: no sandbox can start here");
+    if tested == 0 && cfg!(target_os = "macos") {
+        crate::not_tested::no_sandbox("sandbox-exec");
     }
 }
 

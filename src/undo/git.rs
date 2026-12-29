@@ -554,11 +554,12 @@ mod tests {
     /// With each sandbox that works here
     fn in_each(test: impl Fn(&dyn Fn(&Path, Option<&Path>) -> Command)) {
         #[cfg(target_os = "macos")]
-        if crate::sandbox::macos::works().is_ok() {
-            test(&plain);
+        match crate::sandbox::macos::works() {
+            Ok(()) => test(&plain),
+            Err(_) => crate::not_tested::no_sandbox("sandbox-exec"),
         }
         #[cfg(target_os = "linux")]
-        for way in crate::sandbox::linux::ways() {
+        for way in crate::sandbox::linux::ways_or_say_so() {
             eprintln!("with {}", way.name());
             test(&|at, write| with_settings(held(way, at, write), at));
         }

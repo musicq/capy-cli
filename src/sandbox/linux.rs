@@ -140,6 +140,18 @@ pub fn ways() -> Vec<Way> {
     )
 }
 
+/// The same, with a word about each that doesn't work
+#[cfg(test)]
+pub fn ways_or_say_so() -> Vec<Way> {
+    let ways = ways();
+    for name in ["landlock", "old-landlock", "bubblewrap"] {
+        if !ways.iter().any(|way| way.name() == name) {
+            crate::not_tested::no_sandbox(name);
+        }
+    }
+    ways
+}
+
 /// The ways whose trial, a command that does nothing, `runs`. An older Landlock is a newer one that isn't asked for all
 /// it can do
 fn ways_by(mut runs: impl FnMut(Way, Command) -> bool) -> Vec<Way> {
@@ -796,7 +808,7 @@ mod tests {
         let in_run = fs::read_dir("/run").into_iter().flatten().flatten();
         let mut in_run = in_run.filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir()));
         let Some(dir) = in_run.next().map(|e| e.path()) else {
-            eprintln!("not tested: nothing in /run");
+            crate::not_tested::not_tested("nothing in /run");
             return;
         };
         let reach = |rules, sockets| {
