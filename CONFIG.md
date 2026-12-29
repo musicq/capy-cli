@@ -6,8 +6,9 @@ directory instead (empty counts as unset); wherever this page says `~/.capy`,
 read that directory.
 
 Capy reads `~/.capy/config.toml` once at startup. The file is optional.
-Without it, Capy starts with `deepseek/deepseek-flash`. Use `/model` to pick
-a model, or `/model anthropic/claude-opus-5-5` to switch by name.
+Without a `model` in it, Capy starts with the first of these that has a
+[key](#key-lookup): `deepseek/deepseek-flash`, `anthropic/claude-opus-5-6`. With
+no key it is DeepSeek. Use `/model` to pick a model, or `/model anthropic/claude-opus-5-5` to switch by name.
 `/config` shows the file status, startup model, endpoints and credential
 sources. Neither command runs `ant`.
 
@@ -169,7 +170,7 @@ Optional `price` sets list prices in USD per million tokens for the session
 cost estimate (`input`, `output`, `cache_read`, `cache_write`, all optional
 and non-negative). Models without prices show `—` for their cost.
 
-An unknown startup model falls back to `deepseek/deepseek-flash` with a
+With an unknown startup model Capy starts as without one, and with a
 warning, while keeping provider settings and model definitions. An `effort` that
 the model doesn't have falls back to the model's default. Nobody would read the
 warning of a `capy -p`: that names the ones there are and exits with 2, unless

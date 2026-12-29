@@ -83,7 +83,9 @@ pub struct Model {
     pub compat: Compat,
 }
 
-/// Start here when the config omits the model or names one we can't find.
+/// Start with the first of these that has a key when the config omits the model or names one we can't find.
+pub const DEFAULT_MODELS: [&str; 2] = [DEFAULT_MODEL, "anthropic/claude-opus-5-6"];
+/// The one when none has
 pub const DEFAULT_MODEL: &str = "deepseek/deepseek-flash";
 
 impl Model {

@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::entries::{self, Entry, Wrong, check};
 use super::http::WebApi;
-use super::model::{self, Api, DEFAULT_MODEL, Model};
+use super::model::{self, Api, DEFAULT_MODEL, DEFAULT_MODELS, Model};
 use crate::config_file::{self, ConfigFile, Mistake, Problem};
 use crate::info::{BREAK, code};
 use crate::paths::Home;
@@ -51,6 +51,8 @@ pub struct Registry {
     missing_effort: Option<String>,
     /// The model this session started with. A later pick is saved to the file for the next start, not here.
     startup: String,
+    /// Why it is that one, when the file doesn't say it
+    startup_why: Option<&'static str>,
     /// The startup model's effort from the file, already checked against the levels it offers.
     startup_effort: Option<&'static str>,
     /// Show where capy looked even when the user hasn't created the file yet.
@@ -204,6 +206,12 @@ impl Registry {
     /// Start from working defaults so a missing or invalid file can't prevent startup.
     /// Accept the path here so tests can use a temporary directory or skip file access entirely.
     pub fn load(path: Option<&Path>) -> Self {
+        // Which keys a developer has in the environment must not decide how a test ends
+        Self::load_with(path, |model| !cfg!(test) && model.key_source().is_some())
+    }
+
+    /// `has_key`: for the choice of the model to start with, when the file has none
+    fn load_with(path: Option<&Path>, has_key: impl Fn(&Model) -> bool) -> Self {
         let mut models = model::builtins();
         let mut registry = Self {
             web: WebApi::resolve(deepseek(&mut models)),
@@ -213,6 +221,7 @@ impl Registry {
             missing_model: None,
             missing_effort: None,
             startup: DEFAULT_MODEL.into(),
+            startup_why: None,
             startup_effort: None,
             path: config_file::shown_path(path),
             file: path.map(Path::to_path_buf),
@@ -222,6 +231,7 @@ impl Registry {
             daemon: DaemonConfig::default(),
             compaction: CompactionConfig::default(),
         };
+        registry.use_default(&has_key);
         let Some(path) = path else { return registry };
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
@@ -256,13 +266,16 @@ impl Registry {
                 registry.daemon = daemon;
                 registry.compaction = compaction;
                 registry.status = "exists, loaded";
+                // Again: a key can be in the file too
+                registry.use_default(&has_key);
                 if let Some(name) = startup {
+                    registry.startup_why = None;
                     match registry.named(&name) {
                         Ok(_) => registry.startup = name,
                         Err(e) => {
                             registry.missing_model = Some(e);
-                            warnings
-                                .push(format!("unknown model `{name}`, using `{DEFAULT_MODEL}`"));
+                            let default = &registry.startup;
+                            warnings.push(format!("unknown model `{name}`, using `{default}`"));
                         }
                     }
                 }
@@ -289,6 +302,17 @@ impl Registry {
             registry.warning = Some(format!("⚠ {}: {}", registry.path, warnings.join("; ")));
         }
         registry
+    }
+
+    /// Start with the first of the default models that has a key
+    fn use_default(&mut self, has_key: impl Fn(&Model) -> bool) {
+        let mut defaults = DEFAULT_MODELS.iter().filter_map(|name| self.find(name));
+        let first = defaults.find(|model| has_key(model)).map(Model::name);
+        self.startup_why = Some(match first {
+            Some(_) => "no model in the config: the first with a key",
+            None => "no model in the config, and no key for one",
+        });
+        self.startup = first.unwrap_or_else(|| DEFAULT_MODEL.into());
     }
 
     /// Go on without the file, for what works with any: `capy threads`, a background process that becomes its next version.
@@ -326,6 +350,7 @@ impl Registry {
     /// driving capy, and the TUI has no flag to pick a model. The config's `model` and `effort` give way.
     pub(super) fn add_scripted(&mut self, model: Model) {
         self.startup = model.name();
+        self.startup_why = None;
         self.startup_effort = None;
         self.missing_model = None;
         self.missing_effort = None;
@@ -411,6 +436,8 @@ impl Registry {
             .startup_effort
             .map(|level| format!(" · {level}"))
             .unwrap_or_default();
+        let why = self.startup_why.map(|why| format!(" ({why})"));
+        let why = why.unwrap_or_default();
         let web = match &self.web {
             Some(web) => format!(
                 "on (DeepSeek, {}, {})",
@@ -432,7 +459,10 @@ impl Registry {
                 "Config file",
                 format!("{} ({})", code(&self.path), self.status),
             ),
-            ("Startup model", format!("{}{effort}", code(&self.startup))),
+            (
+                "Startup model",
+                format!("{}{effort}{why}", code(&self.startup)),
+            ),
             ("Web tools", web),
             ("Threads kept", threads),
         ];
@@ -916,6 +946,58 @@ pub(super) mod tests {
         assert!(!registry.threads().persist);
         fs::remove_file(&path).unwrap();
         assert_eq!(Registry::load(Some(&path)).problem(), None);
+    }
+
+    #[test]
+    fn without_a_model_in_the_file_the_first_with_a_key_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (deepseek, opus) = (DEFAULT_MODELS[0], DEFAULT_MODELS[1]);
+        let start = |text: Option<&str>, env: &[&str]| {
+            let path = text.map(|text| {
+                fs::write(&path, text).unwrap();
+                path.as_path()
+            });
+            Registry::load_with(path, |model| {
+                model.api_key.is_some() || model.env_names().any(|name| env.contains(&name))
+            })
+        };
+        for (text, env, model) in [
+            (None, &[][..], deepseek),
+            (None, &["DEEPSEEK_API_KEY"], deepseek),
+            (None, &["ANTHROPIC_API_KEY"], opus),
+            (None, &["CLAUDE_API_KEY", "DEEPSEEK_API_KEY"], deepseek),
+            (Some("[threads]\nkeep_days = 7"), &["CLAUDE_API_KEY"], opus),
+            // Keys in the file count like the others
+            (Some("[providers.anthropic]\napi_key = 'k'"), &[], opus),
+            (
+                Some("[providers.anthropic]\napi_key_env = 'K'"),
+                &["K"],
+                opus,
+            ),
+        ] {
+            let registry = start(text, env);
+            assert_eq!(registry.startup().name(), model, "{text:?} {env:?}");
+            let why = match env.is_empty() && !text.is_some_and(|text| text.contains("api_key")) {
+                true => "no model in the config, and no key for one",
+                false => "no model in the config: the first with a key",
+            };
+            let config = registry.describe();
+            assert!(config.contains(&format!("`{model}` ({why})")), "{config}");
+        }
+        // One in the file is used without a key too, and one that doesn't exist is like none
+        let named = "model = 'deepseek/deepseek-v4-pro'";
+        let registry = start(Some(named), &["ANTHROPIC_API_KEY"]);
+        assert_eq!(registry.startup().name(), "deepseek/deepseek-v4-pro");
+        assert!(!registry.describe().contains("no model in the config"));
+        let registry = start(Some("model = 'x/y'"), &["ANTHROPIC_API_KEY"]);
+        assert_eq!(registry.startup().name(), opus);
+        assert!(
+            registry
+                .warning
+                .unwrap()
+                .ends_with(&format!("using `{opus}`"))
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ capy -p "summarise the last commit" --output-format json | jq -r .result
 | Flag | Meaning |
 | --- | --- |
 | `-p`, `--print [PROMPT]` | Run headless. Without PROMPT, or with `-`, the prompt is read from stdin. With a PROMPT and piped stdin, stdin is appended to the prompt inside a `<stdin>` … `</stdin>` block. |
-| `-m`, `--model <provider/id>` | Model for this run. It is not saved. An unknown name is an error that lists the valid ones. |
+| `-m`, `--model <provider/id>` | Model for this run. It is not saved. Without it: the config's `model`, or [the first with a key](CONFIG.md). An unknown name is an error that lists the valid ones. |
 | `--effort <level>` | Thinking effort. It must be a level the model offers. The default is the config's `effort` when the run uses the config's model, otherwise the model's default. |
 | `--output-format text\|json\|stream-json` | What goes to stdout (see below). The default is `text`. |
 | `-C`, `--cd <dir>` | Change into `dir` before anything else. It becomes the working directory and the project. This also works without `-p`. |

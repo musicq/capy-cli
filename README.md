@@ -50,14 +50,15 @@ a newer one.
 Set an API key and start capy in your project:
 
 ```sh
-export DEEPSEEK_API_KEY=...    # the default model, and web search
+export DEEPSEEK_API_KEY=...    # DeepSeek models, and web search
 export ANTHROPIC_API_KEY=...   # Claude models
 cd ~/code/app
 capy
 ```
 
-One key is enough. Capy starts with `deepseek/deepseek-flash`; type `/model` to
-switch, and capy remembers your choice. `/config` shows which keys it found.
+One key is enough. Capy starts with `deepseek/deepseek-flash` if it has a key for
+it, otherwise with `anthropic/claude-opus-5-6`. Type `/model` to switch, and capy
+remembers your choice. `/config` shows which keys it found.
 [CONFIG.md](CONFIG.md) covers other key sources, custom models, MCP servers
 and skills.
 
