@@ -118,6 +118,13 @@ from a newer or an older capy, and [Cargo][cargo-unused] warns about it as well.
 background process that becomes its next version: they say it and go on with the defaults, because stopping would lose
 work.
 
+With the defaults instead of a file that can't be used, nothing is deleted or newly saved: `keep_days` and `persist` may
+be what the file wanted to say. A thread that is already saved goes on being saved. New versions aren't fetched in the
+background either, and `capy threads prune` removes nothing.
+
+An MCP server with a wrong value is a warning as before, and only that server doesn't start: nothing goes to a wrong
+place by that. A mistake in `[update]` does stop the start, because a mistyped `off` would turn updates on.
+
 The names of settings are printed, their values never: one can be a key.
 
 ## 6. The first start

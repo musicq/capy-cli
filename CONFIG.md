@@ -57,7 +57,25 @@ and named in a warning. Everything else in the file counts:
 ```
 
 The warning is in the message area, on stderr for `capy -p`, and in `/config`.
-It never shows a value, because that can be a key.
+
+Capy doesn't start with a file that can't be read, that isn't TOML, or that has a
+value of the wrong type or one that isn't allowed. It says where, and exits with 2:
+
+```
+capy: ~/.capy/config.toml, line 12: [compaction] at is a percentage from 10 to 95
+```
+
+It could go on with its defaults, but those are another provider, another key and
+saved threads. What doesn't talk to a model works with any file: `capy threads`,
+`capy update`, `capy --help`. A TUI that restarts after an update, and a thread's
+background process, go on with the defaults and a warning, because stopping would
+lose work. Until the file is repaired they save no new threads and delete no old
+ones: the file may be what forbids it. Threads that are already saved go on being
+saved.
+
+An [MCP server](#mcp-servers) with a mistake is only skipped, with a warning.
+
+None of these messages shows a value, because that can be a key.
 
 ## Key lookup
 
@@ -151,9 +169,8 @@ Optional `price` sets list prices in USD per million tokens for the session
 cost estimate (`input`, `output`, `cache_read`, `cache_write`, all optional
 and non-negative). Models without prices show `—` for their cost.
 
-Invalid configuration triggers a startup warning and restores the built-ins.
-An unknown startup model falls back to `deepseek/deepseek-flash` while
-keeping valid provider settings and model definitions.
+An unknown startup model falls back to `deepseek/deepseek-flash` with a
+warning, while keeping provider settings and model definitions.
 
 ## Thinking effort
 
@@ -544,5 +561,5 @@ Development builds (`cargo build`, `cargo run`) don't check on their own.
 | `CI` | No background check (an explicit `capy update` still runs). |
 | `CAPY_UPDATE_URL` | Release base URL instead of `https://github.com/musicq/capy-cli/releases` (mirrors, tests). The signature is still required. |
 
-A bad `[update]` table falls back to the defaults with a warning from
-`capy update`; the rest of the file is unaffected.
+With a mistake in `[update]`, `capy update` still works and says what is wrong.
+Nothing is updated in the background then.

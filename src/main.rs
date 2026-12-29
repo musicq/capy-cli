@@ -55,7 +55,16 @@ fn main() -> ExitCode {
     match &cli.command {
         Some(cli::Command::Update(args)) => return update::command(args),
         Some(cli::Command::Threads(args)) => {
-            return thread::command::run(args, llm::REGISTRY.threads().keep_days);
+            let registry = &*llm::REGISTRY;
+            if let (Some(cli::ThreadsAction::Prune), Some(problem)) =
+                (&args.action, registry.problem())
+            {
+                headless::say(format!(
+                    "{problem}. No thread was removed: the file may say how long to keep them"
+                ));
+                return ExitCode::FAILURE;
+            }
+            return thread::command::run(args, registry.threads().keep_days);
         }
         Some(cli::Command::Daemon(args)) => return daemon::run(args),
         Some(cli::Command::Attach(args)) => {
@@ -73,6 +82,13 @@ fn tui(launch: Launch, restore: Option<PathBuf>) -> ExitCode {
     // Before anything is started: a cron job must not leave a background process behind
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         headless::say("the TUI needs a terminal. For scripts there is capy -p");
+        return Exit::Usage.into();
+    }
+    // One that restarts after /update goes on: stopping would lose what is open. It shows the problem as a warning
+    if restore.is_none()
+        && let Some(problem) = llm::REGISTRY.problem()
+    {
+        headless::say(problem);
         return Exit::Usage.into();
     }
     match ui::run(launch, restore) {
@@ -95,6 +111,9 @@ fn print(cli: &Cli) -> Exit {
         Exit::Usage
     };
     let registry = &*llm::REGISTRY;
+    if let Some(problem) = registry.problem() {
+        return usage(problem.into());
+    }
     let daemons = daemon::wanted(registry);
     let store = thread::ThreadStore::from_env(registry.threads().persist);
     if cli.detach {

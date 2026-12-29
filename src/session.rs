@@ -746,7 +746,7 @@ pub struct ContextInfo {
     pub window: Option<u64>,
     /// The percentage at which capy compacts by itself. None: it doesn't
     #[serde(default)]
-    pub at: Option<u8>,
+    pub at: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

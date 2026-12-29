@@ -355,11 +355,13 @@ impl Host {
     }
 
     /// Open a thread, or a new one, and connect to it. `current` is the model in use: a new thread keeps it, and an
-    /// embedded one whose model is gone falls back to it. The error is for the user
+    /// embedded one whose model is gone falls back to it. `warned`: what this TUI has shown of the warnings. The error is
+    /// for the user
     fn open(
         &self,
         id: Option<ThreadId>,
         current: &CurrentModel,
+        warned: &[String],
         runtime: &tokio::runtime::Runtime,
     ) -> Result<Client, String> {
         match self {
@@ -377,8 +379,9 @@ impl Host {
                 let mut client = connect_daemon(store, id, runtime, Outdated::Refuse)
                     .map_err(|e| e.to_string())?;
                 if id.is_none() {
-                    // Startup warnings were shown when the TUI started
-                    client.snapshot.warnings.clear();
+                    // Mostly those from the start again. A new one is there when the config has changed since
+                    let new = |warning: &String| !warned.contains(warning);
+                    client.snapshot.warnings.retain(new);
                     let model = &client.snapshot.model;
                     if !current.is(model) || current.effort != model.effort.as_deref() {
                         // The model may be one only the old thread knew; then the default is fine
@@ -496,6 +499,8 @@ struct App {
     thread: Option<(ThreadId, bool)>,
     /// Events up to this seq are a resumed thread's replay: the snapshot already counted their usage and model
     replayed_until: Option<u64>,
+    /// Warnings that were shown, so that another process for the same config does not say them again
+    warned: Vec<String>,
     /// The loaded skills' names and descriptions, for the command popup
     skills: Vec<SkillInfo>,
     /// What the user sent before in this project, for Up/Down in the input box. Not the conversation (the session has it)
@@ -857,6 +862,7 @@ impl App {
             waiting: Vec::new(),
             thread: None,
             replayed_until: None,
+            warned: Vec::new(),
             skills: Vec::new(),
             inputs,
             model,
@@ -937,8 +943,16 @@ impl App {
         self.sandbox = snapshot.sandbox;
         self.show_waiting(snapshot.queue, snapshot.tasks);
         for warning in snapshot.warnings {
-            self.messages.push_local(Role::Assistant, warning);
+            self.warn(warning);
         }
+    }
+
+    /// A warning from the thread's process, in the message area
+    fn warn(&mut self, warning: String) {
+        if !self.warned.contains(&warning) {
+            self.warned.push(warning.clone());
+        }
+        self.messages.push_local(Role::Assistant, warning);
     }
 
     fn thread_is(&mut self, thread: Option<(ThreadId, bool)>) {
@@ -1001,7 +1015,9 @@ impl App {
         if self.leaving_stops_tasks() {
             return Err(tasks::leaving_stops(&self.tasks));
         }
-        let client = self.host.open(None, &self.model, &self.runtime)?;
+        let client = self
+            .host
+            .open(None, &self.model, &self.warned, &self.runtime)?;
         self.switch_to(client);
         self.toast.show(ToastKind::Success, "New thread");
         Ok(())
@@ -1053,7 +1069,9 @@ impl App {
         if self.leaving_stops_tasks() {
             return Err(tasks::leaving_stops(&self.tasks));
         }
-        let client = self.host.open(Some(id), &self.model, &self.runtime)?;
+        let client = self
+            .host
+            .open(Some(id), &self.model, &self.warned, &self.runtime)?;
         self.switch_to(client);
         self.toast
             .show(ToastKind::Success, format!("Resumed thread {}", id.short()));
@@ -2075,6 +2093,12 @@ impl App {
         if !reset {
             self.show_waiting(snapshot.queue.clone(), snapshot.tasks.clone());
             self.usage_meter.context = snapshot.context;
+            // The new process has read the config again
+            for warning in &snapshot.warnings {
+                if !self.warned.contains(warning) {
+                    self.warn(warning.clone());
+                }
+            }
         }
         let wanted = matches!(self.link, LinkState::Reconnecting { wanted: true, .. });
         self.link = LinkState::Up;

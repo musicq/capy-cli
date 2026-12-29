@@ -9,12 +9,13 @@ use std::sync::LazyLock;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
-use super::entries::{self, Entry};
+use super::entries::{self, Entry, Wrong, check};
 use super::http::WebApi;
 use super::model::{self, Api, DEFAULT_MODEL, Model};
-use crate::config_file::{self, ConfigFile};
+use crate::config_file::{self, ConfigFile, Mistake, Problem};
 use crate::info::{BREAK, code};
 use crate::paths::Home;
+use crate::update;
 use toml_edit::DocumentMut;
 
 /// Own the entire table for the lifetime of the process. The UI and spawned tasks
@@ -43,6 +44,8 @@ pub struct Registry {
     pub web: Option<WebApi>,
     /// Combine startup problems into one UI message that stays out of the model's history.
     pub warning: Option<String>,
+    /// Why the file can't be used
+    problem: Option<String>,
     /// The model this session started with. A later pick is saved to the file for the next start, not here.
     startup: String,
     /// The startup model's effort from the file, already checked against the levels it offers.
@@ -138,7 +141,7 @@ pub struct CompactionConfig {
     /// Default: true.
     pub auto: bool,
     /// How full that is, in percent of the window. Default: 80.
-    pub at: u8,
+    pub at: u32,
 }
 
 impl Default for CompactionConfig {
@@ -203,6 +206,7 @@ impl Registry {
             web: WebApi::resolve(deepseek(&mut models)),
             models,
             warning: None,
+            problem: None,
             startup: DEFAULT_MODEL.into(),
             startup_effort: None,
             path: config_file::shown_path(path),
@@ -222,29 +226,24 @@ impl Registry {
             }
             Err(e) => {
                 registry.status = "unreadable, not loaded";
-                registry.warning = Some(format!(
-                    "⚠ {}: cannot read file ({e}), using defaults",
-                    registry.path
-                ));
+                registry.cannot_use(&Problem::unreadable(&e));
                 return registry;
             }
         };
         let mut warnings = Vec::new();
-        let parsed = parse(&text).map(|(config, unknown)| {
-            warnings.extend(unknown);
-            config
-        });
-        match parsed.and_then(Config::build) {
-            Ok(BuiltConfig {
-                models,
-                web,
-                startup,
-                effort,
-                external_skills,
-                threads,
-                daemon,
-                compaction,
-            }) => {
+        match read(&text) {
+            Ok((config, unknown)) => {
+                let BuiltConfig {
+                    models,
+                    web,
+                    startup,
+                    effort,
+                    external_skills,
+                    threads,
+                    daemon,
+                    compaction,
+                } = config;
+                warnings.extend(unknown);
                 registry.models = models;
                 registry.web = web;
                 registry.external_skills = external_skills;
@@ -270,15 +269,35 @@ impl Registry {
                     }
                 }
             }
-            Err(e) => {
+            Err(problem) => {
                 registry.status = "exists, not loaded";
-                warnings.push(format!("{e}, using defaults"));
+                registry.cannot_use(&problem);
             }
         }
         if !warnings.is_empty() {
             registry.warning = Some(format!("⚠ {}: {}", registry.path, warnings.join("; ")));
         }
         registry
+    }
+
+    /// Go on without the file, for what works with any: `capy threads`, a background process that becomes its next version.
+    /// Nothing is deleted or saved then that the file could have forbidden
+    fn cannot_use(&mut self, problem: &Problem) {
+        let problem = problem.in_file(&self.path);
+        self.warning = Some(format!(
+            "⚠ {problem}. Using the defaults, but new threads aren't saved"
+        ));
+        self.problem = Some(problem);
+        self.threads = ThreadsConfig {
+            keep_days: 0,
+            persist: false,
+        };
+    }
+
+    /// Why the file can't be used. The TUI and `capy -p` don't start then: the defaults are another provider, another key
+    /// and saved threads
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
     }
 
     /// Exactly these models
@@ -366,6 +385,9 @@ impl Registry {
             None => "off (missing DeepSeek key)".to_string(),
         };
         let threads = match self.threads {
+            _ if self.problem.is_some() => {
+                "nothing new is saved and nothing deleted, as the config file can't be used".into()
+            }
             threads if !threads.persist => "not saved (`[threads] persist = false`)".to_string(),
             threads if threads.keep_days == 0 => "forever (`keep_days = 0`)".to_string(),
             threads => format!("{} days", threads.keep_days),
@@ -520,26 +542,6 @@ fn first_header(item: &mut toml_edit::Item) -> Option<&mut toml_edit::Decor> {
     }
 }
 
-/// The settings, and what to say about those that capy doesn't know: they are left out.
-/// Report the problem and line number because the raw TOML diagnostic can quote an API key.
-fn parse(text: &str) -> Result<(Config, Option<String>)> {
-    let parsed = ConfigFile::parse(text).and_then(|file| Ok((file.read()?, file.unknown())));
-    parsed.map_err(|error| {
-        let line = error
-            .span()
-            .map_or(1, |span| config_file::line(text, span.start));
-        let problem = match error.message() {
-            msg if msg.starts_with("missing field") => "missing required field",
-            msg if msg.starts_with("invalid type") => "wrong field type",
-            msg if msg.starts_with("unknown variant") => {
-                "expected api = \"openai\" or \"anthropic\""
-            }
-            _ => "invalid TOML or field value",
-        };
-        anyhow::anyhow!("{problem} at line {line}")
-    })
-}
-
 fn deepseek(models: &mut [Model]) -> &mut Model {
     models
         .iter_mut()
@@ -549,24 +551,22 @@ fn deepseek(models: &mut [Model]) -> &mut Model {
 
 impl Config {
     /// Merge entries before checking the startup name so a custom model can be the default.
-    fn build(self) -> Result<BuiltConfig> {
-        ensure!(
-            (10..=95).contains(&self.compaction.at),
-            "[compaction] at is a percentage from 10 to 95"
-        );
-        let mut models = model::builtins();
-        for model in &mut models {
-            entries::apply_provider(&self.providers, model);
+    fn build(self) -> std::result::Result<BuiltConfig, Mistake> {
+        if !(10..=95).contains(&self.compaction.at) {
+            return Err(Mistake::new(
+                &[&["compaction", "at"]],
+                "[compaction] at is a percentage from 10 to 95",
+            ));
         }
+        let mut models = model::builtins();
         // A [[models]] override is for chat only. Never redirect the shared web
         // credential to an individual model's endpoint.
-        let provider = deepseek(&mut models);
-        validate(provider)?;
-        let web = WebApi::resolve(provider);
-        entries::add(&mut models, self.models, &self.providers)?;
         for model in &mut models {
-            validate(model)?;
+            entries::apply_provider(&self.providers, model);
+            validate(model).map_err(|wrong| wrong.in_provider(&model.provider))?;
         }
+        let web = WebApi::resolve(deepseek(&mut models));
+        entries::add(&mut models, self.models, &self.providers)?;
         Ok(BuiltConfig {
             models,
             web,
@@ -582,67 +582,68 @@ impl Config {
 
 /// Check the final settings after inheritance. A key source must exist, but the key
 /// itself can wait until the user sends a request.
-fn validate(model: &mut Model) -> Result<()> {
+pub(super) fn validate(model: &mut Model) -> std::result::Result<(), Wrong> {
     model
         .base_url
         .truncate(model.base_url.trim_end_matches('/').len());
+    let (name, provider) = (model.name(), &model.provider);
     // Reject credentials in URLs so /config can display the endpoint safely.
-    if !reqwest::Url::parse(&model.base_url).is_ok_and(|url| {
+    let url = reqwest::Url::parse(&model.base_url).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.has_host()
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
-    }) {
-        bail!(
-            "{} needs a valid HTTP(S) base_url without credentials, query or fragment",
-            model.name()
-        );
-    }
-    ensure!(
-        model.max_tokens != Some(0),
-        "{} needs positive max_tokens",
-        model.name()
-    );
-    for rate in [
-        model.price.input,
-        model.price.output,
-        model.price.cache_read,
-        model.price.cache_write,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        ensure!(
-            rate.is_finite() && rate >= 0.0,
-            "{} needs non-negative finite prices",
-            model.name()
-        );
-    }
-    ensure!(
-        model
-            .api_key
-            .as_ref()
-            .is_none_or(|key| !key.trim().is_empty()),
-        "empty api_key for {}",
-        model.provider
-    );
+    });
+    check(url, "base_url", || {
+        format!("{name} needs a valid HTTP(S) base_url without credentials, query or fragment")
+    })?;
+    check(model.max_tokens != Some(0), "max_tokens", || {
+        format!("{name} needs positive max_tokens")
+    })?;
+    let price = &model.price;
+    let rates = [
+        price.input,
+        price.output,
+        price.cache_read,
+        price.cache_write,
+    ];
+    let possible = |rate: &f64| rate.is_finite() && *rate >= 0.0;
+    check(rates.iter().flatten().all(possible), "price", || {
+        format!("{name} needs non-negative finite prices")
+    })?;
+    let key = model.api_key.as_ref();
+    check(
+        key.is_none_or(|key| !key.trim().is_empty()),
+        "api_key",
+        || format!("empty api_key for {provider}"),
+    )?;
     if let Some(name) = &model.api_key_env {
-        ensure!(
-            !name.is_empty()
-                && !name.contains(['=', '\0'])
-                && !name.chars().any(char::is_whitespace),
-            "invalid api_key_env for {}",
-            model.provider
-        );
+        let possible = !name.is_empty()
+            && !name.contains(['=', '\0'])
+            && !name.chars().any(char::is_whitespace);
+        check(possible, "api_key_env", || {
+            format!("invalid api_key_env for {provider}")
+        })?;
     }
-    ensure!(
-        model.api_key.is_some() || model.env_names().next().is_some(),
-        "{} needs api_key_env or a provider api_key",
-        model.name()
-    );
-    Ok(())
+    let source = model.api_key.is_some() || model.env_names().next().is_some();
+    check(source, "api_key_env", || {
+        format!("{name} needs api_key_env or a provider api_key")
+    })
+}
+
+/// The file's settings, and what to say about those that capy doesn't know
+fn read(text: &str) -> std::result::Result<(BuiltConfig, Option<String>), Problem> {
+    let file = ConfigFile::parse(text)?;
+    let built = file.read::<Config>()?.build();
+    let built = built.map_err(|mistake| file.locate(mistake))?;
+    // The one part whose mistakes would come up too late: with the defaults, capy would update itself against the
+    // owner's word
+    match update::Settings::read(&file).1.into_iter().next() {
+        Some(problem) => Err(problem),
+        None => Ok((built, file.unknown())),
+    }
 }
 
 #[cfg(test)]
@@ -651,8 +652,8 @@ pub(super) mod tests {
     use crate::llm::Price;
 
     /// All the models with this config
-    pub(in crate::llm) fn build(text: &str) -> Result<Vec<Model>> {
-        Ok(parse(text)?.0.build()?.models)
+    pub(in crate::llm) fn build(text: &str) -> std::result::Result<Vec<Model>, Problem> {
+        Ok(read(text)?.0.models)
     }
 
     #[test]
@@ -671,13 +672,10 @@ pub(super) mod tests {
     #[test]
     fn only_anthropic_entries_can_opt_into_supported_efforts() {
         let build = |api: &str, extra: &str| {
-            parse(&format!(
+            build(&format!(
                 "[[models]]\nprovider='anthropic'\nid='custom'\napi='{api}'\n{extra}"
             ))
-            .unwrap()
-            .0
-            .build()
-            .map(|mut config| config.models.pop().unwrap())
+            .map(|mut models| models.pop().unwrap())
         };
         assert!(build("anthropic", "").unwrap().efforts.is_empty());
         assert!(build("openai", "effort='high'").is_err());
@@ -700,7 +698,7 @@ pub(super) mod tests {
             .0;
         let BuiltConfig {
             models, startup, ..
-        } = parse(example).unwrap().0.build().unwrap();
+        } = read(example).unwrap().0;
         assert_eq!(startup.as_deref(), Some("anthropic/claude-opus-5-5"));
         let custom = models
             .iter()
@@ -713,7 +711,7 @@ pub(super) mod tests {
     fn mcp_servers_are_left_to_the_mcp_module() {
         // Even a broken server entry: crate::mcp warns about it, the models still load
         let text = "model = \"anthropic/claude-opus-5-5\"\n[mcp_servers.x]\ncomand = 1\n";
-        let built = parse(text).unwrap().0.build().unwrap();
+        let built = read(text).unwrap().0;
         assert_eq!(built.startup.as_deref(), Some("anthropic/claude-opus-5-5"));
     }
 
@@ -807,6 +805,82 @@ pub(super) mod tests {
             assert!(warning.contains("config.toml"));
             assert!(!warning.contains("SECRET"));
         }
+    }
+
+    #[test]
+    fn a_mistake_is_said_with_its_line_and_forbids_to_save_and_to_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let proxy = "[providers.proxy]\nbase_url = 'SECRET'\napi_key = 'SECRET'\n";
+        let x = "[[models]]\nprovider = 'x'\nid = 'y'\napi = 'openai'\n";
+        for (text, says) in [
+            (
+                "[threads]\npersist = 1".to_string(),
+                ", line 2: threads.persist has to be true or false",
+            ),
+            (
+                "\n[compaction]\nauto = true\nat = 300".into(),
+                ", line 4: [compaction] at is a percentage from 10 to 95",
+            ),
+            (
+                "[providers.deepseek]\napi_key = ' '".into(),
+                ", line 2: empty api_key for deepseek",
+            ),
+            (
+                "[providers.anthropic]\nbase_url = 'SECRET'".into(),
+                ", line 2: anthropic/claude-fable-5-2 needs a valid HTTP(S) base_url without credentials, \
+                 query or fragment",
+            ),
+            // The setting that is wrong is in the provider's table, the model that takes it somewhere else
+            (
+                format!("{proxy}[[models]]\nprovider = 'proxy'\nid = 'm'\napi = 'openai'"),
+                ", line 2: proxy/m needs a valid HTTP(S) base_url without credentials, query or fragment",
+            ),
+            (
+                format!("{x}base_url = 'https://x.example'\n"),
+                ", line 1: x/y needs api_key_env or a provider api_key",
+            ),
+            (
+                format!(
+                    "{x}base_url = 'https://x.example'\napi_key_env = 'K'\nprice = {{ input = -1.0 }}"
+                ),
+                ", line 7: x/y needs non-negative finite prices",
+            ),
+            (
+                format!("{x}effort = 'high'"),
+                ", line 5: omit effort from custom models with api = \"openai\"",
+            ),
+            (
+                "[[models]]\nid = 'a'\nlike = 'claude-haiku-5-5'\n[[models]]\nid = 'b'\nlike = 'c'"
+                    .into(),
+                ", line 6: model `b` is like `c`, but there is no such model",
+            ),
+            (
+                "[[models]]\nid = 'a'\nlike = 'b'\n[[models]]\nid = 'b'\nlike = 'a'".into(),
+                ": these [[models]] are `like` each other, in a circle: `a`, `b`",
+            ),
+        ] {
+            fs::write(&path, &text).unwrap();
+            let registry = Registry::load(Some(&path));
+            let problem = registry.problem().unwrap_or_else(|| panic!("{text}"));
+            let expected = format!("{}{says}", path.display());
+            assert_eq!(problem, expected);
+            let kept = registry.threads();
+            assert_eq!((kept.persist, kept.keep_days), (false, 0));
+            assert!(registry.describe().contains(says), "{text}");
+        }
+        // Not only what is in it can be wrong
+        fs::write(&path, b"model = '\xff'").unwrap();
+        let registry = Registry::load(Some(&path));
+        assert!(
+            registry
+                .problem()
+                .unwrap()
+                .contains(": the file can't be read (")
+        );
+        assert!(!registry.threads().persist);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(Registry::load(Some(&path)).problem(), None);
     }
 
     #[test]
@@ -1244,7 +1318,7 @@ pub(super) mod tests {
         registry.save_choice(opus, None).unwrap();
         assert_eq!(Registry::load(Some(&path)).threads().keep_days, 7);
 
-        // A bad value rejects the file, like the other tables
+        // A bad value rejects the file, like the other tables. It may have been one that forbids to save
         for bad in [
             "[threads]\nkeep_days = -1\n",
             "[threads]\nkeep_days = 'forever'\n",
@@ -1252,7 +1326,8 @@ pub(super) mod tests {
         ] {
             fs::write(&path, bad).unwrap();
             let registry = Registry::load(Some(&path));
-            assert_eq!(registry.threads(), defaults, "{bad}");
+            let kept = registry.threads();
+            assert_eq!((kept.keep_days, kept.persist), (0, false), "{bad}");
             assert!(registry.warning.is_some(), "{bad}");
         }
     }

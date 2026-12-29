@@ -758,7 +758,7 @@ mod tests {
         assert_eq!(meter.area, Rect::new(2, 19, 14, 1));
     }
 
-    fn context(used: u64, window: Option<u64>, at: Option<u8>) -> ContextInfo {
+    fn context(used: u64, window: Option<u64>, at: Option<u32>) -> ContextInfo {
         ContextInfo {
             used,
             estimated: false,

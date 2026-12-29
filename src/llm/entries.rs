@@ -2,11 +2,46 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
-use super::config::Provider;
+use super::config::{self, Provider};
 use super::model::{self, Api, Model, Price};
+use crate::config_file::Mistake;
+
+/// What is wrong with a model, and which of its settings that is
+pub(super) struct Wrong {
+    setting: &'static str,
+    message: String,
+}
+
+type Result<T> = std::result::Result<T, Wrong>;
+
+impl Wrong {
+    pub(super) fn new(setting: &'static str, message: String) -> Self {
+        Self { setting, message }
+    }
+
+    /// In entry number `at`, or in the `[providers.NAME]` that it takes the setting from
+    fn in_entry(self, at: usize, provider: Option<&str>) -> Mistake {
+        let at = at.to_string();
+        let shared = ["providers", provider.unwrap_or_default(), self.setting];
+        let places: [&[&str]; 3] = [&["models", &at, self.setting], &shared, &["models", &at]];
+        Mistake::new(&places, self.message)
+    }
+
+    /// In the `[providers.NAME]` of a built-in model
+    pub(super) fn in_provider(self, name: &str) -> Mistake {
+        Mistake::new(&[&["providers", name, self.setting]], self.message)
+    }
+}
+
+/// `ensure!` for a model's setting
+pub(super) fn check(ok: bool, setting: &'static str, says: impl FnOnce() -> String) -> Result<()> {
+    match ok {
+        true => Ok(()),
+        false => Err(Wrong::new(setting, says())),
+    }
+}
 
 /// One `[[models]]` entry. Without `like` it defines a complete model and starts fresh, because a different endpoint may
 /// reject what capy knows of a built-in one
@@ -54,9 +89,10 @@ pub(super) fn add(
     models: &mut Vec<Model>,
     entries: Vec<Entry>,
     providers: &BTreeMap<String, Provider>,
-) -> Result<()> {
-    for entry in &entries {
-        entry.check_names()?;
+) -> std::result::Result<(), Mistake> {
+    for (at, entry) in entries.iter().enumerate() {
+        let wrong = |wrong: Wrong| wrong.in_entry(at, entry.provider.as_deref());
+        entry.check_names().map_err(wrong)?;
     }
     // Where each model comes from: the order in the list, and which of two with one name counts
     let builtins = models.len();
@@ -71,19 +107,22 @@ pub(super) fn add(
         let (now, later): (Vec<_>, Vec<_>) = open.iter().partition(|(_, entry)| ready(entry));
         if now.is_empty() {
             let names: Vec<_> = later.iter().map(|(_, e)| format!("`{}`", e.id)).collect();
-            bail!(
-                "these [[models]] are `like` each other, in a circle: {}",
-                names.join(", ")
-            );
+            let names = names.join(", ");
+            return Err(Mistake::new(
+                &[],
+                format!("these [[models]] are `like` each other, in a circle: {names}"),
+            ));
         }
         let made = now.iter().map(|(at, entry)| {
-            let model = match &entry.like {
-                None => entry.alone(providers)?,
-                Some(like) => entry.like(find(models, like, entry)?)?,
-            };
+            let provider = entry.provider.as_deref();
+            let made = entry.model(models, providers);
+            let mut model = made.map_err(|wrong| wrong.in_entry(*at, provider))?;
+            // A setting can come from its provider, also from one that only `like` names
+            let checked = config::validate(&mut model);
+            checked.map_err(|wrong| wrong.in_entry(*at, Some(&model.provider)))?;
             Ok((builtins + at, model))
         });
-        for (order, model) in made.collect::<Result<Vec<_>>>()? {
+        for (order, model) in made.collect::<std::result::Result<Vec<_>, Mistake>>()? {
             let same = |m: &Model| m.provider == model.provider && m.id == model.id;
             match models.iter().position(same) {
                 // A later entry was ready earlier
@@ -120,23 +159,24 @@ fn find<'a>(models: &'a [Model], like: &str, entry: &Entry) -> Result<&'a Model>
     let own = |model: &&&Model| provider.is_none_or(|provider| model.provider == provider);
     let mut fitting = named.iter().filter(own);
     let Some(model) = fitting.next() else {
-        match named.first() {
-            Some(other) => bail!(
+        let message = match named.first() {
+            Some(other) => format!(
                 "model `{id}` can't be like `{like}`: that is a model of {}, not of {}",
                 other.provider,
                 provider.unwrap_or_default()
             ),
-            None => bail!("model `{id}` is like `{like}`, but there is no such model"),
-        }
+            None => format!("model `{id}` is like `{like}`, but there is no such model"),
+        };
+        return Err(Wrong::new("like", message));
     };
-    ensure!(
-        fitting.next().is_none(),
-        "model `{id}` is like `{like}`, but more than one provider has that. Write it as provider/id"
-    );
-    ensure!(
-        entry.api.is_none_or(|api| api == model.api),
-        "model `{id}` can't be like `{like}`: they have different `api`s"
-    );
+    check(fitting.next().is_none(), "like", || {
+        format!(
+            "model `{id}` is like `{like}`, but more than one provider has that. Write it as provider/id"
+        )
+    })?;
+    check(entry.api.is_none_or(|api| api == model.api), "api", || {
+        format!("model `{id}` can't be like `{like}`: they have different `api`s")
+    })?;
     Ok(model)
 }
 
@@ -144,22 +184,26 @@ impl Entry {
     fn check_names(&self) -> Result<()> {
         let plain =
             |s: &str| !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c.is_control());
+        let invalid = || "invalid model provider or id".into();
+        check(plain(&self.id), "id", invalid)?;
         let provider = self.provider.as_deref();
-        ensure!(
-            plain(&self.id) && provider.is_none_or(|p| plain(p) && !p.contains('/')),
-            "invalid model provider or id"
-        );
-        ensure!(
-            self.like.as_deref().is_none_or(plain),
-            "model `{}` has an invalid `like`",
-            self.id
-        );
-        ensure!(
-            self.like.is_some() || (self.provider.is_some() && self.api.is_some()),
-            "model `{}` needs `provider` and `api`, or `like`",
-            self.id
-        );
-        Ok(())
+        let provider = provider.is_none_or(|p| plain(p) && !p.contains('/'));
+        check(provider, "provider", invalid)?;
+        let id = &self.id;
+        check(self.like.as_deref().is_none_or(plain), "like", || {
+            format!("model `{id}` has an invalid `like`")
+        })?;
+        let complete = self.like.is_some() || (self.provider.is_some() && self.api.is_some());
+        check(complete, "id", || {
+            format!("model `{id}` needs `provider` and `api`, or `like`")
+        })
+    }
+
+    fn model(&self, models: &[Model], providers: &BTreeMap<String, Provider>) -> Result<Model> {
+        match &self.like {
+            None => self.alone(providers),
+            Some(like) => self.like(find(models, like, self)?),
+        }
     }
 
     /// Whether this may be the model `like` that `other` means. One that is like its own name means the built-in model
@@ -202,23 +246,20 @@ impl Entry {
     fn apply(&self, mut model: Model) -> Result<Model> {
         if let Some(level) = &self.effort {
             if model.efforts.is_empty() {
-                ensure!(
-                    model.api == Api::AnthropicMessages,
-                    "omit effort from custom models with api = \"openai\""
-                );
+                check(model.api == Api::AnthropicMessages, "effort", || {
+                    "omit effort from custom models with api = \"openai\"".into()
+                })?;
                 model.efforts = model::CLAUDE_EFFORTS;
             }
             model.effort = model.efforts.iter().copied().find(|value| value == level);
-            ensure!(
-                model.effort.is_some(),
-                "expected effort to be one of {}",
-                model.efforts.join(", ")
-            );
+            check(model.effort.is_some(), "effort", || {
+                format!("expected effort to be one of {}", model.efforts.join(", "))
+            })?;
         }
-        ensure!(
-            self.context_window.is_none_or(|window| window >= 1_000),
-            "context_window is in tokens and must be at least 1000"
-        );
+        let window = self.context_window.is_none_or(|window| window >= 1_000);
+        check(window, "context_window", || {
+            "context_window is in tokens and must be at least 1000".into()
+        })?;
         model.max_tokens = self.max_tokens.or(model.max_tokens);
         model.context_window = self.context_window.or(model.context_window);
         model.vision = self.vision.unwrap_or(model.vision);
@@ -256,10 +297,11 @@ mod tests {
         model
     }
 
+    /// The message alone, without its line
     fn error(text: &str) -> String {
         match build(text) {
             Ok(_) => panic!("{text}"),
-            Err(e) => e.to_string(),
+            Err(problem) => problem.message,
         }
     }
 

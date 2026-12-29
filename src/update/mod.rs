@@ -27,7 +27,7 @@ use clap::Args;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::config_file::ConfigFile;
+use crate::config_file::{self, ConfigFile, Mistake, Problem};
 pub use check::Outcome;
 use manifest::Release;
 
@@ -110,37 +110,32 @@ struct RawSettings {
     pin: Option<String>,
 }
 
+/// Everything else in the file belongs to other modules
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Wanted {
-    update: Option<toml::Value>,
+    update: RawSettings,
 }
 
 impl Settings {
-    /// Read `[update]` from a config file's text. Everything else in the file belongs to other modules and is
-    /// ignored here. A bad table falls back to the defaults with a warning, so a typo can't break startup
-    pub fn parse(text: &str) -> (Self, Option<String>) {
-        let file = ConfigFile::parse(text).and_then(|file| file.read::<Wanted>());
-        // The llm config reports a broken file already, and the settings that capy doesn't know
-        let Ok(Wanted { update }) = file else {
-            return (Self::default(), None);
-        };
-        let Some(table) = update else {
-            return (Self::default(), None);
-        };
-        let raw: RawSettings = match table.try_into() {
-            Ok(raw) => raw,
-            Err(e) => return (Self::default(), Some(format!("[update]: {}", e.message()))),
-        };
+    /// `[update]` of the config file, and what is wrong with it. With a mistake in it nothing is updated in the
+    /// background: the wrong value may have been the one that forbids it. `capy update` still works
+    pub fn read(file: &ConfigFile) -> (Self, Vec<Problem>) {
         let mut settings = Self::default();
-        let mut warnings = Vec::new();
-        if let Some(mode) = raw.mode {
-            settings.mode = mode;
-        }
+        let raw = match file.read::<Wanted>() {
+            Ok(wanted) => wanted.update,
+            Err(problem) => return (Self::unknown(), vec![problem]),
+        };
+        let mut problems = Vec::new();
+        let mut wrong = |setting: &str, message: String| {
+            let mistake = Mistake::new(&[&["update", setting]], message);
+            problems.push(file.locate(mistake));
+        };
         match raw.check_interval_hours {
-            Some(0) => {
-                warnings.push("[update] check_interval_hours must be at least 1".to_string())
-            }
+            Some(0) => wrong(
+                "check_interval_hours",
+                "[update] check_interval_hours must be at least 1".into(),
+            ),
             Some(hours) => {
                 settings.check_interval = Duration::from_secs(hours.min(24 * 365) * 3600)
             }
@@ -149,18 +144,42 @@ impl Settings {
         if let Some(pin) = raw.pin {
             match Version::parse(pin.trim().trim_start_matches('v')) {
                 Ok(version) => settings.pin = Some(version),
-                Err(e) => warnings.push(format!("[update] pin `{pin}`: {e}")),
+                Err(_) => wrong("pin", "[update] pin has to be a version like 1.2.3".into()),
             }
         }
-        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-        (settings, warning)
+        settings.mode = match problems.is_empty() {
+            true => raw.mode.unwrap_or_default(),
+            false => Mode::Off,
+        };
+        (settings, problems)
+    }
+
+    /// What counts when the file doesn't say it
+    fn unknown() -> Self {
+        Self {
+            mode: Mode::Off,
+            ..Self::default()
+        }
+    }
+
+    fn parse(text: &str) -> (Self, Vec<Problem>) {
+        match ConfigFile::parse(text) {
+            Ok(file) => Self::read(&file),
+            Err(problem) => (Self::unknown(), vec![problem]),
+        }
     }
 
     fn load(home: &Path) -> (Self, Option<String>) {
-        match std::fs::read_to_string(home.join("config.toml")) {
+        let path = home.join("config.toml");
+        let (settings, problems) = match std::fs::read_to_string(&path) {
             Ok(text) => Self::parse(&text),
-            Err(_) => (Self::default(), None),
-        }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => (Self::unknown(), vec![Problem::unreadable(&e)]),
+        };
+        let path = config_file::shown_path(Some(&path));
+        let problems: Vec<String> = problems.iter().map(|p| p.in_file(&path)).collect();
+        let warning = (!problems.is_empty()).then(|| problems.join("; "));
+        (settings, warning)
     }
 }
 
@@ -681,7 +700,7 @@ async fn run_command(
     out: &mut dyn io::Write,
 ) -> anyhow::Result<()> {
     if let Some(warning) = &ctx.warning {
-        writeln!(out, "⚠ config.toml: {warning}")?;
+        writeln!(out, "⚠ {warning}")?;
     }
     if args.status {
         return status(ctx, out);
@@ -1126,37 +1145,55 @@ pub(crate) mod tests {
 
     #[test]
     fn settings_parse_with_defaults_and_warnings() {
-        assert_eq!(Settings::parse(""), (Settings::default(), None));
+        assert_eq!(Settings::parse(""), (Settings::default(), Vec::new()));
         assert_eq!(
             Settings::parse("model = 'x'\n[mcp_servers.a]\ncommand = 'y'\n").0,
             Settings::default()
         );
-        let (s, warning) = Settings::parse(
+        let (s, problems) = Settings::parse(
             "[update]\nmode = 'notify'\ncheck_interval_hours = 24\npin = 'v0.3.2'\n",
         );
-        assert_eq!(warning, None);
+        assert_eq!(problems, []);
         assert_eq!(s.mode, Mode::Notify);
         assert_eq!(s.check_interval, Duration::from_secs(24 * 3600));
         assert_eq!(s.pin, Some(Version::parse("0.3.2").unwrap()));
-        assert_eq!(
-            Settings::parse("[update]\nmode = 'off'\n").0.mode,
-            Mode::Off
-        );
-
-        // Bad tables fall back to the defaults and say why
-        let (s, warning) = Settings::parse("[update]\nmode = 'sometimes'\n");
-        assert_eq!(s, Settings::default());
-        assert!(warning.unwrap().contains("[update]"));
         // One capy doesn't know costs only itself
-        let (s, warning) = Settings::parse("[update]\nmodes = 'auto'\nmode = 'off'\n");
-        assert_eq!((s.mode, warning), (Mode::Off, None));
-        let (s, warning) = Settings::parse("[update]\npin = 'latest'\ncheck_interval_hours = 0\n");
-        assert_eq!(s, Settings::default());
-        let warning = warning.unwrap();
-        assert!(
-            warning.contains("pin") && warning.contains("at least 1"),
-            "{warning}"
-        );
+        let (s, problems) = Settings::parse("[update]\nmodes = 'auto'\nmode = 'off'\n");
+        assert_eq!((s.mode, problems), (Mode::Off, Vec::new()));
+    }
+
+    #[test]
+    fn a_mistake_in_the_file_turns_background_updates_off_and_is_said() {
+        for (text, says) in [
+            (
+                "[update]\nmode = 'SECRET'\n",
+                "config, line 2: update.mode has to be one of \"auto\", \"notify\", \"off\"",
+            ),
+            (
+                "[update]\nmode = 'auto'\npin = 'SECRET'",
+                "config, line 3: [update] pin has to be a version like 1.2.3",
+            ),
+            (
+                "[update]\ncheck_interval_hours = 0",
+                "config, line 2: [update] check_interval_hours must be at least 1",
+            ),
+            (
+                "\n[update",
+                "config, line 2: this isn't TOML: unclosed table, expected `]`",
+            ),
+        ] {
+            let (settings, problems) = Settings::parse(text);
+            assert_eq!(settings.mode, Mode::Off, "{text}");
+            let said: Vec<String> = problems.iter().map(|p| p.in_file("config")).collect();
+            assert_eq!(said, [says]);
+            // The TUI and capy -p don't start with it
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, text).unwrap();
+            let registry = crate::llm::Registry::load(Some(&path));
+            let line = says.strip_prefix("config").unwrap();
+            assert!(registry.problem().unwrap().ends_with(line));
+        }
     }
 
     #[test]

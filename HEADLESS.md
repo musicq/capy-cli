@@ -137,7 +137,7 @@ The exit code doesn't change: a run that got by without it has succeeded.
 | --- | --- |
 | 0 | Success |
 | 1 | Model, API or runtime error, including a missing API key (found before the run makes a thread or adds to one), `--max-turns` being reached, a reply that was cut off because the context window is full, and a conversation that is too long even after it was compacted |
-| 2 | Usage error: bad flags, unknown model or effort, empty prompt, `-C` not a directory |
+| 2 | Usage error: bad flags, unknown model or effort, empty prompt, `-C` not a directory, or a [mistake in the config file](CONFIG.md#mistakes-in-this-file) |
 | 130 | Interrupted with Ctrl+C (SIGINT). The running turn is cancelled and a running bash command is killed, as with Esc in the TUI. |
 | 143 | The same after SIGTERM: `kill`, `timeout`, a CI job that takes too long |
 | 129 | The same after SIGHUP: the terminal was closed. With `nohup` the run goes on |

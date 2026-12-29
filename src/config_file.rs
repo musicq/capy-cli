@@ -6,6 +6,7 @@
 //!
 //! Names of settings are shown, values never: one can be a key.
 
+use std::ops::Range;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -123,9 +124,57 @@ struct Unknown {
     meant: Option<&'static str>,
 }
 
+/// A mistake in the file that nothing can be done about: capy doesn't start with it
+#[derive(Debug, PartialEq)]
+pub struct Problem {
+    /// None: it is about more than one setting, or the whole file. Then the message names what it is about
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+impl Problem {
+    /// `~/.capy/config.toml, line 12: …`
+    pub fn in_file(&self, path: &str) -> String {
+        match self.line {
+            Some(line) => format!("{path}, line {line}: {}", self.message),
+            None => format!("{path}: {}", self.message),
+        }
+    }
+
+    pub fn unreadable(error: &std::io::Error) -> Self {
+        Self {
+            line: None,
+            message: format!("the file can't be read ({error})"),
+        }
+    }
+}
+
+/// A value that a rule of capy's forbids, from code that knows the settings but not the text
+#[derive(Debug)]
+pub struct Mistake {
+    /// Where the setting can be, each as its way through the file (`models`, `0`, `effort`). The first that is there counts
+    places: Vec<Vec<String>>,
+    message: String,
+}
+
+impl Mistake {
+    pub fn new(places: &[&[&str]], message: impl Into<String>) -> Self {
+        let owned = |place: &&[&str]| place.iter().map(|name| name.to_string()).collect();
+        Self {
+            places: places.iter().map(owned).collect(),
+            message: message.into(),
+        }
+    }
+}
+
 impl<'a> ConfigFile<'a> {
-    pub fn parse(text: &'a str) -> Result<Self, toml::de::Error> {
-        let mut root = DeValue::Table(DeTable::parse(text)?.into_inner());
+    pub fn parse(text: &'a str) -> Result<Self, Problem> {
+        // What the parser says is its own words, without anything from the file
+        let table = DeTable::parse(text).map_err(|error| Problem {
+            line: error.span().map(|span| line(text, span.start)),
+            message: format!("this isn't TOML: {}", error.message()),
+        })?;
+        let mut root = DeValue::Table(table.into_inner());
         let mut unknown = Vec::new();
         sweep(&mut root, &SETTINGS, &mut Vec::new(), &mut unknown);
         // A table is sorted by name
@@ -138,12 +187,41 @@ impl<'a> ConfigFile<'a> {
     }
 
     /// The settings as `T`: the whole file, or what a part of capy wants of it
-    pub fn read<T: DeserializeOwned>(&self) -> Result<T, toml::de::Error> {
+    pub fn read<T: DeserializeOwned>(&self) -> Result<T, Problem> {
         // The deserializer uses up what it reads, and the next part of capy wants it too
-        T::deserialize(ValueDeserializer::from(Spanned::new(
-            0..0,
-            self.root.clone(),
-        )))
+        let root = Spanned::new(0..0, self.root.clone());
+        T::deserialize(ValueDeserializer::from(root)).map_err(|error| self.wrong(&error))
+    }
+
+    /// A value of another type than its setting has. The error quotes the value, so only what it expected is taken from it
+    fn wrong(&self, error: &toml::de::Error) -> Problem {
+        let path = error.span().and_then(|span| path_to(&self.root, &span));
+        let name = path.as_deref().and_then(shown);
+        let name = name.unwrap_or("a setting".into());
+        let message = error.message();
+        let field = message.strip_prefix("missing field ");
+        let message = match (field, message.rsplit_once(", expected ")) {
+            (Some(field), _) => format!("[[{name}]] needs {field}"),
+            (_, Some((found, expected))) => {
+                format!("{name} has to be {}", in_words(found, expected))
+            }
+            _ => format!("{name} has a value that isn't allowed"),
+        };
+        Problem {
+            line: error.span().map(|span| line(self.text, span.start)),
+            message,
+        }
+    }
+
+    /// The mistake with its line
+    pub fn locate(&self, mistake: Mistake) -> Problem {
+        let mut places = mistake.places.iter();
+        Problem {
+            line: places
+                .find_map(|place| place_of(&self.root, place))
+                .map(|at| line(self.text, at)),
+            message: mistake.message,
+        }
     }
 
     /// The settings that were left out, in one line. None: capy knows them all
@@ -219,6 +297,63 @@ fn sweep(value: &mut DeValue, known: &Known, path: &mut Vec<String>, unknown: &m
     }
 }
 
+/// The names that lead to the value at this place in the text
+fn path_to(value: &DeValue, span: &Range<usize>) -> Option<Vec<String>> {
+    let step = |name: Option<&str>, value: &Spanned<DeValue>| {
+        // First what is in it: a list starts where its first table does
+        let mut path = match path_to(value.get_ref(), span) {
+            Some(path) => path,
+            None if value.span() == *span => Vec::new(),
+            None => return None,
+        };
+        path.splice(0..0, name.map(str::to_string));
+        Some(path)
+    };
+    match value {
+        DeValue::Table(table) => table
+            .iter()
+            .find_map(|(key, value)| step(Some(key.get_ref()), value)),
+        DeValue::Array(list) => list.iter().find_map(|value| step(None, value)),
+        _ => None,
+    }
+}
+
+/// Where in the text this setting starts. None: it isn't there
+fn place_of(value: &DeValue, path: &[String]) -> Option<usize> {
+    let (name, rest) = path.split_first()?;
+    let (at, value) = match value {
+        DeValue::Table(table) => {
+            let (key, value) = table.get_key_value(name.as_str())?;
+            (key.span().start, value)
+        }
+        DeValue::Array(list) => {
+            let value = list.get(name.parse::<usize>().ok()?)?;
+            (value.span().start, value)
+        }
+        _ => return None,
+    };
+    match rest {
+        [] => Some(at),
+        rest => place_of(value.get_ref(), rest),
+    }
+}
+
+/// What serde expected, for somebody who writes TOML and not Rust
+fn in_words(found: &str, expected: &str) -> String {
+    match expected {
+        "a boolean" => "true or false".into(),
+        "a sequence" => "a list".into(),
+        "a map" => "a table".into(),
+        "f64" => "a number".into(),
+        "u32" | "u64" if found.starts_with("invalid value: integer `-") => "0 or more".into(),
+        "u32" | "u64" if found.starts_with("invalid value") => "smaller".into(),
+        "u32" | "u64" => "a whole number".into(),
+        expected if expected.starts_with("struct ") => "a table".into(),
+        // The values that there are
+        expected => expected.replace('`', "\""),
+    }
+}
+
 /// The name of a setting as it can be shown. None: it may be more than a name
 fn shown(path: &[String]) -> Option<String> {
     let letters = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
@@ -268,7 +403,8 @@ pub mod tests {
                 let text = format!("{name} = {value}");
                 let file = ConfigFile::parse(&text).unwrap();
                 assert_eq!(file.unknown(), None);
-                if let Err(error) = file.read::<T>() {
+                let root = Spanned::new(0..0, file.root.clone());
+                if let Err(error) = T::deserialize(ValueDeserializer::from(root)) {
                     let said = error.message();
                     assert!(!said.starts_with("unknown field"), "{text}: {said}");
                 }
@@ -390,6 +526,124 @@ pub mod tests {
         for _ in 0..2 {
             assert_eq!(file.read::<Wanted>().unwrap().threads.keep_days, 7);
         }
+    }
+
+    #[test]
+    fn a_wrong_type_is_said_with_its_setting_and_line_but_without_its_value() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Api {
+            One,
+            Two,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(default)]
+        #[derive(Default)]
+        struct Table {
+            #[serde(rename = "persist")]
+            _persist: bool,
+            #[serde(rename = "keep_days")]
+            _keep_days: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            #[serde(rename = "id")]
+            _id: String,
+            #[serde(rename = "api")]
+            _api: Option<Api>,
+            #[serde(rename = "max_tokens")]
+            _max_tokens: Option<f64>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Wanted {
+            #[serde(rename = "model")]
+            _model: String,
+            #[serde(rename = "threads")]
+            _threads: Table,
+            #[serde(rename = "models")]
+            _models: Vec<Entry>,
+        }
+        for (text, line, says) in [
+            ("\nmodel = 123", 2, "model has to be a string"),
+            (
+                "[threads]\n\npersist = 'SECRET, expected SECRET'",
+                3,
+                "threads.persist has to be true or false",
+            ),
+            (
+                "[threads]\nkeep_days = 'SECRET'",
+                2,
+                "threads.keep_days has to be a whole number",
+            ),
+            (
+                "[threads]\nkeep_days = -7",
+                2,
+                "threads.keep_days has to be 0 or more",
+            ),
+            (
+                "[threads]\nkeep_days = 7_000_000_000",
+                2,
+                "threads.keep_days has to be smaller",
+            ),
+            ("threads = 'SECRET'", 1, "threads has to be a table"),
+            ("models = 'SECRET'", 1, "models has to be a list"),
+            (
+                "[[models]]\nid = 'a'\n\n[[models]]\napi = 'one'",
+                4,
+                "[[models]] needs `id`",
+            ),
+            (
+                "[[models]]\nid = 'a'\n[[models]]\nid = 'b'\napi = 'SECRET'",
+                5,
+                "models.api has to be \"one\" or \"two\"",
+            ),
+            (
+                "models = [\n{ id = 'a' },\n{ id = 'b', max_tokens = 'SECRET' } ]",
+                3,
+                "models.max_tokens has to be a number",
+            ),
+        ] {
+            let problem = ConfigFile::parse(text).unwrap().read::<Wanted>().err();
+            let expected = Problem {
+                line: Some(line),
+                message: says.into(),
+            };
+            assert_eq!(problem, Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_toml_is_said_with_its_line_but_without_its_text() {
+        for (text, line) in [
+            ("model = 'x'\n[providers.a]\napi_key = 'SECRET", 3),
+            ("model = 'x'\napi_key = SECRET", 2),
+            ("model = 'x'\nmodel = 'SECRET'", 2),
+            ("SECRET", 1),
+            ("a = 1\na.SECRET = 2", 2),
+        ] {
+            let problem = ConfigFile::parse(text).err().unwrap();
+            assert_eq!(problem.line, Some(line), "{text}");
+            assert!(problem.message.starts_with("this isn't TOML: "));
+            assert!(!problem.message.contains("SECRET"), "{problem:?}");
+        }
+    }
+
+    #[test]
+    fn a_mistake_is_at_the_first_of_its_places_that_is_in_the_file() {
+        let text = "[providers.a]\nbase_url = 'x'\n[[models]]\nid = 'a'\n[[models]]\nid = 'b'\neffort = 'x'";
+        let file = ConfigFile::parse(text).unwrap();
+        let line = |places: &[&[&str]]| file.locate(Mistake::new(places, "")).line;
+        assert_eq!(line(&[&["models", "1", "effort"]]), Some(7));
+        let base_url: [&[&str]; 3] = [
+            &["models", "1", "base_url"],
+            &["providers", "a", "base_url"],
+            &["models", "1"],
+        ];
+        assert_eq!(line(&base_url), Some(2));
+        assert_eq!(line(&[&["models", "1", "api"], &["models", "1"]]), Some(5));
+        assert_eq!(line(&[&["models", "2"]]), None);
+        assert_eq!(line(&[]), None);
     }
 
     #[test]

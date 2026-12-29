@@ -118,7 +118,7 @@ impl Session {
     }
 
     /// The percentage for automatic compaction, while there is any
-    fn trigger(&self) -> Option<u8> {
+    fn trigger(&self) -> Option<u32> {
         let on = self.compaction.auto && !self.auto.stopped;
         on.then_some(self.compaction.at)
     }

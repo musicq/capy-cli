@@ -75,7 +75,7 @@ fn reason(events: &[Event]) -> Option<EndReason> {
 }
 
 /// `at` in the last thing said about the window
-fn at(events: &[Event]) -> Option<u8> {
+fn at(events: &[Event]) -> Option<u32> {
     let at = events.iter().rev().find_map(|event| match event {
         Event::Context(context) => Some(context.at),
         _ => None,
