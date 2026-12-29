@@ -226,6 +226,27 @@ earlier thinking, and you notice nothing.
 | `claude-sonnet-5-5` | high | default |
 | `claude-haiku-5-5` | medium | unsupported |
 
+## Your own instructions
+
+What you want from Capy in every project goes into `~/.capy/AGENTS.md`:
+
+```markdown
+- Answer briefly.
+- Never add a dependency without asking.
+```
+
+Capy reads it when a thread starts, together with the project's instructions: the
+`AGENTS.md` (or `CLAUDE.md`) in each folder from the Git root down to the one you
+start in. The project's come later and win where they say something else. All of
+them together may have 32 KiB; when they have more, yours is cut off first, then
+the outermost ones. A change counts for new threads: an open one keeps what it
+started with, so that the prompt cache holds.
+
+`/config` shows which files a thread has. Sub-agents get neither yours nor the
+project's: whoever writes their task has read them. No instructions can approve
+anything, and commands and file tools can't open the file: `~/.capy` is closed for
+them.
+
 ## Skills
 
 Capy supports [Agent Skills](https://agentskills.io): folders containing a

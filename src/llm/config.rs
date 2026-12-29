@@ -498,9 +498,15 @@ impl Registry {
         save_to(path, &model.name(), effort)
     }
 
+    #[cfg(test)]
+    pub fn describe(&self) -> String {
+        self.describe_with("none found".into())
+    }
+
     /// Group models that share an endpoint and key source to keep `/config` short.
     /// Show where credentials come from without printing keys or checking the ant session.
-    pub fn describe(&self) -> String {
+    /// `instructions`: the files with instructions that the thread has
+    pub fn describe_with(&self, instructions: String) -> String {
         let effort = self
             .startup_effort
             .map(|level| format!(" · {level}"))
@@ -532,6 +538,7 @@ impl Registry {
                 "Startup model",
                 format!("{}{effort}{why}", code(&self.startup)),
             ),
+            ("Instructions", instructions),
             ("Web tools", web),
             ("Threads kept", threads),
         ];

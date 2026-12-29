@@ -1,5 +1,5 @@
 //! System prompt construction: static instructions, a session-start environment snapshot,
-//! and project guidance (AGENTS.md / CLAUDE.md).
+//! the user's own instructions (~/.capy/AGENTS.md) and project guidance (AGENTS.md / CLAUDE.md).
 //!
 //! Keeping the static prefix first and freezing the session snapshot once at startup preserves
 //! KV prefix caching on both Anthropic and DeepSeek. Only the Model line is re-rendered per turn
@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 
+use crate::config_file::shown_path;
+use crate::info::code;
 use crate::llm::Model;
+use crate::paths::Home;
 use crate::sandbox::Sandbox;
 
 /// Byte-identical static instructions sent at the top of every session's system prompt.
@@ -69,7 +72,10 @@ pub fn with_sandbox(system: String) -> String {
     )
 }
 
-/// Total content budget across all injected root..cwd guidance files.
+/// In front of the user's own file. Without a place in STATIC_PROMPT, which would cost every running thread its cache
+const OWN_HEADING: &str = "# The user's own instructions";
+
+/// Total content budget across the user's own file and all injected root..cwd guidance files.
 const MAX_GUIDANCE_BYTES: usize = 32 * 1024;
 /// Maximum number of nested guidance paths listed in the Environment section.
 const MAX_NESTED_LISTED: usize = 20;
@@ -121,7 +127,11 @@ enum GitHead {
 #[serde(default)]
 struct ProjectGuidance {
     /// Files included as `<agents_md>` blocks, outermost first (may contain one truncated file).
+    /// The user's own file is in front of them, so that an older capy shows it to the model too.
     included: Vec<GuidanceFile>,
+    /// Why the user's own file isn't here as a whole. For `/config`: the model couldn't read the rest anyway
+    #[serde(skip_serializing_if = "Option::is_none")]
+    own_problem: Option<String>,
     /// Display paths of included files whose content was cut to stay within the 32 KiB budget.
     truncated: Vec<String>,
     /// Display paths of root..cwd files that did not fit (or could not be read), outermost first.
@@ -136,6 +146,9 @@ struct ProjectGuidance {
 struct GuidanceFile {
     path: String,
     content: String,
+    /// The user's own, `~/.capy/AGENTS.md`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    own: bool,
 }
 
 /// Limits for nested guidance scanning, parameterized so unit tests can exercise caps cleanly.
@@ -191,11 +204,23 @@ impl SessionPrompt {
 
     /// Capture the session snapshot rooted at `cwd`.
     pub fn capture_in(cwd: PathBuf) -> std::io::Result<Self> {
+        // What a developer has in ~/.capy must not decide how a test ends
+        let home = Home::from_env().filter(|_| !cfg!(test));
+        Self::capture_with(cwd, home.as_ref())
+    }
+
+    fn capture_with(cwd: PathBuf, home: Option<&Home>) -> std::io::Result<Self> {
         let cwd = cwd.canonicalize()?;
+        let own = home.map(Home::instructions_file);
         let bash_version = detect_bash_version();
         let git = detect_git(&cwd);
         let date = detect_date();
-        let guidance = discover_guidance(&cwd, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let guidance = discover_guidance(
+            &cwd,
+            own.as_deref(),
+            MAX_GUIDANCE_BYTES,
+            WalkLimits::default(),
+        );
         Ok(Self {
             instructions: None,
             cwd,
@@ -223,6 +248,25 @@ impl SessionPrompt {
             skills_section: None,
             ..self.clone()
         }
+    }
+
+    /// The files with instructions that the model has, for `/config`
+    pub fn instructions_found(&self) -> String {
+        let ProjectGuidance {
+            included,
+            own_problem,
+            ..
+        } = &self.guidance;
+        // The problem names the user's file already
+        let whole = included
+            .iter()
+            .filter(|file| !file.own || own_problem.is_none());
+        let paths = whole.map(|file| code(&file.path));
+        let found: Vec<String> = own_problem.clone().into_iter().chain(paths).collect();
+        if found.is_empty() {
+            return "none found (`AGENTS.md`)".into();
+        }
+        found.join(", ")
     }
 
     /// Render the full system prompt for the active model.
@@ -298,6 +342,12 @@ impl SessionPrompt {
         }
 
         for file in &self.guidance.included {
+            if file.own {
+                out.push_str(&format!(
+                    "\n\n{OWN_HEADING}\nThey are for every project and count as project guidance. Where the project's \
+                     files, further below, say something else, those win."
+                ));
+            }
             out.push_str("\n\n<agents_md path=\"");
             out.push_str(&file.path);
             out.push_str("\">\n");
@@ -320,8 +370,10 @@ fn format_guidance_summary(guidance: &ProjectGuidance) -> String {
     let has_others = !guidance.omitted.is_empty()
         || !guidance.elsewhere.is_empty()
         || guidance.elsewhere_partial;
-    let mut out = if !guidance.included.is_empty() {
-        let paths: Vec<&str> = guidance.included.iter().map(|f| f.path.as_str()).collect();
+    // The user's own file has a heading that says what it is
+    let projects = guidance.included.iter().filter(|file| !file.own);
+    let paths: Vec<&str> = projects.map(|file| file.path.as_str()).collect();
+    let mut out = if !paths.is_empty() {
         format!("included: {}", paths.join(", "))
     } else if has_others {
         "none included".to_string()
@@ -352,17 +404,27 @@ fn format_guidance_summary(guidance: &ProjectGuidance) -> String {
     out
 }
 
-/// Discover root..cwd project guidance and, inside a git repo, nested guidance paths under `cwd`.
-fn discover_guidance(cwd: &Path, max_bytes: usize, limits: WalkLimits) -> ProjectGuidance {
+/// Discover the user's own instructions, root..cwd project guidance and, inside a git repo, nested guidance paths under
+/// `cwd`.
+fn discover_guidance(
+    cwd: &Path,
+    own: Option<&Path>,
+    max_bytes: usize,
+    limits: WalkLimits,
+) -> ProjectGuidance {
     let git_root = find_git_root(cwd);
     let chain = match &git_root {
         Some(root) => dirs_from_root_to_cwd(root, cwd),
         None => vec![cwd.to_path_buf()],
     };
 
+    // Somebody works in ~/.capy itself, or one file is a link to the other: once is enough
+    let real_own = own.and_then(|own| own.canonicalize().ok());
+    let is_own = |path: &PathBuf| real_own.is_some() && path.canonicalize().ok() == real_own;
     let candidates: Vec<(PathBuf, String)> = chain
         .iter()
         .filter_map(|dir| dir_guidance_file(dir))
+        .filter(|path| !is_own(path))
         .map(|path| {
             let label = display_path(&path, cwd);
             (path, label)
@@ -370,6 +432,9 @@ fn discover_guidance(cwd: &Path, max_bytes: usize, limits: WalkLimits) -> Projec
         .collect();
 
     let mut guidance = load_chain_with_budget(&candidates, max_bytes);
+    if let Some(own) = own.filter(|own| is_regular_file(own)) {
+        add_own(&mut guidance, own, max_bytes);
+    }
 
     if git_root.is_some() {
         let (elsewhere, partial) = scan_nested_guidance(cwd, limits);
@@ -437,6 +502,7 @@ fn load_chain_with_budget(candidates: &[(PathBuf, String)], max_bytes: usize) ->
             included_rev.push(GuidanceFile {
                 path: label.clone(),
                 content,
+                own: false,
             });
             continue;
         }
@@ -457,6 +523,7 @@ fn load_chain_with_budget(candidates: &[(PathBuf, String)], max_bytes: usize) ->
         included_rev.push(GuidanceFile {
             path: label.clone(),
             content: snippet,
+            own: false,
         });
     }
 
@@ -468,9 +535,40 @@ fn load_chain_with_budget(candidates: &[(PathBuf, String)], max_bytes: usize) ->
         included: included_rev,
         truncated: truncated_rev,
         omitted: omitted_rev,
-        elsewhere: Vec::new(),
-        elsewhere_partial: false,
+        ..ProjectGuidance::default()
     }
+}
+
+/// Put the user's own file in front, with what the project's files leave of the budget: those come first here too
+fn add_own(guidance: &mut ProjectGuidance, file: &Path, max_bytes: usize) {
+    let path = shown_path(Some(file));
+    let mut content = match std::fs::read_to_string(file) {
+        Ok(content) => content,
+        Err(e) => {
+            guidance.own_problem = Some(format!("{} can't be read ({e})", code(&path)));
+            return;
+        }
+    };
+    let used: usize = guidance.included.iter().map(|f| f.content.len()).sum();
+    let left = max_bytes.saturating_sub(used);
+    if content.len() > left {
+        let limit = "all these files together may have 32 KiB";
+        let cut = floor_char_boundary(&content, left);
+        let problem = if cut == 0 { "left out" } else { "cut off" };
+        guidance.own_problem = Some(format!("{} ({problem}: {limit})", code(&path)));
+        if cut == 0 {
+            return;
+        }
+        content.truncate(cut);
+        // Nothing about reading on: ~/.capy is closed for the model's tools
+        content.push_str(&format!("\n[cut off here: {limit}]"));
+    }
+    let own = GuidanceFile {
+        path,
+        content,
+        own: true,
+    };
+    guidance.included.insert(0, own);
 }
 
 /// Largest byte index `<= max_bytes` that lies on a UTF-8 character boundary in `s`.
@@ -879,7 +977,7 @@ mod tests {
         tree.write(".git", "gitdir: /somewhere/else\n");
         tree.write("AGENTS.md", "Root rules.\n");
 
-        let g = discover_guidance(&tree.0, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let g = discover_guidance(&tree.0, None, MAX_GUIDANCE_BYTES, WalkLimits::default());
         assert_eq!(g.included.len(), 1);
         assert_eq!(g.included[0].path, "AGENTS.md");
         assert_eq!(g.included[0].content, "Root rules.\n");
@@ -906,7 +1004,7 @@ mod tests {
         tree.write("packages/app/nested_claude/CLAUDE.md", "Nested only C.\n");
 
         let cwd = tree.0.join("packages/app");
-        let g = discover_guidance(&cwd, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let g = discover_guidance(&cwd, None, MAX_GUIDANCE_BYTES, WalkLimits::default());
 
         let paths: Vec<&str> = g.included.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["../../AGENTS.md", "../AGENTS.md", "CLAUDE.md"]);
@@ -938,7 +1036,7 @@ mod tests {
         tree.write("a/b/AGENTS.md", &cwd_text);
 
         let cwd = tree.0.join("a/b");
-        let g = discover_guidance(&cwd, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let g = discover_guidance(&cwd, None, MAX_GUIDANCE_BYTES, WalkLimits::default());
 
         // Innermost (20,000 B) fits in full; remaining = 12,768 B -> mid is truncated on a 3-byte
         // char boundary (12,768 is divisible by 3 -> 4,256 '中' chars); remaining = 0 -> root omitted.
@@ -958,7 +1056,7 @@ mod tests {
         );
 
         // Also test non-divisible char boundary (remaining = 5 bytes into 3-byte UTF-8 chars -> 3 bytes).
-        let tiny = discover_guidance(&cwd, 20_005, WalkLimits::default());
+        let tiny = discover_guidance(&cwd, None, 20_005, WalkLimits::default());
         assert!(
             tiny.included[0]
                 .content
@@ -978,7 +1076,7 @@ mod tests {
         tree.write(".gitignore", "ignored_dir/\n");
         tree.write("ignored_dir/AGENTS.md", "ignored\n");
 
-        let g = discover_guidance(&tree.0, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let g = discover_guidance(&tree.0, None, MAX_GUIDANCE_BYTES, WalkLimits::default());
         assert!(g.included.is_empty());
         assert_eq!(g.elsewhere.len(), 20);
         assert_eq!(g.elsewhere[0], "pkg_00/AGENTS.md");
@@ -996,6 +1094,7 @@ mod tests {
         // Entry-budget cutoff before finding anything must still emit the partial tail.
         let budgeted = discover_guidance(
             &tree.0,
+            None,
             MAX_GUIDANCE_BYTES,
             WalkLimits {
                 max_listed: 20,
@@ -1021,7 +1120,7 @@ mod tests {
 
         let cwd = tree.0.join("work");
         assert!(find_git_root(&cwd).is_none());
-        let g = discover_guidance(&cwd, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let g = discover_guidance(&cwd, None, MAX_GUIDANCE_BYTES, WalkLimits::default());
         assert_eq!(g.included.len(), 1);
         assert_eq!(g.included[0].path, "CLAUDE.md");
         assert!(g.elsewhere.is_empty());
@@ -1030,7 +1129,7 @@ mod tests {
 
         // And when cwd itself has no guidance file and is not in a git repo: "none found".
         let empty = TempTree::new("no-git-empty");
-        let g_empty = discover_guidance(&empty.0, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let g_empty = discover_guidance(&empty.0, None, MAX_GUIDANCE_BYTES, WalkLimits::default());
         assert_eq!(format_guidance_summary(&g_empty), "none found");
     }
 
@@ -1045,7 +1144,7 @@ mod tests {
         let original = fs::metadata(&file).unwrap().permissions();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
         let restricted = fs::read_to_string(&file).is_err();
-        let g = discover_guidance(&tree.0, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let g = discover_guidance(&tree.0, None, MAX_GUIDANCE_BYTES, WalkLimits::default());
         fs::set_permissions(&file, original).unwrap();
         if restricted {
             assert!(g.included.is_empty());
@@ -1055,6 +1154,81 @@ mod tests {
                 "none included; omitted (over 32 KiB): AGENTS.md"
             );
         }
+    }
+
+    #[test]
+    fn the_users_own_instructions_come_before_the_projects() {
+        let tree = TempTree::new("own");
+        tree.write("work/AGENTS.md", "Use tabs.\n");
+        tree.write("capy/AGENTS.md", "Use spaces.\n");
+        let home = Home::new(tree.0.join("capy"));
+        let capture = |home| SessionPrompt::capture_with(tree.0.join("work"), home).unwrap();
+        let model = llm::find(llm::DEFAULT_MODEL).unwrap();
+
+        let snap = capture(Some(&home));
+        let rendered = snap.render_session_part(model);
+        let own = shown_path(Some(&home.instructions_file()));
+        let places = [
+            OWN_HEADING.to_string(),
+            format!("<agents_md path=\"{own}\">\nUse spaces.\n</agents_md>"),
+            "<agents_md path=\"AGENTS.md\">\nUse tabs.\n</agents_md>".into(),
+        ];
+        let places = places.map(|text| rendered.find(&text).expect(&text));
+        assert!(places.is_sorted(), "{rendered}");
+        // The model can't open it, so it isn't among the files to read
+        assert!(rendered.contains("- Project guidance: included: AGENTS.md\n"));
+        assert_eq!(snap.instructions_found(), format!("`{own}`, `AGENTS.md`"));
+
+        // Without it nothing is different from before, in the journal either
+        let without = capture(None);
+        assert!(!without.render_session_part(model).contains(OWN_HEADING));
+        assert_eq!(without.instructions_found(), "`AGENTS.md`");
+        assert!(!serde_json::to_string(&without).unwrap().contains("\"own"));
+        // CLAUDE.md there is Claude Code's idea of a project, not of capy's folder
+        fs::rename(home.instructions_file(), home.root().join("CLAUDE.md")).unwrap();
+        assert_eq!(capture(Some(&home)).guidance, without.guidance);
+
+        let json = serde_json::to_string(&snap).unwrap();
+        assert_eq!(serde_json::from_str::<SessionPrompt>(&json).unwrap(), snap);
+    }
+
+    #[test]
+    fn the_users_own_instructions_get_what_the_projects_leave_of_the_budget() {
+        let tree = TempTree::new("own-budget");
+        tree.write("work/AGENTS.md", &"p".repeat(100));
+        tree.write("own.md", &"中".repeat(20));
+        let discover = |max| {
+            let own = tree.0.join("own.md");
+            let limits = WalkLimits::default();
+            discover_guidance(&tree.0.join("work"), Some(&own), max, limits)
+        };
+        assert_eq!(discover(160).own_problem, None);
+        let cut = discover(105);
+        assert!(cut.included[0].content.starts_with("中\n[cut off here: "));
+        assert!(cut.own_problem.unwrap().contains("cut off"));
+        let snap = SessionPrompt {
+            guidance: discover(105),
+            ..sample_snapshot("linux", None)
+        };
+        let found = snap.instructions_found();
+        assert_eq!(found.matches("own.md").count(), 1, "{found}");
+        assert!(found.ends_with("32 KiB), `AGENTS.md`"), "{found}");
+        let full = discover(100);
+        assert_eq!(full.included.len(), 1);
+        assert!(!full.included[0].own);
+        assert!(full.own_problem.unwrap().contains("left out"));
+        // Nothing about it for the model, which couldn't do anything
+        assert!(full.omitted.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_the_users_and_the_projects_is_there_once() {
+        let tree = TempTree::new("own-same");
+        tree.write("AGENTS.md", "Once.\n");
+        let own = tree.0.join("AGENTS.md");
+        let guidance = discover_guidance(&tree.0, Some(&own), 1000, WalkLimits::default());
+        assert_eq!(guidance.included.len(), 1);
+        assert!(guidance.included[0].own);
     }
 
     #[test]
@@ -1068,7 +1242,7 @@ mod tests {
         tree.write("crates/sibling/AGENTS.md", "Outside the workspace.\n");
 
         let cwd = tree.0.join("crates/app");
-        let guidance = discover_guidance(&cwd, MAX_GUIDANCE_BYTES, WalkLimits::default());
+        let guidance = discover_guidance(&cwd, None, MAX_GUIDANCE_BYTES, WalkLimits::default());
         let snap = SessionPrompt {
             instructions: None,
             cwd: cwd.clone(),
@@ -1130,13 +1304,19 @@ mod tests {
         snap.guidance.included.push(GuidanceFile {
             path: "AGENTS.md".into(),
             content: "Always whistle.".into(),
+            own: false,
+        });
+        snap.guidance.included.push(GuidanceFile {
+            path: "~/.capy/AGENTS.md".into(),
+            content: "Never hum.".into(),
+            own: true,
         });
         snap.set_skills_section(Some("# Skills\nsome".into()));
         let model = llm::find(llm::DEFAULT_MODEL).unwrap();
         let agent = snap.for_agent("You look.");
         let rendered = agent.render(model);
         assert!(rendered.starts_with("You look.\n"));
-        for gone in ["You are capy, a coding agent", "whistle", "# Skills"] {
+        for gone in ["You are capy, a coding agent", "whistle", "hum", "# Skills"] {
             assert!(snap.render(model).contains(gone), "{gone}");
             assert!(!rendered.contains(gone), "{gone}");
         }

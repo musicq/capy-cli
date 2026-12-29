@@ -76,6 +76,11 @@ impl Home {
         self.root.join("config.toml")
     }
 
+    /// What the user wants from capy in every project (prompt.rs)
+    pub fn instructions_file(&self) -> PathBuf {
+        self.root.join("AGENTS.md")
+    }
+
     pub fn history_file(&self) -> PathBuf {
         self.root.join("history.jsonl")
     }

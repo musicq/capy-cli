@@ -2165,7 +2165,9 @@ impl Session {
             }),
             Command::InfoGet { topic } => Ok(Response::Info {
                 markdown: match topic {
-                    Topic::Config => self.registry.describe(),
+                    Topic::Config => self
+                        .registry
+                        .describe_with(self.prompt.instructions_found()),
                     Topic::Skills => self.skills.describe(crate::ui::is_builtin_command),
                     Topic::Mcp => crate::mcp::status(),
                 },

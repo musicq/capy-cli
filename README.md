@@ -64,6 +64,9 @@ remembers your choice. `/config` shows which keys it found.
 [CONFIG.md](CONFIG.md) covers other key sources, custom models, MCP servers
 and skills.
 
+Capy follows the `AGENTS.md` (or `CLAUDE.md`) of your project. What you want in
+every project goes into `~/.capy/AGENTS.md`.
+
 Capy keeps its files in `~/.capy`. Set `CAPY_HOME` to use another directory.
 
 ## Usage
@@ -216,7 +219,7 @@ anything that would ask for approval unless you pass `--allow-risky`.
 
 ## Documentation
 
-- [CONFIG.md](CONFIG.md): models, keys, skills, MCP servers, threads, updates
+- [CONFIG.md](CONFIG.md): models, keys, your own instructions, skills, MCP servers, threads, updates
 - [SANDBOX.md](SANDBOX.md): what commands can reach, opening more, and the limits
 - [HEADLESS.md](HEADLESS.md): `capy -p`, output formats and exit codes
 - [docs/testing.md](docs/testing.md): running and writing tests

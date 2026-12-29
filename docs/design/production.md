@@ -331,7 +331,9 @@ did. Only between turns. No request is made.
 
 ## 11. Your own instructions, completions, a report
 
-- `~/.capy/AGENTS.md` comes before the project's files, for what you want everywhere. Those of the project win.
+- `~/.capy/AGENTS.md` comes before the project's files, for what you want everywhere. Those of the project win. It is
+  read when they are and has a share of the same 32 KiB, the last one: what a repository says about itself matters more
+  there. `/config` names all the files that the thread has. The start screen doesn't: it names none today.
 - `capy completions bash|zsh|fish` prints the script for the shell.
 - `capy doctor` checks what capy needs and prints it, ready for a bug report: version, system, terminal, home folder and
   its rights, config and its mistakes, for each provider whether there is a key and from where, the sandbox, git, MCP

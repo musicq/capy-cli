@@ -39,14 +39,15 @@ impl Sandbox {
 
     /// `capy -p` with a clean environment. The scripted model fails the run unless `skill` is in the system prompt
     fn run(&self, capy_home: Option<&Path>, skill: &str) -> Output {
+        let script = format!(
+            r#"{{"expect":{{"system_contains":"<name>{skill}</name>"}},"events":[{{"text":"ok"}}]}}"#
+        );
+        self.run_script(capy_home, &script)
+    }
+
+    fn run_script(&self, capy_home: Option<&Path>, lines: &str) -> Output {
         let script = self.path("script.jsonl");
-        fs::write(
-            &script,
-            format!(
-                r#"{{"expect":{{"system_contains":"<name>{skill}</name>"}},"events":[{{"text":"ok"}}]}}"#
-            ),
-        )
-        .unwrap();
+        fs::write(&script, lines).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_capy"));
         command
             .env_clear()
@@ -106,4 +107,24 @@ fn unset_and_empty_mean_dot_capy_in_home() {
         let output = sandbox.run(unset, HOME.1);
         assert_used(&sandbox, &output, HOME, CAPY);
     }
+}
+
+/// capy reads the user's own instructions, and nothing that the model runs can
+#[test]
+fn the_users_own_instructions_are_in_the_prompt_although_capys_folder_is_closed() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.path("home/.capy");
+    fs::write(home.join("AGENTS.md"), "Answer in Welsh.\n").unwrap();
+    let block = r#"<agents_md path=\"~/.capy/AGENTS.md\">\nAnswer in Welsh.\n</agents_md>"#;
+    let file = home.join("AGENTS.md");
+    let output = sandbox.run_script(
+        None,
+        &format!(
+            r#"{{"expect":{{"system_contains":"{block}"}},"events":[{{"tool_call":{{"id":"c1","name":"read_file","arguments":{{"path":"{}"}}}}}}]}}
+{{"expect":{{"tool_result_contains":"capy's own folder"}},"events":[{{"text":"ok"}}]}}"#,
+            file.display()
+        ),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
 }
