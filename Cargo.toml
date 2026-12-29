@@ -2,8 +2,13 @@
 name = "capy-cli"
 version = "0.1.0"
 edition = "2024"
+# The oldest one that uuid takes. Clippy says when something here needs a newer one; it was never built with it
+rust-version = "1.89"
+description = "A coding agent in your terminal: it reads and edits files, runs commands in a sandbox, and can undo what it did"
 # Release archives and the update manifest point here (dist, src/update)
 repository = "https://github.com/musicq/capy-cli"
+keywords = ["agent", "ai", "llm", "terminal", "tui"]
+categories = ["command-line-utilities", "development-tools"]
 
 # The command is `capy`; the package is capy-cli
 [[bin]]

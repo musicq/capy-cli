@@ -19,7 +19,7 @@ files, runs commands and reports back.
 ## Install
 
 For macOS and Linux. There is no release yet, so you build it, with a recent
-stable [Rust](https://rustup.rs) and a C compiler (on macOS
+stable [Rust](https://rustup.rs) (1.89 or later) and a C compiler (on macOS
 `xcode-select --install` brings one):
 
 ```sh
