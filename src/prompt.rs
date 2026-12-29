@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -747,13 +747,21 @@ fn parse_git_rev_parse(stdout: &str) -> Option<(String, String)> {
     Some((root.to_string(), branch.to_string()))
 }
 
+/// Today where the user is, as `date +%F` writes it. std knows only UTC, and starting `date` takes 3 ms
 fn detect_date() -> Option<String> {
-    let output = start::output(Command::new("date").arg("+%F")).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let date = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!date.is_empty()).then_some(date)
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now = nix::libc::time_t::try_from(now.as_secs()).ok()?;
+    // SAFETY: a C struct of numbers and a pointer that may be null, and the call only fills it in. It is the variant for
+    // programs with threads
+    let day = unsafe {
+        let mut day: nix::libc::tm = std::mem::zeroed();
+        if nix::libc::localtime_r(&now, &mut day).is_null() {
+            return None;
+        }
+        day
+    };
+    let (year, month) = (day.tm_year + 1900, day.tm_mon + 1);
+    Some(format!("{year:04}-{month:02}-{:02}", day.tm_mday))
 }
 
 #[cfg(test)]
@@ -1220,6 +1228,17 @@ mod tests {
         let guidance = discover_guidance(&tree.0, Some(&own), 1000, WalkLimits::default());
         assert_eq!(guidance.included.len(), 1);
         assert!(guidance.included[0].own);
+    }
+
+    #[test]
+    fn the_date_is_the_one_that_date_prints() {
+        let printed = || {
+            let output = start::output(Command::new("date").arg("+%F")).unwrap();
+            Some(String::from_utf8(output.stdout).unwrap().trim().to_string())
+        };
+        // Midnight may come in between
+        let (before, ours, after) = (printed(), detect_date(), printed());
+        assert!(ours == before || ours == after, "{ours:?}, not {after:?}");
     }
 
     #[test]
