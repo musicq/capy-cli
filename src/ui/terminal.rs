@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures_core::Stream;
 use ratatui::crossterm::event::{Event, EventStream};
 use tokio::signal::unix::Signal;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use super::crash;
@@ -24,8 +24,8 @@ const STUCK: Duration = Duration::from_secs(1);
 /// Why the loop woke up
 pub enum Next {
     Terminal(io::Result<Event>),
-    /// The client has something new
-    Session,
+    /// The client has something new, or something else that works for the App
+    News,
     Timeout,
     /// Another thread has panicked
     Panic,
@@ -63,17 +63,20 @@ impl TerminalEvents {
         }
     }
 
-    /// Wait for whatever comes first. News from the session only counts from `session_from` on; `timeout` None waits
-    /// without end
+    /// Wait for whatever comes first. News, of the session or told to the other one, only counts from `news_from` on;
+    /// `timeout` None waits without end
     pub async fn next(
         &mut self,
-        client: &Client,
-        session_from: Instant,
+        (client, others): (&Client, &Notify),
+        news_from: Instant,
         timeout: Option<Duration>,
     ) -> Next {
-        let session = async {
-            tokio::time::sleep_until(session_from.into()).await;
-            client.changed().await;
+        let news = async {
+            tokio::time::sleep_until(news_from.into()).await;
+            tokio::select! {
+                () = client.changed() => {}
+                () = others.notified() => {}
+            }
         };
         let time = async {
             match timeout {
@@ -88,7 +91,7 @@ impl TerminalEvents {
             // Then the user
             event = self.events.recv() => event.map_or(Next::Closed, Next::Terminal),
             () = crash::wait() => Next::Panic,
-            () = session => Next::Session,
+            () = news => Next::News,
             () = time => Next::Timeout,
         }
     }

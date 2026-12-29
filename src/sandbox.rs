@@ -517,12 +517,7 @@ impl Sandbox {
         if text.is_empty() {
             return Err("nothing was named".into());
         }
-        // Also what changes the direction of the text around it on the screen
-        let odd = |c: char| {
-            c.is_control()
-                || matches!(c, '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        };
-        if text.contains(odd) {
+        if text.contains(is_odd) {
             return Err("that isn't a path".into());
         }
         let home = self.home();
@@ -850,6 +845,12 @@ impl What {
             Self::Variable(name) => format!("${name}"),
         }
     }
+}
+
+/// Characters that no path on the screen may have: they break its line, or turn the text around them
+pub fn is_odd(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 pub fn tilde(path: &Path, home: Option<&Path>) -> String {

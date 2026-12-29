@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
-use super::{Filter, List, Modal, PageAction, Place, RowStyle, find};
+use super::{Filter, List, Modal, PageAction, Place, RowStyle, Title, find};
 use crate::thread::ThreadId;
 use crate::ui::theme::MODEL_LABEL;
 
@@ -419,7 +419,7 @@ impl Picker {
             cursor: usize::MAX,
         };
         let error = self.error.as_deref();
-        let Some(modal) = Modal::open(place, Some(self.title()), filter, error, buf) else {
+        let Some(modal) = Modal::open(place, Title::Page(self.title()), filter, error, buf) else {
             self.hide();
             return None;
         };

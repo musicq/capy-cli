@@ -271,7 +271,18 @@ So are the characters that turn the direction of writing around.
 
 **`@`** at the start or after a blank lists the project's files that git doesn't ignore, with the filter and keys of the
 command list. Tab or Enter puts the path in; one with blanks is in quotes. The model gets what is typed: it reads the
-file itself if it needs it. Files are found in the background when the first `@` is typed, 50,000 at most.
+file itself if it needs it. Files are found in the background when an `@` is typed, 50,000 at most.
+
+- Only typing opens the list. The arrow keys can go through a message with an `@` in it, and Enter sends a pasted one.
+- The message stays on the screen below the list: what is typed after the `@` is a part of it, not only a filter.
+- A name that begins with what is typed comes first, then a word in the name, the rest of the name, and the same for the
+  folder; then paths that have all the letters in this order. Shorter ones first. With nothing typed: what capy read or
+  changed last in this thread, then the top of the project. With 50,000 files a key takes at most 3 ms.
+- In the home folder, or one above it, only the files directly in it: the rest is no project, and macOS would ask whether
+  capy may look into the user's pictures.
+- A picture is attached, as a pasted one is.
+- *Rejected: a sentence about `@path` in the system prompt.* The path is in the message as it is. The sentence would cost
+  each running thread its cache once.
 
 **Ctrl+G** opens the message in `$VISUAL`, `$EDITOR` or `vi`. The terminal is given back meanwhile (section 3), and what
 was saved is in the box afterwards. An editor that fails changes nothing.

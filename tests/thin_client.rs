@@ -32,6 +32,8 @@ mod first_message;
 mod first_start;
 #[path = "thin_client/given_back.rs"]
 mod given_back;
+#[path = "thin_client/input_box.rs"]
+mod input_box;
 
 /// Far more than anything here takes, also on a busy machine
 const SOON: Duration = Duration::from_secs(60);

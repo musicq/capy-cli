@@ -70,6 +70,26 @@ pub struct Submission {
     pub images: Vec<Attachment>,
 }
 
+/// The word that the cursor is in, when it begins with "@": what the list of files goes by. Columns are in characters
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtWord {
+    pub row: usize,
+    /// The column of the "@", and the one after the word
+    pub start: usize,
+    pub end: usize,
+    /// What is typed after the "@"
+    pub text: String,
+    /// Which of its characters the cursor is before
+    pub cursor: usize,
+}
+
+impl AtWord {
+    /// Where it begins: which word it is, however it goes on
+    pub fn at(&self) -> (usize, usize) {
+        (self.row, self.start)
+    }
+}
+
 /// What is in the input box, for another process to put back (ui/restart.rs): the text with its [image N]
 /// placeholders, and the images they stand for
 #[derive(Clone, Debug, Default)]
@@ -490,6 +510,55 @@ impl InputBox {
             .as_ref()
             .is_some_and(|b| b.text == lines.join("\n"));
         (row == 0 && !browsing).then(|| lines[0].as_str())
+    }
+
+    /// The word with the cursor in it, if it begins with "@" at the start of a line or after a blank. After `@"` blanks
+    /// belong to it, up to the next quote
+    pub fn at_word(&self) -> Option<AtWord> {
+        let DataCursor(row, col) = self.textarea.cursor();
+        let line: Vec<char> = self.textarea.lines()[row].chars().collect();
+        let begins = |at: &usize| line[*at] == '@' && (*at == 0 || line[*at - 1].is_whitespace());
+        // The nearest one before the cursor
+        let start = (0..col.min(line.len())).rev().find(begins)?;
+        let quoted = line.get(start + 1) == Some(&'"') && col > start + 1;
+        let first = start + 1 + usize::from(quoted);
+        let ends = |c: &char| match quoted {
+            true => *c == '"',
+            false => c.is_whitespace(),
+        };
+        let found = line[first..].iter().position(ends).map(|len| first + len);
+        let (last, end) = match (found, quoted) {
+            (Some(quote), true) => (quote, quote + 1),
+            // Nobody knows how much of the line belongs to it
+            (None, true) => (col, col),
+            (found, false) => (found.unwrap_or(line.len()), found.unwrap_or(line.len())),
+        };
+        (col <= last).then(|| AtWord {
+            row,
+            start,
+            end,
+            text: line[first..last].iter().collect(),
+            cursor: col - first,
+        })
+    }
+
+    /// Take the word out, with the cursor in its place
+    pub fn take_word(&mut self, word: &AtWord) {
+        let column = |at: usize| u16::try_from(at).unwrap_or(u16::MAX);
+        let start = CursorMove::Jump(column(word.row), column(word.start));
+        self.textarea.move_cursor(start);
+        self.textarea.delete_str(word.end - word.start);
+    }
+
+    /// Put this in at the cursor, with a blank after it
+    pub fn insert_word(&mut self, text: &str) {
+        let DataCursor(row, col) = self.textarea.cursor();
+        let next = self.textarea.lines()[row].chars().nth(col);
+        self.textarea.insert_str(text);
+        match next.is_some_and(char::is_whitespace) {
+            true => self.textarea.move_cursor(CursorMove::Forward),
+            false => self.textarea.insert_char(' '),
+        }
     }
 
     /// The cursor's column in its line, in characters
@@ -1129,5 +1198,51 @@ mod tests {
             input.handle_key(KeyEvent::new(KeyCode::Char(name), KeyModifiers::CONTROL));
             assert_eq!(text(&input), "some words");
         }
+    }
+
+    #[test]
+    fn a_word_with_an_at_begins_after_a_blank_and_ends_at_one() {
+        // The cursor is at the "|"
+        let word = |text: &str| {
+            let mut input = InputBox::default();
+            let (before, after) = text.split_once('|').unwrap();
+            input.paste(&format!("{before}{after}"));
+            let row = before.matches('\n').count() as u16;
+            let column = before.rsplit('\n').next().unwrap().chars().count() as u16;
+            input.textarea.move_cursor(CursorMove::Jump(row, column));
+            let word = input.at_word();
+            word.map(|word| (word.at(), word.text, word.cursor))
+        };
+        let is = |row, start, text: &str, cursor| Some(((row, start), text.to_string(), cursor));
+        assert_eq!(word("@|"), is(0, 0, "", 0));
+        assert_eq!(word("look at @src/u|"), is(0, 8, "src/u", 5));
+        assert_eq!(word("a\n看 @s|rc and"), is(1, 2, "src", 1));
+        assert_eq!(word("@\"my f| and"), is(0, 0, "my f", 4));
+        assert_eq!(word("@\"my f|ile\" and"), is(0, 0, "my file", 4));
+        for other in [
+            "kui@host|",
+            "|@src",
+            "@src |",
+            "(@src|",
+            "@\"my file\" |",
+            "a|",
+        ] {
+            assert_eq!(word(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_word_gives_way_to_what_was_chosen() {
+        let mut input = InputBox::default();
+        input.paste("see @sr and go");
+        input.textarea.move_cursor(CursorMove::Jump(0, 6));
+        let word = input.at_word().unwrap();
+        input.take_word(&word);
+        input.insert_word("@src/ui.rs");
+        assert_eq!(text(&input), "see @src/ui.rs and go");
+        assert_eq!(cursor(&input), (0, 15));
+        input.textarea.move_cursor(CursorMove::End);
+        input.insert_word("@a");
+        assert_eq!(text(&input), "see @src/ui.rs and go@a ");
     }
 }

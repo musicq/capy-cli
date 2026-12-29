@@ -150,6 +150,17 @@ impl Place {
     }
 }
 
+/// What the title says
+#[derive(Clone, Copy)]
+pub enum Title<'a> {
+    /// The command list
+    Commands,
+    /// One of its pages
+    Page(&'a str),
+    /// A list that has nothing to do with commands
+    Own(&'a str),
+}
+
 /// What the filter line shows
 pub struct Filter<'a> {
     pub text: &'a str,
@@ -169,18 +180,17 @@ pub struct Modal {
 }
 
 impl Modal {
-    /// Draw the empty box over everything already in `buf`, which is dimmed. `page` is the page's name, None for the
-    /// command list. An error goes to the bottom, over as many rows as it needs: the body gives them up, the box stays
+    /// Draw the empty box over everything already in `buf`, which is dimmed. An error goes to the bottom, over as many rows as it needs: the body gives them up, the box stays
     /// as it is. None if there's no room, and then nothing is drawn
     pub fn open(
         place: Place,
-        page: Option<&str>,
+        title: Title,
         filter: Filter,
         error: Option<&str>,
         buf: &mut Buffer,
     ) -> Option<Self> {
         let (area, has_note) = place.shape()?;
-        let mut modal = Self::frame(area, place.screen, page, buf);
+        let mut modal = Self::frame(area, place.screen, title, buf);
         let inner = modal.body;
         let room = usize::from(inner.width).saturating_sub(PROMPT.width());
         let (shown, column) = scrolled(filter.text, filter.cursor, room);
@@ -201,7 +211,7 @@ impl Modal {
     /// The same for a page of text with so many rows: larger if they need it, and without a filter line
     pub fn open_text(place: Place, page: &str, rows: u16, buf: &mut Buffer) -> Option<Self> {
         let (area, has_note) = place.text_shape(rows)?;
-        let mut modal = Self::frame(area, place.screen, Some(page), buf);
+        let mut modal = Self::frame(area, place.screen, Title::Page(page), buf);
         if has_note {
             modal.keep_note();
         }
@@ -209,12 +219,12 @@ impl Modal {
     }
 
     /// The frame and title, over the dimmed screen
-    fn frame(area: Rect, screen: Rect, page: Option<&str>, buf: &mut Buffer) -> Self {
+    fn frame(area: Rect, screen: Rect, heading: Title, buf: &mut Buffer) -> Self {
         let quiet = Style::new().fg(MODEL_LABEL);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(quiet)
-            .title(title(page, area.width))
+            .title(title(heading, area.width))
             .padding(Padding::horizontal(1));
         let inner = block.inner(area);
 
@@ -298,13 +308,14 @@ impl Modal {
 
 /// "Command Palette", or "Command Palette › Model" with the page's name standing out. A page of a page ("Tasks › Task
 /// 1") has the way to it in the quiet part. Only the page's name when the box is too narrow for all of it
-fn title(page: Option<&str>, width: u16) -> Line<'static> {
+fn title(title: Title, width: u16) -> Line<'static> {
     let quiet = Style::new().fg(MODEL_LABEL);
     let name = Style::new().fg(ACCENT).bold();
     let mut spans = vec![Span::styled("─ ", quiet)];
-    match page {
-        None => spans.push(Span::styled(TITLE, name)),
-        Some(page) => {
+    match title {
+        Title::Commands => spans.push(Span::styled(TITLE, name)),
+        Title::Own(own) => spans.push(Span::styled(own.to_string(), name)),
+        Title::Page(page) => {
             let (way, page) = match page.rsplit_once(" › ") {
                 Some((way, page)) => (format!("{way} › "), page),
                 None => (String::new(), page),
@@ -370,6 +381,11 @@ impl RowStyle {
         self.on_bar(Style::new().fg(MODEL_LABEL))
     }
 
+    /// The same for a part of it that matches the filter
+    pub fn matched(self, style: Style) -> Style {
+        self.on_bar(style.fg(ACCENT)).underlined()
+    }
+
     /// `text` cut to `width` cells, with the part that matches the filter (`hit`, in bytes) underlined and in the
     /// accent colour
     pub fn text(
@@ -387,7 +403,7 @@ impl RowStyle {
         };
         let end = hit.end.min(kept);
         let start = hit.start.min(end);
-        let matched = self.on_bar(style.fg(ACCENT)).underlined();
+        let matched = self.matched(style);
         [
             (&shown[..start], style),
             (&shown[start..end], matched),
@@ -558,41 +574,41 @@ pub mod tests {
             .collect()
     }
 
-    fn open(place: Place, page: Option<&str>, error: Option<&str>) -> (Modal, Vec<String>) {
+    fn open(place: Place, title: Title, error: Option<&str>) -> (Modal, Vec<String>) {
         let mut buf = Buffer::empty(place.screen);
         let filter = Filter {
             text: "",
             cursor: 0,
         };
-        let modal = Modal::open(place, page, filter, error, &mut buf).unwrap();
+        let modal = Modal::open(place, title, filter, error, &mut buf).unwrap();
         modal.note("the note", &mut buf);
         (modal, text(&buf))
     }
 
     #[test]
     fn the_title_names_the_page_and_gives_up_the_rest_when_narrow() {
-        let (list, rows) = open(PLACE, None, None);
+        let (list, rows) = open(PLACE, Title::Commands, None);
         assert!(rows[0].starts_with("  ╭─ Command Palette ─"), "{rows:#?}");
-        let (page, rows) = open(PLACE, Some("Model"), None);
+        let (page, rows) = open(PLACE, Title::Page("Model"), None);
         assert!(
             rows[0].starts_with("  ╭─ Command Palette › Model ─"),
             "{rows:#?}"
         );
         assert_eq!((page.area, page.body), (list.area, list.body));
-        let (_, rows) = open(place(20, 24), Some("Model"), None);
+        let (_, rows) = open(place(20, 24), Title::Page("Model"), None);
         assert!(rows.iter().any(|r| r.contains("╭─ Model ─")), "{rows:#?}");
     }
 
     #[test]
     fn an_error_takes_the_rows_it_needs_and_the_box_keeps_its_size() {
-        let (plain, rows) = open(PLACE, None, None);
+        let (plain, rows) = open(PLACE, Title::Commands, None);
         assert!(rows[16].starts_with("  │  the note "), "{rows:#?}");
-        let (modal, rows) = open(PLACE, None, Some("it failed"));
+        let (modal, rows) = open(PLACE, Title::Commands, Some("it failed"));
         assert!(rows[16].starts_with("  │  ✗ it failed "), "{rows:#?}");
         assert_eq!((modal.area, modal.body), (plain.area, plain.body));
         // Long: every word is there, and the list is shorter
         let long = "a long reason ".repeat(20);
-        let (modal, rows) = open(PLACE, None, Some(&long));
+        let (modal, rows) = open(PLACE, Title::Commands, Some(&long));
         assert_eq!(modal.area, plain.area);
         assert!(modal.body.height < plain.body.height);
         let shown: String = rows.concat();
@@ -600,7 +616,7 @@ pub mod tests {
         // Any size draws it without panicking, and leaves the list a row
         for width in MIN_WIDTH..90 {
             for height in MIN_HEIGHT..30 {
-                let (modal, rows) = open(place(width, height), Some("Model"), Some(&long));
+                let (modal, rows) = open(place(width, height), Title::Page("Model"), Some(&long));
                 assert!(modal.body.height > 0);
                 assert!(rows.iter().any(|r| r.contains('✗')), "{width}x{height}");
             }

@@ -14,7 +14,7 @@ use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
 use super::commands::Item;
-use super::palette::{Filter, List, Modal, Place, RowStyle};
+use super::palette::{Filter, List, Modal, Place, RowStyle, Title};
 
 /// Cells for the right-aligned category, and the gap between it and the name
 const CATEGORY_WIDTH: usize = 9;
@@ -141,7 +141,7 @@ impl CommandPopup {
             text: self.line.strip_prefix('/').unwrap_or(&self.line),
             cursor: cursor.saturating_sub(1),
         };
-        let modal = Modal::open(place, None, filter, self.error.as_deref(), buf)?;
+        let modal = Modal::open(place, Title::Commands, filter, self.error.as_deref(), buf)?;
         self.area = modal.area;
         let category = modal.body.width >= MIN_CATEGORY_WIDTH;
         for entry in self.list.show(modal.body) {

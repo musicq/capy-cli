@@ -87,6 +87,12 @@ When you quit, capy prints the command that opens the thread again. Quitting
 during a reply leaves the thread running, and the same command goes back to it.
 In the TUI, type `/` to see the commands and your skills.
 
+Type `@` to name a file: a list of the project's files opens and gets shorter
+while you type, letters may be left out (`@srcui` finds `src/ui.rs`), and Enter
+or Tab puts the path into your message. The list has what git doesn't ignore, up
+to 50,000 files. capy reads the file itself when it needs it. A PNG or JPEG is
+attached to the message instead.
+
 You can go on typing while capy works: Enter sends the message into the running
 reply (a command that is running moves to the background), Tab keeps it for
 afterwards, and Esc stops the reply. `/tasks` lists the commands and sub-agents

@@ -5,6 +5,8 @@ mod clipboard;
 mod command_popup;
 mod commands;
 mod crash;
+mod file_popup;
+mod files;
 mod goodbye;
 mod header;
 mod highlight;
@@ -33,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -45,6 +47,7 @@ use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdat
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
+use tokio::sync::Notify;
 use unicode_width::UnicodeWidthStr;
 
 use crate::attachment::{self, Attachment};
@@ -71,6 +74,7 @@ use attention::{Attention, Channel, How, Now};
 use clipboard::Clipboard;
 use command_popup::CommandPopup;
 use commands::Item;
+use file_popup::FilePopup;
 use goodbye::{Continue, Goodbye};
 pub(crate) use header::tilde;
 use header::{Header, Splash};
@@ -530,6 +534,10 @@ struct App {
     page: Option<OpenPage>,
     /// The slash-command palette over the message area. Its rows follow the input box's text; this keeps the selection
     command_popup: CommandPopup,
+    /// The list of files that `@` opens
+    file_popup: FilePopup,
+    /// Something that works for this App, beside the session, has news: the loop looks after it then
+    news: Arc<Notify>,
     /// Token totals accumulated this session from its usage events, one entry per model in order of first use
     usage: Vec<(UsageModel, Usage)>,
     /// The usage meter on the input box's top border: click to toggle tokens/cost, hover for the breakdown
@@ -896,6 +904,8 @@ impl App {
             model_label: ModelLabel::default(),
             page: None,
             command_popup: CommandPopup::default(),
+            file_popup: FilePopup::default(),
+            news: Arc::default(),
             usage: Vec::new(),
             usage_meter: UsageMeter::default(),
             runtime,
@@ -1007,6 +1017,7 @@ impl App {
         self.turn = TurnView::default();
         self.undo = UndoView::default();
         self.page = None;
+        self.file_popup.forget();
         self.thread_is(snapshot.thread_id.map(|id| (id, true)));
         self.replayed_until = snapshot.last_seq;
         self.skills = snapshot.skills;
@@ -1220,6 +1231,9 @@ impl App {
             if self.receive_updates() {
                 redraw = true;
             }
+            if self.file_popup.receive() {
+                redraw = true;
+            }
             // A new splash frame is due, or the model changed: the header changed, draw it.
             // Waking on a timeout for a splash frame comes back here, so the frame is picked up before drawing
             if self.update_header() {
@@ -1231,9 +1245,9 @@ impl App {
                 drawn = Instant::now();
             }
 
-            let next =
-                self.runtime
-                    .block_on(events.next(&self.client, drawn + FRAME, self.next_wakeup()));
+            let news = (&self.client, &*self.news);
+            let next = events.next(news, drawn + FRAME, self.next_wakeup());
+            let next = self.runtime.block_on(next);
             redraw = match next {
                 Next::Terminal(event) => {
                     match event? {
@@ -1251,7 +1265,7 @@ impl App {
                     true
                 }
                 // The next round takes it in, and draws if there is anything to see
-                Next::Session => false,
+                Next::News => false,
                 Next::Stop => {
                     self.suspend = true;
                     false
@@ -1384,6 +1398,8 @@ impl App {
             // While the command popup is open it takes ↑↓, Ctrl+P/N, Tab, Enter and Esc, ahead of the history and of
             // Esc's cancel; everything else, typing included, still goes to the input box
             _ if self.popup_key(key) => {}
+            // The list of files takes the same keys
+            _ if self.files_key(key) => {}
             // Ctrl+V pastes an image. ⌘V, handled by the terminal itself, only sends the clipboard's text;
             // when the clipboard holds an image the terminal sends nothing, so we ask the system clipboard ourselves
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1425,6 +1441,7 @@ impl App {
                 };
                 if matches!(key.code, KeyCode::Char(_)) {
                     self.typed = Some(Instant::now());
+                    self.typed_in_box();
                 }
                 if let Some(submission) = submission {
                     self.submit(submission, WaitMode::Steer);
@@ -1555,6 +1572,56 @@ impl App {
             _ => return self.command_popup.handle_key(key),
         }
         true
+    }
+
+    /// A character went into the input box: maybe into a word that begins with "@"
+    fn typed_in_box(&mut self) {
+        if !self.filtering() {
+            let word = self.input.at_word();
+            let root = &self.client.snapshot.workspace_root;
+            self.file_popup.typed(word.as_ref(), root, &self.news);
+        }
+    }
+
+    /// Bring the list of files up to date with the input box. Returns whether it's open. What is in front of the input
+    /// box hides it, and it is back afterwards
+    fn sync_files(&mut self) -> bool {
+        if self.is_asking() || self.page.is_some() || self.quitting.is_some() || self.filtering() {
+            self.file_popup.hide();
+            return false;
+        }
+        self.file_popup.sync(self.input.at_word().as_ref())
+    }
+
+    /// A key for the open list of files. Returns false when it's closed or the key isn't one of its keys
+    fn files_key(&mut self, key: KeyEvent) -> bool {
+        if !self.sync_files() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => self.take_file(),
+            KeyCode::Esc => self.file_popup.dismiss(),
+            _ => return self.file_popup.handle_key(key),
+        }
+        true
+    }
+
+    /// The highlighted file goes into the message, in place of what was typed for it. A picture is attached, like one
+    /// that is pasted. While nothing was found yet this does nothing
+    fn take_file(&mut self) {
+        let path = self.file_popup.selected().map(|row| row.path.clone());
+        let Some((path, word)) = path.zip(self.input.at_word()) else {
+            return;
+        };
+        self.input.take_word(&word);
+        if file_popup::is_picture(&path) {
+            let root = &self.client.snapshot.workspace_root;
+            match attachment::from_file(&root.join(&path)) {
+                Ok(image) => return self.attach(image),
+                Err(e) => self.toast.show(ToastKind::Error, format!("{e:#}")),
+            }
+        }
+        self.input.insert_word(&file_popup::mention(&path));
     }
 
     /// Choosing a popup row runs it, whatever is typed: "/con" runs /config. Only the first line is the command's: a
@@ -1732,12 +1799,16 @@ impl App {
         let items = self.sync_popup();
         let pos = Position::new(mouse.column, mouse.row);
         let over_page = self.shown_page().is_some_and(|page| page.has_mouse(pos));
-        let over_popup = (over_page || self.command_popup.contains(pos))
+        self.sync_files();
+        let over_list = self.command_popup.contains(pos) || self.file_popup.contains(pos);
+        let over_popup = (over_page || over_list)
             && !self.messages.is_dragging()
             && !self.messages.is_selecting()
             && !self.input.is_resizing();
         if let Some(entry) = self.command_popup.handle_mouse(mouse) {
             self.run_item(&items[entry]);
+        } else if self.file_popup.handle_mouse(mouse) {
+            self.take_file();
         } else if let Some(page) = self.shown_page() {
             let action = page.handle_mouse(mouse);
             self.act(action);
@@ -1841,6 +1912,7 @@ impl App {
     fn update_pointer(&mut self, pos: Position) -> io::Result<()> {
         // A click may just have run a command and closed the popup: then it has no rows for the hand pointer
         self.sync_popup();
+        self.sync_files();
         let approval = self.running.as_ref().and_then(|r| r.approval.as_ref());
         let wanted = if let Some(question) = &self.quitting {
             match question.on_row(pos) {
@@ -1868,10 +1940,10 @@ impl App {
             Pointer::Arrow
         } else if let Some(open) = self.page.as_ref().filter(|open| open.page.has_mouse(pos)) {
             open.page.pointer(pos)
-        } else if self.command_popup.on_row(pos) {
+        } else if self.command_popup.on_row(pos) || self.file_popup.on_row(pos) {
             // The palette's rows can be clicked; the rest of it is a panel
             Pointer::Hand
-        } else if self.command_popup.contains(pos) {
+        } else if self.command_popup.contains(pos) || self.file_popup.contains(pos) {
             Pointer::Arrow
         } else if self.usage_meter.contains(pos) || self.model_label.contains(pos) {
             Pointer::Hand
@@ -2403,6 +2475,14 @@ impl App {
             } => {
                 let stop = session::parse_stop(&stop);
                 self.turn.reply(messages, &text, &stop, &tool_calls);
+                let root = &self.client.snapshot.workspace_root;
+                for call in &tool_calls {
+                    if matches!(&*call.name, "read_file" | "edit_file" | "write_file")
+                        && let Some(path) = call.arguments["path"].as_str()
+                    {
+                        self.file_popup.used(path, root);
+                    }
+                }
             }
             Event::ApprovalRequested(approval) => self.ask(approval),
             Event::ToolStarted { call_id } => self.turn.tool_started(call_id, Duration::ZERO),
@@ -2692,6 +2772,7 @@ impl App {
         }
         // With the approval panel or a page up, the popup isn't drawn: this also forgets where it was, for the mouse
         self.sync_popup();
+        let files = self.sync_files();
         if let Some(approval) = self.approval_mut() {
             // No cursor during approval: typing doesn't go into the input box then
             frame.render_widget(&mut approval.prompt, bottom_area);
@@ -2847,7 +2928,7 @@ impl App {
                 open.page.render(place, esc, buf)
             } else {
                 // While hovering the usage meter, show its breakdown card above the input box unless the palette is open (it wins)
-                if items.is_empty() {
+                if items.is_empty() && !files {
                     self.usage_meter.render_tooltip(
                         &usage_rows,
                         &agent_rows,
@@ -2857,9 +2938,11 @@ impl App {
                     );
                 }
                 let column = self.input.cursor_column();
-                self.command_popup
-                    .render(&items, column, place, buf)
-                    .or_else(|| self.input.cursor_position(bottom_area))
+                let list = match files {
+                    true => self.file_popup.render(place, buf),
+                    false => self.command_popup.render(&items, column, place, buf),
+                };
+                list.or_else(|| self.input.cursor_position(bottom_area))
             };
             // The real cursor can only be set through Frame: the palette or the input box computes the position, and
             // it's placed here
@@ -3016,6 +3099,9 @@ mod compaction_tests;
 #[cfg(test)]
 #[path = "ui/daemon_tests.rs"]
 mod daemon_tests;
+#[cfg(test)]
+#[path = "ui/file_tests.rs"]
+mod file_tests;
 #[cfg(test)]
 #[path = "ui/retry_tests.rs"]
 mod retry_tests;

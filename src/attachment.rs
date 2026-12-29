@@ -199,12 +199,17 @@ fn clean_path(line: &str) -> PathBuf {
 
 /// A file that exists and has a PNG or JPEG extension
 fn is_image_file(path: &Path) -> bool {
+    is_image_name(path) && path.is_file()
+}
+
+/// Whether it is a picture by its name
+pub fn is_image_name(path: &Path) -> bool {
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    matches!(extension.as_str(), "png" | "jpg" | "jpeg") && path.is_file()
+    matches!(extension.as_str(), "png" | "jpg" | "jpeg")
 }
 
 #[cfg(test)]
