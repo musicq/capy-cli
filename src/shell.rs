@@ -507,6 +507,15 @@ fn keep_tail(tail: &[u8], total: u64, max: usize) -> String {
     }
 }
 
+/// The last `max` characters of a text that somebody else may have cut already, and said so in up to `more` characters
+pub fn end_of(text: &str, max: usize, more: usize) -> String {
+    let chars = count_chars(text.as_bytes());
+    match chars > (max + more) as u64 {
+        true => keep_tail(text.as_bytes(), chars, max),
+        false => text.to_string(),
+    }
+}
+
 /// The file with a background task's output
 struct Log {
     file: std::fs::File,

@@ -28,7 +28,7 @@ use crate::llm::{
 };
 use crate::prompt::SessionPrompt;
 use crate::sandbox::Opening;
-use crate::session::EndReason;
+use crate::session::{EndReason, UserCommand};
 use crate::skills::{Skill, SkillSource};
 use crate::tasks::TaskInfo;
 use crate::undo::{Change, FileStep};
@@ -57,7 +57,7 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RecordBody {
-    /// Always the first record. Written at the first user message, never before. Boxed: it is by far the largest.
+    /// Always the first record. Written at the first user message or `!` command, never before. Boxed: it is by far the largest.
     ThreadStarted(Box<ThreadStarted>),
     /// A user message is accepted. `model` is `provider/id`.
     TurnStarted {
@@ -70,6 +70,9 @@ pub enum RecordBody {
         kind: Option<TurnKind>,
     },
     UserMessage(UserMessage),
+    /// The user ran a command themself. The model hears of it in a `user_message` that names its id, and so does an
+    /// older capy, which skips this one
+    UserCommand(UserCommand),
     /// The conversation before this was replaced for the model. The records before it are still what people see
     Compaction(CompactionRecord),
     /// A message was taken in while a turn ran, and waits. It was sent when a `user_message` names its id
@@ -182,6 +185,7 @@ impl RecordBody {
             RecordBody::Compaction(c) => Some(c.turn),
             RecordBody::FileStep(step) => Some(step.turn),
             RecordBody::ThreadStarted(_)
+            | RecordBody::UserCommand(_)
             | RecordBody::UndoStarted(_)
             | RecordBody::UndoStopped(_)
             | RecordBody::TurnsUndone(_)
@@ -285,6 +289,9 @@ pub struct UserMessage {
     /// capy itself says how these tasks ended
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<u64>,
+    /// Or what the user ran themself: the ids of the `user_command` records
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
     /// capy itself says something else, such as what the user opened
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_capy: bool,

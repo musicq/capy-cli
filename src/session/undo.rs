@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::commands::Commands;
 use super::waiting::image;
 use super::{
     CommandError, CommandResult, ErrorCode, Event, ImageIn, Response, Session, compaction::Gauge,
@@ -866,6 +867,7 @@ impl Session {
         self.gauge = Gauge::default();
         self.restore_gauge(past.counting());
         self.background.untold = untold(past);
+        self.commands = Commands::of(past);
     }
 }
 
@@ -932,6 +934,7 @@ fn note(turn: u64, shown: &str) -> UserMessage {
         content: vec![UserPart::Text { text }],
         waiting: None,
         tasks: Vec::new(),
+        commands: Vec::new(),
         from_capy: true,
         note: true,
     }

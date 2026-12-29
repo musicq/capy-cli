@@ -251,6 +251,7 @@ impl Session {
         };
         self.begin_turn(None, self.approval, self.max_requests);
         self.tell_about_tasks();
+        self.tell_about_commands();
         self.put_in(entry);
         self.queue_changed();
         // The other steers go in before its first request

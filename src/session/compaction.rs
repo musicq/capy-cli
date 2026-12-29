@@ -202,6 +202,7 @@ impl Session {
             return end;
         }
         self.tell_about_tasks();
+        self.tell_about_commands();
         self.tell_access();
         self.deliver_steers();
         Next::Go {

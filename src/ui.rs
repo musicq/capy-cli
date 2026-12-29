@@ -2455,6 +2455,7 @@ impl App {
                 self.turn
                     .compacted(messages, trigger, focus, summary, tokens);
             }
+            Event::UserCommand(_) => {}
             // Not from the user: it tells the model what the lines about the ended tasks said
             Event::UserMessage { tasks, .. } if !tasks.is_empty() => {}
             Event::UserMessage {

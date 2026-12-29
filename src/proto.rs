@@ -155,9 +155,10 @@ pub struct Welcome {
 /// What this daemon can do beyond the bare protocol
 /// `tasks`: `task.list`, `task.output` and `task.stop`. `waiting`: `turn.steer`, `turn.queue`, `queue.list` and `queue.take`.
 /// `sandbox`: `access.allow`, `access.close`, `sandbox.get`, `sandbox.set`, and a `scope` in `approval.answer`
-/// `undo`: `undo.preview`, `undo.apply` and `undo.redo`. `diff`: `diff.get`
+/// `undo`: `undo.preview`, `undo.apply` and `undo.redo`. `diff`: `diff.get`. `command`: `thread.command`
 pub const CAPABILITIES: &[&str] = &[
     "images", "skills", "mcp", "tasks", "waiting", "compact", "agents", "sandbox", "undo", "diff",
+    "command",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -442,6 +443,13 @@ mod tests {
             Command::ThreadCompact {
                 focus: Some("the API".into()),
             },
+            Command::UserRan(crate::session::UserCommand {
+                id: "u1".into(),
+                command: "cargo test".into(),
+                output: "ok".into(),
+                exit_code: Some(0),
+                ended: None,
+            }),
             Command::QueueList,
             Command::QueueTake { id: 2 },
             Command::TaskList,

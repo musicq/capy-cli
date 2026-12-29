@@ -15,6 +15,7 @@ mod agents;
 mod auto;
 mod background;
 mod changes;
+mod commands;
 mod compaction;
 mod context;
 mod diff;
@@ -194,6 +195,7 @@ fn a_turn_runs_tools_and_keeps_the_history() {
             shown: "what's here?".into(),
             client_msg_id: None,
             waiting: None,
+            commands: Vec::new(),
             tasks: Vec::new(),
             from_capy: false,
             note: false,

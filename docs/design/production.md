@@ -297,6 +297,20 @@ was saved is in the box afterwards. An editor that fails changes nothing.
 the user's own command, so it runs without the sandbox and without a question, and `/undo` doesn't take back what it
 did. Only between turns. No request is made.
 
+- The TUI runs it, not the background process. It has the environment of the user's terminal, and no other program can
+  ask the background process to run something outside the sandbox. That one only gets the result: `thread.command` with
+  `id`, `command`, `output`, `exit_code` and `ended` (what happened when there is no exit code), capability `command`.
+  It keeps the last 30,000 characters. The same `id` again changes nothing.
+- The journal gets a `user_command` record, and clients the event of the same name. It belongs to no turn, so `/undo`
+  leaves it. The model hears of it with the next request, in a `user_message` of capy's with the ids in `commands`. When
+  that message is taken back, the model is told again with the next one. An older capy skips the record and shows the
+  message as a line of capy's, so its conversation is complete too.
+- `thread.command` also works during a turn. The TUI starts none then, but a background task that ends, or another
+  window, can start a turn while the command runs, and its output must not be lost.
+- A thread that has only commands is saved, with `! command` as its title until there is a message. *Rejected: waiting
+  for the first message*, as with what `/allow` opens: the output of a long command is worth more, and a client that
+  attaches again would not see it.
+
 **`/help`** is a page with the keys and the commands. The start screen names it.
 
 ## 11. Your own instructions, completions, a report

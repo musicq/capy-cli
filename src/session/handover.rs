@@ -104,6 +104,7 @@ pub(super) fn changes_something(command: &Command) -> bool {
             | Command::TurnSteer(_)
             | Command::TurnQueue(_)
             | Command::ThreadCompact { .. }
+            | Command::UserRan(_)
             | Command::QueueTake { .. }
             | Command::UndoApply { .. }
             | Command::UndoRedo { .. }

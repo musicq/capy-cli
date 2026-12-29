@@ -354,7 +354,7 @@ Every record has `seq` (0, 1, 2, … per thread), `ts` (Unix milliseconds) and
 
 | `type` | Fields | Written when |
 | --- | --- | --- |
-| `thread_started` | `format: 1`, `id`, `capy_version`, `workspace_root`, `project_dir`, `prompt` (the `SessionPrompt`), `skills` (name, description, source, path, dir) | First user message. Always `seq` 0. |
+| `thread_started` | `format: 1`, `id`, `capy_version`, `workspace_root`, `project_dir`, `prompt` (the `SessionPrompt`), `skills` (name, description, source, path, dir) | First user message, or command that the user ran with `!`. Always `seq` 0. |
 | `turn_started` | `turn`, `model`, `effort` | A user message is accepted. |
 | `user_message` | `turn`, `client_msg_id`, `shown` (what the screen shows), `content` (what the model gets: text parts and `{image: {mime, blob, width, height}}`) | With `turn_started`, before the first request. |
 | `assistant_message` | `turn`, `request`, `message` (the full `AssistantMessage`: text, thinking with signature, tool calls, opaque blocks, stop reason) | A model request completes. |
@@ -367,7 +367,8 @@ Every record has `seq` (0, 1, 2, … per thread), `ts` (Unix milliseconds) and
 [background-tasks.md](background-tasks.md) adds `message_waiting`,
 `message_taken`, `task_started` and `task_ended`. [compaction.md](compaction.md)
 adds `compaction`. [subagents.md](subagents.md) adds `agent_started` and
-`agent_ended`, and the field `agent` of `usage`.
+`agent_ended`, and the field `agent` of `usage`. [production.md](production.md),
+section 10, adds `user_command`.
 
 Thinking and signatures are stored because the next request must send them
 back unchanged. Streaming deltas are not stored.
@@ -580,7 +581,8 @@ daemon → client   {"event":"tool_result","seq":41,"data":{…}}       durable 
 The methods and events for messages during a turn and for background tasks are
 in [background-tasks.md](background-tasks.md), section 5. Those for compaction
 are in [compaction.md](compaction.md), section 10, and those for sub-agents in
-[subagents.md](subagents.md), section 9.
+[subagents.md](subagents.md), section 9. `thread.command` is in
+[production.md](production.md), section 10.
 
 Approvals are **not** a request from the daemon that a connection must
 answer. An approval is state in the session, announced by an event and

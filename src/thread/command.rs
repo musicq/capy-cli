@@ -313,6 +313,7 @@ mod tests {
             content: Vec::new(),
             waiting: None,
             tasks: Vec::new(),
+            commands: Vec::new(),
             from_capy: false,
             note: false,
         };

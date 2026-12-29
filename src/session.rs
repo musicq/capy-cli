@@ -67,6 +67,8 @@ use agents::Child;
 use background::Background;
 pub use changes::AFTER;
 use changes::Work;
+use commands::Commands;
+pub use commands::UserCommand;
 use compaction::{Auto, Compacting, Gauge};
 pub use diff::Diff;
 pub use handover::{Announce, Carry, Freeze};
@@ -79,6 +81,7 @@ mod access;
 mod agents;
 mod background;
 mod changes;
+mod commands;
 mod compaction;
 mod diff;
 mod handover;
@@ -117,6 +120,10 @@ pub enum Command {
         #[serde(default)]
         focus: Option<String>,
     },
+    /// The user ran a command themself, and this is what came of it. The client ran it: this process runs nothing for
+    /// it. The model hears of it with its next request. Works during a turn. Error: `too_large`
+    #[serde(rename = "thread.command")]
+    UserRan(UserCommand),
     /// The messages that weren't sent yet
     #[serde(rename = "queue.list")]
     QueueList,
@@ -236,6 +243,7 @@ pub const METHODS: &[&str] = &[
     "turn.steer",
     "turn.queue",
     "thread.compact",
+    "thread.command",
     "queue.list",
     "queue.take",
     "task.list",
@@ -508,7 +516,7 @@ pub type CommandResult = Result<Response, CommandError>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum Event {
-    /// The thread exists from here on: at the first user message, or record 0 of a resumed thread.
+    /// The thread exists from here on: at the first user message or command, or record 0 of a resumed thread.
     /// `saved`: it is written to disk (false with `[threads] persist = false`, or when it can't be)
     ThreadStarted {
         id: ThreadId,
@@ -549,6 +557,9 @@ pub enum Event {
         /// Not from the user: capy tells the model how these background tasks ended
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tasks: Vec<u64>,
+        /// Nor this: capy tells the model of these commands. Clients have them from `user_command`
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        commands: Vec<String>,
         /// Not from the user either: capy tells the model what they opened
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         from_capy: bool,
@@ -556,6 +567,8 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         note: bool,
     },
+    /// The user ran this command themself, with `!`
+    UserCommand(UserCommand),
     /// This turn and what came after it don't count any more: the user took them back
     TurnsUndone {
         turn: u64,
@@ -793,6 +806,7 @@ impl Event {
                 | Event::TaskStarted { .. }
                 | Event::TaskEnded { .. }
                 | Event::UserMessage { .. }
+                | Event::UserCommand(_)
                 | Event::Compacted { .. }
                 | Event::Reply { .. }
                 | Event::ApprovalResolved { .. }
@@ -1403,6 +1417,8 @@ pub struct Session {
     sent: HashMap<String, u64>,
     waiting: Waiting,
     background: Background,
+    /// What the user ran themself
+    commands: Commands,
     /// Shared with the commands and the sub-agents
     sandbox: Sandbox,
     access: Access,
@@ -1614,6 +1630,7 @@ impl Session {
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(&root),
+                    commands: Commands::default(),
                     sandbox,
                     access: Access::default(),
                     child: role.map(Child::new),
@@ -1684,6 +1701,7 @@ impl Session {
                     sent: HashMap::new(),
                     waiting: Waiting::default(),
                     background: Background::new(&root),
+                    commands: Commands::default(),
                     sandbox,
                     access: Access::default(),
                     child: role.map(Child::new),
@@ -2101,6 +2119,7 @@ impl Session {
             Command::TurnSteer(send) => self.wait(send, WaitMode::Steer),
             Command::TurnQueue(send) => self.wait(send, WaitMode::Queue),
             Command::ThreadCompact { focus } => self.compact(focus),
+            Command::UserRan(command) => self.user_command(command),
             Command::QueueList => Ok(Response::Queue {
                 messages: self.waiting.list(),
             }),
@@ -2200,6 +2219,7 @@ impl Session {
             send.max_requests.or(self.max_requests),
         );
         self.tell_about_tasks();
+        self.tell_about_commands();
         self.user_message(send.client_msg_id, None, &shown, content);
         self.start_run();
         Ok(Response::Turn { turn })
@@ -2285,6 +2305,7 @@ impl Session {
                 content: Vec::new(),
                 waiting,
                 tasks: Vec::new(),
+                commands: Vec::new(),
                 from_capy: false,
                 note: false,
             },

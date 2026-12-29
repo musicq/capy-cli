@@ -189,6 +189,11 @@ pub struct ThreadMeta {
     retitle: bool,
 }
 
+/// Not one that only tells the model, or an older capy, what the user did
+fn is_said(message: &journal::UserMessage) -> bool {
+    !message.note && message.commands.is_empty()
+}
+
 impl ThreadMeta {
     pub(crate) fn new(started: &ThreadStarted) -> Self {
         Self {
@@ -234,10 +239,15 @@ impl ThreadMeta {
                 self.effort = effort.clone();
             }
             RecordBody::UserMessage(message)
-                if !message.note && (self.title.is_empty() || self.retitle) =>
+                if is_said(message) && (self.title.is_empty() || self.retitle) =>
             {
                 self.title = journal::title_from(&message.shown);
                 self.retitle = false;
+            }
+            // Until there is a message
+            RecordBody::UserCommand(command) if self.title.is_empty() => {
+                self.title = journal::title_from(&format!("! {}", command.command));
+                self.retitle = true;
             }
             RecordBody::TurnEnded { outcome, .. } => self.last_outcome = Some(*outcome),
             _ => {}
@@ -269,7 +279,7 @@ impl ThreadMeta {
         if self.title.is_empty() {
             // The old one stays until there is another message
             let first = records.iter().find_map(|record| match &record.body {
-                RecordBody::UserMessage(message) if !message.note => Some(&message.shown),
+                RecordBody::UserMessage(message) if is_said(message) => Some(&message.shown),
                 _ => None,
             });
             self.title = first.map(|s| journal::title_from(s)).unwrap_or_default();

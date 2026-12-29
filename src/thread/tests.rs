@@ -105,6 +105,7 @@ fn message(turn: u64, client_msg_id: Option<&str>, shown: &str) -> journal::User
         content: Vec::new(),
         waiting: None,
         tasks: Vec::new(),
+        commands: Vec::new(),
         from_capy: false,
         note: false,
     }
@@ -1152,6 +1153,7 @@ fn the_record_shapes_match_the_design() {
             ],
             waiting: None,
             tasks: Vec::new(),
+            commands: Vec::new(),
             from_capy: false,
             note: false,
         })),

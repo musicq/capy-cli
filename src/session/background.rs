@@ -202,6 +202,7 @@ impl Session {
         self.background.alone += 1;
         self.begin_turn(None, self.approval, self.max_requests);
         self.tell_about_tasks();
+        self.tell_about_commands();
         self.start_run();
     }
 
@@ -260,6 +261,7 @@ impl Session {
             content: Vec::new(),
             waiting: None,
             tasks: ids,
+            commands: Vec::new(),
             from_capy: false,
             note: false,
         };

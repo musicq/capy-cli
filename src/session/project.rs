@@ -77,9 +77,11 @@ impl Projector {
                 client_msg_id: message.client_msg_id.clone(),
                 waiting: message.waiting,
                 tasks: message.tasks.clone(),
+                commands: message.commands.clone(),
                 from_capy: message.from_capy,
                 note: message.note,
             },
+            RecordBody::UserCommand(command) => Event::UserCommand(command.clone()),
             RecordBody::AssistantMessage { message, .. } => {
                 let reply = message.to_message();
                 let tool_calls = reply
