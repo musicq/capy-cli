@@ -139,8 +139,14 @@ fn without_a_terminal_nothing_is_started() {
     let sandbox = Sandbox::new(&[]);
     for args in [&[][..], &["-c"], &["attach", "ffffffff"]] {
         let (_, said) = Tui::start(in_script(WITHOUT, &sandbox.capy(args))).ended();
-        let line = "capy: the TUI needs a terminal. For scripts there is capy -p\n[2]";
-        assert_eq!(said, [line; 3].join("\n"));
+        // On a busy machine the shell itself sometimes complains about its own job control
+        let of_capy = |line: &&str| !line.starts_with("sh: child setpgid");
+        let said: Vec<&str> = said.lines().filter(of_capy).collect();
+        let lines = [
+            "capy: the TUI needs a terminal. For scripts there is capy -p",
+            "[2]",
+        ];
+        assert_eq!(said, [lines; 3].concat());
     }
     assert!(!sandbox.home.exists());
 }

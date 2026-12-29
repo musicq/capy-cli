@@ -19,12 +19,12 @@ use super::store::{Difference, Snapshot, Store};
 use super::{Change, FilePath, FileStep, State};
 
 /// The longest that the first look may take, and each other one
-const FIRST: Duration = patience(20);
-const EACH: Duration = patience(4);
+const FIRST: Duration = Duration::from_secs(20);
+const EACH: Duration = Duration::from_secs(4);
 /// A command waits this long for the first look, and then runs without a record
-const WAIT: Duration = patience(4);
+const WAIT: Duration = Duration::from_secs(4);
 /// So many that take over two seconds, and it isn't worth it
-const SLOW: Duration = patience(2);
+const SLOW: Duration = Duration::from_secs(2);
 const MANY_SLOW: usize = 3;
 /// Larger than this, and the store is begun again
 const MAX_STORE: u64 = 1024 * 1024 * 1024;
@@ -110,7 +110,7 @@ impl Commands {
         }
         let (tell, first) = channel();
         let (dir, root, capy) = (self.git_dir(), self.root.clone(), self.capy.clone());
-        let until = Until::unless(FIRST, &self.given_up);
+        let until = Until::unless(patience(FIRST), &self.given_up);
         let look = move || {
             let since = Instant::now();
             let looked = first_look(&dir, &root, &capy, &until);
@@ -153,8 +153,8 @@ impl Commands {
     fn look(&mut self, contents: &Contents) -> Result<Option<Difference>, String> {
         let last = self.last.take();
         let since = Instant::now();
-        let until = &Until::within(EACH);
-        let store = self.store(WAIT)?;
+        let until = &Until::within(patience(EACH));
+        let store = self.store(patience(WAIT))?;
         let looked = store.snapshot(until).and_then(|now| {
             let difference = match &last {
                 Some(last) => Some(store.difference(last, &now, contents, until)?),
@@ -167,7 +167,7 @@ impl Commands {
         match looked {
             Ok((now, difference)) => {
                 self.last = Some(now);
-                self.slow += usize::from(took > SLOW);
+                self.slow += usize::from(took > patience(SLOW));
                 if self.slow >= MANY_SLOW {
                     self.off(&Problem::Slow);
                 }
@@ -209,7 +209,7 @@ impl Commands {
         if matches!(self.folder, Folder::Unknown) {
             self.get_ready(contents);
         }
-        self.store(WAIT)?;
+        self.store(patience(WAIT))?;
         if self.last.is_none() {
             // After one that went wrong
             self.look(contents)?;
@@ -305,7 +305,7 @@ impl Commands {
             self.get_ready(contents);
         }
         let mut other = None;
-        let (store, now) = match self.store(FIRST).err() {
+        let (store, now) = match self.store(patience(FIRST)).err() {
             None => {
                 match self.last {
                     Some(_) => self.between(contents, news)?,
@@ -316,13 +316,13 @@ impl Commands {
             }
             // Switched off since then, as it was too slow before each command
             Some(_) => {
-                let until = Until::within(FIRST);
+                let until = Until::within(patience(FIRST));
                 let (store, now) = first_look(&self.git_dir(), &self.root, &self.capy, &until)?;
                 (other.insert(store), Some(now))
             }
         };
         let now = now.ok_or_else(|| Problem::Slow.text().to_string())?;
-        let until = Until::within(FIRST);
+        let until = Until::within(patience(FIRST));
         let changed = store.changed_since(trees, &now, &until);
         changed.map_err(|problem| problem.text().into())
     }
@@ -369,7 +369,7 @@ impl Commands {
                 &self.git_dir(),
                 &self.root,
                 &self.capy,
-                &Until::within(FIRST),
+                &Until::within(patience(FIRST)),
             );
             self.folder = match looked {
                 Ok((store, snapshot)) => {
@@ -384,7 +384,9 @@ impl Commands {
         }
         let now = self.last.clone()?;
         let store = self.store(Duration::ZERO).ok()?;
-        store.changes_since(tree, &now, &Until::within(EACH)).ok()
+        store
+            .changes_since(tree, &now, &Until::within(patience(EACH)))
+            .ok()
     }
 
     /// For reading contents, also when nothing is recorded in this session
@@ -393,7 +395,7 @@ impl Commands {
         if !dir.join("HEAD").exists() {
             return None;
         }
-        let project = Project::find(&self.root, &Until::within(EACH));
+        let project = Project::find(&self.root, &Until::within(patience(EACH)));
         Some(Blobs::new(Own {
             dir,
             top: self.root.clone(),

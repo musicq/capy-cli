@@ -46,6 +46,7 @@ impl Sandbox {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
             .env("CAPY_TEST_LLM_SCRIPT", &self.script)
+            .env("CAPY_TEST_PATIENCE", "30")
             .current_dir(&self.work)
             .arg("-p")
             .args(args)

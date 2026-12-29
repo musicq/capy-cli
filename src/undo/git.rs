@@ -15,8 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+use super::recorder::patience;
+
 /// The longest that reading one content may take
-const READ: Duration = super::recorder::patience(10);
+const READ: Duration = Duration::from_secs(10);
 
 /// How long something may take
 #[derive(Debug, Clone)]
@@ -477,7 +479,7 @@ impl Blobs {
             .ask
             .write_all(format!("{id}\n").as_bytes())
             .map_err(|_| RecvTimeoutError::Disconnected)
-            .and_then(|()| running.answers.recv_timeout(READ));
+            .and_then(|()| running.answers.recv_timeout(patience(READ)));
         match answer {
             Ok(content) => content.ok_or_else(missing),
             Err(_) => {
@@ -568,7 +570,7 @@ mod tests {
             let (own, other) = (dir.path().join("own"), dir.path().join("other"));
             std::fs::create_dir(&own).unwrap();
             std::fs::create_dir(&other).unwrap();
-            let until = &Until::within(READ);
+            let until = &Until::within(patience(READ));
             let run = |write: Option<&Path>, script: &str| {
                 let mut git = git(dir.path(), write);
                 git.args(["-c", &format!("alias.x=!{script}"), "x"]);

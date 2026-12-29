@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -19,18 +19,29 @@ use super::contents::{Contents, Piece, pieces};
 use super::git::Problem;
 use super::rule::{self, Back, Plan};
 use super::{Change, FilePath, FileStep, State, Step, Why, changes, disk};
+use crate::llm::scripted;
 
-/// Tests run many at a time on a slow disk, and check what is recorded
-pub const fn patience(seconds: u64) -> Duration {
-    Duration::from_secs(if cfg!(test) { seconds * 30 } else { seconds })
+/// All limits of the record are this many times longer. For tests that run the binary with the scripted model
+/// (docs/testing.md)
+const ENV_PATIENCE: &str = "CAPY_TEST_PATIENCE";
+
+/// A limit as it is here: tests run many at a time on a slow disk, and check what is recorded
+pub fn patience(limit: Duration) -> Duration {
+    static TIMES: LazyLock<u32> = LazyLock::new(|| {
+        let times = std::env::var(ENV_PATIENCE).ok();
+        let times = times.filter(|_| std::env::var_os(scripted::ENV).is_some());
+        let usual = if cfg!(test) { 30 } else { 1 };
+        times.and_then(|times| times.parse().ok()).unwrap_or(usual)
+    });
+    limit * *TIMES
 }
 
 /// The longest a tool waits for its step to begin
-const BEGIN: Duration = patience(5);
+const BEGIN: Duration = Duration::from_secs(5);
 /// How long an undo, or the end of a session, waits for the steps that are still open
-const SETTLE: Duration = patience(8);
+const SETTLE: Duration = Duration::from_secs(8);
 /// How long a command that was stopped may take to be gone
-const GONE: Duration = patience(3);
+const GONE: Duration = Duration::from_secs(3);
 /// The most files of a step that the journal lists itself
 const LISTED: usize = 1_000;
 
@@ -198,7 +209,7 @@ impl Recorder {
     pub async fn settle(&self) {
         let mut open = self.open.subscribe();
         let all = open.wait_for(|open| *open == 0);
-        if tokio::time::timeout(SETTLE, all).await.is_err() {
+        if tokio::time::timeout(patience(SETTLE), all).await.is_err() {
             tracing::warn!("a step for /undo has no end yet");
         }
     }
@@ -282,7 +293,9 @@ impl Steps {
                 ..FileStep::default()
             })
         });
-        let step = tokio::time::timeout(BEGIN, begin).await.ok()???;
+        let step = tokio::time::timeout(patience(BEGIN), begin)
+            .await
+            .ok()???;
         self.begin(step, None).await
     }
 
@@ -297,7 +310,7 @@ impl Steps {
             } = worker;
             commands.begin(contents, news)
         });
-        let tree = match tokio::time::timeout(BEGIN, begin).await {
+        let tree = match tokio::time::timeout(patience(BEGIN), begin).await {
             Ok(Some(tree)) => tree,
             _ => Err(Problem::Slow.text().to_string()),
         };
@@ -359,7 +372,7 @@ impl Drop for Open {
                     if let Some(is_gone) = is_gone {
                         // It was stopped, but may still write in its last moment
                         let since = Instant::now();
-                        while !is_gone() && since.elapsed() < GONE {
+                        while !is_gone() && since.elapsed() < patience(GONE) {
                             std::thread::sleep(Duration::from_millis(5));
                         }
                         span.ended = SystemTime::now();

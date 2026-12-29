@@ -119,6 +119,12 @@ tokens. Without it the size is unknown, as for a custom model without
 long, unless the script's `retry_after` is longer. Without it the waits are the
 real ones. It only works together with `CAPY_TEST_LLM_SCRIPT`.
 
+`CAPY_TEST_PATIENCE=30` makes every limit of the record for `/undo` that many
+times longer. On a busy machine git may need more than the 4 seconds that a
+command waits for it. The command then runs without a record, and the result
+says `at least`: right for a user, but not for a test of what is recorded. Unit
+tests have it by themselves. It only works together with `CAPY_TEST_LLM_SCRIPT`.
+
 `CAPY_TEST_PANIC` makes the TUI panic when F12 is pressed: in its `loop`, in the
 middle of a `draw`, `twice` (again while the first one is cleaned up), or in a
 `task` beside it. It only works together with `CAPY_TEST_LLM_SCRIPT`, and without

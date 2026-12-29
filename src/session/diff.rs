@@ -16,10 +16,10 @@ use crate::undo::diff::{DiffFile, diff};
 use crate::undo::recorder::patience;
 
 /// The longest that comparing may take. What isn't compared then is only named
-const LIMIT: Duration = patience(5);
+const LIMIT: Duration = Duration::from_secs(5);
 
 /// How long a running turn may stand still for the end of its last step
-const CATCH_UP: Duration = patience(1);
+const CATCH_UP: Duration = Duration::from_secs(1);
 
 /// The reply to `diff.get`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,7 +76,7 @@ impl Session {
         } else if let Some((recorder, _)) = &self.steps {
             // Not until the command that runs has ended: nobody knows yet what it changes
             let recorder = recorder.clone();
-            let _ = tokio::time::timeout(CATCH_UP, recorder.catch_up()).await;
+            let _ = tokio::time::timeout(patience(CATCH_UP), recorder.catch_up()).await;
             self.take_steps();
         }
         let past = self.past()?;
@@ -96,7 +96,7 @@ impl Session {
             let (steps, contents) = recorder.whole(steps).await.ok_or_else(no_answer)?;
             // The recorder goes on meanwhile: a command that begins waits for it
             let compared = tokio::task::spawn_blocking(move || {
-                diff(&steps, &contents, &root, Instant::now() + LIMIT)
+                diff(&steps, &contents, &root, Instant::now() + patience(LIMIT))
             });
             let (files, more) = compared.await.map_err(|_| no_answer())?;
             Ok(Response::Diff {

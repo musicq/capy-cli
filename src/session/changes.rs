@@ -18,7 +18,7 @@ use crate::undo::recorder::patience;
 use crate::undo::{FileStep, Step};
 
 /// The longest that the end of a turn waits for this
-const LIMIT: std::time::Duration = patience(1);
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What the running turn has done so far
 #[derive(Default)]
@@ -190,7 +190,7 @@ impl Session {
         if self.running.as_ref()?.work.steps.is_empty() {
             return None;
         }
-        let until = Instant::now() + LIMIT;
+        let until = Instant::now() + patience(LIMIT);
         // The last step may still be looked at
         let settled = tokio::time::timeout_at(until.into(), self.settle_steps()).await;
         let recorder = self.recorder()?;
