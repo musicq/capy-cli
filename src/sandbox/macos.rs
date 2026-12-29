@@ -189,12 +189,17 @@ impl Profile<'_> {
     }
 }
 
+/// In another sandbox, macOS takes a profile only if it says the same as the one outside. So the trial has a rule that no
+/// other sandbox has. Without one it would work in `(allow default)`, and then every command fails
+const TRIAL: &str =
+    "(version 1)(allow default)(deny file-write* (literal \"/private/var/empty/capy-trial\"))";
+
 /// Whether a sandbox can be started here, tried once. The error is why not
 pub fn works() -> Result<(), Broken> {
     static WORKS: OnceLock<Result<(), Broken>> = OnceLock::new();
     *WORKS.get_or_init(|| {
         let mut command = Command::new(PROGRAM);
-        command.args(["-p", "(version 1)(allow default)", "/usr/bin/true"]);
+        command.args(["-p", TRIAL, "/usr/bin/true"]);
         match crate::start::output(&mut command) {
             Ok(output) if output.status.success() => Ok(()),
             Ok(output) => {

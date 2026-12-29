@@ -63,10 +63,14 @@ impl World {
     }
 
     fn run(&self, script: &[Value], args: &[&str]) -> Output {
+        self.run_by(Command::new(env!("CARGO_BIN_EXE_capy")), script, args)
+    }
+
+    /// `capy`: the program, or another one that starts it
+    fn run_by(&self, mut capy: Command, script: &[Value], args: &[&str]) -> Output {
         let lines: Vec<String> = script.iter().map(Value::to_string).collect();
         std::fs::write(&self.script, lines.join("\n")).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_capy"))
-            .env_clear()
+        capy.env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", &self.home)
             .env("PLANTED_TEST_KEY", TOKEN)
@@ -174,6 +178,26 @@ fn no_sandbox_is_for_one_run_and_said() {
             &["--continue"],
         );
         assert!(output.status.success(), "{}", stderr(&output));
+    });
+}
+
+/// Also where the one outside forbids nothing. A real profile doesn't start there, so the trial must not either
+#[cfg(target_os = "macos")]
+#[test]
+fn in_another_sandbox_commands_run_without_one_of_their_own() {
+    World::each(|world| {
+        for outside in [
+            "(version 1)(allow default)",
+            "(version 1)(allow default)(deny file-write* (literal \"/private/var/empty/x\"))",
+        ] {
+            let mut capy = Command::new("/usr/bin/sandbox-exec");
+            capy.args(["-p", outside, env!("CARGO_BIN_EXE_capy")]);
+            let script = [bash("b1", "echo it ran"), sees("b1", "it ran")];
+            let output = world.run_by(capy, &script, &[]);
+            let text = stderr(&output);
+            assert!(output.status.success(), "{outside}: {text}");
+            assert!(text.contains("capy already runs inside one"), "{text}");
+        }
     });
 }
 
