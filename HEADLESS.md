@@ -137,7 +137,16 @@ The exit code doesn't change: a run that got by without it has succeeded.
 | 0 | Success |
 | 1 | Model, API or runtime error, including a missing API key, `--max-turns` being reached, a reply that was cut off because the context window is full, and a conversation that is too long even after it was compacted |
 | 2 | Usage error: bad flags, unknown model or effort, empty prompt, `-C` not a directory |
-| 130 | Interrupted with Ctrl+C. The running turn is cancelled and a running bash command is killed, as with Esc in the TUI. |
+| 130 | Interrupted with Ctrl+C (SIGINT). The running turn is cancelled and a running bash command is killed, as with Esc in the TUI. |
+| 143 | The same after SIGTERM: `kill`, `timeout`, a CI job that takes too long |
+| 129 | The same after SIGHUP: the terminal was closed. With `nohup` the run goes on |
+
+After one of these signals `json` and `stream-json` still end with the result
+object. Capy then stops its MCP servers, so it can take a moment longer to exit.
+A second signal, or six seconds, ends it at once; commands and MCP servers are
+killed then too. If the run takes place in another process, that one cancels the
+turn and goes on. A signal that comes before stdin was read to its end just ends
+Capy, without a result.
 
 Errors and config warnings go to stderr as `capy: …`, and so does each wait for
 a busy or unreachable provider:
@@ -178,7 +187,8 @@ One object at the end, on a single line:
 - `thread_id` is the full id of the run's thread, for a later `--resume`. It is left out when the thread was not saved (`persist = false`, or the write failed).
 - When `is_error` is `true`, `error` holds the message, e.g. `"stopped: reached --max-turns 3"` or `"interrupted"`. `result` is still the last reply text.
 
-The object is printed for failed runs too, and the exit code is still 1 or 130.
+The object is printed for failed and interrupted runs too, and the exit code is
+still 1, 129, 130 or 143.
 
 ### `stream-json`
 

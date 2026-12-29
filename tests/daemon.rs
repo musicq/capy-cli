@@ -979,6 +979,40 @@ fn print_mode_joins_a_lingering_daemon_and_leaves_it() {
 }
 
 #[test]
+fn a_signal_to_a_run_in_another_process_cancels_its_turn_there() {
+    let sandbox = Sandbox::new(&[
+        says("One."),
+        json!({"events": [bash("echo $$ > command.pid; sleep 600")]}),
+        says("Three."),
+    ]);
+    let (id, daemon) = sandbox.new_daemon(&[]);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    raw.turn("one");
+    let run = sandbox
+        .print(&["-c", "two", "--output-format", "json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let file = sandbox.work.join("command.pid");
+    let command: i64 = wait_for("the command", || {
+        fs::read_to_string(&file).ok()?.trim().parse().ok()
+    });
+    kill(run.id().into(), rustix::process::Signal::TERM);
+    let output = run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(143), "{}", stderr(&output));
+    let result: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(result["error"], "interrupted");
+    assert_eq!(result["thread_id"], id);
+    let seen = raw.event("turn_ended");
+    assert_eq!(data(&seen, "turn_ended")["outcome"], "cancelled");
+    assert_eq!(command_line(command).trim(), "");
+    // The process belongs to somebody else and goes on
+    assert_eq!(sandbox.info(&id).unwrap()["pid"], daemon.pid());
+    raw.turn("three");
+}
+
+#[test]
 fn why_a_daemon_cannot_start_reaches_the_user() {
     let sandbox = Sandbox::new(&[says("One.")]);
     let output = sandbox.print(&["one"]).output().unwrap();

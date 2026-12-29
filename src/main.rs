@@ -15,6 +15,7 @@ mod proto;
 mod sandbox;
 mod session;
 mod shell;
+mod signals;
 mod skills;
 mod subagent;
 mod tasks;
@@ -24,7 +25,7 @@ mod ui;
 mod undo;
 mod update;
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
     if let Some(dir) = &cli.cd
         && let Err(e) = cli::enter(dir)
     {
-        eprintln!("capy: {e}");
+        headless::say(e);
         return Exit::Usage.into();
     }
     match &cli.command {
@@ -65,14 +66,13 @@ fn main() -> ExitCode {
 fn tui(launch: Launch, restore: Option<PathBuf>) -> ExitCode {
     // Before anything is started: a cron job must not leave a background process behind
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        eprintln!("capy: the TUI needs a terminal. For scripts there is capy -p");
+        headless::say("the TUI needs a terminal. For scripts there is capy -p");
         return Exit::Usage.into();
     }
     match ui::run(launch, restore) {
         Ok(code) => code,
         Err(e) => {
-            // Not eprintln!, which panics when the terminal is gone
-            let _ = writeln!(io::stderr(), "capy: {e}");
+            headless::say(e);
             ExitCode::FAILURE
         }
     }
@@ -85,7 +85,7 @@ fn tui(launch: Launch, restore: Option<PathBuf>) -> ExitCode {
 /// - this process otherwise. It serves the thread's socket meanwhile, so that a TUI can watch
 fn print(cli: &Cli) -> Exit {
     let usage = |e: String| {
-        eprintln!("capy: {e}");
+        headless::say(e);
         Exit::Usage
     };
     let registry = &*llm::REGISTRY;
@@ -123,6 +123,7 @@ fn print(cli: &Cli) -> Exit {
         return usage(e);
     }
     let stdin = io::stdin();
+    // Until its end is read, a signal just ends the process
     let prompt = match cli::read_prompt(
         cli.prompt.as_deref(),
         stdin.is_terminal(),
@@ -136,6 +137,10 @@ fn print(cli: &Cli) -> Exit {
     if start && store.is_none() {
         return usage("no capy home for the background process (set HOME or CAPY_HOME)".into());
     }
+    if let Err(e) = signals::watch(|| {}) {
+        headless::say(format!("couldn't watch for signals: {e}"));
+        return Exit::Failed;
+    }
     let elsewhere = headless::Remote {
         start,
         detach: cli.detach,
@@ -146,11 +151,10 @@ fn print(cli: &Cli) -> Exit {
             .filter(|_| start || (daemons && id.is_some()))
         {
             // The thread's own model and effort, unless -m or --effort say otherwise
-            let done = headless::run_remote(store, id, &prompt, elsewhere, |current| {
-                let name = format!("{}/{}", current.provider, current.id);
-                let default = registry.find(&name).map_or(startup, |model| {
-                    (model, offered(model, current.effort.as_deref()))
-                });
+            let done = headless::run_remote(store, id, &prompt, elsewhere, |name, effort| {
+                let default = registry
+                    .find(name)
+                    .map_or(startup, |model| (model, offered(model, effort)));
                 choose(default).map(|(model, effort)| headless_options(cli, model, effort))
             });
             if let Some(exit) = done {
@@ -165,7 +169,7 @@ fn print(cli: &Cli) -> Exit {
             // Another capy took the thread just now: join that one. If it doesn't let anyone in, that is an error above
             Err(thread::Error::Locked(_)) if daemons => {}
             Err(e) => {
-                eprintln!("capy: {e}");
+                headless::say(e);
                 return Exit::Failed;
             }
         }
@@ -177,11 +181,11 @@ fn print(cli: &Cli) -> Exit {
     {
         match registry.find(name) {
             Some(model) => default = (model, offered(model, resume.effort())),
-            None => eprintln!(
-                "capy: warning: thread {} used `{name}`, which is not configured any more; using `{}`",
+            None => headless::say(format!(
+                "warning: thread {} used `{name}`, which is not configured any more; using `{}`",
                 resume.id().short(),
                 default.0.name()
-            ),
+            )),
         }
     }
     let (model, effort) = match choose(default) {
@@ -226,7 +230,7 @@ fn headless_id(
     cli: &Cli,
 ) -> Result<Option<thread::ThreadId>, Exit> {
     let usage = |e: String| {
-        eprintln!("capy: {e}");
+        headless::say(e);
         Exit::Usage
     };
     let wanted = match cli.launch() {
@@ -246,14 +250,14 @@ fn headless_id(
     match thread::pick(store, &project, wanted.as_deref()) {
         Ok(Some(id)) => Ok(Some(id)),
         Ok(None) => {
-            eprintln!("capy: no earlier thread in this project; starting a new one");
+            headless::say("no earlier thread in this project; starting a new one");
             Ok(None)
         }
         Err(e @ (thread::Error::NotFound(_) | thread::Error::Ambiguous(..))) => {
             Err(usage(e.to_string()))
         }
         Err(e) => {
-            eprintln!("capy: {e}");
+            headless::say(e);
             Err(Exit::Failed)
         }
     }

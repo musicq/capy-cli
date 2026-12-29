@@ -67,7 +67,7 @@ works twice, and runs on every way out.
 | --- | --- |
 | Quit, an error | As today |
 | SIGTERM, SIGHUP, SIGINT from outside | Leaves as Ctrl+C does, without a question, and exits with 128 + the signal. The thread goes on in its background process. One without a background process has its turn interrupted first, as after a crash |
-| A second signal, or 6 seconds after the first | Ends at once: the terminal, then the commands, then exit. Not a second SIGHUP: a window that is closed sends it twice, once the kernel and once the shell |
+| A second signal, or 6 seconds after the first | Ends at once: the terminal, then the commands and MCP servers, then exit. Not a second SIGHUP: a window that is closed sends it twice, once the kernel and once the shell. Not the same signal within 0.2 seconds either: GNU `timeout` sends it to the process and to its group |
 | Panic in the main thread | The terminal first, then the message below. Exit 101, also when cleaning up panics again or takes over 5 seconds |
 | Panic in another thread or task | The screen stays as it is. The report is written, and a toast names it |
 | SIGTSTP from outside (`kill -TSTP`) | The terminal is given back and capy suspends itself. `fg` draws everything again. No key does this (section 14) |
@@ -91,7 +91,10 @@ file's mode; that a second signal doesn't hang.
 ## 4. `capy -p` ends well however it ends
 
 - SIGTERM and SIGHUP do what Ctrl+C does: the turn is cancelled, commands are killed, `json` and `stream-json` still end
-  with the result object. The exit code is 143 or 129. A second signal ends it at once, after killing the commands.
+  with the result object. The exit code is 143 or 129. A second signal ends it at once, after killing the commands and
+  MCP servers, and so do 6 seconds after the first; what counts as a second one is in section 3. In another process's
+  thread, the turn there is cancelled and the process stays. With `nohup`, SIGHUP does nothing. Until stdin was read, a
+  signal just ends the process: nothing has started yet.
 - With a prompt given and a stdin that is still open after 2 seconds, stderr says once:
   `capy: waiting for stdin to end; without input for the prompt use < /dev/null`.
 - A missing key is found before the thread is made. Still exit 1, as documented.

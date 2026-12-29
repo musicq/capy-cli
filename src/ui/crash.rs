@@ -79,7 +79,7 @@ fn in_main(panic: &PanicHookInfo, terminal: &str) {
 }
 
 fn end_now() -> ! {
-    crate::shell::stop_all();
+    crate::signals::stop_children();
     std::process::exit(EXIT)
 }
 

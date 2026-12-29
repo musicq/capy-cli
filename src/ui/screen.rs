@@ -28,7 +28,7 @@ use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
 
 use super::pointer::Pointer;
-use super::signals;
+use crate::signals::{self, TOGETHER};
 
 /// What ratatui draws on
 pub type Terminal = ratatui::Terminal<CrosstermBackend<Out>>;
@@ -45,8 +45,6 @@ const KEYBOARD: u8 = 4;
 /// How long to wait for a terminal that takes nothing more (Ctrl+S, a connection that hangs) when it is given back,
 /// and for being suspended
 const PATIENCE: Duration = Duration::from_millis(500);
-/// Two signals that were sent together are both seen after this time
-const TOGETHER: Duration = Duration::from_millis(200);
 
 /// Take over the terminal. Also after an error, [`give_back`] has to follow
 pub fn take() -> io::Result<Terminal> {

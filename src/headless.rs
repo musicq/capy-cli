@@ -10,7 +10,7 @@
 //! `--max-turns` is the session's `max_requests`.
 //!
 //! Run is a plain state machine over session events writing to any `Write`, so tests feed it a session driven by
-//! scripted agent events; [`run`] wires it to a real session, stdout/stderr and Ctrl+C
+//! scripted agent events; [`run`] wires it to a real session, stdout/stderr and the signals (signals.rs)
 //!
 //! Threads: a run is a thread like a TUI conversation, journalled the same way. `-c` and `--resume ID` continue
 //! one (the host opens it and passes it in [`Thread`]); its earlier events are not printed again. The result
@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -41,12 +41,17 @@ use crate::proto::Hello;
 use crate::sandbox::{Group, Info, Opening, State, Until, tilde};
 use crate::session::Refused;
 use crate::session::{
-    self, ApprovalPolicy, Command, Level, ModelInfo, Outcome, Response, Resume, Show, TurnSend,
+    self, ApprovalPolicy, Command, Level, Outcome, Response, Resume, Show, TurnSend,
 };
+use crate::signals;
 use crate::thread::{ThreadId, ThreadStore};
 use crate::ui::usage_meter::{Cost, WEB_REQUEST_USD, format_short, model_cost};
 
-/// How the process ends. 130 is the shell convention for "killed by SIGINT" (128 + 2)
+/// How long the process that has the thread may take to cancel the turn. The result has to be out before whoever sent
+/// the signal loses patience
+const CANCELLING: Duration = Duration::from_secs(3);
+
+/// How the process ends
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     Success,
@@ -54,7 +59,8 @@ pub enum Exit {
     Failed,
     /// Bad flags, unknown model or effort, empty prompt
     Usage,
-    Interrupted,
+    /// A signal, with the code for it: 128 + its number, as shells do it
+    Interrupted(u8),
 }
 
 impl Exit {
@@ -63,7 +69,7 @@ impl Exit {
             Exit::Success => 0,
             Exit::Failed => 1,
             Exit::Usage => 2,
-            Exit::Interrupted => 130,
+            Exit::Interrupted(code) => code,
         }
     }
 }
@@ -443,7 +449,7 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
             }
             session::Event::TurnEnded { error, outcome, .. } => {
                 self.error = error.clone().or(match outcome {
-                    // Ctrl+C here is handled in follow: this was someone else
+                    // A signal is handled in follow: this was someone else
                     Outcome::Cancelled => Some("the run was cancelled by another client".into()),
                     Outcome::Interrupted => {
                         Some("interrupted: the process running this thread stopped".into())
@@ -468,10 +474,10 @@ impl<'a, O: Write, E: Write> Run<'a, O, E> {
         self.report(exit)
     }
 
-    /// Ctrl+C: the turn was cancelled
-    pub fn interrupted(mut self) -> Exit {
+    /// A signal: the turn was cancelled, or never started. `code`: what to exit with
+    pub fn interrupted(mut self, code: u8) -> Exit {
         self.error = Some("interrupted".into());
-        self.report(Exit::Interrupted)
+        self.report(Exit::Interrupted(code))
     }
 
     /// The run couldn't go on (the session refused the prompt or stopped)
@@ -640,7 +646,39 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Run one task with a real session, stdout, stderr and Ctrl+C
+/// Tell the user something on stderr. Not eprintln!, which panics when nobody reads it any more: then the run would end
+/// without stopping its commands
+pub fn say(text: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "capy: {text}");
+}
+
+/// The code to exit with. SIGINT's if no signal came
+fn signal_code() -> u8 {
+    signals::exit_code().unwrap_or(130)
+}
+
+/// Do this unless a signal comes first
+async fn unless_signalled<T>(work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = signals::wait() => None,
+        done = work => Some(done),
+    }
+}
+
+/// The result of a run that has no session yet. `thread`: the one it would have continued
+fn before_the_session(
+    options: &Options,
+    thread: Option<ThreadId>,
+    end: impl FnOnce(Run<'_, io::Stdout, io::Stderr>) -> Exit,
+) -> Exit {
+    let mut run = Run::new(options, io::stdout(), io::stderr());
+    run.thread = thread;
+    run.start(&std::env::current_dir().unwrap_or_default());
+    end(run)
+}
+
+/// Run one task with a real session, stdout, stderr and signals. [`signals::watch`] comes before
 pub fn run(options: Options, thread: Thread, prompt: String, warning: Option<&str>) -> Exit {
     if let Some(warning) = warning {
         warn(warning);
@@ -655,43 +693,55 @@ pub fn run(options: Options, thread: Thread, prompt: String, warning: Option<&st
     if let Some(warning) = &mcp.warning {
         warn(warning);
     }
-    while crate::mcp::connecting() {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    while crate::mcp::connecting() && !signals::came() {
+        std::thread::sleep(Duration::from_millis(50));
     }
     for notice in mcp.notices.try_iter() {
         if let crate::mcp::Notice::Failed { server, reason } = notice {
-            eprintln!("capy: warning: MCP server {server} failed: {reason}");
+            warn(&format!("MCP server {server} failed: {reason}"));
         }
     }
-    let exit = drive(&runtime, options, thread, prompt);
+    let exit = if signals::came() {
+        let resumed = thread.resume.as_ref().map(Resume::id);
+        before_the_session(&options, resumed, |run| run.interrupted(signal_code()))
+    } else {
+        drive(&runtime, options, thread, prompt)
+    };
     // Stop stdio servers before exiting, as the TUI does
     runtime.block_on(crate::mcp::shutdown());
+    if signals::came() {
+        // Dropping it would wait for a tool that can't be interrupted, like one that reads a pipe
+        runtime.shutdown_background();
+    }
     exit
 }
 
 fn start_runtime() -> Option<tokio::runtime::Runtime> {
     tokio::runtime::Runtime::new()
-        .inspect_err(|e| eprintln!("capy: couldn't start the async runtime: {e}"))
+        .inspect_err(|e| say(format!("couldn't start the async runtime: {e}")))
         .ok()
 }
 
 /// The TUI's warnings start with a sign; on stderr it is a word
 fn warn(warning: &str) {
-    eprintln!("capy: warning: {}", warning.trim_start_matches('⚠').trim());
+    say(format!(
+        "warning: {}",
+        warning.trim_start_matches('⚠').trim()
+    ));
 }
 
 /// Run one task in another process: the one that has thread `id`, or a new background process. `choose` picks the
-/// options once the thread's current model is known; its error is a usage error. None: nobody has the thread, and
-/// `remote` doesn't say to start a process for it
+/// options from the name and effort of the thread's current model; its error is a usage error. None: nobody has the
+/// thread, and `remote` doesn't say to start a process for it
 pub fn run_remote(
     store: &ThreadStore,
     id: Option<ThreadId>,
     prompt: &str,
     remote: Remote,
-    choose: impl FnOnce(&ModelInfo) -> Result<Options, String>,
+    choose: impl Fn(&str, Option<&str>) -> Result<Options, String>,
 ) -> Option<Exit> {
     let failed = |e: String| {
-        eprintln!("capy: {e}");
+        say(e);
         Some(Exit::Failed)
     };
     if !remote.start && !id.is_some_and(|id| store.is_live(id)) {
@@ -711,42 +761,77 @@ pub fn run_remote(
     let Some(runtime) = start_runtime() else {
         return Some(Exit::Failed);
     };
-    runtime.block_on(async {
+    let exit = runtime.block_on(async {
         let hello = Hello::print();
-        let opened = if remote.start {
-            let opened = spawn::open(store, &target, &hello, Outdated::Announce).await;
-            opened.map(Some).map_err(|e| e.to_string())
-        } else {
-            spawn::join(store, &target, &hello, Outdated::Announce).await
+        let open = async {
+            if remote.start {
+                let opened = spawn::open(store, &target, &hello, Outdated::Announce).await;
+                opened.map(Some).map_err(|e| e.to_string())
+            } else {
+                spawn::join(store, &target, &hello, Outdated::Announce).await
+            }
         };
-        let mut client = match opened {
-            Ok(Some(client)) => client,
+        let mut client = match unless_signalled(open).await {
+            Some(Ok(Some(client))) => client,
             // It ended just now
-            Ok(None) => return None,
-            Err(e) => return failed(e),
+            Some(Ok(None)) => return None,
+            Some(Err(e)) => return failed(e),
+            None if remote.detach => return Some(detach_interrupted()),
+            None => {
+                // The process that has the thread would have named its model. This is what the thread's files say
+                let meta = id.and_then(|id| store.meta(id));
+                let known = meta.map(|meta| (meta.model, meta.effort));
+                let (model, effort) = known.unwrap_or_default();
+                return Some(
+                    match choose(&model.unwrap_or_default(), effort.as_deref()) {
+                        Ok(options) => {
+                            before_the_session(&options, id, |run| run.interrupted(signal_code()))
+                        }
+                        Err(e) => {
+                            say(e);
+                            Exit::Usage
+                        }
+                    },
+                );
+            }
         };
         for warning in &client.snapshot.warnings {
             warn(warning);
         }
-        let options = match choose(&client.snapshot.model) {
+        let current = &client.snapshot.model;
+        let name = format!("{}/{}", current.provider, current.id);
+        let options = match choose(&name, current.effort.as_deref()) {
             Ok(options) => options,
             Err(e) => {
-                eprintln!("capy: {e}");
+                say(e);
                 return Some(Exit::Usage);
             }
         };
         if remote.detach {
-            return Some(detach(&client, &options, target.id, prompt).await);
+            let detached = unless_signalled(detach(&client, &options, target.id, prompt)).await;
+            return Some(detached.unwrap_or_else(detach_interrupted));
         }
         let mut run = Run::new(&options, io::stdout(), io::stderr());
         run.thread = client.snapshot.thread_id;
         run.start(&client.snapshot.workspace_root);
         run.sandbox(client.snapshot.sandbox.as_ref());
-        if let Err(e) = get_ready(&client, &options).await {
-            return Some(run.failed(e.message));
+        match unless_signalled(get_ready(&client, &options)).await {
+            Some(Ok(())) => Some(follow(&mut client, run, prompt).await),
+            Some(Err(e)) => Some(run.failed(e)),
+            None => Some(run.interrupted(signal_code())),
         }
-        Some(follow(&mut client, run, prompt).await)
-    })
+    });
+    if signals::came() {
+        // As in run
+        runtime.shutdown_background();
+    }
+    exit
+}
+
+/// A signal came before the task was accepted
+fn detach_interrupted() -> Exit {
+    say("interrupted");
+    Exit::Interrupted(signal_code())
 }
 
 /// `--detach`: send the task, name the thread, and leave it to its process
@@ -756,17 +841,19 @@ async fn detach(client: &Client, options: &Options, id: ThreadId, prompt: &str) 
         client
             .request(Command::TurnSend(task(options, prompt)))
             .await
+            .map_err(|e| e.message)
     };
     if let Err(e) = started.await {
-        eprintln!("capy: {}", e.message);
+        say(e);
         return Exit::Failed;
     }
-    match options.format {
-        OutputFormat::Text => println!("{id}"),
+    let line = match options.format {
+        OutputFormat::Text => id.to_string(),
         OutputFormat::Json | OutputFormat::StreamJson => {
-            println!("{}", serde_json::json!({"type": "detached", "thread": id}));
+            serde_json::json!({"type": "detached", "thread": id}).to_string()
         }
-    }
+    };
+    let _ = writeln!(io::stdout(), "{line}");
     Exit::Success
 }
 
@@ -784,13 +871,14 @@ fn task(options: &Options, prompt: &str) -> TurnSend {
 }
 
 /// Before the first request: the daemon's MCP servers have connected or failed, and the thread is on this run's model
-async fn get_ready(client: &Client, options: &Options) -> Result<(), session::CommandError> {
+async fn get_ready(client: &Client, options: &Options) -> Result<(), String> {
+    let request = async |command| client.request(command).await.map_err(|e| e.message);
     loop {
-        let Response::Status(status) = client.request(Command::DaemonStatus).await? else {
+        let Response::Status(status) = request(Command::DaemonStatus).await? else {
             break;
         };
         if status.mcp.iter().any(|server| server.state == "connecting") {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         }
         for server in status.mcp {
@@ -810,7 +898,7 @@ async fn get_ready(client: &Client, options: &Options) -> Result<(), session::Co
             effort: options.effort.map(str::to_string),
             save: false,
         };
-        client.request(command).await?;
+        request(command).await?;
     }
     Ok(())
 }
@@ -825,7 +913,7 @@ fn drive(
     let session_prompt = match SessionPrompt::capture() {
         Ok(session) => session,
         Err(e) => {
-            eprintln!("capy: can't read the working directory: {e}");
+            say(format!("can't read the working directory: {e}"));
             return Exit::Failed;
         }
     };
@@ -843,7 +931,7 @@ fn drive(
         external,
     );
     if let Some(warning) = skills.warning() {
-        eprintln!("capy: warning: {warning}");
+        warn(warning);
     }
     let mut config = options.config(session_prompt, skills);
     // Held here too, so that the thread is still this process's while its socket is removed
@@ -864,7 +952,7 @@ fn drive(
     let mut client = match client::embedded(config, Hello::print(), runtime.handle()) {
         Ok(client) => client,
         Err(e) => {
-            eprintln!("capy: {e}");
+            say(e);
             return Exit::Failed;
         }
     };
@@ -893,25 +981,15 @@ fn drive(
     })
 }
 
-/// Send the prompt and print the session's events until the turn ends or Ctrl+C
+/// Send the prompt and print the session's events until the turn ends or a signal comes
 async fn follow<O: Write, E: Write>(
     client: &mut Client,
     mut run: Run<'_, O, E>,
     prompt: &str,
 ) -> Exit {
-    // Listen for Ctrl+C before the turn starts. If it can't be watched, the run just can't be interrupted
-    let (pressed, ctrl_c) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = pressed.send(());
-        }
-    });
-    let interrupt = async {
-        if ctrl_c.await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
-    tokio::pin!(interrupt);
+    if signals::came() {
+        return run.interrupted(signal_code());
+    }
     let send = task(run.options, prompt);
     let own = match client.request(Command::TurnSend(send)).await {
         Ok(Response::Turn { turn }) => turn,
@@ -939,11 +1017,12 @@ async fn follow<O: Write, E: Write>(
                     return run.failed("the process running this thread was stopped".into());
                 }
             },
-            () = &mut interrupt => {
+            () = signals::wait() => {
                 // Like Esc in the TUI. The session stops the agent and waits until it has dropped what it held,
                 // killing a running shell command and all it started, before it replies
-                let _ = client.request(Command::TurnCancel).await;
-                return run.interrupted();
+                let cancel = client.request(Command::TurnCancel);
+                let _ = tokio::time::timeout(CANCELLING, cancel).await;
+                return run.interrupted(signal_code());
             }
         }
     }
@@ -1157,7 +1236,7 @@ mod tests {
         assert_eq!(Exit::Success.code(), 0);
         assert_eq!(Exit::Failed.code(), 1);
         assert_eq!(Exit::Usage.code(), 2);
-        assert_eq!(Exit::Interrupted.code(), 130);
+        assert_eq!(Exit::Interrupted(130).code(), 130);
     }
 
     #[test]
@@ -1449,7 +1528,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut run = Harness::new(&options, &mut out, &mut err);
         run.feed(AgentEvent::RequestStart);
-        assert_eq!(run.run.interrupted(), Exit::Interrupted);
+        assert_eq!(run.run.interrupted(130), Exit::Interrupted(130));
         assert_eq!(String::from_utf8(err).unwrap(), "capy: interrupted\n");
         let result = &lines(&String::from_utf8(out).unwrap())[0];
         assert_eq!(result["error"], "interrupted");

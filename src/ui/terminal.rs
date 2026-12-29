@@ -14,8 +14,9 @@ use tokio::signal::unix::Signal;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{crash, signals};
+use super::crash;
 use crate::client::Client;
+use crate::signals;
 
 /// A reader that takes this long to stop won't
 const STUCK: Duration = Duration::from_secs(1);

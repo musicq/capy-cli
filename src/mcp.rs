@@ -32,6 +32,7 @@ use rmcp::service::{Peer, RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientHandler, ServiceExt};
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Map, Value};
 use tokio::io::AsyncBufReadExt;
 use tokio::runtime::Handle;
@@ -175,6 +176,13 @@ pub async fn shutdown() {
     global().shutdown().await
 }
 
+/// Kill the stdio servers without waiting for anything: for a process that has to end now
+pub fn kill_all() {
+    for server in &global().servers {
+        kill_group(*lock(&server.pid));
+    }
+}
+
 /// Connect the servers again after `shutdown`, for a restart that didn't happen
 pub fn restart(runtime: &Handle) {
     global().reconnect(runtime);
@@ -219,7 +227,7 @@ struct Server {
     state: Mutex<State>,
     /// Kept for shutdown
     service: Mutex<Option<Service>>,
-    /// The stdio child's process id (rmcp makes it a process group leader), for a last-resort kill
+    /// The stdio child's process id (rmcp makes it a process group leader), for a last-resort kill. None: it is gone
     pid: Mutex<Option<u32>>,
 }
 
@@ -473,13 +481,16 @@ impl Mcp {
         let mut closing = tokio::task::JoinSet::new();
         for server in &self.servers {
             let service = lock(&server.service).take();
-            let pid = *lock(&server.pid);
+            let server = server.clone();
             if let Some(mut service) = service {
                 closing.spawn(async move {
                     let closed = service.close_with_timeout(SHUTDOWN_GRACE).await;
+                    let mut pid = lock(&server.pid);
                     if !matches!(closed, Ok(Some(_))) {
-                        kill_group(pid);
+                        kill_group(*pid);
                     }
+                    // Another process can get the id of one that is gone
+                    *pid = None;
                 });
             }
         }
@@ -515,6 +526,7 @@ impl Server {
             }
             Err(reason) => {
                 let reason = cut(&self.redact(&reason), MAX_REASON_CHARS);
+                *lock(&self.pid) = None;
                 *lock(&self.state) = State::Failed(reason.clone());
                 Notice::Failed {
                     server: name,
@@ -767,16 +779,9 @@ fn cut(text: &str, max: usize) -> String {
 
 /// Last resort when a server won't stop: kill its whole process group
 fn kill_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if let Some(group) = pid.and_then(|pid| Pid::from_raw(pid.try_into().ok()?)) {
+        let _ = kill_process_group(group, Signal::KILL);
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 #[cfg(test)]

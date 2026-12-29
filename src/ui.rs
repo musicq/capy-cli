@@ -16,7 +16,6 @@ mod restart;
 mod retry;
 mod sandbox;
 mod screen;
-mod signals;
 mod tasks;
 mod terminal;
 mod theme;
@@ -60,6 +59,7 @@ use crate::session::{
     Level, ModelInfo, Outcome, Response, Show, SkillInfo, Snapshot, State, Topic, TurnSend,
     WaitMode, WaitingMessage,
 };
+use crate::signals;
 use crate::skills::{self, SkillCatalog};
 use crate::tasks::{TaskInfo, TaskState};
 use crate::thread::command::Live;
@@ -236,7 +236,7 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
         })?;
     };
     // Until here a signal just ends the process, and nothing has to be undone
-    signals::watch()?;
+    signals::watch(screen::give_back)?;
     if pick && let Err(e) = app.open_threads() {
         app.toast.show(ToastKind::Error, e);
     }
@@ -294,7 +294,7 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
         // Dropping it would wait for the terminal's reader, which may never end (see TerminalEvents::stop)
         app.runtime.shutdown_background();
     }
-    signals::exit_code().map_or(result.map(|()| ExitCode::SUCCESS), Ok)
+    signals::exit_code().map_or(result.map(|()| ExitCode::SUCCESS), |code| Ok(code.into()))
 }
 
 /// Take over the terminal, run the App until it exits, and give the terminal back

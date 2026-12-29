@@ -200,7 +200,7 @@ async fn reach(
             Ok(None) => {}
             Err(Attempt::Outdated(message)) if outdated != Outdated::Refuse => {
                 if outdated == Outdated::Announce {
-                    eprintln!("capy: {message} Waiting for it (Ctrl+C to give up)");
+                    crate::headless::say(format!("{message} Waiting for it (Ctrl+C to give up)"));
                     outdated = Outdated::Wait;
                 }
                 tokio::time::sleep(OUTDATED_RETRY).await;

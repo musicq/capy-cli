@@ -3,9 +3,10 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::Value;
 
 struct Sandbox {
@@ -521,4 +522,189 @@ fn persist_false_keeps_no_thread() {
                 .any(|name| file.file_name() == *name)
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// However a run ends (docs/design/production.md, section 4)
+
+/// Calls bash with a command that runs until it is killed, and says which process it is
+const ENDLESS: &str = r#"{"events":[{"tool_call":{"id":"c1","name":"bash","arguments":{"command":"echo $$ > command.pid; sleep 600"}}}]}"#;
+
+fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = poll() {
+            return value;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "waited too long for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn pid(id: u32) -> Pid {
+    Pid::from_raw(id.try_into().unwrap()).unwrap()
+}
+
+impl Sandbox {
+    /// The process id that a script wrote into this file of the project
+    fn pid_in(&self, file: &str) -> Pid {
+        let id = wait_for(file, || {
+            let text = std::fs::read_to_string(self.work.join(file)).ok()?;
+            text.trim().parse().ok()
+        });
+        pid(id)
+    }
+
+    fn config(&self, text: &str) {
+        std::fs::create_dir_all(self.home.join(".capy")).unwrap();
+        std::fs::write(self.home.join(".capy/config.toml"), text).unwrap();
+    }
+
+    /// An MCP server that runs this script, and says which process it is
+    fn mcp_server(&self, script: &str) {
+        let file = self.home.join("server");
+        let pid_file = self.work.join("server.pid");
+        let script = format!("#!/bin/sh\necho $$ > '{}'\n{script}\n", pid_file.display());
+        std::fs::write(&file, script).unwrap();
+        self.config(&format!(
+            "[mcp_servers.fake]\ncommand = \"/bin/sh\"\nargs = [\"{}\"]\n",
+            file.display()
+        ));
+    }
+
+    fn threads(&self) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(self.home.join(".capy/threads"));
+        let files = files.into_iter().flatten();
+        files.map(|file| file.unwrap().path()).collect()
+    }
+}
+
+/// Answers, but goes on when it should stop
+fn stubborn_server() -> String {
+    let fake = Path::new(env!("CARGO_BIN_EXE_capy")).with_file_name("examples/fake_mcp_server");
+    assert!(fake.is_file(), "cargo test builds {}", fake.display());
+    format!("trap '' TERM\n'{}'\nsleep 600", fake.display())
+}
+
+fn piped(mut capy: Command) -> Child {
+    let capy = capy.stdout(Stdio::piped()).stderr(Stdio::piped());
+    capy.spawn().unwrap()
+}
+
+fn assert_gone(process: Pid) {
+    // Whoever inherits it has to notice first
+    wait_for("the process to be gone", || {
+        test_kill_process(process).is_err().then_some(())
+    });
+}
+
+/// The last line, which is the result of an interrupted run
+fn assert_interrupted(stdout: &str) -> Value {
+    let last = stdout.lines().last().unwrap_or_default();
+    let result: Value = serde_json::from_str(last).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["error"], "interrupted");
+    result
+}
+
+#[test]
+fn a_signal_stops_the_command_and_the_result_comes_last() {
+    for signal in [Signal::TERM, Signal::HUP, Signal::INT] {
+        for format in ["json", "stream-json"] {
+            let sandbox = Sandbox::new(ENDLESS);
+            let child = piped(sandbox.capy(&["go", "--output-format", format]));
+            let command = sandbox.pid_in("command.pid");
+            // GNU timeout sends it twice: to the process, and to its group
+            for _ in 0..2 {
+                kill_process(pid(child.id()), signal).unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(128 + signal.as_raw()));
+            assert_eq!(stderr(&output).trim(), "capy: interrupted");
+            let result = assert_interrupted(&stdout(&output));
+            assert_eq!(result["tool_calls"], 1);
+            assert!(result["thread_id"].is_string());
+            // Not a moment later: capy has waited for it
+            assert!(test_kill_process(command).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_second_signal_ends_it_at_once_and_leaves_nothing_running() {
+    let sandbox = Sandbox::new(ENDLESS);
+    sandbox.mcp_server(&stubborn_server());
+    let mut child = piped(sandbox.capy(&["go", "--output-format", "json"]));
+    let [command, server] = ["command.pid", "server.pid"].map(|file| sandbox.pid_in(file));
+    kill_process(pid(child.id()), Signal::TERM).unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    assert_interrupted(&line);
+    // It gives the server time to stop by itself now
+    assert!(test_kill_process(server).is_ok());
+    kill_process(pid(child.id()), Signal::INT).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_gone(command);
+    assert_gone(server);
+}
+
+#[test]
+fn a_signal_stops_everything_when_nobody_reads_the_output_any_more() {
+    let sandbox = Sandbox::new(ENDLESS);
+    sandbox.mcp_server(&stubborn_server());
+    let mut child = piped(sandbox.capy(&["go", "--output-format", "stream-json"]));
+    let [command, server] = ["command.pid", "server.pid"].map(|file| sandbox.pid_in(file));
+    drop((child.stdout.take(), child.stderr.take()));
+    kill_process(pid(child.id()), Signal::TERM).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert_gone(command);
+    assert_gone(server);
+}
+
+#[test]
+fn a_signal_while_mcp_servers_connect_ends_the_run_without_a_thread() {
+    let sandbox = Sandbox::new(ENDLESS);
+    sandbox.mcp_server("sleep 600");
+    let child = piped(sandbox.capy(&["go", "--output-format", "stream-json"]));
+    let server = sandbox.pid_in("server.pid");
+    kill_process(pid(child.id()), Signal::TERM).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(143));
+    let result = assert_interrupted(&stdout(&output));
+    assert!(result.get("thread_id").is_none(), "{result}");
+    assert!(stdout(&output).starts_with(r#"{"type":"start""#));
+    assert!(sandbox.threads().is_empty());
+    assert_gone(server);
+}
+
+#[test]
+fn with_nohup_a_run_survives_the_terminal() {
+    let sandbox = Sandbox::new(r#"{"events":[{"wait_for_file":"go"},{"text":"Still here."}]}"#);
+    let capy = sandbox.capy(&["go", "--output-format", "stream-json"]);
+    let mut nohup = Command::new("sh");
+    nohup.args(["-c", r#"trap '' HUP; exec "$@""#, "sh"]);
+    nohup.arg(capy.get_program()).args(capy.get_args());
+    nohup
+        .env_clear()
+        .current_dir(&sandbox.work)
+        .stdin(Stdio::null());
+    nohup.envs(
+        capy.get_envs()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    let mut child = piped(nohup);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut until = |what: &str| {
+        let found = lines.any(|line| line.unwrap().contains(what));
+        assert!(found, "no {what}");
+    };
+    until(r#""type":"request""#);
+    kill_process(pid(child.id()), Signal::HUP).unwrap();
+    std::fs::write(sandbox.work.join("go"), "").unwrap();
+    until("Still here.");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
 }
