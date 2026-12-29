@@ -15,6 +15,7 @@ mod restart;
 mod retry;
 mod sandbox;
 mod screen;
+mod signals;
 mod tasks;
 mod terminal;
 mod theme;
@@ -29,6 +30,7 @@ mod workspace;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,9 +55,9 @@ use crate::llm::{self, Price, Usage};
 use crate::prompt::SessionPrompt;
 use crate::proto::Hello;
 use crate::session::{
-    self, ApprovalInfo, Command, CommandError, CommandResult, Envelope, ErrorCode, ImageIn, Level,
-    ModelInfo, Outcome, Response, Show, SkillInfo, Snapshot, State, Topic, TurnSend, WaitMode,
-    WaitingMessage,
+    self, ApprovalInfo, Command, CommandError, CommandResult, End, Envelope, ErrorCode, ImageIn,
+    Level, ModelInfo, Outcome, Response, Show, SkillInfo, Snapshot, State, Topic, TurnSend,
+    WaitMode, WaitingMessage,
 };
 use crate::skills::{self, SkillCatalog};
 use crate::tasks::{TaskInfo, TaskState};
@@ -85,6 +87,8 @@ use update::Updates;
 use usage_meter::{ModelUsage, UsageMeter};
 use workspace::WorkspaceLabel;
 
+/// How long after an error of the terminal the signal may come that explains it
+const HANGUP: Duration = Duration::from_millis(200);
 /// How long a request may keep the screen waiting while the connection stands
 const ANSWER: Duration = Duration::from_secs(5);
 /// Events of the session are drawn at most this often: a reply streams in many small pieces, and drawing too often makes
@@ -116,7 +120,7 @@ pub(crate) fn is_builtin_command(slash_name: &str) -> bool {
 
 /// The TUI: draws one session and sends it what the user does. `launch` says which thread it opens with.
 /// `restore`: the state file of the version that restarted into this one (see restart.rs)
-pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
+pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
     let registry = &*llm::REGISTRY;
     let settings = registry.threads();
     let store = ThreadStore::from_env(settings.persist);
@@ -229,6 +233,8 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
             manual: true,
         })?;
     };
+    // Until here a signal just ends the process, and nothing has to be undone
+    signals::watch()?;
     if pick && let Err(e) = app.open_threads() {
         app.toast.show(ToastKind::Error, e);
     }
@@ -254,13 +260,23 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
     }));
     let result = loop {
         let result = in_terminal(&mut app);
-        if result.is_err() || !app.is_restarting() {
+        if result.is_err() || signals::came() || !app.is_restarting() {
             break result;
         }
         // Comes back only if the new version couldn't be started: carry on with this one
         app.restart(restart::exec);
     };
-    let goodbye = app.leave();
+    if result.is_err() {
+        // Drawing fails when the window was closed, and that signal comes at the same time
+        let signal = async { tokio::time::timeout(HANGUP, signals::wait()).await };
+        let _ = app.runtime.block_on(signal);
+    }
+    signals::leaving();
+    let goodbye = app.leave(if signals::came() {
+        End::Interrupted
+    } else {
+        End::Cancelled
+    });
     // After the terminal is restored: stopping MCP servers can take a moment. A daemon stops its own
     if matches!(app.host, Host::Embedded(_)) {
         app.runtime.block_on(crate::mcp::shutdown());
@@ -271,11 +287,18 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<()> {
         // Nobody reads it when the terminal is gone
         let _ = out.write_all(goodbye.text(styled).as_bytes());
     }
-    result
+    if result.is_err() || signals::came() {
+        // Dropping it would wait for the terminal's reader, which may never end (see TerminalEvents::stop)
+        app.runtime.shutdown_background();
+    }
+    signals::exit_code().map_or(result.map(|()| ExitCode::SUCCESS), Ok)
 }
 
 /// Take over the terminal, run the App until it exits, and give the terminal back
 fn in_terminal(app: &mut App) -> io::Result<()> {
+    if signals::came() {
+        return Ok(());
+    }
     let result = screen::take().and_then(|mut terminal| app.run(&mut terminal));
     screen::give_back();
     result
@@ -924,9 +947,9 @@ impl App {
         self.thread.is_some_and(|(_, saved)| saved)
     }
 
-    /// The TUI is about to exit: let go of the thread. An embedded turn is cancelled (recorded as cancelled), the
+    /// The TUI is about to exit: let go of the thread. An embedded turn is stopped (`end` says how that is recorded), the
     /// journal flushed and the thread released. A daemon goes on with its turn. Returns what to print
-    fn leave(&mut self) -> Option<Goodbye> {
+    fn leave(&mut self, end: End) -> Option<Goodbye> {
         self.receive_events();
         let saved = self
             .thread
@@ -943,7 +966,7 @@ impl App {
             // Nothing on disk names this thread, so nobody could come back to it
             let _ = self.request(Command::TurnCancel);
         }
-        self.client.close_blocking();
+        self.client.end_blocking(end);
         let unsent = !running && self.sending();
         let thread = command.map(|command| Continue { command, running });
         (unsent || thread.is_some()).then_some(Goodbye { unsent, thread })
@@ -1098,7 +1121,7 @@ impl App {
                         || self.turn.retry_shown() != self.drawn_retry
                         || self.task_time() != self.drawn_task_time
                 }
-                Next::Closed => return Ok(()),
+                Next::Signal | Next::Closed => return Ok(()),
             };
         }
         Ok(())

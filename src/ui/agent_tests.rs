@@ -369,7 +369,10 @@ fn a_fifth_is_refused_and_quitting_asks() {
     key(&mut app, KeyCode::Enter);
     assert!(app.exit);
     let id = app.thread.unwrap().0;
-    assert_eq!(app.leave(), Some(says_goodbye(&store, id, false)));
+    assert_eq!(
+        app.leave(End::Cancelled),
+        Some(says_goodbye(&store, id, false))
+    );
     // Opened again: they were interrupted, and what they did is still there
     let resumed = session::open(&store, id).unwrap();
     let mut again = threaded_app(scripted(&[]), &store, Some(resumed));
@@ -407,7 +410,7 @@ fn quitting_while_only_an_agent_runs() {
     one_runs(&mut app);
     assert!(app.exit && app.quitting.is_none());
     let id = app.thread.unwrap().0;
-    let goodbye = app.leave().unwrap();
+    let goodbye = app.leave(End::Cancelled).unwrap();
     assert_eq!(goodbye, says_goodbye(shared.store(), id, true));
     let said = goodbye.text(false);
     assert!(said.contains("This thread is still running in the background.\nTo go back to it:  "));
@@ -433,7 +436,7 @@ fn quitting_while_only_an_agent_runs() {
     key(&mut app, KeyCode::Enter);
     assert!(app.exit);
     let id = app.thread.unwrap().0;
-    let goodbye = app.leave().unwrap();
+    let goodbye = app.leave(End::Cancelled).unwrap();
     assert_eq!(goodbye, says_goodbye(&store, id, false));
     assert!(!goodbye.text(false).contains("running"));
 }

@@ -24,7 +24,7 @@ mod ui;
 mod undo;
 mod update;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -69,9 +69,10 @@ fn tui(launch: Launch, restore: Option<PathBuf>) -> ExitCode {
         return Exit::Usage.into();
     }
     match ui::run(launch, restore) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
-            eprintln!("capy: {e}");
+            // Not eprintln!, which panics when the terminal is gone
+            let _ = writeln!(io::stderr(), "capy: {e}");
             ExitCode::FAILURE
         }
     }

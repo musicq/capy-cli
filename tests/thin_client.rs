@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::process::Signal;
-use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::pty::{grantpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 use serde_json::{Value, json};
 
@@ -248,7 +248,12 @@ struct Tui {
 
 /// Start the command in a new pseudo-terminal. Our end of it, and the command's
 fn in_terminal(mut command: Command) -> (Process, File, File) {
-    let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    // Not openpt(): capy would inherit this end, and closing it here wouldn't close the terminal
+    let ours = File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .unwrap();
     grantpt(&ours).unwrap();
     unlockpt(&ours).unwrap();
     let path = PathBuf::from(ptsname(&ours, Vec::new()).unwrap().into_string().unwrap());
@@ -272,7 +277,7 @@ fn in_terminal(mut command: Command) -> (Process, File, File) {
         });
     }
     let process = Process(command.spawn().unwrap());
-    (process, File::from(ours), theirs)
+    (process, ours, theirs)
 }
 
 impl Tui {

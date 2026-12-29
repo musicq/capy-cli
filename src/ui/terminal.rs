@@ -13,7 +13,11 @@ use ratatui::crossterm::event::{Event, EventStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::signals;
 use crate::client::Client;
+
+/// A reader that takes this long to stop won't
+const STUCK: Duration = Duration::from_secs(1);
 
 /// Why the loop woke up
 pub enum Next {
@@ -21,6 +25,8 @@ pub enum Next {
     /// The client has something new
     Session,
     Timeout,
+    /// Somebody wants this process to end
+    Signal,
     /// The terminal is gone
     Closed,
 }
@@ -64,8 +70,9 @@ impl TerminalEvents {
             }
         };
         tokio::select! {
-            // The user first
             biased;
+            () = signals::wait() => Next::Signal,
+            // Then the user
             event = self.events.recv() => event.map_or(Next::Closed, Next::Terminal),
             () = session => Next::Session,
             () = time => Next::Timeout,
@@ -75,6 +82,8 @@ impl TerminalEvents {
     /// Stop reading the terminal. When this returns nothing here takes its input any more
     pub fn stop(self, runtime: &tokio::runtime::Runtime) {
         self.reader.abort();
-        let _ = runtime.block_on(self.reader);
+        // When the terminal is gone, crossterm reads its end again and again and never comes back
+        let ended = async { tokio::time::timeout(STUCK, self.reader).await };
+        let _ = runtime.block_on(ended);
     }
 }

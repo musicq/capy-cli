@@ -24,7 +24,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -82,6 +82,19 @@ enum Stop {
     Killed,
 }
 
+/// The commands of this process, also some that are over
+static ALL: Mutex<Vec<Weak<Shell>>> = Mutex::new(Vec::new());
+
+/// Kill them all, and start no other: for a process that exits without taking its time
+pub fn stop_all() {
+    let all = lock(&ALL);
+    for shell in all.iter().filter_map(Weak::upgrade) {
+        shell.stop();
+    }
+    // It stays locked. A turn that still goes on would start its next command
+    std::mem::forget(all);
+}
+
 /// The reading end of the command's output, for [`Shell::run`]
 pub struct Pipe(pipe::Receiver);
 
@@ -118,10 +131,9 @@ impl Shell {
         let mut command = command.into();
         command.plan.prepare();
         let hooks = hooks::Watch::new(&command.plan);
-        // macOS can't make a pipe that is close-on-exec from the start. Another command started in that moment would
-        // hold this one's pipe open for as long as it runs
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let guard = lock(&ONE_AT_A_TIME);
+        // One at a time: macOS can't make a pipe that is close-on-exec from the start. Another command started in that
+        // moment would hold this one's pipe open for as long as it runs
+        let mut all = lock(&ALL);
         let (reader, writer) = std::io::pipe().context("could not start bash")?;
         let (mut bash, trouble) = command
             .plan
@@ -134,7 +146,6 @@ impl Shell {
         let child = bash.spawn().context("could not start bash")?;
         // The command still has our copies of the writing end
         drop(bash);
-        drop(guard);
         let shell = Arc::new(Self {
             child: Mutex::new(Some(child)),
             output: Mutex::new(Output::default()),
@@ -143,6 +154,9 @@ impl Shell {
             hooks,
             trouble: Mutex::new(trouble),
         });
+        all.retain(|other| other.strong_count() > 0);
+        all.push(Arc::downgrade(&shell));
+        drop(all);
         let reader = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))
             .context("could not read what bash prints")?;
         Ok((shell, Pipe(reader)))

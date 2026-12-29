@@ -68,6 +68,7 @@ works twice, and runs on every way out.
 | --- | --- |
 | Quit, an error | As today |
 | SIGTERM, SIGHUP, SIGINT from outside | Leaves as Ctrl+C does, without a question, and exits with 128 + the signal. The thread goes on in its background process. One without a background process has its turn interrupted first, as after a crash |
+| A second signal, or 6 seconds after the first | Ends at once: the terminal, then the commands, then exit. Not a second SIGHUP: a window that is closed sends it twice, once the kernel and once the shell |
 | Panic in the main thread | The terminal first, then the message below. Exit 101 |
 | Panic in another thread or task | The screen stays as it is. The report is written, and a toast names it |
 | Ctrl+Z | The terminal is given back and capy suspends itself. `fg` draws everything again |

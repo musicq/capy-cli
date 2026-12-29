@@ -154,7 +154,7 @@ fn a_reopened_thread_looks_the_same_and_can_redo() {
     take_back(&mut app);
     let undone = app.messages.dump();
     let (id, _) = app.thread.unwrap();
-    app.leave();
+    app.leave(End::Cancelled);
     let resume = session::open(&store, id).unwrap();
     let mut app = threaded_app(model, &store, Some(resume));
     assert_eq!(app.messages.dump(), undone);

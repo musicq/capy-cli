@@ -3,13 +3,15 @@
 //! capy runs under a shell here, as it does for users: the shell keeps the terminal when capy is gone, and says how it
 //! ended.
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::test_kill_process;
 use rustix::termios::{LocalModes, tcgetattr};
 
 use super::*;
 
 /// Runs a command as an interactive shell does: in a process group of its own that has the terminal
 const SHELL: &str = r#"set -m
-"$@"
+sh -c 'echo $$ > "$PID_FILE"; exec "$@"' sh "$@"
 echo "[ended with $?]"
 read line"#;
 
@@ -21,6 +23,7 @@ struct Shell {
     tui: Tui,
     /// The terminal's settings before capy changed them
     before: String,
+    pid_file: PathBuf,
 }
 
 impl Shell {
@@ -29,9 +32,14 @@ impl Shell {
         let mut other = Command::new("cat");
         other.env_clear();
         let before = settings(&Tui::start(other));
+        let pid_file = capy.get_current_dir().unwrap().join("capy.pid");
+        let _ = fs::remove_file(&pid_file);
+        let mut shell = in_script(SHELL, capy);
+        shell.env("PID_FILE", &pid_file);
         Self {
-            tui: Tui::start(in_script(SHELL, capy)),
+            tui: Tui::start(shell),
             before,
+            pid_file,
         }
     }
 
@@ -43,35 +51,27 @@ impl Shell {
         shell
     }
 
-    /// How often this was written so far
-    fn wrote(&self, what: &str) -> usize {
-        String::from_utf8_lossy(&self.tui.output.lock().unwrap())
-            .matches(what)
-            .count()
+    fn kill(&self, signal: Signal) {
+        kill(number(&self.pid_file), signal);
     }
 
-    /// The modes that are on
-    fn modes(&self) -> Vec<&str> {
-        let is_on = |mode: &&str| {
-            let [on, off] = ['h', 'l'].map(|end| self.wrote(&format!("\x1b[{mode}{end}")));
-            assert!(on == off || on == off + 1, "{mode}: {on} and {off}");
-            on > off
-        };
-        MODES.into_iter().filter(is_on).collect()
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.tui.output.lock().unwrap()).into_owned()
     }
 
     fn assert_taken(&self) {
         assert_ne!(settings(&self.tui), self.before);
-        assert_eq!(self.modes(), MODES);
+        assert_eq!(modes(&self.output()), MODES);
     }
 
     /// Wait until the shell says that capy ended like this, and look at the terminal. What is on it
     fn ends_with(&mut self, code: i32) -> String {
         self.tui.shows(&format!("[ended with {code}]"));
         assert_eq!(settings(&self.tui), self.before);
-        assert_eq!(self.modes(), [""; 0]);
+        let output = self.output();
+        assert_eq!(modes(&output), [""; 0]);
         // The cursor may have been hidden, and the pointer a hand
-        assert!(self.wrote("\x1b[?25h") > 0 && self.wrote("\x1b]22;\x1b\\") > 0);
+        assert!(output.contains("\x1b[?25h") && output.contains("\x1b]22;\x1b\\"));
         self.tui.text()
     }
 }
@@ -88,6 +88,24 @@ fn in_script(script: &str, capy: &Command) -> Command {
         shell.env(name, value.unwrap());
     }
     shell
+}
+
+/// The modes that are on after this output
+fn modes(output: &str) -> Vec<&'static str> {
+    let is_on = |mode: &&str| {
+        let count = |end| output.matches(&format!("\x1b[{mode}{end}")).count();
+        let [on, off] = ['h', 'l'].map(count);
+        assert!(on == off || on == off + 1, "{mode}: {on} and {off}");
+        on > off
+    };
+    MODES.into_iter().filter(is_on).collect()
+}
+
+/// What a script wrote into the file
+fn number(file: &Path) -> i64 {
+    wait_for("the number", || {
+        fs::read_to_string(file).ok()?.trim().parse().ok()
+    })
 }
 
 /// The settings that `stty` shows
@@ -124,3 +142,161 @@ fn without_a_terminal_nothing_is_started() {
 const WITHOUT: &str = r#""$@" < /dev/null; echo "[$?]"
 "$@" > /dev/null; echo "[$?]"
 "$@" < /dev/null > /dev/null; echo "[$?]""#;
+
+/// Read from our end of a terminal until this comes, answering nothing
+fn read_until(terminal: &mut File, output: &mut String, what: &str) {
+    rustix::io::ioctl_fionbio(&*terminal, true).unwrap();
+    let mut buffer = [0; 4096];
+    wait_for(what, || {
+        if let Ok(read) = terminal.read(&mut buffer) {
+            output.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+        output.contains(what).then_some(())
+    });
+}
+
+impl Sandbox {
+    /// The TUI hosts the thread itself, and the model starts a command that runs until it is killed
+    fn hosting(&self, background: bool, command: &str) -> Command {
+        let command = format!("echo $$ > command.pid; {command}");
+        let arguments = json!({"command": command, "background": background});
+        self.script(&[
+            json!({"events": [{"tool_call": {"id": "c1", "name": "bash", "arguments": arguments}}]}),
+            says("It runs."),
+        ]);
+        let mut capy = self.capy(&[]);
+        capy.env("CAPY_NO_DAEMON", "1");
+        capy
+    }
+
+    fn command_pid(&self) -> i64 {
+        number(&self.work.join("command.pid"))
+    }
+
+    fn assert_interrupted(&self) {
+        let journal = self.journal(&self.thread());
+        let end = journal.iter().find(|record| record["type"] == "turn_ended");
+        assert_eq!(end.unwrap()["outcome"], "interrupted");
+    }
+}
+
+fn is_gone(pid: i64) -> bool {
+    let pid = rustix::process::Pid::from_raw(pid.try_into().unwrap()).unwrap();
+    test_kill_process(pid).is_err()
+}
+
+#[test]
+fn a_signal_leaves_the_thread_running() {
+    for signal in [Signal::TERM, Signal::HUP, Signal::INT] {
+        let sandbox = Sandbox::new(&[]);
+        sandbox.script(&[
+            json!({"events": [{"text": "Half of it"}, {"wait_for_file": sandbox.path("go")}, {"text": " and the rest."}]}),
+        ]);
+        let mut shell = Shell::open(&sandbox.capy(&[]));
+        shell.tui.send("take your time");
+        shell.tui.shows("Half of it");
+        let id = sandbox.thread();
+        shell.kill(signal);
+        let text = shell.ends_with(128 + signal.as_raw());
+        assert!(text.contains(&sandbox.to_go_back(&id)), "{text}");
+        sandbox.open("go");
+        let mut tui = sandbox.tui(&["-c"]);
+        tui.shows("Half of it and the rest.");
+    }
+}
+
+#[test]
+fn a_signal_interrupts_a_turn_that_only_the_tui_has() {
+    let sandbox = Sandbox::new(&[]);
+    let mut shell = Shell::open(&sandbox.hosting(false, "sleep 600"));
+    shell.tui.send("start it");
+    let command = sandbox.command_pid();
+    shell.kill(Signal::TERM);
+    let text = shell.ends_with(143);
+    assert!(
+        text.contains(&sandbox.to_continue(&sandbox.thread())),
+        "{text}"
+    );
+    sandbox.assert_interrupted();
+    wait_for("the command to go", || is_gone(command).then_some(()));
+}
+
+/// The question before quitting is not for whoever sent the signal. And the second signal doesn't wait for a command
+/// that takes its time
+#[test]
+fn a_signal_asks_nothing_and_a_second_one_ends_it_at_once() {
+    let sandbox = Sandbox::new(&[]);
+    let stubborn = "trap 'touch asked' TERM; while true; do sleep 0.05; done";
+    let mut shell = Shell::open(&sandbox.hosting(true, stubborn));
+    shell.tui.send("start it");
+    shell.tui.shows("It runs.");
+    let command = sandbox.command_pid();
+    shell.tui.press("\x03");
+    shell.tui.shows("quitting stops it");
+    shell.kill(Signal::TERM);
+    wait_for("the command to be asked", || {
+        sandbox.work.join("asked").exists().then_some(())
+    });
+    shell.kill(Signal::INT);
+    // The first one would have ended with 143
+    shell.ends_with(130);
+    wait_for("the command to go", || is_gone(command).then_some(()));
+}
+
+/// capy asks the terminal what its keyboard can do, and this one says nothing
+#[test]
+fn a_signal_before_the_first_screen() {
+    let sandbox = Sandbox::new(&[]);
+    let mut capy = in_script(SHELL, &sandbox.capy(&[]));
+    let pid_file = sandbox.path("capy.pid");
+    capy.env("PID_FILE", &pid_file);
+    let (_process, mut ours, _theirs) = in_terminal(capy);
+    let mut output = String::new();
+    read_until(&mut ours, &mut output, "\x1b[?1049h");
+    kill(number(&pid_file), Signal::TERM);
+    read_until(&mut ours, &mut output, "[ended with 143]");
+    assert_eq!(modes(&output), [""; 0]);
+}
+
+/// Like after Ctrl+S, or over a connection that hangs: what capy draws gets stuck, and so does its loop
+#[test]
+fn a_terminal_that_takes_nothing_does_not_keep_capy() {
+    let sandbox = Sandbox::new(&[]);
+    let mut capy = in_script(SHELL, &sandbox.hosting(false, "sleep 600"));
+    let pid_file = sandbox.path("capy.pid");
+    capy.env("PID_FILE", &pid_file);
+    let (_process, mut ours, theirs) = in_terminal(capy);
+    let mut output = String::new();
+    read_until(&mut ours, &mut output, "model");
+    ours.write_all(b"start it\r").unwrap();
+    let command = sandbox.command_pid();
+    // Nobody reads. It redraws for every key until the terminal is full
+    wait_for("a full terminal", || {
+        let _ = ours.write_all(b"x");
+        let mut room = [PollFd::new(&theirs, PollFlags::OUT)];
+        (poll(&mut room, Some(&Timespec::default())).unwrap() == 0).then_some(())
+    });
+    let pid = number(&pid_file);
+    // The second one that it sees ends it
+    wait_for("the command to go", || {
+        kill(pid, Signal::TERM);
+        is_gone(command).then_some(())
+    });
+    read_until(&mut ours, &mut output, "[ended with 143]");
+}
+
+#[test]
+fn a_closed_window_stops_the_command() {
+    let sandbox = Sandbox::new(&[]);
+    // Without a shell, or that would have to pass the signal on
+    let (mut process, mut ours, theirs) = in_terminal(sandbox.hosting(false, "sleep 600"));
+    drop(theirs);
+    let mut output = String::new();
+    read_until(&mut ours, &mut output, "model");
+    ours.write_all(b"start it\r").unwrap();
+    let command = sandbox.command_pid();
+    drop(ours);
+    assert_eq!(process.ended(), Some(129));
+    sandbox.assert_interrupted();
+    wait_for("the command to go", || is_gone(command).then_some(()));
+}

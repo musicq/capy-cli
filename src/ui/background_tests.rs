@@ -520,7 +520,10 @@ fn quitting_asks_only_when_it_would_stop_a_task() {
     ctrl_c(&mut app);
     assert!(app.exit && app.quitting.is_none());
     let id = app.thread.unwrap().0;
-    assert_eq!(app.leave(), Some(says_goodbye(shared.store(), id, true)));
+    assert_eq!(
+        app.leave(End::Cancelled),
+        Some(says_goodbye(shared.store(), id, true))
+    );
 
     // In a thread that isn't on disk nobody could come back to it
     let unsaved = Shared::new(&script, false);
@@ -573,7 +576,10 @@ fn quitting_asks_only_when_it_would_stop_a_task() {
     key(&mut app, KeyCode::Enter);
     assert!(app.exit);
     let id = app.thread.unwrap().0;
-    assert_eq!(app.leave(), Some(says_goodbye(&store, id, false)));
+    assert_eq!(
+        app.leave(End::Cancelled),
+        Some(says_goodbye(&store, id, false))
+    );
     let resumed = session::open(&store, id).unwrap();
     let again = threaded_app(scripted(&[]), &store, Some(resumed));
     assert!(

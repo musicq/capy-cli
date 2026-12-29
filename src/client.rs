@@ -655,8 +655,13 @@ impl Client {
 
     /// The same, for the TUI's loop
     pub fn close_blocking(&self) {
+        self.end_blocking(End::Cancelled);
+    }
+
+    /// The same. `end` says how a turn of an embedded session is recorded
+    pub fn end_blocking(&self, end: End) {
         if let Some(engine) = &self.engine {
-            engine.close_blocking(End::Cancelled);
+            engine.close_blocking(end);
         }
     }
 

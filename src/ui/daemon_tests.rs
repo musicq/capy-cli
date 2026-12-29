@@ -254,14 +254,20 @@ fn quitting_during_a_turn_leaves_it_running() {
     send(&mut app, "tell me");
     shows(&mut app, "Half of it");
     let (id, _) = app.thread.unwrap();
-    assert_eq!(app.leave(), Some(says_goodbye(&shared.store, id, true)));
+    assert_eq!(
+        app.leave(End::Cancelled),
+        Some(says_goodbye(&shared.store, id, true))
+    );
     drop(app);
     assert_eq!(shared.state(), State::Running);
     std::fs::write(&gate, "").unwrap();
     let mut back = shared.app();
     finish_turn(&mut back);
     assert!(text(&mut back).contains("Half of it and the rest."));
-    assert_eq!(back.leave(), Some(says_goodbye(&shared.store, id, false)));
+    assert_eq!(
+        back.leave(End::Cancelled),
+        Some(says_goodbye(&shared.store, id, false))
+    );
 }
 
 #[test]
@@ -276,12 +282,15 @@ fn quitting_without_a_connection_does_not_say_that_anything_runs() {
     until(&mut app, "the cut", |app| app.link != LinkState::Up);
     // The last thing it heard is that a reply runs
     assert!(app.running.is_some());
-    assert_eq!(app.leave(), Some(says_goodbye(&shared.store, id, false)));
+    assert_eq!(
+        app.leave(End::Cancelled),
+        Some(says_goodbye(&shared.store, id, false))
+    );
 
     // The thread was deleted meanwhile: nothing to go on with
     shared.session().close_blocking(End::Interrupted);
     shared.store.remove(id).unwrap();
-    assert_eq!(app.leave(), None);
+    assert_eq!(app.leave(End::Cancelled), None);
 }
 
 #[test]
@@ -291,7 +300,7 @@ fn quitting_cancels_a_turn_nobody_could_come_back_to() {
     let mut app = shared.app();
     send(&mut app, "tell me");
     shows(&mut app, "Half of it");
-    assert_eq!(app.leave(), None);
+    assert_eq!(app.leave(End::Cancelled), None);
     shared.waits_until_idle();
 }
 
@@ -403,7 +412,7 @@ fn quitting_says_so_when_a_message_was_not_sent() {
         unsent: true,
         thread: None,
     };
-    assert_eq!(app.leave(), Some(unsent));
+    assert_eq!(app.leave(End::Cancelled), Some(unsent));
 }
 
 #[test]
