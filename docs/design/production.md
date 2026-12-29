@@ -1,0 +1,260 @@
+# Ready for people capy doesn't know
+
+What is missing between "works for its author" and "a stranger installs it, trusts it and keeps it". Written on 29
+December 2026 for commit 34a2b33. *Tried* means that I ran the binary with an empty home folder and the scripted model.
+
+The base is there: a sandbox, `/undo`, retries, a background process per thread, signed updates, 1,001 tests that pass.
+So this is not a list of large features. It is what goes wrong at the edges, what people look for in the first ten
+minutes, and what lets them believe what capy says.
+
+## 1. What I found
+
+| Tried | What happens today | Step |
+| --- | --- | --- |
+| `kill` the TUI, or close its window (SIGTERM, SIGHUP) | It dies at once and leaves the shell unusable: no echo, the mouse prints garbage, the alternate screen stays | 1 |
+| A panic in the TUI | The mouse, paste and keyboard modes stay on. Nothing is written down | 1 |
+| `capy < file`, `capy \| cat`, a cron job | A Rust panic with a source path, exit 101 | 1 |
+| Ctrl+Z | Nothing | 1 |
+| `kill` a `capy -p` that runs a command (CI does this at a timeout) | The command goes on without capy, and there is no result object | 2 |
+| `capy -p "…"` with a stdin that nobody closes | Waits for ever and says nothing | 2 |
+| `capy -p` without a key | Fails, and leaves a thread behind | 2 |
+| One unknown setting in `config.toml` | The whole file is ignored. So a thread goes to DeepSeek although the file says Claude, and is saved although the file says `persist = false` | 3 |
+| First start without a key | Nothing says so until the first message has failed | 4 |
+| Only `ANTHROPIC_API_KEY` is set | capy starts with DeepSeek and fails | 4 |
+| `capy "fix the test"` | A usage error | 4 |
+| `cargo test \| tail -5` with a failing test | Exit code 0, for the user and for the model | 5 |
+| The model says that the tests pass | Nothing shows whether they ran | 5 |
+| A question while you are in another window | Waits until you look | 6 |
+| `read_file` of a picture | "stream did not contain valid UTF-8" | 7 |
+| `read_file` of a minified file | Up to 4 million characters. A line over 2,000 characters is cut without a word | 7 |
+| Naming a file, or writing a long message | By hand, in five lines | 8 |
+| "Which keys are there?" | No page says it | 8 |
+| `edit_file` with several lines in a file with CRLF | Not found | 10 |
+
+**Compared with [Amp][amp-keys].** Taken over, because people who switch reach for them: `@` for files, Ctrl+G for the
+editor, a word when it is done, instructions of your own for all projects, completions for the shell, and a report for
+bugs. Different on purpose: Amp's threads live on its server and can be shared; capy's stay on your disk. Amp sends a
+bug report with the thread's data to its team; capy prints one without your data and you decide.
+
+## 2. Steps
+
+Each is one or a few commits that work on their own. The order is by what hurts most.
+
+| Step | What |
+| --- | --- |
+| 1 | The terminal is always given back |
+| 2 | `capy -p` ends well however it ends |
+| 3 | A mistake in the config |
+| 4 | The first start |
+| 5 | What really changed: the line after a turn, and `/diff` |
+| 6 | capy calls you |
+| 7 | Pictures, large files, long threads |
+| 8 | The input box: `@`, Ctrl+G, `!`, and `/help` |
+| 9 | Your own instructions, completions, `capy doctor` |
+| 10 | Small faults |
+| 11 | Sub-agents in `capy -p` (subagents.md, step 4) |
+| 12 | The project: CI on macOS, known holes in dependencies, a changelog, a README for strangers |
+
+What must not get worse: the window is there in under 0.1 s, a background process takes 6 to 8 MB, and about 3,300
+tokens go out before the user's first word.
+
+## 3. The terminal is always given back
+
+One place turns the terminal's modes on and off (`src/ui/screen.rs`): raw mode, the alternate screen, keyboard flags,
+mouse, paste, focus (section 8) and the pointer's shape. Turning off is one function that needs nothing from the App,
+works twice, and runs on every way out.
+
+| Way out | What happens |
+| --- | --- |
+| Quit, an error | As today |
+| SIGTERM, SIGHUP, SIGINT from outside | Leaves as Ctrl+C does, without a question, and exits with 128 + the signal. The thread goes on in its background process. One without a background process has its turn interrupted first, as after a crash |
+| Panic in the main thread | The terminal first, then the message below. Exit 101 |
+| Panic in another thread or task | The screen stays as it is. The report is written, and a toast names it |
+| Ctrl+Z | The terminal is given back and capy suspends itself. `fg` draws everything again |
+
+```
+capy crashed. This is a mistake in capy. Your thread is saved.
+What happened:             ~/.capy/logs/crash-20261229-211530.txt
+To continue this thread:   capy -r 01a2c1f41a8a
+```
+
+The report has the version, the system, the terminal, the panic's message and place, and a backtrace. A panic's message
+can quote a piece of text, so the file has mode 0600, stays here, and its first line says to read it before sending it
+to anybody. The newest ten are kept.
+
+Without a terminal on stdin or stdout: `capy: the TUI needs a terminal. For scripts there is capy -p`, exit 2.
+
+Tests: in a pseudo-terminal, for each row, that the modes are off and `stty` is as before; that the thread goes on; the
+file's mode; that a second signal doesn't hang.
+
+## 4. `capy -p` ends well however it ends
+
+- SIGTERM and SIGHUP do what Ctrl+C does: the turn is cancelled, commands are killed, `json` and `stream-json` still end
+  with the result object. The exit code is 143 or 129. A second signal ends it at once, after killing the commands.
+- With a prompt given and a stdin that is still open after 2 seconds, stderr says once:
+  `capy: waiting for stdin to end; without input for the prompt use < /dev/null`.
+- A missing key is found before the thread is made. Still exit 1, as documented.
+
+## 5. A mistake in the config
+
+| Mistake | TUI | `capy -p` |
+| --- | --- | --- |
+| A setting or section that capy doesn't know | A warning with its name and line. Everything else counts | The same, on stderr |
+| Not TOML, a wrong type, a value that isn't allowed, a file that can't be read | Doesn't start: `capy: ~/.capy/config.toml, line 12: [compaction] at is a percentage from 10 to 95`. Exit 2 | The same |
+| `model` or `effort` names one that doesn't exist | A warning, and the default, as today | Exit 2 |
+
+Not starting is new. Until now capy took the defaults for the whole file, so that nothing could keep it from starting.
+But the defaults are another provider, another key and saved threads: with a typo, a conversation went where its owner
+had said that it shouldn't. Git, Cargo and Codex stop too. An unknown setting is different, because it is mostly one
+from a newer or an older capy, and [Cargo][cargo-unused] warns about it as well.
+
+`capy threads`, `update`, `doctor` and `--help` work with any file. So does a TUI that restarts after `/update`, and a
+background process that becomes its next version: they say it and go on with the defaults, because stopping would lose
+work.
+
+The names of settings are printed, their values never: one can be a key.
+
+## 6. The first start
+
+**The model.** Without `model` in the config it is the first of these with a key: `deepseek/deepseek-flash`, as today,
+then `anthropic/claude-opus-5-6`. With neither it stays DeepSeek.
+
+**Without a key** the start screen says it, before anybody has typed:
+
+```
+capy needs a key for a model. Set one of these, then start capy again:
+
+  export DEEPSEEK_API_KEY=…     from platform.deepseek.com/api_keys
+  export ANTHROPIC_API_KEY=…    from platform.claude.com/settings/keys
+
+A key can also be in ~/.capy/config.toml. /config shows what capy found.
+```
+
+It goes when a model with a key is chosen. A message sent anyway fails with the same help instead of the names of
+variables alone. For Claude, `ant auth login` is named too if `ant` is installed; whether it is signed in is only known
+after asking it, and that is slow, so nothing claims that a key is missing then.
+
+**`capy "fix the failing test"`** opens the TUI and sends that. Also with `-c` and `-r`, and `-m` and `--effort` count
+for it as they do for `-p`, without being saved. One word without a space is no message: `capy thread` is a typing
+mistake, and would cost money. It says `capy: no command "thread". Did you mean "capy threads"? To send it as a message:
+capy -- thread`.
+
+## 7. What really changed
+
+After a turn that changed files there is one line, and `/diff` opens the changes:
+
+```
+3 files changed  +42 −7 · after the last change: cargo test ✓ · /diff
+1 file changed  +3 −1 · after the last change: no test or build ran · /diff
+```
+
+**The files** come from the steps that `/undo` records, so they include what commands changed. For each file it is the
+state before the turn's first step against the state after its last. What the user or git changed doesn't count. A file
+without a copy (over 10 MB, ignored, binary) counts as a file without numbers. If something couldn't be recorded the
+line starts with `at least`.
+
+**The check** is the last command after the last change that looks like one: a word in it is `test`, `check`, `build`,
+`lint`, `clippy`, `tsc`, `pytest`, `vet`, `verify` and the like, and its program isn't one that only looks or moves
+things (`cat`, `grep`, `git`, `echo`, …). ✗ when it failed. One that still runs in the background is `running`. A wrong
+guess here is an omission, never a ✓ that isn't true.
+
+**A pipe hides a failure.** `cargo test | tail -5` ends with 0. Bash knows the status of every part, so capy asks for it
+when the command ends. A part that failed makes the check ✗, and the model reads
+`exit code 0, but cargo test in this pipe ended with 101`. SIGPIPE (141) in a part that isn't the last is no failure:
+that is `head` having enough. The exit code itself stays what it is.
+
+**`/diff`** shows the changes since before the last turn that changed something, file by file, as they are now, with
+three lines around each. `/diff all` goes back to the start of the thread. It is made when asked for, from the copies
+that `/undo` has and the files on the disk, like `git diff`. The page opens during a reply too. A file over 2,000
+changed lines is only named.
+
+The numbers and the check are made once, at the end of the turn, and are in the journal (`turn_ended`, optional field
+`changes`), so that a thread that is opened again shows the same. `capy -p` has them in the result object, and with
+`--verbose` on stderr.
+
+## 8. capy calls you
+
+| When | Title | Notification |
+| --- | --- | --- |
+| Nothing runs | `capy · api-server` | |
+| A turn runs | `working · api-server` | |
+| capy asks something | `needs you · api-server` | `api-server needs you: git push origin main` |
+| A turn is over, after 10 seconds or more | `capy · api-server` | `api-server: done`, or `api-server: failed` |
+
+Only while the terminal says that its window or tab isn't in front (focus reports, mode 1004). One that doesn't say it
+counts as in front. The notification is OSC 9 where that is known to work (iTerm2, Ghostty, WezTerm, kitty) and a bell
+everywhere else, tmux included: that marks the tab. The state stands first because tabs cut off the end. The old title
+comes back when capy leaves.
+
+```toml
+[tui]
+notify = "unfocused"   # or "always", "off"
+title = true
+```
+
+Control characters are taken out of everything that goes into these sequences: a branch or a command can contain some.
+
+## 9. Pictures, large files, long threads
+
+- `read_file` opens PNG and JPEG, by content and not by name, made smaller like pasted ones. The text beside it says
+  `shot.png: PNG, 1440×900`. A model that can't see gets an error that says so. Another file that isn't text is named
+  as what it is, instead of the UTF-8 error.
+- One call returns at most 30,000 characters, in whole lines, and says with which `offset` to go on. A line that was cut
+  says so and how long it is.
+- Without `at` in the config, capy compacts at 80% of the window, but not later than 400,000 tokens. Who sets `at` gets
+  exactly that. An 800,000-token thread costs twice as much per request, and answers don't get better there.
+
+## 10. The input box
+
+**`@`** at the start or after a blank lists the project's files that git doesn't ignore, with the filter and keys of the
+command list. Tab or Enter puts the path in; one with blanks is in quotes. The model gets what is typed: it reads the
+file itself if it needs it. Files are found in the background when the first `@` is typed, 50,000 at most.
+
+**Ctrl+G** opens the message in `$VISUAL`, `$EDITOR` or `vi`. The terminal is given back meanwhile (section 3), and what
+was saved is in the box afterwards. An editor that fails changes nothing.
+
+**`!`** at the start runs the rest as a command and puts it and its output into the thread, for the next message. It is
+the user's own command, so it runs without the sandbox and without a question, and `/undo` doesn't take back what it
+did. Only between turns. No request is made.
+
+**`/help`** is a page with the keys and the commands. The start screen names it.
+
+## 11. Your own instructions, completions, a report
+
+- `~/.capy/AGENTS.md` comes before the project's files, for what you want everywhere. Those of the project win.
+- `capy completions bash|zsh|fish` prints the script for the shell.
+- `capy doctor` checks what capy needs and prints it, ready for a bug report: version, system, terminal, home folder and
+  its rights, config and its mistakes, for each provider whether there is a key and from where, the sandbox, git, MCP
+  servers by name, background processes, the last crash. No keys, no values, no text of threads, and no network. Paths
+  start with `~`. Exit 1 if something is broken.
+
+## 12. Small faults
+
+- `edit_file` finds several lines in a file with CRLF, and writes the file's own line ends.
+- `529 <unknown status code>` loses the second part.
+- Tests in `src/ui/history.rs` leave folders behind.
+
+## 13. The project
+
+CI runs the tests on macOS too: that is where most people will use capy, and the sandbox there is another one. A job
+looks for known holes in the dependencies ([RustSec][rustsec]), also once a week. `CHANGELOG.md` starts. The README says
+in one screen what capy is, how to install it, the first task, and what it can reach. `AGENTS.md` has what an agent or a
+newcomer needs to work on capy itself.
+
+**Only the owner can do these:** choose a license (without one nobody may use the code), make the signing key and the
+`release` environment (release.md), push the first tag, and turn on private vulnerability reports.
+
+## 14. Left out
+
+- **Keys typed into capy.** A login page has to keep the key somewhere. A variable or the config file is enough, and
+  says where it is.
+- **Asking whether to trust a folder.** A project's `AGENTS.md` can't approve anything, and commands run in the sandbox.
+- **A limit in dollars.** Useful, but it belongs to work without anybody there (`/until`), which comes later.
+- **`/btw`, one page for all threads, sub-agents that write.** Good ideas with a design of their own. None of them keeps
+  a stranger from using capy.
+- **Telemetry, reports that send themselves.** What capy knows stays on the disk.
+- **Key bindings in the config, vim keys, themes.** Ctrl+G opens the real editor.
+
+[amp-keys]: https://ampcode.com/docs/cli/keybindings
+[cargo-unused]: https://doc.rust-lang.org/nightly/nightly-rustc/src/cargo/util/toml/mod.rs.html
+[rustsec]: https://rustsec.org/
