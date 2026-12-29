@@ -70,6 +70,23 @@ async fn a_daemon_that_says_why_it_cannot_start_is_not_a_bad_version() {
 }
 
 #[tokio::test]
+async fn a_client_is_told_when_its_daemon_is_ready() {
+    let (_dir, store) = store();
+    let stay = store.home().root().join("stay");
+    std::fs::write(&stay, "").unwrap();
+    let script = format!(
+        "exec >/dev/null\nwhile [ -e {} ]; do sleep 0.05; done",
+        stay.display()
+    );
+    let target = target(installed(store.home(), &script));
+    let mut child = Child::start(store.home(), &target).unwrap();
+    // It would wait for ever if only its end counted
+    child.quiet.notified().await;
+    assert!(child.exited().is_none());
+    std::fs::remove_file(&stay).unwrap();
+}
+
+#[tokio::test]
 async fn a_client_waits_for_an_outdated_daemon_that_will_switch() {
     let (_dir, store) = store();
     let target = target("/nowhere/capy".into());

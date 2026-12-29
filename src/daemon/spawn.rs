@@ -9,11 +9,12 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use semver::Version;
 use tokio::net::UnixStream;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::EXIT_TAKEN;
@@ -259,8 +260,17 @@ async fn reach(
                 ),
             });
         }
-        tokio::time::sleep(retry).await;
-        retry = (retry * 2).min(LAST_RETRY);
+        let quiet = child.as_ref().map(|child| child.quiet.clone());
+        let quiet = async {
+            match quiet {
+                Some(quiet) => quiet.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = quiet => retry = FIRST_RETRY,
+            () = tokio::time::sleep(retry) => retry = (retry * 2).min(LAST_RETRY),
+        }
     }
 }
 
@@ -332,6 +342,8 @@ async fn attempt(home: &Home, id: ThreadId, hello: &Hello) -> Result<Option<Conn
 
 /// A daemon this client started
 struct Child {
+    /// Told once, when it closes its stdout: it is ready then, or gone. A Notify remembers it if nobody waits yet
+    quiet: Arc<Notify>,
     ended: mpsc::Receiver<Exit>,
     exit: Option<Exit>,
 }
@@ -362,6 +374,8 @@ impl Child {
         }
         let mut child = crate::start::spawn(&mut command).map_err(failed)?;
         let (ended, exit) = mpsc::channel();
+        let quiet = Arc::new(Notify::new());
+        let closed = quiet.clone();
         // Reaps the daemon when it exits before this client does, so it leaves no zombie. The daemon closes its
         // stdout when it is ready
         std::thread::spawn(move || {
@@ -369,6 +383,7 @@ impl Child {
             if let Some(stdout) = child.stdout.take() {
                 let _ = stdout.take(64 * 1024).read_to_string(&mut problem);
             }
+            closed.notify_one();
             let code = child.wait().ok().and_then(|status| status.code());
             let _ = ended.send(Exit {
                 code,
@@ -376,6 +391,7 @@ impl Child {
             });
         });
         Ok(Self {
+            quiet,
             ended: exit,
             exit: None,
         })

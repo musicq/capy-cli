@@ -100,8 +100,11 @@ client                                   daemon
   │      │ ENOENT / ECONNREFUSED
   │ spawn `capy daemon --thread <id> [--new]`
   │   cwd = workspace root, env = client env,
-  │   setsid, stdin/stdout = /dev/null, stderr = logs/daemon.log
-  │ connect with backoff (10 ms … 250 ms, 5 s total)
+  │   setsid, stdin = /dev/null, stdout = a pipe,
+  │   stderr = logs/daemon.log
+  │ connect when it closes its stdout, which says
+  │ that it is ready, and with backoff until then
+  │ (10 ms … 250 ms, 10 s total)
   │                                        take run/<id>.lock (flock, exclusive)
   │                                        │ lost the race → exit 75, the other
   │                                        │ daemon serves both clients
