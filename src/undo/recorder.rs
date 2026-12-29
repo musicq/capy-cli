@@ -18,7 +18,7 @@ use super::commands::Commands;
 use super::contents::{Contents, Piece, pieces};
 use super::git::Problem;
 use super::rule::{self, Back, Plan};
-use super::{Change, FilePath, FileStep, State, Step, Why, disk};
+use super::{Change, FilePath, FileStep, State, Step, Why, changes, disk};
 
 /// Tests run many at a time on a slow disk, and check what is recorded
 pub const fn patience(seconds: u64) -> Duration {
@@ -201,6 +201,15 @@ impl Recorder {
         if tokio::time::timeout(SETTLE, all).await.is_err() {
             tracing::warn!("a step for /undo has no end yet");
         }
+    }
+
+    /// How much the steps changed. None: it takes longer than until then
+    pub async fn count(&self, steps: Vec<Step>, until: Instant) -> Option<changes::Count> {
+        let count = move |worker: &mut Worker| {
+            let steps = worker.whole(steps);
+            changes::count(&steps, &worker.contents, until)
+        };
+        self.ask(count).await.flatten()
     }
 
     /// What would go back

@@ -14,6 +14,7 @@ mod access;
 mod agents;
 mod auto;
 mod background;
+mod changes;
 mod compaction;
 mod context;
 mod refusals;
@@ -936,7 +937,8 @@ fn commands_and_events_have_the_protocol_shape() {
             reason: None,
             turn: 2,
             outcome: Outcome::Cancelled,
-            error: None
+            error: None,
+            changes: None,
         }
     );
     assert!(parsed.is_durable());
@@ -1340,7 +1342,8 @@ fn an_interrupted_turn_is_repaired_when_the_thread_is_opened() {
             reason: None,
             turn: 1,
             outcome: Outcome::Interrupted,
-            error: None
+            error: None,
+            changes: None,
         }
     );
     assert_eq!(results(&h.client.history()).len(), 1);

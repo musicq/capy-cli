@@ -6,6 +6,7 @@
 //!
 //! The rule above all others: what isn't capy's never vanishes. A file that capy can't be sure about stays.
 
+pub mod changes;
 mod commands;
 pub mod contents;
 pub mod disk;
@@ -199,6 +200,27 @@ pub struct Step {
     /// What the command could read and nobody can any more: files that were there before it, and aren't now, or are
     /// different. None: this can't be found out
     pub read: Option<Vec<(FilePath, State)>>,
+}
+
+/// Without what only an undo has to know: whose tasks ran meanwhile, and what the command read
+impl From<&FileStep> for Step {
+    fn from(step: &FileStep) -> Self {
+        let ids: Vec<String> = step.tasks.iter().map(u64::to_string).collect();
+        let s = if ids.len() == 1 { "" } else { "s" };
+        Step {
+            files: step.files.clone(),
+            open: !step.done,
+            ran: step.ran.clone(),
+            more: step.more.clone(),
+            branch: step.git.as_ref().map(|git| git.to.clone()),
+            outside: (!ids.is_empty()).then(|| Outside {
+                ran: format!("task{s} {}", ids.join(" and ")),
+                named: false,
+            }),
+            tree: step.tree.clone(),
+            read: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -31,6 +31,7 @@ fn ended(app: &mut App, outcome: Outcome, error: Option<&str>) {
         turn: 2,
         outcome,
         error: error.map(str::to_string),
+        changes: None,
     };
     event(app, ended);
 }
@@ -289,6 +290,7 @@ fn a_conversation_that_does_not_fit_says_what_to_do_in_red() {
             outcome: Outcome::Failed,
             error: Some(error.into()),
             reason: Some(session::EndReason::ContextFull),
+            changes: None,
         };
         event(&mut app, failed);
         let text = screen(&mut app, 80, 24).join("\n");

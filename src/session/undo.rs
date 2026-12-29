@@ -29,7 +29,7 @@ use crate::thread::{self, Record, RecordBody};
 use crate::tools;
 use crate::undo::recorder::{Done, News, Recorder, Records};
 use crate::undo::rule::{Back, Plan};
-use crate::undo::{Change, Commit, FilePath, FileStep, GitMove, Outside, Step, Why};
+use crate::undo::{Change, Commit, FilePath, FileStep, GitMove, Step, Why};
 
 /// What `/undo` would do: the reply to `undo.preview`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -252,22 +252,9 @@ fn steps(records: &[Record], stopped: &[u64]) -> Vec<Step> {
         let files = match &record.body {
             RecordBody::FileStep(step) => {
                 let call = (step.turn, step.call_id.as_str());
-                let mut of = Step {
-                    files: step.files.clone(),
-                    open: !step.done,
-                    ran: step.ran.clone(),
-                    more: step.more.clone(),
-                    branch: step.git.as_ref().map(|git| git.to.clone()),
-                    tree: step.tree.clone(),
-                    ..Step::default()
-                };
-                if !step.tasks.is_empty() {
-                    let ids: Vec<String> = step.tasks.iter().map(u64::to_string).collect();
-                    let s = if ids.len() == 1 { "" } else { "s" };
-                    of.outside = Some(Outside {
-                        ran: format!("task{s} {}", ids.join(" and ")),
-                        named: step.tasks.iter().any(|id| stopped.contains(id)),
-                    });
+                let mut of = Step::from(step);
+                if let Some(outside) = &mut of.outside {
+                    outside.named = step.tasks.iter().any(|id| stopped.contains(id));
                     steps.push(of);
                     continue;
                 }
@@ -380,6 +367,11 @@ impl Session {
     }
 
     pub(super) fn on_step(&mut self, news: News) {
+        // The end of a command that capy didn't live to see is recorded later, and isn't this turn's
+        let running = self.running.as_mut().filter(|r| r.turn == news.step.turn);
+        if let Some(running) = running {
+            running.work.step(&news.step);
+        }
         self.record(RecordBody::FileStep(news.step));
         if let Some(written) = news.written {
             let _ = written.send(());

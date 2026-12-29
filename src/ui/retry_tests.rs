@@ -109,6 +109,7 @@ fn when_it_gives_up_it_says_what_to_do() {
             outcome: Outcome::Failed,
             error: Some("Can't reach Claude, and 10 more tries didn't help".into()),
             reason: Some(EndReason::Unavailable),
+            changes: None,
         },
     );
     let text = screen(&mut app, 200, 24).join("\n");

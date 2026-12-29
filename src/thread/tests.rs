@@ -132,6 +132,7 @@ fn end_turn(journal: &mut Journal, turn: u64) {
             turn,
             outcome: TurnOutcome::Completed,
             error: None,
+            changes: None,
         })
         .unwrap();
 }
@@ -470,7 +471,8 @@ fn an_unfinished_turn_gets_interrupted_results_and_an_end() {
             reason: None,
             turn: 2,
             outcome: TurnOutcome::Interrupted,
-            error: None
+            error: None,
+            changes: None,
         }
     );
     assert_valid_history(&opened.history);
@@ -549,6 +551,7 @@ fn history_stays_valid_when_an_ended_turn_left_a_call_open() {
             turn: 1,
             outcome: TurnOutcome::Failed,
             error: Some("network".into()),
+            changes: None,
         })
         .unwrap();
     start_turn(&mut journal, 2, "two");
@@ -1051,6 +1054,7 @@ fn child_writes_a_thread_with_keys_in_the_environment() {
             turn: 1,
             outcome: TurnOutcome::Failed,
             error: Some("HTTP 401: invalid x-api-key".into()),
+            changes: None,
         })
         .unwrap();
     start_turn(&mut journal, 2, "unfinished");

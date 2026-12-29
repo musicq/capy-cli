@@ -131,6 +131,9 @@ pub enum RecordBody {
         error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<EndReason>,
+        /// None: nothing, or it isn't known. Boxed, as it is rare
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<Box<Changes>>,
     },
     ModelChanged {
         model: String,
@@ -510,6 +513,18 @@ pub enum ApprovalBy {
     Policy,
     #[serde(other)]
     Other,
+}
+
+/// What a turn did to the files, and only capy: not what the user or git changed meanwhile
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changes {
+    pub files: usize,
+    /// Lines. A file that isn't text, or is too large, has none
+    pub added: u64,
+    pub removed: u64,
+    /// There may be more: something couldn't be recorded
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1365,6 +1380,44 @@ mod tests {
         serde_json::to_string(record).unwrap()
     }
 
+    /// A capy from before `changes` reads the end of such a turn, and this one what that wrote
+    #[test]
+    fn an_older_capy_reads_a_turn_with_changes() {
+        #[derive(Deserialize)]
+        struct Old {
+            #[serde(rename = "type")]
+            kind: String,
+            turn: u64,
+            outcome: TurnOutcome,
+            #[serde(default)]
+            error: Option<String>,
+        }
+        let mut body = RecordBody::TurnEnded {
+            turn: 3,
+            outcome: TurnOutcome::Completed,
+            error: None,
+            reason: None,
+            changes: Some(Box::new(Changes {
+                files: 3,
+                added: 42,
+                removed: 7,
+                ..Changes::default()
+            })),
+        };
+        let text = serde_json::to_string(&body).unwrap();
+        let old: Old = serde_json::from_str(&text).unwrap();
+        assert_eq!((old.kind.as_str(), old.turn), ("turn_ended", 3));
+        assert_eq!((old.outcome, old.error), (TurnOutcome::Completed, None));
+        assert_eq!(serde_json::from_str::<RecordBody>(&text).unwrap(), body);
+        let RecordBody::TurnEnded { changes, .. } = &mut body else {
+            unreachable!()
+        };
+        *changes = None;
+        let old = r#"{"type":"turn_ended","turn":3,"outcome":"completed"}"#;
+        assert_eq!(serde_json::to_string(&body).unwrap(), old);
+        assert_eq!(serde_json::from_str::<RecordBody>(old).unwrap(), body);
+    }
+
     #[test]
     fn records_have_seq_ts_and_type_on_one_line() {
         let record = Record {
@@ -1375,6 +1428,7 @@ mod tests {
                 turn: 2,
                 outcome: TurnOutcome::Completed,
                 error: None,
+                changes: None,
             },
         };
         let text = line(&record);
@@ -1403,7 +1457,8 @@ mod tests {
                 reason: None,
                 turn: 1,
                 outcome: TurnOutcome::Other,
-                error: None
+                error: None,
+                changes: None,
             }
         );
 

@@ -528,6 +528,7 @@ impl ThreadStore {
                 turn,
                 outcome: TurnOutcome::Interrupted,
                 error: None,
+                changes: None,
             })?);
             repair.interrupted_turn = Some(turn);
             repair.interrupted_calls = calls;

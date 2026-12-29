@@ -58,13 +58,14 @@ use crate::tasks::{Change, StoppedBy, TaskInfo};
 use crate::thread::{
     self, ApprovalBy, Journal, Opened, Record, RecordBody, Synthetic, ThreadId, ThreadLock,
     ThreadMeta, ThreadStarted, ThreadStore, TurnOutcome,
-    journal::{Did, StoredToolResult, Undone},
+    journal::{Changes, Did, StoredToolResult, Undone},
 };
 use crate::tools;
 use crate::undo::recorder::{News, Recorder, Records, Steps};
 use access::Access;
 use agents::Child;
 use background::Background;
+use changes::Work;
 use compaction::{Auto, Compacting, Gauge};
 pub use handover::{Announce, Carry, Freeze};
 pub use project::Projector;
@@ -75,6 +76,7 @@ pub use waiting::{WaitMode, WaitingMessage};
 mod access;
 mod agents;
 mod background;
+mod changes;
 mod compaction;
 mod handover;
 mod project;
@@ -636,6 +638,8 @@ pub enum Event {
         /// When the error is one that `error` explains by itself
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<EndReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<Box<Changes>>,
     },
     ModelChanged {
         model: ModelInfo,
@@ -1488,6 +1492,7 @@ struct Running {
     refused: Option<String>,
     denials: u32,
     approval: Option<PendingApproval>,
+    work: Work,
 }
 
 /// The room for the current request in the model's context window
@@ -2459,6 +2464,7 @@ impl Session {
             refused: None,
             denials: 0,
             approval: None,
+            work: Work::default(),
         });
         self.record(RecordBody::TurnStarted {
             turn,
@@ -2554,7 +2560,7 @@ impl Session {
                 .error
                 .take()
                 .unwrap_or_else(|| "the agent stopped unexpectedly".to_string());
-            self.end(Outcome::Failed, Some(error));
+            self.end(Outcome::Failed, Some(error)).await;
             return;
         };
         match event {
@@ -2638,6 +2644,7 @@ impl Session {
                 let tokens = running.tokens;
                 for call in reply.tool_calls() {
                     running.unfinished.push(call.id.clone());
+                    running.work.called(call);
                 }
                 // The journal counts a turn's requests from 0
                 let request = running.requests.saturating_sub(1);
@@ -2714,12 +2721,15 @@ impl Session {
                 running.gave_up = true;
                 running.error = Some(error);
             }
-            AgentEvent::Done => self.run_done(),
+            AgentEvent::Done => self.run_done().await,
         }
     }
 
     /// Record a tool result and tell the clients (a cancelled one is kept out of the events by the projection)
     fn tool_result(&mut self, turn: u64, result: &ToolResult, synthetic: Option<Synthetic>) {
+        if let Some(running) = &mut self.running {
+            running.work.ended(result);
+        }
         self.durable(
             |journal| journal.tool_result(turn, result, synthetic),
             || {
@@ -2743,22 +2753,22 @@ impl Session {
     }
 
     /// An agent run finished: end the turn, or (deny-continue) give the model another run to adapt
-    fn run_done(&mut self) {
+    async fn run_done(&mut self) {
         let Some(running) = &mut self.running else {
             return;
         };
         if let Some(error) = running.error.take() {
-            return self.end(Outcome::Failed, Some(error));
+            return self.end(Outcome::Failed, Some(error)).await;
         }
         if !running.denied_this_run {
-            return self.end(Outcome::Completed, None);
+            return self.end(Outcome::Completed, None).await;
         }
         if running.denials >= MAX_DENIALS {
             let error = format!(
                 "stopped after {} denied actions (use --allow-risky to run them)",
                 running.denials
             );
-            return self.end(Outcome::Failed, Some(error));
+            return self.end(Outcome::Failed, Some(error)).await;
         }
         // The run ended on a denial, so the model gets another request with the results
         running.handle = None;
@@ -2960,10 +2970,11 @@ impl Session {
             self.tool_result(turn, &result, task.is_none().then_some(synthetic));
             self.history.push(Arc::new(Message::ToolResult(result)));
         }
-        self.end(outcome, error);
+        self.end(outcome, error).await;
     }
 
-    fn end(&mut self, outcome: Outcome, error: Option<String>) {
+    async fn end(&mut self, outcome: Outcome, error: Option<String>) {
+        let changes = self.changes().await;
         let Some(running) = self.running.take() else {
             return;
         };
@@ -2994,6 +3005,7 @@ impl Session {
                 Outcome::Failed if running.gave_up => Some(EndReason::Unavailable),
                 _ => None,
             },
+            changes: changes.map(Box::new),
         });
         if outcome == Outcome::Completed {
             self.go_on();

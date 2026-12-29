@@ -151,8 +151,10 @@ impl Projector {
                 outcome,
                 error,
                 reason,
+                changes,
             } => Event::TurnEnded {
                 reason: *reason,
+                changes: changes.clone(),
                 turn: *turn,
                 outcome: match outcome {
                     TurnOutcome::Completed => Outcome::Completed,

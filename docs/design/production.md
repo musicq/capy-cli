@@ -164,9 +164,11 @@ After a turn that changed files there is one line, and `/diff` opens the changes
 ```
 
 **The files** come from the steps that `/undo` records, so they include what commands changed. For each file it is the
-state before the turn's first step against the state after its last. What the user or git changed doesn't count. A file
-without a copy (over 10 MB, ignored, binary) counts as a file without numbers. If something couldn't be recorded the
-line starts with `at least`.
+state before the turn's first step against the state after its last. What the user or git changed doesn't count, also
+when it happened between two steps. A file without a copy (over 10 MB) or that isn't text counts as a file without
+numbers. Ignored files that a command changed don't count: that is what builds leave. If something couldn't be recorded
+the line starts with `at least`. Counting happens where the steps are recorded. When it takes longer than a second the
+turn ends without the line.
 
 **The check** is the last command after the last change that looks like one: a word in it is `test`, `check`, `build`,
 `lint`, `clippy`, `tsc`, `pytest`, `vet`, `verify` and the like, and its program isn't one that only looks or moves
