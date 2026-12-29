@@ -2,7 +2,8 @@
 //!
 //! Each entry is checked on its own: a bad one is skipped with a warning and the rest still start, and the
 //! models in the same file are unaffected (the llm config only accepts the table and leaves it to this module).
-//! Warnings name the server and the field, never a value: env values, headers and URLs can hold secrets
+//! Warnings name the server and the field, never a value: env values, headers and URLs can hold secrets.
+//! A setting that capy doesn't know is left out, and the llm config names it with those of the rest of the file
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,6 +11,8 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
+
+use crate::config_file::ConfigFile;
 
 /// Whether a server's tool calls stop for the user's approval
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -96,7 +99,7 @@ pub struct Loaded {
 /// no warning here: the model config already reports it
 pub fn parse(text: &str) -> Loaded {
     let mut loaded = Loaded::default();
-    let Ok(file) = text.parse::<toml::Table>() else {
+    let Ok(file) = ConfigFile::parse(text).and_then(|file| file.read::<toml::Table>()) else {
         return loaded;
     };
     let Some(table) = file.get("mcp_servers") else {
@@ -259,14 +262,9 @@ fn expand_home(path: String) -> PathBuf {
 }
 
 /// serde's messages can quote the offending value ("invalid type: string \"ghp_…\""), so keep only
-/// the kind of problem and, for unknown fields, the field name (a key, which the user typed as a name)
+/// the kind of problem
 fn describe_error(error: toml::de::Error) -> String {
     let message = error.message();
-    if let Some(rest) = message.strip_prefix("unknown field `")
-        && let Some((field, _)) = rest.split_once('`')
-    {
-        return format!("unknown field `{field}`");
-    }
     if message.starts_with("unknown variant") {
         return "`approval` must be \"ask\" or \"allow\"".into();
     }
@@ -413,10 +411,6 @@ startup_timeout_sec = 5
                 "command = \"a\"\nenv = { \"A=B\" = \"SECRET\" }",
                 "variable name",
             ),
-            (
-                "command = \"a\"\ncomand = \"SECRET\"",
-                "unknown field `comand`",
-            ),
             ("command = \"a\"\nenabled = \"SECRET\"", "wrong type"),
             (
                 "command = \"a\"\napproval = \"SECRET\"",
@@ -436,6 +430,21 @@ startup_timeout_sec = 5
             assert!(warning.contains(expected), "{body}: {warning}");
             assert!(!warning.contains("SECRET"), "{warning}");
         }
+    }
+
+    #[test]
+    fn every_known_setting_is_read() {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(rename = "mcp_servers")]
+            _servers: BTreeMap<String, Raw>,
+        }
+        crate::config_file::tests::reads_all::<File>("mcp_servers");
+    }
+
+    #[test]
+    fn an_unknown_setting_doesnt_stop_its_server() {
+        assert!(one("[mcp_servers.a]\ncommand = \"a\"\ncomand = \"b\"").is_ok());
     }
 
     #[test]

@@ -12,6 +12,7 @@ use serde::Deserialize;
 use super::entries::{self, Entry};
 use super::http::WebApi;
 use super::model::{self, Api, DEFAULT_MODEL, Model};
+use crate::config_file::{self, ConfigFile};
 use crate::info::{BREAK, code};
 use crate::paths::Home;
 use toml_edit::DocumentMut;
@@ -204,7 +205,7 @@ impl Registry {
             warning: None,
             startup: DEFAULT_MODEL.into(),
             startup_effort: None,
-            path: path.map_or_else(|| "~/.capy/config.toml".into(), |p| p.display().to_string()),
+            path: config_file::shown_path(path),
             file: path.map(Path::to_path_buf),
             status: "no HOME or CAPY_HOME, not loaded",
             external_skills: true,
@@ -228,8 +229,11 @@ impl Registry {
                 return registry;
             }
         };
-        let parsed = parse(&text);
         let mut warnings = Vec::new();
+        let parsed = parse(&text).map(|(config, unknown)| {
+            warnings.extend(unknown);
+            config
+        });
         match parsed.and_then(Config::build) {
             Ok(BuiltConfig {
                 models,
@@ -272,7 +276,7 @@ impl Registry {
             }
         }
         if !warnings.is_empty() {
-            registry.warning = Some(format!("⚠ {}: {}", registry.path, warnings.join(". ")));
+            registry.warning = Some(format!("⚠ {}: {}", registry.path, warnings.join("; ")));
         }
         registry
     }
@@ -388,6 +392,10 @@ impl Registry {
             ),
         };
         facts.push(("Compaction", compaction));
+        if let Some(warning) = &self.warning {
+            let warning = warning.trim_start_matches("⚠ ");
+            facts.push(("Warning", code(warning)));
+        }
         if !self.external_skills {
             let why = "off (`.agents`, `.claude` disabled in config)";
             facts.push(("External skills", why.to_string()));
@@ -512,18 +520,15 @@ fn first_header(item: &mut toml_edit::Item) -> Option<&mut toml_edit::Decor> {
     }
 }
 
+/// The settings, and what to say about those that capy doesn't know: they are left out.
 /// Report the problem and line number because the raw TOML diagnostic can quote an API key.
-fn parse(text: &str) -> Result<Config> {
-    toml::from_str(text).map_err(|error: toml::de::Error| {
-        let line = error.span().map_or(1, |s| {
-            text.as_bytes()[..s.start]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count()
-                + 1
-        });
+fn parse(text: &str) -> Result<(Config, Option<String>)> {
+    let parsed = ConfigFile::parse(text).and_then(|file| Ok((file.read()?, file.unknown())));
+    parsed.map_err(|error| {
+        let line = error
+            .span()
+            .map_or(1, |span| config_file::line(text, span.start));
         let problem = match error.message() {
-            msg if msg.starts_with("unknown field") => "unknown field",
             msg if msg.starts_with("missing field") => "missing required field",
             msg if msg.starts_with("invalid type") => "wrong field type",
             msg if msg.starts_with("unknown variant") => {
@@ -647,7 +652,7 @@ pub(super) mod tests {
 
     /// All the models with this config
     pub(in crate::llm) fn build(text: &str) -> Result<Vec<Model>> {
-        Ok(parse(text)?.build()?.models)
+        Ok(parse(text)?.0.build()?.models)
     }
 
     #[test]
@@ -670,6 +675,7 @@ pub(super) mod tests {
                 "[[models]]\nprovider='anthropic'\nid='custom'\napi='{api}'\n{extra}"
             ))
             .unwrap()
+            .0
             .build()
             .map(|mut config| config.models.pop().unwrap())
         };
@@ -694,7 +700,7 @@ pub(super) mod tests {
             .0;
         let BuiltConfig {
             models, startup, ..
-        } = parse(example).unwrap().build().unwrap();
+        } = parse(example).unwrap().0.build().unwrap();
         assert_eq!(startup.as_deref(), Some("anthropic/claude-opus-5-5"));
         let custom = models
             .iter()
@@ -707,7 +713,7 @@ pub(super) mod tests {
     fn mcp_servers_are_left_to_the_mcp_module() {
         // Even a broken server entry: crate::mcp warns about it, the models still load
         let text = "model = \"anthropic/claude-opus-5-5\"\n[mcp_servers.x]\ncomand = 1\n";
-        let built = parse(text).unwrap().build().unwrap();
+        let built = parse(text).unwrap().0.build().unwrap();
         assert_eq!(built.startup.as_deref(), Some("anthropic/claude-opus-5-5"));
     }
 
@@ -783,7 +789,6 @@ pub(super) mod tests {
         for bad in [
             "[providers.deepseek]\napi_key='SECRET".to_string(),
             "model=123".into(),
-            "unexpected='SECRET'".into(),
             format!("{model}api_key_env='MY_KEY'"),
             format!("{model}base_url='https://example.org'"),
             format!("{model}base_url='https://user:SECRET@example.org'\napi_key_env='MY_KEY'"),
@@ -791,9 +796,6 @@ pub(super) mod tests {
             format!("{model}max_tokens=-1"),
             format!(
                 "{model}base_url='https://example.org'\napi_key_env='MY_KEY'\nprice={{ input = -1.0 }}"
-            ),
-            format!(
-                "{model}base_url='https://example.org'\napi_key_env='MY_KEY'\nprice={{ unknown = 1.0 }}"
             ),
         ] {
             fs::write(&path, bad).unwrap();
@@ -805,6 +807,41 @@ pub(super) mod tests {
             assert!(warning.contains("config.toml"));
             assert!(!warning.contains("SECRET"));
         }
+    }
+
+    #[test]
+    fn every_known_setting_is_read() {
+        config_file::tests::reads_all::<Config>("");
+    }
+
+    #[test]
+    fn an_unknown_setting_costs_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "model = 'anthropic/claude-opus-5-5'\nfoo = 'SECRET'\n[threads]\npersist = false\n\
+             [compaction]\natt = 60\n",
+        )
+        .unwrap();
+        let registry = Registry::load(Some(&path));
+        assert_eq!(registry.startup().name(), "anthropic/claude-opus-5-5");
+        assert!(!registry.threads().persist);
+        assert_eq!(registry.compaction(), CompactionConfig::default());
+        let config = registry.describe();
+        assert!(config.contains("(exists, loaded)"));
+        assert!(
+            config.contains("unknown settings: foo (line 2)"),
+            "{config}"
+        );
+        let warning = registry.warning.unwrap();
+        assert!(
+            warning.ends_with(
+                "unknown settings: foo (line 2), compaction.att (line 6, did you mean at?)"
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("SECRET"));
     }
 
     #[test]
@@ -1081,17 +1118,12 @@ pub(super) mod tests {
         assert!(registry.warning.is_none(), "{:?}", registry.warning);
         assert!(registry.external_skills());
 
-        // Unknown field or wrong type in [skills] rejects the config with a warning and restores defaults.
-        for bad in [
-            "[skills]\nexternal = false\nextra = true\n",
-            "[skills]\nexternal = 'no'\n",
-        ] {
-            fs::write(&path, bad).unwrap();
-            let registry = Registry::load(Some(&path));
-            assert!(registry.external_skills());
-            assert!(registry.describe().contains("exists, not loaded"));
-            assert!(registry.warning.is_some());
-        }
+        // A wrong type in [skills] rejects the config with a warning and restores defaults.
+        fs::write(&path, "[skills]\nexternal = 'no'\n").unwrap();
+        let registry = Registry::load(Some(&path));
+        assert!(registry.external_skills());
+        assert!(registry.describe().contains("exists, not loaded"));
+        assert!(registry.warning.is_some());
     }
 
     #[test]
@@ -1164,7 +1196,6 @@ pub(super) mod tests {
             "[compaction]\nat = 9\n",
             "[compaction]\nat = 96\n",
             "[compaction]\nat = '80%'\n",
-            "[compaction]\non = true\n",
             &format!("{custom}context_window = 0\n"),
         ] {
             fs::write(&path, bad).unwrap();
@@ -1213,12 +1244,11 @@ pub(super) mod tests {
         registry.save_choice(opus, None).unwrap();
         assert_eq!(Registry::load(Some(&path)).threads().keep_days, 7);
 
-        // A bad value or an unknown key rejects the file, like the other tables
+        // A bad value rejects the file, like the other tables
         for bad in [
             "[threads]\nkeep_days = -1\n",
             "[threads]\nkeep_days = 'forever'\n",
             "[threads]\npersist = 'no'\n",
-            "[threads]\nkeep = 3\n",
         ] {
             fs::write(&path, bad).unwrap();
             let registry = Registry::load(Some(&path));

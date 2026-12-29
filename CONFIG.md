@@ -47,6 +47,18 @@ price = { input = 1.0, output = 5.0, cache_read = 0.1, cache_write = 1.25 }
 Replace `some/model` with the endpoint's model ID. Capy splits names at
 the first slash, so the example is selected with `/model openrouter/some/model`.
 
+### Mistakes in this file
+
+A setting that Capy doesn't know, mistyped or from another version, is left out
+and named in a warning. Everything else in the file counts:
+
+```
+⚠ ~/.capy/config.toml: unknown setting compaction.att (line 3), did you mean at?
+```
+
+The warning is in the message area, on stderr for `capy -p`, and in `/config`.
+It never shows a value, because that can be a key.
+
 ## Key lookup
 
 1. The provider's inline `api_key` takes priority.
@@ -358,7 +370,8 @@ when it exits.
 
 A bad entry is skipped with a startup warning that names the server and
 the problem without quoting values. Other servers and the model settings
-in the file still apply.
+in the file still apply. A setting that Capy doesn't know is left out, and its
+server starts.
 
 ## Threads
 
@@ -427,7 +440,7 @@ it, and tries again a little later. When compacting doesn't free enough any
 more, it stops doing it by itself and says that too.
 
 Leave `[compaction]` and `context_window` out of the file if you also use a capy
-from before this: it doesn't know them and starts with the built-in settings.
+from before this: it doesn't know them and ignores the whole file then.
 Such a capy also sends the whole conversation of a compacted thread again.
 
 ## Background processes

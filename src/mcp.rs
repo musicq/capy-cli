@@ -293,7 +293,7 @@ impl Mcp {
     }
 
     fn load(path: Option<&Path>) -> Self {
-        let shown = path.map_or_else(|| "~/.capy/config.toml".into(), |p| p.display().to_string());
+        let shown = crate::config_file::shown_path(path);
         // A missing or unreadable file: the model config already says so
         let text = path.and_then(|path| std::fs::read_to_string(path).ok());
         let loaded = config::parse(text.as_deref().unwrap_or(""));

@@ -27,6 +27,7 @@ use clap::Args;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+use crate::config_file::ConfigFile;
 pub use check::Outcome;
 use manifest::Release;
 
@@ -111,7 +112,7 @@ struct RawSettings {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ConfigFile {
+struct Wanted {
     update: Option<toml::Value>,
 }
 
@@ -119,12 +120,12 @@ impl Settings {
     /// Read `[update]` from a config file's text. Everything else in the file belongs to other modules and is
     /// ignored here. A bad table falls back to the defaults with a warning, so a typo can't break startup
     pub fn parse(text: &str) -> (Self, Option<String>) {
-        let file: ConfigFile = match toml::from_str(text) {
-            Ok(file) => file,
-            // The llm config reports a broken file already
-            Err(_) => return (Self::default(), None),
+        let file = ConfigFile::parse(text).and_then(|file| file.read::<Wanted>());
+        // The llm config reports a broken file already, and the settings that capy doesn't know
+        let Ok(Wanted { update }) = file else {
+            return (Self::default(), None);
         };
-        let Some(table) = file.update else {
+        let Some(table) = update else {
             return (Self::default(), None);
         };
         let raw: RawSettings = match table.try_into() {
@@ -1146,9 +1147,9 @@ pub(crate) mod tests {
         let (s, warning) = Settings::parse("[update]\nmode = 'sometimes'\n");
         assert_eq!(s, Settings::default());
         assert!(warning.unwrap().contains("[update]"));
-        let (s, warning) = Settings::parse("[update]\nmodes = 'auto'\n");
-        assert_eq!(s, Settings::default());
-        assert!(warning.unwrap().contains("modes"));
+        // One capy doesn't know costs only itself
+        let (s, warning) = Settings::parse("[update]\nmodes = 'auto'\nmode = 'off'\n");
+        assert_eq!((s.mode, warning), (Mode::Off, None));
         let (s, warning) = Settings::parse("[update]\npin = 'latest'\ncheck_interval_hours = 0\n");
         assert_eq!(s, Settings::default());
         let warning = warning.unwrap();
@@ -1156,6 +1157,16 @@ pub(crate) mod tests {
             warning.contains("pin") && warning.contains("at least 1"),
             "{warning}"
         );
+    }
+
+    #[test]
+    fn every_known_setting_is_read() {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(rename = "update")]
+            _update: RawSettings,
+        }
+        crate::config_file::tests::reads_all::<File>("update");
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod attachment;
 mod cli;
 mod client;
 mod compact;
+mod config_file;
 mod daemon;
 mod exec;
 mod headless;

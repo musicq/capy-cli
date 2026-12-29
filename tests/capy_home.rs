@@ -72,8 +72,12 @@ fn assert_used(
 ) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    let config = sandbox.path(used).join("config.toml");
-    assert!(stderr.contains(&config.display().to_string()), "{stderr}");
+    // Below HOME it is written with ~
+    let config = match used.strip_prefix("home/") {
+        Some(below) => format!("~/{below}/config.toml"),
+        None => sandbox.path(used).join("config.toml").display().to_string(),
+    };
+    assert!(stderr.contains(&config), "{stderr}");
     assert!(stderr.contains(&format!("none/{name}")), "{stderr}");
     assert!(!stderr.contains(other.1), "{stderr}");
     assert!(sandbox.path(used).join("threads").is_dir());
