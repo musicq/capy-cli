@@ -213,15 +213,21 @@ impl SessionPrompt {
     fn capture_with(cwd: PathBuf, home: Option<&Home>) -> std::io::Result<Self> {
         let cwd = cwd.canonicalize()?;
         let own = home.map(Home::instructions_file);
-        let bash_version = detect_bash_version();
-        let git = detect_git(&cwd);
+        // Both start programs, and the third reads folders: they wait more than they work
+        let (bash_version, git, guidance) = std::thread::scope(|scope| {
+            let bash_version = scope.spawn(detect_bash_version);
+            let guidance = scope.spawn(|| {
+                discover_guidance(
+                    &cwd,
+                    own.as_deref(),
+                    MAX_GUIDANCE_BYTES,
+                    WalkLimits::default(),
+                )
+            });
+            let git = detect_git(&cwd);
+            (joined(bash_version), git, joined(guidance))
+        });
         let date = detect_date();
-        let guidance = discover_guidance(
-            &cwd,
-            own.as_deref(),
-            MAX_GUIDANCE_BYTES,
-            WalkLimits::default(),
-        );
         Ok(Self {
             instructions: None,
             cwd,
@@ -669,6 +675,13 @@ fn display_path(path: &Path, cwd: &Path) -> String {
         return rel.display().to_string();
     }
     path.display().to_string()
+}
+
+/// What the thread returned. If it panicked, so does this one, with the same message
+fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn detect_bash_version() -> Option<String> {
