@@ -265,6 +265,10 @@ cargo test --locked
 scripts/test-upgrade.sh
 ```
 
+Another workflow (`advisories.yml`) looks for known holes in the dependencies when
+they change, and once a week. A finding that doesn't matter here is accepted in
+`deny.toml`, with the reason.
+
 The sandbox is tested in `tests/sandbox.rs`, `tests/daemon/sandboxed.rs` and
 `src/sandbox/tests.rs`. None can start inside another sandbox. The tests then
 print `not tested: …` and pass, so look for that before you trust a run.
