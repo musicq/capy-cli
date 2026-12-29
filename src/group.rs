@@ -39,8 +39,12 @@ fn look(leader: Pid, how: WaitIdOptions) -> Result<bool, Errno> {
 
 /// For one that was killed: wait until its leader has exited, and kill what the first signal missed
 pub fn kill_rest(group: Pid) {
+    signal_rest(group, Signal::KILL);
+}
+
+fn signal_rest(group: Pid, signal: Signal) {
     if look(group, WaitIdOptions::empty()).is_ok() {
-        kill(group);
+        let _ = kill_process_group(group, signal);
     }
 }
 
@@ -64,6 +68,15 @@ pub fn end(child: &mut Child) {
         // One that leads no group
         let _ = child.kill();
         kill_rest(group);
+    }
+    let _ = child.wait();
+}
+
+/// The same with SIGTERM, for one that ends by it and clears something away before
+pub fn stop(child: &mut Child) {
+    if let Some(group) = of(child.id()) {
+        let _ = kill_process_group(group, Signal::TERM);
+        signal_rest(group, Signal::TERM);
     }
     let _ = child.wait();
 }
@@ -118,7 +131,7 @@ pub mod tests {
 
     #[test]
     fn what_the_first_signal_missed_gets_the_second() {
-        for how in 0..3 {
+        for how in 0..5 {
             let (mut child, group) = leader();
             assert_eq!(has_exited(group), Ok(false));
             kill(group);
@@ -126,6 +139,8 @@ pub mod tests {
             match how {
                 0 => kill_rest(group),
                 1 => kill_rest_within(&[group], Duration::from_secs(60)),
+                2 => signal_rest(group, Signal::TERM),
+                3 => stop(&mut child),
                 _ => end(&mut child),
             }
             late.assert_killed();

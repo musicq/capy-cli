@@ -17,8 +17,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use rustix::process::{Pid, Signal};
-
 /// What there is to use
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ssh {
@@ -260,9 +258,6 @@ impl Drop for Own {
     fn drop(&mut self) {
         // The end of its input ends it, but another program may have got hold of that. All of its group are ours
         self.input = None;
-        if let Some(group) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
-            let _ = rustix::process::kill_process_group(group, Signal::TERM);
-        }
-        let _ = self.child.wait();
+        crate::group::stop(&mut self.child);
     }
 }
