@@ -85,10 +85,19 @@ cat build.log | capy -p "why did this fail?"
 capy -p --detach "fix the failing test"   # the same in the background; prints the thread's id
 capy update          # install the newest release; also --check, --status and --rollback
 capy completions zsh # print the script that completes all this in your shell; also bash and fish
+capy doctor          # check what capy needs, when something doesn't work
 ```
 
-For Tab to know capy's commands, put `eval "$(capy completions zsh)"` at the end of `~/.zshrc` (bash: the same with `bash`
-in `~/.bashrc`; zsh needs its `compinit` first). For fish: `capy completions fish > ~/.config/fish/completions/capy.fish`.
+For Tab to know capy's commands, put `eval "$(capy completions zsh)"` at the end
+of `~/.zshrc` (bash: the same with `bash` in `~/.bashrc`; zsh needs its
+`compinit` first). For fish:
+`capy completions fish > ~/.config/fish/completions/capy.fish`.
+
+`capy doctor` prints a line for each thing that capy needs: `✓` is fine, `!`
+works but is worth a look, `✗` is broken, and then the exit code is 1. It
+changes nothing and uses no network. The page is made for a bug report: it has
+no keys, no addresses and nothing of your threads, only the names of your
+providers, models and MCP servers.
 
 When you quit, capy prints the command that opens the thread again. Quitting
 during a reply leaves the thread running, and the same command goes back to it.

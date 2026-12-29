@@ -340,6 +340,14 @@ did. Only between turns. No request is made.
   its rights, config and its mistakes, for each provider whether there is a key and from where, the sandbox, git, MCP
   servers by name, background processes, the last crash. No keys, no values, no text of threads, and no network. Paths
   start with `~`. Exit 1 if something is broken.
+  - A line starts with `✓`, `!` (it works, but look at it) or `✗`. No key is `✗` only for the model that capy starts with.
+  - It shows providers for which there is a key, and those that the config adds. While the config can't be used, neither
+    the model nor the keys are shown: they would be the defaults', not the user's.
+  - Whether a background process answers is asked with a connection that says nothing: any version lets go of it, and to
+    the process it was no client. Whether a folder can be written is asked of the system, not tried.
+  - Every program gets 2 seconds and is ended with all it started. Apple's `git` opens a window when Apple's tools aren't
+    installed, so `xcode-select -p` is asked first.
+  - On Linux the sandbox is tried without the rules for the folder: for those capy makes folders.
 
 ## 12. Small faults
 

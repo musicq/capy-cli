@@ -111,6 +111,14 @@ pub fn start(runtime: &Handle) -> Started {
     Started { warning, notices }
 }
 
+/// The names of the servers in this config file and whether each is on, and what is wrong with the others. For
+/// `capy doctor`, so without anything else that is in there
+pub fn configured(text: &str) -> (Vec<(String, bool)>, Vec<String>) {
+    let config::Loaded { servers, warnings } = config::parse(text);
+    let servers = servers.into_iter().map(|s| (s.name, s.enabled));
+    (servers.collect(), warnings)
+}
+
 /// The global instance, empty before start
 fn global() -> &'static Mcp {
     static EMPTY: OnceLock<Mcp> = OnceLock::new();

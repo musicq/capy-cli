@@ -119,6 +119,8 @@ pub enum Command {
     Attach(AttachArgs),
     /// List this project's threads, newest first; stop, remove or prune them
     Threads(ThreadsArgs),
+    /// Check what capy needs, for when something doesn't work and for bug reports. No keys, nothing of your threads
+    Doctor,
     /// Print the script that lets your shell complete capy's commands and flags
     Completions(crate::completions::CompletionsArgs),
     /// Host one thread in the background (started by capy itself, see daemon/mod.rs)

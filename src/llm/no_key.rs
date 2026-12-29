@@ -105,6 +105,53 @@ impl Registry {
     }
 }
 
+/// Where a provider's key is, for `capy doctor`
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeyInUse {
+    pub provider: String,
+    /// As `/config` says it. None: there is none
+    pub source: Option<String>,
+    /// Where one could be
+    pub variables: Vec<String>,
+    /// Signed in with `ant`, it needs none
+    pub ant: bool,
+    /// capy starts with a model of this one
+    pub starts: bool,
+}
+
+impl Registry {
+    /// Of the provider that capy starts with, of those that the config adds, and of all that have a key. The first is
+    /// the first
+    pub fn keys_in_use(&self) -> Vec<KeyInUse> {
+        let has_key = |model: &Model| model.key_source().is_some();
+        let builtins = builtins();
+        let mut found: Vec<KeyInUse> = Vec::new();
+        for (n, model) in std::iter::once(self.startup())
+            .chain(&self.models)
+            .enumerate()
+        {
+            let source = model.key_source();
+            let added = !builtins.iter().any(|b| b.provider == model.provider);
+            let same = |key: &KeyInUse| key.provider == model.provider && key.source == source;
+            if found.iter().any(same) || (n > 0 && source.is_none() && !added) {
+                continue;
+            }
+            let variables = match n {
+                0 => self.no_key(model, has_key).variables,
+                _ => variable(model).into_iter().collect(),
+            };
+            found.push(KeyInUse {
+                provider: model.provider.clone(),
+                source,
+                variables: variables.into_iter().map(|v| v.name).collect(),
+                ant: model.can_use_ant(),
+                starts: n == 0,
+            });
+        }
+        found
+    }
+}
+
 fn variable(model: &Model) -> Option<Variable> {
     // A proxy has keys of its own
     let known =
@@ -160,6 +207,26 @@ mod tests {
         // The page of the service itself has no keys for a proxy
         let proxied = chosen.find("deepseek/deepseek-flash").unwrap();
         assert_eq!(chosen.no_key(proxied, none).variables[0].page, None);
+    }
+
+    #[test]
+    fn the_keys_in_use_are_of_the_first_model_and_of_what_the_config_adds() {
+        let registry = registry(
+            "model = 'x/y'\n[providers.x]\nbase_url = 'https://x.example'\napi_key = 'k'\n\
+             [[models]]\nprovider = 'z'\nid = 'y'\napi = 'openai'\nbase_url = 'https://z.example'\n\
+             api_key_env = 'CAPY_TEST_NOT_SET'\n[[models]]\nprovider = 'x'\nid = 'y'\napi = 'openai'",
+        );
+        // A developer's own keys would add the providers that they are for
+        let mut keys = registry.keys_in_use();
+        keys.retain(|key| !["deepseek", "anthropic"].contains(&key.provider.as_str()));
+        let [x, z] = &keys[..] else {
+            panic!("{keys:?}");
+        };
+        assert_eq!((x.provider.as_str(), x.starts), ("x", true));
+        assert_eq!(x.source.as_deref(), Some("config file"));
+        assert_eq!((z.provider.as_str(), z.starts), ("z", false));
+        assert_eq!(z.source, None);
+        assert_eq!(z.variables, ["CAPY_TEST_NOT_SET"]);
     }
 
     #[test]

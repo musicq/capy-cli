@@ -9,6 +9,7 @@
 //! profile is made from the same rules (macos.rs, linux.rs). Where the system has none, only the file tools and the
 //! environment follow them.
 
+pub mod check;
 pub mod env;
 pub mod files;
 pub mod groups;
@@ -174,13 +175,13 @@ impl Facts {
 }
 
 #[cfg(unix)]
-fn account_home() -> Option<PathBuf> {
+pub fn account_home() -> Option<PathBuf> {
     let user = nix::unistd::User::from_uid(nix::unistd::getuid()).ok()??;
     Some(user.dir).filter(|dir| dir.is_absolute())
 }
 
 #[cfg(not(unix))]
-fn account_home() -> Option<PathBuf> {
+pub fn account_home() -> Option<PathBuf> {
     None
 }
 

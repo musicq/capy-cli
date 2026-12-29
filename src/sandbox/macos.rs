@@ -202,7 +202,7 @@ pub fn works() -> Result<(), Broken> {
             Ok(output) => {
                 let error = String::from_utf8_lossy(&output.stderr);
                 tracing::warn!("no sandbox: {}", error.trim());
-                Err(match error.contains("Operation not permitted") {
+                Err(match is_inside(&error) {
                     true => Broken::Inside,
                     false => Broken::Failed,
                 })
@@ -213,6 +213,11 @@ pub fn works() -> Result<(), Broken> {
             }
         }
     })
+}
+
+/// What sandbox-exec says when this process is in a sandbox already
+pub fn is_inside(error: &str) -> bool {
+    error.contains("sandbox_apply: Operation not permitted")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

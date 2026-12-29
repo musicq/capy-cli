@@ -177,8 +177,10 @@ fn write(home: &Home, now: SystemTime, text: &str) -> io::Result<PathBuf> {
     result
 }
 
-fn keep_newest(dir: &Path) -> io::Result<()> {
-    let mut reports: Vec<PathBuf> = fs::read_dir(dir)?
+/// The reports in this folder, the newest last
+pub fn reports(dir: &Path) -> Vec<PathBuf> {
+    let files = fs::read_dir(dir).into_iter().flatten();
+    let mut reports: Vec<PathBuf> = files
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -187,6 +189,11 @@ fn keep_newest(dir: &Path) -> io::Result<()> {
         .collect();
     // By the time in the name. Without the ending, or …-2.txt would come before ….txt
     reports.sort_by_cached_key(|path| path.with_extension(""));
+    reports
+}
+
+fn keep_newest(dir: &Path) -> io::Result<()> {
+    let reports = reports(dir);
     let old = reports.len().saturating_sub(KEPT);
     for path in &reports[..old] {
         fs::remove_file(path)?;
@@ -224,7 +231,7 @@ fn stamp(time: SystemTime) -> String {
 }
 
 /// The only variables that are looked at, once at the start: they say which terminal this is
-fn terminal() -> String {
+pub fn terminal() -> String {
     let known = ["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"]
         .map(|name| std::env::var(name).unwrap_or_default());
     let known = known.iter().filter(|value| !value.is_empty());

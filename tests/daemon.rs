@@ -731,6 +731,28 @@ fn an_idle_daemon_lingers_and_exits() {
     );
 }
 
+#[test]
+fn doctor_counts_the_processes_and_leaves_them_alone() {
+    let sandbox = Sandbox::new(&[says("Hi.")]);
+    let (id, _daemon) = sandbox.new_daemon(&[]);
+    let (mut raw, ..) = sandbox.attach(&id, json!({}));
+    let (before, log) = (sandbox.info(&id), sandbox.log());
+    let output = sandbox.capy(&["doctor"]).output().unwrap();
+    let page = stdout(&output);
+    let line = page.lines().find(|line| line.contains("processes"));
+    let version = env!("CARGO_PKG_VERSION");
+    let expected = format!("1 in the background, capy {version}");
+    assert!(
+        line.is_some_and(|line| line.starts_with('✓') && line.ends_with(&expected)),
+        "{page}"
+    );
+    assert!(!page.contains("doesn't answer"), "{page}");
+    // The process noticed nothing, and its client is still there
+    assert_eq!(sandbox.info(&id), before);
+    assert_eq!(sandbox.log(), log);
+    raw.turn("hi");
+}
+
 /// A bash call that returns at once
 fn in_background(command: &str) -> Value {
     json!({"tool_call": {"id": "c1", "name": "bash",

@@ -6,6 +6,7 @@ mod compact;
 mod completions;
 mod config_file;
 mod daemon;
+mod doctor;
 mod exec;
 mod headless;
 mod info;
@@ -78,6 +79,7 @@ fn main() -> ExitCode {
             return thread::command::run(args, registry.threads().keep_days);
         }
         Some(cli::Command::Completions(args)) => return completions::run(args),
+        Some(cli::Command::Doctor) => return doctor::run(),
         Some(cli::Command::Daemon(args)) => return daemon::run(args),
         Some(cli::Command::Attach(args)) => {
             return tui(

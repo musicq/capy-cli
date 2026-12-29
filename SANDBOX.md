@@ -133,6 +133,8 @@ What else is different from macOS:
 
 ## When a tool doesn't work
 
+`capy doctor` tells whether commands run in the sandbox here, and if not, why.
+
 - **`swift build`, Bazel, Chrome in browser tests**: they start a sandbox of
   their own, and that can't start inside this one, except with bubblewrap. The
   result tells capy which option switches theirs off, for example `swift build --disable-sandbox`.

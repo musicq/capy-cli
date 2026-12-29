@@ -16,6 +16,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use nix::libc;
 
@@ -68,23 +69,38 @@ const TEST_WAY: &str = "CAPY_TEST_SANDBOX";
 pub fn find() -> Result<Way, Missing> {
     static FOUND: OnceLock<Result<Way, Missing>> = OnceLock::new();
     *FOUND.get_or_init(|| {
-        let wanted = std::env::var(TEST_WAY).ok();
-        let wanted = wanted.filter(|_| std::env::var_os(crate::llm::scripted::ENV).is_some());
-        let found = match wanted.as_deref() {
-            None | Some("") => choose(&ways()),
-            Some("none") => Err(NEITHER),
-            Some(name) => {
-                let mut ways = ways().into_iter();
-                let found = ways.find(|way| name == way.name());
-                found.ok_or(NEITHER)
-            }
-        };
+        let found = wanted(ways());
         match found {
             Ok(way) => tracing::info!("sandbox: {way:?}"),
             Err(missing) => tracing::warn!("no sandbox: {}", missing.reason),
         }
         found
     })
+}
+
+/// The same for `capy doctor`: no trial takes longer than `limit`, and `said` gets what is wrong with those that failed
+pub fn find_within(limit: Duration, said: &mut Vec<String>) -> Result<Way, Missing> {
+    wanted(ways_by(|way, command| {
+        let done = super::check::run_within(command, limit);
+        if let Err(problem) = &done {
+            said.push(format!("{} {problem}", way.name()));
+        }
+        done.is_ok()
+    }))
+}
+
+/// The best of these, or the one that a test asks for
+fn wanted(ways: Vec<Way>) -> Result<Way, Missing> {
+    let wanted = std::env::var(TEST_WAY).ok();
+    let wanted = wanted.filter(|_| std::env::var_os(crate::llm::scripted::ENV).is_some());
+    match wanted.as_deref() {
+        None | Some("") => choose(&ways),
+        Some("none") => Err(NEITHER),
+        Some(name) => {
+            let found = ways.into_iter().find(|way| name == way.name());
+            found.ok_or(NEITHER)
+        }
+    }
 }
 
 fn choose(ways: &[Way]) -> Result<Way, Missing> {
@@ -106,11 +122,28 @@ impl Way {
     }
 }
 
-/// Everything that works here, the best first. An older Landlock is a newer one that isn't asked for all it can do
+/// Everything that works here, the best first
 pub fn ways() -> Vec<Way> {
+    ways_by(|way, mut command| match command.output() {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            let error = String::from_utf8_lossy(&output.stderr);
+            tracing::info!("no {}: {}", way.name(), error.trim());
+            false
+        }
+        Err(e) => {
+            tracing::info!("no {}: {e}", way.name());
+            false
+        }
+    })
+}
+
+/// The ways whose trial, a command that does nothing, `runs`. An older Landlock is a newer one that isn't asked for all
+/// it can do
+fn ways_by(mut runs: impl FnMut(Way, Command) -> bool) -> Vec<Way> {
     let mut ways = Vec::new();
     let version = landlock_version();
-    let works = |way: Way| {
+    let mut works = |way: Way| {
         let nothing = Reach {
             rules: &[],
             sockets: &[],
@@ -123,18 +156,7 @@ pub fn ways() -> Vec<Way> {
         };
         let mut command = way.command(&nothing, "/bin/sh".as_ref());
         command.args(["-c", ":"]).stdin(Stdio::null());
-        match command.output() {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                let error = String::from_utf8_lossy(&output.stderr);
-                tracing::info!("no {}: {}", way.name(), error.trim());
-                false
-            }
-            Err(e) => {
-                tracing::info!("no {}: {e}", way.name());
-                false
-            }
-        }
+        runs(way, command)
     };
     if version >= SOCKETS && works(Way::Landlock(version)) {
         ways.push(Way::Landlock(version));

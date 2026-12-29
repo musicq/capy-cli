@@ -71,14 +71,14 @@ pub fn hidden(
     names
 }
 
-fn is_secret_name(name: &str) -> bool {
+pub fn is_secret_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     name.split('_')
         .any(|word| WORDS.contains(&word) || ENDINGS.iter().any(|ending| word.ends_with(ending)))
 }
 
 /// `postgres://me:secret@host/db`
-fn has_password(value: &str) -> bool {
+pub fn has_password(value: &str) -> bool {
     value.match_indices("://").any(|(at, _)| {
         let rest = &value[at + 3..];
         let end = rest.find(['/', '?', '#', ' ']).unwrap_or(rest.len());

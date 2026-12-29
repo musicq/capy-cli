@@ -13,6 +13,8 @@ use serde::de::DeserializeOwned;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue, ValueDeserializer};
 
+use crate::sandbox::env::{has_password, is_secret_name};
+
 /// The names that a part of the file can have
 enum Known {
     /// A value. Also a table with names of the user's own, like `env`
@@ -362,6 +364,32 @@ fn shown(path: &[String]) -> Option<String> {
     path.iter().all(plain).then(|| path.join("."))
 }
 
+/// Whether there is a key or a password in the file, as far as one can tell by the settings' names. Also for a file that
+/// isn't TOML
+pub fn has_secret(text: &str) -> bool {
+    fn within(name: &str, value: &toml::Value) -> bool {
+        match value {
+            toml::Value::String(text) => {
+                // `api_key_env` and `bearer_token_env` only name a variable
+                let is_key = is_secret_name(name) && !name.ends_with("_env");
+                !text.is_empty() && (is_key || has_password(text))
+            }
+            // Of an MCP server: whatever a header is called, it is mostly there for a key
+            toml::Value::Table(headers) if name == "headers" => !headers.is_empty(),
+            toml::Value::Table(table) => table.iter().any(|(name, value)| within(name, value)),
+            toml::Value::Array(values) => values.iter().any(|value| within("", value)),
+            _ => false,
+        }
+    }
+    match toml::from_str::<toml::Table>(text) {
+        Ok(table) => table.iter().any(|(name, value)| within(name, value)),
+        Err(_) => text.lines().any(|line| {
+            let name = line.split('=').next().unwrap_or_default();
+            line.contains('=') && name.trim() == "api_key"
+        }),
+    }
+}
+
 /// The file's own name in messages
 pub fn shown_path(path: Option<&Path>) -> String {
     let home = std::env::var_os("HOME");
@@ -645,6 +673,29 @@ pub mod tests {
         assert_eq!(line(&[&["models", "1", "api"], &["models", "1"]]), Some(5));
         assert_eq!(line(&[&["models", "2"]]), None);
         assert_eq!(line(&[]), None);
+    }
+
+    #[test]
+    fn a_file_with_a_key_or_a_password_is_recognized() {
+        for secret in [
+            "[providers.x]\napi_key = 'k'",
+            "[[models]]\napi_key = 'k'",
+            "[mcp_servers.x.env]\nGITHUB_TOKEN = 'k'",
+            "[mcp_servers.x]\nheaders = { 'X-Mine' = 'k' }",
+            "[mcp_servers.x]\nargs = ['postgres://me:k@host/db']",
+            // Not TOML
+            "[providers.x]\n  api_key = k",
+        ] {
+            assert!(has_secret(secret), "{secret}");
+        }
+        for none in [
+            "",
+            "[providers.x]\napi_key_env = 'MY_KEY'\nbase_url = 'https://x.example'",
+            "[mcp_servers.x]\nbearer_token_env = 'T'\nenv = { LOG = '1' }\nheaders = {}",
+            "[providers.x]\napi_key_env = MY_KEY",
+        ] {
+            assert!(!has_secret(none), "{none}");
+        }
     }
 
     #[test]
