@@ -497,7 +497,10 @@ impl Renderer<'_> {
                     };
                     parts.push(Part::Decor(" ".repeat(left + 1), Style::new()));
                     parts.extend(texts.into_iter().map(|(t, s)| Part::Text(t, s)));
-                    parts.push(Part::Decor(" ".repeat(right + 1), Style::new()));
+                    // The blank at which a full line was wrapped is still in the text, and takes the padding's place
+                    let over = used.saturating_sub(widths[c]);
+                    let padding = (right + 1).saturating_sub(over);
+                    parts.push(Part::Decor(" ".repeat(padding), Style::new()));
                     parts.push(Part::Decor("│".to_string(), border));
                 }
                 self.builder.push_line(parts, true);
@@ -582,6 +585,12 @@ mod tests {
             ]
         );
         assert_eq!(text, "a\tb\nx\t12");
+    }
+
+    #[test]
+    fn a_wrapped_table_cell_leaves_the_border_where_it_is() {
+        let (lines, _) = render("| a |\n|---|\n| four more words |", 15);
+        assert_eq!(lines[3..5], ["  │ four more │", "  │ words     │"]);
     }
 
     #[test]
