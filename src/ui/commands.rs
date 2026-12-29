@@ -187,6 +187,19 @@ pub const COMMANDS: &[Command] = &[
         run: |app, _, _| app.open_info("MCP", Topic::Mcp),
     },
     Command {
+        name: "/help",
+        category: "capy",
+        description: "Show the keys and the commands",
+        listed: true,
+        takes_args: false,
+        during_reply: true,
+        has_page: true,
+        run: |app, _, _| {
+            app.open_help();
+            Ok(())
+        },
+    },
+    Command {
         name: "/config",
         category: "capy",
         description: "Show config and key sources",
@@ -222,6 +235,12 @@ pub const COMMANDS: &[Command] = &[
         },
     },
 ];
+
+/// The names and descriptions of those that the popup lists
+pub fn listed() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let listed = COMMANDS.iter().filter(|command| command.listed);
+    listed.map(|command| (command.name, command.description))
+}
 
 /// Whether `slash_name` (including leading `/`) is a built-in command name.
 /// Built-in commands always take precedence over skills with the same name.
@@ -438,7 +457,7 @@ mod tests {
             names("/"),
             [
                 "/new", "/resume", "/compact", "/undo", "/redo", "/diff", "/model", "/effort",
-                "/tasks", "/sandbox", "/allow", "/skills", "/mcp", "/config", "/update"
+                "/tasks", "/sandbox", "/allow", "/skills", "/mcp", "/help", "/config", "/update"
             ]
         );
         assert_eq!(names("/ef"), ["/effort"]);
@@ -507,7 +526,7 @@ mod tests {
             categories,
             [
                 "thread", "thread", "thread", "thread", "thread", "thread", "agent", "agent",
-                "agent", "agent", "agent", "agent", "agent", "capy", "capy", "skill"
+                "agent", "agent", "agent", "agent", "agent", "capy", "capy", "capy", "skill"
             ]
         );
     }
@@ -525,9 +544,9 @@ mod tests {
             None,
         ));
         let items = completions("/", &catalog);
-        let labels: Vec<&str> = items[15..].iter().map(|i| i.label.as_str()).collect();
+        let labels: Vec<&str> = items[16..].iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["/alpha", "/review"]);
-        assert_eq!(items[16].description, "Review code");
+        assert_eq!(items[17].description, "Review code");
         let found = completions("/Rev", &catalog);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "/review");

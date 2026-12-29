@@ -10,7 +10,7 @@
 //!           ╭───╯ ╰────╮    claude-opus-5-5
 //!    ╭──────╯       •  │    ~/github/musicq/capy
 //! ┄╌─╯                 ╰─●────────────────────────────────────────────────╌╌╌╌┄┄┄┄
-//!                           ↑↓ history  /model switch model
+//!                           ↑↓ history  /model switch model  /help all keys
 //! ```
 //! (80 columns; row 0, above the ear, is empty)
 //!
@@ -40,14 +40,22 @@ pub const LAST_FRAME: u8 = FRAMES - 1;
 /// How long one frame is shown
 pub const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 
-/// The hint line, as (key, what it does). The keys match the real bindings: Up/Down recall earlier inputs,
-/// /model opens the model page
-const HINTS_FULL: &[(&str, &str)] = &[("↑↓", "history"), ("/model", "switch model")];
-/// Shorter hints for terminals narrower than 58 columns
-const HINTS_SHORT: &[(&str, &str)] = &[("↑↓", "history"), ("/model", "")];
-/// Display width of HINTS_FULL and HINTS_SHORT laid out (keys, labels and the 2-space gaps between them)
-const HINTS_FULL_WIDTH: i32 = 31;
-const HINTS_SHORT_WIDTH: i32 = 18;
+type Hints = &'static [(&'static str, &'static str)];
+
+/// The hint line, as (key, what it does), and how wide it is with the 2-space gaps: the first that fits is shown. The
+/// keys match the real bindings: Up/Down recall earlier inputs, /model opens the model page
+const HINTS: [(Hints, i32); 3] = [
+    (
+        &[
+            ("↑↓", "history"),
+            ("/model", "switch model"),
+            ("/help", "all keys"),
+        ],
+        47,
+    ),
+    (&[("↑↓", "history"), ("/model", ""), ("/help", "")], 25),
+    (&[("↑↓", "history"), ("/help", "")], 17),
+];
 
 /// The outline, in cells relative to the capybara's own corner: x = column, y = row, y = 0 is the tip of the ear.
 /// Walking along it: up the back of the back (x 0), along the back, up to the head (x 7), the ear (x 11-13), along the top
@@ -196,7 +204,7 @@ pub fn frame_at(elapsed: Duration) -> u8 {
 // ===================== layout =====================
 
 /// Where everything goes at a given width. Two arrangements:
-/// - 44 columns and up: the capybara on the left, text from column 26, hints under the water (shorter below 58, none below 45)
+/// - 44 columns and up: the capybara on the left, text from column 26, hints under the water (shorter below 74)
 /// - narrower: the capybara ducks under and only its ear pokes out of the line near the right edge; text on the left
 struct Layout {
     width: i32,
@@ -227,13 +235,7 @@ impl Layout {
         if width >= 44 {
             let text_x = 26;
             let room = width - 1 - text_x;
-            let hints = if room >= HINTS_FULL_WIDTH {
-                Some(HINTS_FULL)
-            } else if room >= HINTS_SHORT_WIDTH {
-                Some(HINTS_SHORT)
-            } else {
-                None
-            };
+            let hints = HINTS.iter().find(|(_, width)| room >= *width);
             Layout {
                 width,
                 height: 6,
@@ -243,7 +245,7 @@ impl Layout {
                 text_x,
                 room,
                 yuzu_x: 23,
-                hints,
+                hints: hints.map(|(hints, _)| *hints),
                 fade_left: 2,
                 fade_right: if width >= 72 { 8 } else { 4 },
             }
@@ -768,7 +770,7 @@ pub(crate) mod tests {
         "          ╭───╯ ╰────╮    claude-opus-5-5",
         "   ╭──────╯       •  │    ~/github/musicq/capy",
         "┄╌─╯                 ╰─●────────────────────────────────────────────────╌╌╌╌┄┄┄┄",
-        "                          ↑↓ history  /model switch model",
+        "                          ↑↓ history  /model switch model  /help all keys",
     ];
 
     fn header(frame: u8) -> Header {
@@ -825,10 +827,11 @@ pub(crate) mod tests {
 
     #[test]
     fn narrower_headers() {
-        // The full hints fit down to 58 columns
+        // The full hints fit down to 74 columns
+        assert_eq!(show(LAST_FRAME, 74)[5], FULL_80[5]);
         assert_eq!(
-            show(LAST_FRAME, 58)[5],
-            "                          ↑↓ history  /model switch model"
+            show(LAST_FRAME, 73)[5],
+            "                          ↑↓ history  /model  /help"
         );
         // Below that they get shorter
         assert_eq!(
@@ -839,12 +842,12 @@ pub(crate) mod tests {
                 "          ╭───╯ ╰────╮    claude-opus-5-5",
                 "   ╭──────╯       •  │    ~/github/musicq/capy",
                 "┄╌─╯                 ╰─●────────────────────────────╌╌┄┄",
-                "                          ↑↓ history  /model",
+                "                          ↑↓ history  /model  /help",
             ]
         );
         assert_eq!(
             show(LAST_FRAME, 45)[5],
-            "                          ↑↓ history  /model"
+            "                          ↑↓ history  /help"
         );
         // From 44: still the full drawing; the directory is cut from the left
         assert_eq!(
@@ -855,7 +858,7 @@ pub(crate) mod tests {
                 "          ╭───╯ ╰────╮    claude-opus-5-5",
                 "   ╭──────╯       •  │    …thub/musicq/capy",
                 "┄╌─╯                 ╰─●────────────────╌╌┄┄",
-                "",
+                "                          ↑↓ history  /help",
             ]
         );
         // Below 44 the capybara ducks: only its ear pokes out, near the right edge

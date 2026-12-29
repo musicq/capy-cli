@@ -85,7 +85,7 @@ capy update          # install the newest release; also --check, --status and --
 
 When you quit, capy prints the command that opens the thread again. Quitting
 during a reply leaves the thread running, and the same command goes back to it.
-In the TUI, type `/` to see the commands and your skills.
+In the TUI, type `/` to see the commands and your skills, and `/help` for the keys.
 
 Type `@` to name a file: a list of the project's files opens and gets shorter
 while you type, letters may be left out (`@srcui` finds `src/ui.rs`), and Enter
@@ -128,6 +128,26 @@ with `/allow`. `/sandbox` shows what is open. The network isn't closed, so this
 doesn't stop a command from sending your project away; [SANDBOX.md](SANDBOX.md)
 says what else it doesn't protect from. On Linux before 7.1 it is only complete
 with bubblewrap installed.
+
+### Keys
+
+`/help` shows them too, with all commands.
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | Send. During a reply the message goes into it |
+| `Tab` | During a reply: send the message after it |
+| `Shift+Enter, Ctrl+J` | New line. Alt+Enter too |
+| `Esc` | Stop the reply, or your own command |
+| `Ctrl+C` | Quit. While your own command runs: stop it |
+| `↑ ↓` | What you sent before, when the box is empty |
+| `PgUp PgDn` | Scroll the conversation, as the mouse wheel does |
+| `Ctrl+G` | Write the message in your editor |
+| `Ctrl+V` | Attach the image in the clipboard |
+| `Ctrl+Z, Ctrl+R` | Undo and redo what you typed |
+| `Ctrl+A, Ctrl+E` | To the start or the end of the line |
+| `Ctrl+W` | Delete a word |
+| `Ctrl+U, Ctrl+K` | Delete to the start or the end of the line |
 
 ### What really changed
 

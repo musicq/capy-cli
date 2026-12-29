@@ -10,6 +10,7 @@ mod file_popup;
 mod files;
 mod goodbye;
 mod header;
+mod help;
 mod highlight;
 mod history;
 mod input;
@@ -4550,11 +4551,11 @@ mod tests {
             rows[16].starts_with("  │  Start a new thread  "),
             "{rows:#?}"
         );
-        assert!(rows[17].starts_with("  ╰──") && rows[17].trim_end().ends_with("─ 1/15 ─╯"));
+        assert!(rows[17].starts_with("  ╰──") && rows[17].trim_end().ends_with("─ 1/16 ─╯"));
         assert!(rows[19].starts_with("╭──"));
         // Which shows nothing, not even what an empty one says
         assert_eq!(rows[20], format!("│{}│", " ".repeat(78)));
-        // The last three are further down. /md still runs, but isn't offered
+        // The last four are further down. /md still runs, but isn't offered
         assert_eq!(
             popup_rows(&mut app),
             [
@@ -4580,6 +4581,7 @@ mod tests {
                 "thread  compact",
                 "capy  config",
                 "agent  mcp",
+                "capy  help",
                 "capy  update"
             ]
         );

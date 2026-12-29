@@ -324,6 +324,11 @@ did. Only between turns. No request is made.
 
 **`/help`** is a page with the keys and the commands. The start screen names it.
 
+- The keys are one table in the code, for the page and for README.md, and a test compares the two. Then the commands that
+  `/` lists, and what `/`, `@` and `!` do. The page also opens during a reply.
+- The start screen shows `/help all keys` last. Where that doesn't fit, `/model` loses its words first and goes next.
+- `?` alone isn't bound: it is the first character of a message.
+
 ## 11. Your own instructions, completions, a report
 
 - `~/.capy/AGENTS.md` comes before the project's files, for what you want everywhere. Those of the project win.
