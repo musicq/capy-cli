@@ -80,28 +80,27 @@ impl Work {
         self.steps.iter().any(has_gap) || self.calls.iter().any(isnt_there)
     }
 
-    /// The last command that tests or builds something, if nothing was changed after it. Nor by it: what it said was
-    /// about the files before
-    fn check(&self, steps: &[Step], tasks: &Tasks) -> Option<Checked> {
-        for (step, record) in steps.iter().zip(&self.steps).rev() {
+    /// The last command that tests or builds something, if nothing else changed files after it. With the place of its
+    /// step: it may have changed some itself, and most do where git doesn't ignore what tests leave
+    fn check(&self, steps: &[Step], tasks: &Tasks) -> Option<(usize, Checked)> {
+        for (at, (step, record)) in steps.iter().zip(&self.steps).enumerate().rev() {
+            // None: what changed between the steps
+            let of = |call: &&Call| call.id == record.call_id;
+            let call = self.calls.iter().rev().find(of);
+            let call = call.filter(|call| call.ended != Some(Ended::NotRun));
+            let command = call.and_then(|call| Some((call, call.command.as_ref()?)));
+            if let Some((call, command)) = command
+                && let Some(check) = Check::of(command)
+            {
+                return Some((at, checked(&check, call.ended, tasks)));
+            }
             let changed = |change| is_own(step, change);
             if step.files.iter().any(changed) || step.more.is_some() && step.outside.is_none() {
                 return None;
             }
-            // Not what changed between the steps
-            let of = |call: &&Call| call.id == record.call_id;
-            let Some(call) = self.calls.iter().rev().find(of) else {
+            let Some((_, command)) = command else {
                 continue;
             };
-            let Some(command) = &call.command else {
-                continue;
-            };
-            if call.ended == Some(Ended::NotRun) {
-                continue;
-            }
-            if let Some(check) = Check::of(command) {
-                return Some(checked(&check, call.ended, tasks));
-            }
             // It may have changed something
             if (record.unknown.is_some() || step.open) && !tools::only_reads(command) {
                 return None;
@@ -131,6 +130,7 @@ fn checked(check: &Check, ended: Option<Ended>, tasks: &Tasks) -> Checked {
         command: check.shown.clone(),
         ok: ended.and_then(|ended| check.passed(ended)),
         running: task.is_some_and(|task| task.state == TaskState::Running),
+        changed_files: false,
     }
 }
 
@@ -145,7 +145,7 @@ impl Changes {
         let lines = lines.map(|(added, removed)| format!("  {added} {removed}"));
         let (what, how) = self.check_text();
         let files = self.files_text() + &lines.unwrap_or_default();
-        format!("{files} · {AFTER}{what}{how}")
+        format!("{files} · {AFTER}{what}{how}{}", self.itself_text())
     }
 
     pub fn files_text(&self) -> String {
@@ -173,6 +173,15 @@ impl Changes {
         };
         (check.command.clone(), how)
     }
+
+    /// After ✓ or ✗: what the check said may be about the files as they were before it changed them. Mostly empty
+    pub fn itself_text(&self) -> &'static str {
+        let is_so = |check: &Checked| check.changed_files && check.ok.is_some();
+        match self.check.as_ref().is_some_and(is_so) {
+            true => ", and changed files itself",
+            false => "",
+        }
+    }
 }
 
 impl Session {
@@ -187,13 +196,17 @@ impl Session {
         let recorder = self.recorder()?;
         let work = &self.running.as_ref()?.work;
         let steps: Vec<Step> = work.steps.iter().map(Step::from).collect();
-        let check = work.check(&steps, &self.background.tasks);
-        let counted = tokio::time::timeout_at(until.into(), recorder.count(steps, until)).await;
+        let (at, mut check) = work.check(&steps, &self.background.tasks).unzip();
+        let counted = recorder.count(steps, at, until);
+        let counted = tokio::time::timeout_at(until.into(), counted).await;
         let (Ok(()), Ok(count)) = (settled, counted) else {
             tracing::warn!("a turn ends without its changes: counting them takes too long");
             return None;
         };
-        let count = count.filter(|count| count.files > 0)?;
+        let (count, changed_files) = count.filter(|(count, _)| count.files > 0)?;
+        if let Some(check) = &mut check {
+            check.changed_files = changed_files;
+        }
         Some(Changes {
             files: count.files,
             added: count.added,

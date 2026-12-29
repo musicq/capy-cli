@@ -735,6 +735,8 @@ struct CheckOut<'a> {
     ok: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     running: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    changed_files: bool,
 }
 
 impl<'a> From<&'a Changes> for ChangesOut<'a> {
@@ -743,6 +745,7 @@ impl<'a> From<&'a Changes> for ChangesOut<'a> {
             command: &check.command,
             ok: check.ok,
             running: check.running,
+            changed_files: check.changed_files,
         });
         Self {
             files: changes.files,

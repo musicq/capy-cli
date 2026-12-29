@@ -164,8 +164,8 @@ After a turn that changed files there is one line, and `/diff` opens the changes
 1 file changed  +3 −1 · after the last change: no test or build ran · /diff
 ```
 
-In a narrow window it stays one line: `/diff` goes first, then `after the last change:` becomes `then`, then the check goes,
-then the numbers.
+In a narrow window it stays one line: `, and changed files itself` (below) goes first, then `/diff`, then `after the
+last change:` becomes `then`, then the check goes, then the numbers.
 
 **The files** come from the steps that `/undo` records, so they include what commands changed. For each file it is the
 state before the turn's first step against the state after its last. What the user or git changed doesn't count, also
@@ -177,9 +177,16 @@ turn ends without the line.
 **The check** is the last command after the last change that looks like one: a word in it is `test`, `check`, `build`,
 `lint`, `clippy`, `tsc`, `pytest`, `vet`, `verify` and the like, and its program isn't one that only looks or moves
 things (`cat`, `grep`, `git`, `echo`, …). ✗ when it failed, or the command that it is in. One that still runs in the
-background is `running`. A check that changes files itself is a change: what it said was about the files before. A wrong
-guess here is an omission, never a ✓ that isn't true. So ✓ needs an exit code 0 that bash can't give when the check
-failed. After `cargo test; ls`, or `cargo test | head -5`, the line says `cargo test, result unknown`.
+background is `running`. A wrong guess here is an omission, never a ✓ that isn't true. So ✓ needs an exit code 0 that
+bash can't give when the check failed. After `cargo test; ls`, or `cargo test | head -5`, the line says `cargo test,
+result unknown`.
+
+**A check that changes files itself** counts too. Most do in a project that doesn't ignore what tests leave: caches,
+reports, `__pycache__`. New files say nothing about the check. But when it changed or removed files that were there
+before it (a snapshot, a formatter in the same command), what it said may be about those as they were. Then the line
+says `cargo test ✓, and changed files itself`. A cache that is written again counts as that too: capy can't tell it from
+a source. What another command changes after the check ends it, as any change does. What a check in the background
+changes isn't seen: it can't be told from what the user does meanwhile.
 
 **A pipe hides a failure.** `cargo test | tail -5` ends with 0. Bash knows the status of every part, so capy asks for it
 when the command ends. A part that failed makes the check ✗, and the model reads

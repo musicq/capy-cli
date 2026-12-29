@@ -92,7 +92,8 @@ fn checked(events: &[Event]) -> Option<String> {
         None if check.running => "running".into(),
         None => "?".into(),
     };
-    Some(format!("{} {ok}", check.command))
+    let itself = if check.changed_files { " itself" } else { "" };
+    Some(format!("{} {ok}{itself}", check.command))
 }
 
 /// Each turn changes a file, and then this happens
@@ -102,6 +103,11 @@ fn after_a_change(then: &[&str]) -> Vec<Option<String>> {
     p.put(
         "snapshot-test.sh",
         "date > snapshot; echo $RANDOM$RANDOM >> snapshot\n",
+    );
+    // More than the journal lists
+    p.put(
+        "report-test.sh",
+        "mkdir -p out; for n in $(seq 1100); do echo $RANDOM$RANDOM > out/$n; done\n",
     );
     let mut lines = Vec::new();
     for (n, commands) in then.iter().enumerate() {
@@ -114,7 +120,7 @@ fn after_a_change(then: &[&str]) -> Vec<Option<String>> {
 }
 
 #[test]
-fn the_check_is_the_last_one_after_the_last_change() {
+fn the_check_is_the_last_one_after_the_last_change_of_something_else() {
     let told = |text: &str| Some(text.to_string());
     let found = after_a_change(&[
         "ls",
@@ -126,7 +132,15 @@ fn the_check_is_the_last_one_after_the_last_change() {
         "bash test.sh 3\nbash test.sh\nls",
         "bash test.sh\necho x > b",
         "bash snapshot-test.sh",
+        // Now the file is there already
+        "bash snapshot-test.sh",
+        "bash snapshot-test.sh && exit 3",
+        "bash snapshot-test.sh && rm snapshot",
+        "bash snapshot-test.sh\nls",
+        "bash snapshot-test.sh\necho x > c",
         "bash snapshot-test.sh\nbash test.sh",
+        "bash report-test.sh",
+        "bash report-test.sh",
         "bash test.sh; kill -9 $$",
     ]);
     let expected = [
@@ -138,8 +152,15 @@ fn the_check_is_the_last_one_after_the_last_change() {
         told("bash test.sh 3 ?"),
         told("bash test.sh true"),
         None,
+        told("bash snapshot-test.sh true"),
+        told("bash snapshot-test.sh true itself"),
+        told("bash snapshot-test.sh false itself"),
+        told("bash snapshot-test.sh true itself"),
+        told("bash snapshot-test.sh true"),
         None,
         told("bash test.sh true"),
+        told("bash report-test.sh true"),
+        told("bash report-test.sh true itself"),
         told("bash test.sh false"),
     ];
     assert_eq!(found, expected);

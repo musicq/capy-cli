@@ -26,6 +26,7 @@ fn three_files(check: Option<(&str, Option<bool>)>) -> Changes {
             command: command.into(),
             ok,
             running: false,
+            changed_files: false,
         }),
     }
 }
@@ -82,6 +83,18 @@ fn the_row_says_what_is_known() {
     assert!(text(&changes, 80).ends_with("make, result unknown · /diff"));
     changes.check.as_mut().unwrap().running = true;
     assert!(text(&changes, 80).ends_with("make, running · /diff"));
+    let check = changes.check.as_mut().unwrap();
+    (check.running, check.changed_files) = (false, true);
+    // It adds something only to an answer
+    assert!(text(&changes, 120).ends_with("make, result unknown · /diff"));
+    changes.check.as_mut().unwrap().ok = Some(true);
+    let whole =
+        "3 files changed  +42 −7 · after the last change: make ✓, and changed files itself · /diff";
+    assert_eq!(text(&changes, 89), whole);
+    assert_eq!(format!("{} · /diff", changes.line()), whole);
+    // It goes first
+    let shorter = "3 files changed  +42 −7 · after the last change: make ✓ · /diff";
+    assert_eq!(text(&changes, 88), shorter);
     let picture = Changes {
         files: 1,
         at_least: true,

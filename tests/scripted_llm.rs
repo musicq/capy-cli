@@ -847,7 +847,8 @@ fn a_missing_key_is_found_before_there_is_a_thread() {
     assert_eq!(sandbox.threads().len(), 2);
 }
 
-/// Three runs: a pipe that hides a failure, a check of which nobody can tell, and none. And one that changes nothing
+/// A pipe that hides a failure, a check of which nobody can tell, none, and some that change files themselves. And a run
+/// that changes nothing
 #[test]
 fn the_result_has_what_changed_and_whether_a_check_ran() {
     let run = |command: &str| {
@@ -879,6 +880,13 @@ fn the_result_has_what_changed_and_whether_a_check_ran() {
     ] {
         let (_, result) = run(command).run_json("go");
         assert_eq!(result["changes"], changes(check), "{command}: {result}");
+    }
+    // A check that changes files itself still counts. It says so when they were there before it
+    for (then, itself) in [("> cache", Value::Null), (">> notes.txt", json!(true))] {
+        let (_, result) = run(&format!("bash test.sh 0 && echo x {then}")).run_json("go");
+        let (files, check) = (&result["changes"]["files"], &result["changes"]["check"]);
+        assert_eq!((files, &check["ok"]), (&json!(2), &json!(true)), "{result}");
+        assert_eq!(check["changed_files"], itself, "{result}");
     }
     let output = run("bash test.sh 0")
         .capy(&["go", "--verbose"])

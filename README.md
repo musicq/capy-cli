@@ -178,6 +178,8 @@ It counts what capy's tools and commands changed in the project, not what you
 changed. ✓ and ✗ are about the last command after the last change that looks like
 a test, a build or a check; `no test or build ran` says that there was none.
 `cargo test | tail -5` is ✗ when the tests failed, although the shell says 0.
+`✓, and changed files itself` is about a check that also changed files that were
+there before it, such as a snapshot: what it said may be about the old ones.
 
 Click the line, or type `/diff`, to see the changes in these files since before
 the last message that changed something, as the files are now, also while capy

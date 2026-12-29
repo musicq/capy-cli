@@ -208,11 +208,19 @@ impl Recorder {
         self.ask(|_| ()).await;
     }
 
-    /// How much the steps changed. None: it takes longer than until then
-    pub async fn count(&self, steps: Vec<Step>, until: Instant) -> Option<changes::Count> {
+    /// How much the steps changed, and whether the one at `check` changed files that were there before it. None: it takes
+    /// longer than until then
+    pub async fn count(
+        &self,
+        steps: Vec<Step>,
+        check: Option<usize>,
+        until: Instant,
+    ) -> Option<(changes::Count, bool)> {
         let count = move |worker: &mut Worker| {
             let steps = worker.whole(steps);
-            changes::count(&steps, &worker.contents, until)
+            let changed_older = check.is_some_and(|at| changes::changed_older(&steps[at]));
+            let count = changes::count(&steps, &worker.contents, until)?;
+            Some((count, changed_older))
         };
         self.ask(count).await.flatten()
     }

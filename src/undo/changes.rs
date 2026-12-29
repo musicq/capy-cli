@@ -62,6 +62,12 @@ pub fn changed(steps: &[Step]) -> bool {
     steps.iter().any(has_more) || !stretches(steps).is_empty()
 }
 
+/// Whether capy changed or removed files in this step that were there before it. New ones don't count
+pub fn changed_older(step: &Step) -> bool {
+    let is_older = |change: &Change| change.before.is_some() && is_own(step, change);
+    step.files.iter().any(is_older)
+}
+
 /// None: it takes longer than until then
 pub fn count(steps: &[Step], contents: &Contents, until: Instant) -> Option<Count> {
     let files = stretches(steps);

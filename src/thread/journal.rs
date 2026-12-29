@@ -547,6 +547,9 @@ pub struct Checked {
     /// In the background, when the turn ended
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub running: bool,
+    /// It changed or removed files that were there before it, so what it said may be about those. New files don't count
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed_files: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1427,6 +1430,7 @@ mod tests {
                     command: "cargo test".into(),
                     ok: Some(true),
                     running: false,
+                    changed_files: true,
                 }),
                 ..Changes::default()
             })),

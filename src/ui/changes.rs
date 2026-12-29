@@ -60,7 +60,12 @@ pub fn row(changes: &Changes, width: usize) -> Runs {
     let (full, short) = (room(AFTER), room(THEN));
     if what.width() <= full {
         files.extend(check(AFTER, &what));
-        if wide(&files) + " · ".width() + OPENS.width() <= width {
+        let end = " · ".width() + OPENS.width();
+        let itself = changes.itself_text();
+        if wide(&files) + itself.width() + end <= width {
+            files.push((itself.into(), dim));
+        }
+        if wide(&files) + end <= width {
             files.push((" · ".into(), dim));
             files.push((OPENS.into(), Style::new()));
         }
