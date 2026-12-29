@@ -154,7 +154,7 @@ fn a_file_without_lines_says_why() {
 #[test]
 fn there_is_an_end_to_it() {
     let mut folder = Folder::new();
-    let long = "x".repeat(MAX_TEXT / 2 - 10);
+    let long = "x".repeat(ROOM.bytes / 2 - 10);
     for name in ["1", "2", "3"] {
         folder.change(name, None, Some(long.as_bytes()));
     }
@@ -164,7 +164,13 @@ fn there_is_an_end_to_it() {
         notes.collect::<Vec<_>>()
     };
     let too_much = Some("too much text to show".to_string());
-    assert_eq!(notes(&folder.files()), [None, None, too_much, None]);
+    assert_eq!(notes(&folder.files()), [None, None, too_much.clone(), None]);
+    let mut lines = Folder::new();
+    for name in 0..11 {
+        lines.change(&format!("{name:02}"), None, Some(&b"\n".repeat(1_900)));
+    }
+    let files = lines.files();
+    assert_eq!(notes(&files[9..]), [None, too_much.clone()]);
     // Without time they are only named
     let too_long = Some(TOO_LONG.to_string());
     assert_eq!(notes(&folder.within(Duration::ZERO).0), vec![too_long; 4]);

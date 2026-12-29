@@ -17,9 +17,11 @@ use serde::{Deserialize, Serialize};
 use super::header::Header;
 use super::tasks::TaskText;
 use crate::llm::NoKey;
+use crate::session::Diff;
 use crate::thread::journal::Changes;
+use crate::ui::changes;
 use layout::{Document, TextPos, Toggle, VisualLine};
-pub use layout::{Runs, cut, wrap};
+pub use layout::{MessageBuilder, Part, Runs, cut, wrap};
 use scrollbar::{MessageScrollbar, ScrollbarAction};
 use selection::{ClickCounter, Hit, Selection};
 
@@ -42,6 +44,8 @@ pub enum Role {
     Undo,
     /// What the turn above it changed. It has no text: how much is shown depends on the width (ui/changes.rs)
     Changes(Changes),
+    /// The page of `/diff`. Boxed, as it is much larger than the others
+    Diff(Box<Diff>),
     /// The conversation before it was replaced by a summary for the model. The summary is the detail
     Divider,
     /// The model has no key, and nobody has said anything yet: how to get one. Above everything else
@@ -155,6 +159,8 @@ pub enum MouseResult {
     Copy(String),
     /// The row of this sub-agent was clicked
     OpenAgent(u64),
+    /// The row under a turn was clicked: `/diff`
+    OpenDiff,
 }
 
 /// The message area: keeps all messages in order, sticks to the newest by default, can scroll back
@@ -220,6 +226,13 @@ impl MessageList {
         list
     }
 
+    /// The page of `/diff`
+    pub fn diff_page(diff: Box<Diff>) -> Self {
+        let mut list = Self::page(String::new());
+        list.messages[0].role = Role::Diff(diff);
+        list
+    }
+
     /// The same page with what is known now. The view stays where it is, or at the end if it is scrolled there
     pub fn update_task_page(&mut self, new: TaskText) {
         // The mouse holds on to places in this text
@@ -269,6 +282,7 @@ impl MessageList {
                     Role::Notice => "notice",
                     Role::Undo => "undo",
                     Role::Changes(_) => "changes",
+                    Role::Diff(_) => "diff",
                     Role::Divider => "divider",
                     Role::NoKey(_) => "no key",
                     Role::Warning => "warning",
@@ -562,7 +576,7 @@ impl MessageList {
                 Some(fold) => fold.expanded = !fold.expanded,
                 None => return,
             },
-            Toggle::Agent => return,
+            Toggle::Page => return,
         }
         // After a compaction the line is the last thing on screen, and the summary would open below the edge
         let opened = matches!(msg.role, Role::Divider) && msg.expanded;
@@ -708,8 +722,10 @@ impl MessageList {
                     None => {
                         let released = self.toggle_at(Position::new(mouse.column, mouse.row));
                         if let Some((index, what)) = pressed.filter(|&p| released == Some(p)) {
-                            if let Role::Agent(id) = self.messages[index].role {
-                                return MouseResult::OpenAgent(id);
+                            match self.messages[index].role {
+                                Role::Agent(id) => return MouseResult::OpenAgent(id),
+                                Role::Changes(_) => return MouseResult::OpenDiff,
+                                _ => {}
                             }
                             self.toggle(index, what);
                         }
@@ -940,9 +956,9 @@ impl Widget for &mut MessageList {
             };
             let mut shown = line.to_line(selected);
             // A click opens its page
-            if line.toggle == Some(Toggle::Agent) && hovered == Some((line.msg, Toggle::Agent)) {
+            if line.toggle == Some(Toggle::Page) && hovered == Some((line.msg, Toggle::Page)) {
                 for span in &mut shown.spans {
-                    if span.style == layout::AGENT_TITLE {
+                    if span.style == layout::AGENT_TITLE || span.content == changes::OPENS {
                         span.style = span.style.underlined();
                     }
                 }

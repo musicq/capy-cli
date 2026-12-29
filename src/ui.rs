@@ -618,6 +618,8 @@ enum Sent {
     },
     Undo,
     Redo,
+    /// The page of `/diff` opens with it
+    Diff,
 }
 
 /// What the left of the input box's top border says
@@ -1763,6 +1765,13 @@ impl App {
                 }
                 true
             }
+            MouseResult::OpenDiff => {
+                if !self.is_asking() {
+                    let opened = self.open_diff(false);
+                    self.toast_error(opened);
+                }
+                true
+            }
         };
 
         if !over_popup && !used_by_input && !used_by_messages {
@@ -1976,6 +1985,13 @@ impl App {
             }
             (Sent::UndoPreview { again }, result) => self.show_preview(result, again),
             (Sent::Undo, result) => self.took_back(result),
+            (Sent::Diff, result) => {
+                // Another page is open by now
+                if self.page.is_none() {
+                    let opened = self.show_diff(result);
+                    self.toast_error(opened);
+                }
+            }
             (Sent::Redo, Err(e)) => self.toast.show(ToastKind::Error, e.message),
             // The effects came as events
             _ => {}
@@ -4331,11 +4347,11 @@ mod tests {
             rows[16].starts_with("  │  Start a new thread  "),
             "{rows:#?}"
         );
-        assert!(rows[17].starts_with("  ╰──") && rows[17].trim_end().ends_with("─ 1/14 ─╯"));
+        assert!(rows[17].starts_with("  ╰──") && rows[17].trim_end().ends_with("─ 1/15 ─╯"));
         assert!(rows[19].starts_with("╭──"));
         // Which shows nothing, not even what an empty one says
         assert_eq!(rows[20], format!("│{}│", " ".repeat(78)));
-        // The last two are further down. /md still runs, but isn't offered
+        // The last three are further down. /md still runs, but isn't offered
         assert_eq!(
             popup_rows(&mut app),
             [
@@ -4344,13 +4360,13 @@ mod tests {
                 "thread  compact",
                 "thread  undo",
                 "thread  redo",
+                "thread  diff",
                 "agent  model",
                 "agent  effort",
                 "agent  tasks",
                 "agent  sandbox",
                 "agent  allow",
                 "agent  skills",
-                "agent  mcp",
             ]
         );
         typed(&mut app, "C");
@@ -5250,7 +5266,7 @@ mod tests {
         typed(&mut app, "/");
         let rows = popup_rows(&mut app);
         // More than fit
-        assert_eq!(rows.last().unwrap(), "agent  mcp", "{rows:#?}");
+        assert_eq!(rows.last().unwrap(), "agent  skills", "{rows:#?}");
         // Up wraps to the last row; its description is below the list
         key(&mut app, KeyCode::Up);
         let rows = popup_rows(&mut app);

@@ -19,7 +19,11 @@ const AROUND: usize = 3;
 /// A file with more changed lines is only named
 const MAX_LINES: u64 = 2_000;
 /// All lines together. A file that doesn't fit any more is only named
-const MAX_TEXT: usize = 1 << 20;
+const ROOM: Room = Room {
+    bytes: 1 << 20,
+    // The page keeps each in memory with its styles
+    lines: 20_000,
+};
 /// More files aren't even named
 const MAX_FILES: usize = 1_000;
 
@@ -59,6 +63,23 @@ pub struct Hunk {
     pub lines: Vec<String>,
 }
 
+/// How much text there may still be
+#[derive(Clone, Copy)]
+struct Room {
+    bytes: usize,
+    lines: usize,
+}
+
+impl Room {
+    /// Without this line. None: it doesn't fit
+    fn without(self, line: &[u8]) -> Option<Self> {
+        Some(Self {
+            bytes: self.bytes.checked_sub(line.len())?,
+            lines: self.lines.checked_sub(1)?,
+        })
+    }
+}
+
 /// The files that are another way now than before these steps, and how many more there are
 pub fn diff(
     steps: &[Step],
@@ -68,7 +89,7 @@ pub fn diff(
 ) -> (Vec<DiffFile>, usize) {
     let mut files = Vec::new();
     let mut more = 0;
-    let mut room = MAX_TEXT;
+    let mut room = ROOM;
     for (path, before) in before(steps) {
         let named = |how, note: &str| DiffFile {
             path: path.shown(root),
@@ -169,8 +190,7 @@ fn no_copy(state: Option<&State>) -> Option<&'static str> {
 
 type Compared = Result<(u64, u64, Vec<Hunk>), (u64, u64, &'static str)>;
 
-/// `room`: how much text there may still be
-fn compared(old: &[u8], new: &[u8], until: Instant, room: &mut usize) -> Compared {
+fn compared(old: &[u8], new: &[u8], until: Instant, room: &mut Room) -> Compared {
     if is_binary(old) || is_binary(new) {
         return Err((0, 0, "not text"));
     }
@@ -185,7 +205,7 @@ fn compared(old: &[u8], new: &[u8], until: Instant, room: &mut usize) -> Compare
         return Err((added, removed, "too many lines to show"));
     }
     let mut hunks = Vec::new();
-    let mut size = 0;
+    let mut left = *room;
     for group in similar::group_diff_ops(ops, AROUND) {
         let Some(first) = group.first() else {
             continue;
@@ -203,10 +223,8 @@ fn compared(old: &[u8], new: &[u8], until: Instant, room: &mut usize) -> Compare
             };
             for (sign, lines) in parts {
                 for line in lines {
-                    size += line.len();
-                    if size > *room {
-                        return Err((added, removed, "too much text to show"));
-                    }
+                    let too_much = (added, removed, "too much text to show");
+                    left = left.without(line).ok_or(too_much)?;
                     let text = String::from_utf8_lossy(line);
                     let whole = text.strip_suffix('\n');
                     hunk.lines.push(format!("{sign}{}", whole.unwrap_or(&text)));
@@ -218,7 +236,7 @@ fn compared(old: &[u8], new: &[u8], until: Instant, room: &mut usize) -> Compare
         }
         hunks.push(hunk);
     }
-    *room -= size;
+    *room = left;
     Ok((added, removed, hunks))
 }
 

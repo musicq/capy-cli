@@ -1,5 +1,5 @@
-//! A page of text to read: `/config`, `/skills`, `/mcp` and the output of a background task. The message area's own
-//! code lays it out, scrolls it and selects in it; this puts that in the palette's box
+//! A page of text to read: `/config`, `/skills`, `/mcp`, `/diff` and the output of a background task. The message area's
+//! own code lays it out, scrolls it and selects in it; this puts that in the palette's box
 
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::widgets::Widget;
 
 use super::{Modal, PageAction, Place};
+use crate::session::Diff;
 use crate::ui::messages::{MessageList, MouseResult};
 use crate::ui::tasks::TaskText;
 
@@ -63,6 +64,13 @@ impl TextPage {
             text: Box::new(MessageList::task_page(text)),
             area: Rect::default(),
             full,
+        }
+    }
+
+    pub fn diff(diff: Box<Diff>) -> Self {
+        Self {
+            text: Box::new(MessageList::diff_page(diff)),
+            ..Self::new("Changes", String::new())
         }
     }
 

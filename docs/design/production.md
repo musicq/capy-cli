@@ -198,7 +198,7 @@ changed lines is only named.
 
 It is about the files that capy changed since then, and shows all that is different in them: the user's own changes to
 these files too, as `git diff` would. A file that is again what it was isn't there. Nor is one that only git changed. A
-file without lines says why: not text, too large, no copy. All lines together are at most 1 MB, and comparing takes at
+file without lines says why: not text, too large, no copy. All lines together are at most 1 MB and 20,000, and comparing takes at
 most 5 seconds: what doesn't fit is only named. The background process makes it on a thread of its own when a client
 asks (`diff.get`, capability `diff`), so neither the reply nor the recording waits for it. Commands whose changes weren't
 recorded are counted at the end, with the reason.

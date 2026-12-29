@@ -52,8 +52,8 @@ pub enum Toggle {
     Detail,
     /// The folded run of tool calls that starts at this message
     Fold,
-    /// Nothing here: a sub-agent's page opens
-    Agent,
+    /// Nothing here: a page opens, a sub-agent's or that of `/diff`
+    Page,
 }
 
 /// One screen line after wrapping
@@ -157,7 +157,11 @@ impl Document {
                     let row = changes::row(changes, builder.width).into_iter();
                     let parts = row.map(|(text, style)| Part::Text(text, style));
                     builder.push_line(parts.collect(), true);
+                    for line in &mut builder.lines {
+                        line.toggle = Some(Toggle::Page);
+                    }
                 }
+                Role::Diff(diff) => changes::render_page(&mut builder, diff),
                 Role::Agent(_) => render_agent(&mut builder, msg),
                 Role::Divider => render_divider(&mut builder, msg),
                 Role::NoKey(no_key) => render_no_key(&mut builder, no_key),
@@ -191,7 +195,7 @@ impl Document {
             doc.texts
                 .extend(std::iter::repeat_n(String::new(), next - msg_index - 1));
             // A page is alone, and ends with its text
-            if matches!(msg.role, Role::Page | Role::Task(_)) {
+            if matches!(msg.role, Role::Page | Role::Task(_) | Role::Diff(_)) {
                 break;
             }
             // An empty line between messages, tool calls included: rows packed tight were hard to tell apart.
@@ -459,7 +463,7 @@ fn render_agent(builder: &mut MessageBuilder, msg: &Message) {
         builder.push_line(line, true);
     }
     for line in &mut builder.lines {
-        line.toggle = Some(Toggle::Agent);
+        line.toggle = Some(Toggle::Page);
     }
 }
 
@@ -923,7 +927,7 @@ impl MessageBuilder {
             | Role::Warning
             | Role::Error => (("  ", Style::new()), ("  ", Style::new())),
             Role::NoKey(_) => (("● ", Style::new().fg(WARNING)), ("  ", Style::new())),
-            Role::Page | Role::Task(_) => (("", Style::new()), ("", Style::new())),
+            Role::Page | Role::Task(_) | Role::Diff(_) => (("", Style::new()), ("", Style::new())),
         };
         MessageBuilder {
             msg,

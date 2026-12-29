@@ -112,6 +112,24 @@ doesn't stop a command from sending your project away; [SANDBOX.md](SANDBOX.md)
 says what else it doesn't protect from. On Linux before 7.1 it is only complete
 with bubblewrap installed.
 
+### What really changed
+
+After a reply that changed files there is a line that doesn't come from the
+model:
+
+```
+3 files changed  +42 −7 · after the last change: cargo test ✓ · /diff
+```
+
+It counts what capy's tools and commands changed in the project, not what you
+changed. ✓ and ✗ are about the last command after the last change that looks like
+a test, a build or a check; `no test or build ran` says that there was none.
+`cargo test | tail -5` is ✗ when the tests failed, although the shell says 0.
+
+Click the line, or type `/diff`, to see the changes in these files since before
+the last message that changed something, as the files are now, also while capy
+works. `/diff all` goes back to the start of the thread.
+
 ### Taking something back
 
 `/undo` takes back your last message, everything after it, and what capy did to
