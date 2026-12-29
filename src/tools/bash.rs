@@ -7,8 +7,8 @@ use anyhow::{anyhow, bail};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Host, parse_args};
-use crate::llm::{ToolCall, ToolSpec};
+use super::{Ended, Host, parse_args};
+use crate::llm::{ToolCall, ToolResult, ToolSpec};
 use crate::sandbox::{Plan, notes};
 use crate::shell::{Exit, Script};
 use crate::tasks::{ASKED, MAX_RUNNING, Waited};
@@ -21,6 +21,8 @@ const MAX_OUTPUT_CHARS: usize = 30_000;
 /// How the results of background commands begin. The number comes next
 const STARTED: &str = "Started as background task ";
 const MOVED: &str = "Moved to background as task ";
+const TIMED_OUT: &str = "command timed out after ";
+const STOPPED: &str = "the command was stopped: ";
 
 /// `background`: the model is there when a background task finishes (not in `capy -p`)
 pub fn spec(background: bool) -> ToolSpec {
@@ -157,6 +159,36 @@ pub fn was_moved(result: &str) -> bool {
     result.starts_with(MOVED)
 }
 
+/// How the command of this result ended
+pub fn ended(result: &ToolResult) -> Ended {
+    if let Some(id) = task_number(&result.content).and_then(|id| id.parse().ok()) {
+        return Ended::Task(id);
+    }
+    if result.is_error {
+        let is_stopped = [TIMED_OUT, STOPPED]
+            .iter()
+            .any(|start| result.content.starts_with(start));
+        return if is_stopped {
+            Ended::Badly
+        } else {
+            Ended::NotRun
+        };
+    }
+    if notes::hides_failure(&result.content) {
+        return Ended::Hidden;
+    }
+    let mut lines = result.content.lines().rev();
+    let last = lines.find(|line| !notes::is_note(line)).unwrap_or_default();
+    let code = last
+        .strip_prefix("[exit code ")
+        .and_then(|code| code.strip_suffix(']'));
+    match code.and_then(|code| code.parse().ok()) {
+        Some(code) => Ended::Code(code),
+        None if last == "[killed by a signal]" => Ended::Badly,
+        None => Ended::Code(0),
+    }
+}
+
 fn finished(exit: Exit, output: &str) -> anyhow::Result<String> {
     Ok(match exit {
         Exit::Code(0) => output.to_string(),
@@ -168,7 +200,7 @@ fn finished(exit: Exit, output: &str) -> anyhow::Result<String> {
                 false => format!(". Its output:\n{output}"),
             };
             bail!(
-                "the command was stopped: {ASKED}. Use an option or a command that doesn't ask, or tell the \
+                "{STOPPED}{ASKED}. Use an option or a command that doesn't ask, or tell the \
                  user what to run themselves{printed}"
             )
         }
@@ -176,7 +208,7 @@ fn finished(exit: Exit, output: &str) -> anyhow::Result<String> {
 }
 
 fn timed_out(limit: u64, output: &str) -> anyhow::Error {
-    let problem = format!("command timed out after {limit}s and was stopped");
+    let problem = format!("{TIMED_OUT}{limit}s and was stopped");
     if output.trim().is_empty() {
         anyhow!("{problem}. It printed nothing")
     } else {
@@ -235,5 +267,36 @@ mod tests {
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
         eventually("all of it is gone", || !is_running(&sleep));
+    }
+
+    #[tokio::test]
+    async fn a_result_says_how_its_command_ended() {
+        for (command, expected) in [
+            ("echo hi", Ended::Code(0)),
+            ("echo hi; exit 3", Ended::Code(3)),
+            ("kill -9 $$", Ended::Badly),
+            ("(exit 3) | cat", Ended::Hidden),
+            ("sleep 60", Ended::Badly),
+        ] {
+            let answer = run(&serde_json::json!({"command": command, "timeout_secs": 1})).await;
+            let result = ToolResult {
+                call_id: String::new(),
+                is_error: answer.is_err(),
+                content: answer.unwrap_or_else(|e| e.to_string()),
+                images: Vec::new(),
+            };
+            assert_eq!(ended(&result), expected, "{command}");
+        }
+        let result = |content: String, is_error| ToolResult {
+            call_id: String::new(),
+            content,
+            is_error,
+            images: Vec::new(),
+        };
+        assert_eq!(ended(&result(in_background(7), false)), Ended::Task(7));
+        assert_eq!(
+            ended(&result("could not start bash".into(), true)),
+            Ended::NotRun
+        );
     }
 }

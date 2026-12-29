@@ -2727,7 +2727,8 @@ impl Session {
 
     /// Record a tool result and tell the clients (a cancelled one is kept out of the events by the projection)
     fn tool_result(&mut self, turn: u64, result: &ToolResult, synthetic: Option<Synthetic>) {
-        if let Some(running) = &mut self.running {
+        // One that was stopped has no end
+        if let Some(running) = self.running.as_mut().filter(|_| synthetic.is_none()) {
             running.work.ended(result);
         }
         self.durable(

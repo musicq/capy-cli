@@ -172,8 +172,10 @@ turn ends without the line.
 
 **The check** is the last command after the last change that looks like one: a word in it is `test`, `check`, `build`,
 `lint`, `clippy`, `tsc`, `pytest`, `vet`, `verify` and the like, and its program isn't one that only looks or moves
-things (`cat`, `grep`, `git`, `echo`, …). ✗ when it failed. One that still runs in the background is `running`. A wrong
-guess here is an omission, never a ✓ that isn't true.
+things (`cat`, `grep`, `git`, `echo`, …). ✗ when it failed, or the command that it is in. One that still runs in the
+background is `running`. A check that changes files itself is a change: what it said was about the files before. A wrong
+guess here is an omission, never a ✓ that isn't true. So ✓ needs an exit code 0 that bash can't give when the check
+failed. After `cargo test; ls`, or `cargo test | head -5`, the line says `cargo test, result unknown`.
 
 **A pipe hides a failure.** `cargo test | tail -5` ends with 0. Bash knows the status of every part, so capy asks for it
 when the command ends. A part that failed makes the check ✗, and the model reads

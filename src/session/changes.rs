@@ -3,14 +3,19 @@
 //! The steps that `/undo` records say it. They are kept here while the turn runs, so that its end doesn't have to read
 //! the journal. The counting is done by the recorder, on its own thread.
 
-use std::collections::HashSet;
 use std::time::Instant;
+
+use serde_json::Value;
 
 use super::Session;
 use crate::llm::{ToolCall, ToolResult};
-use crate::thread::journal::Changes;
-use crate::undo::FileStep;
+use crate::sandbox::notes;
+use crate::tasks::{TaskState, Tasks};
+use crate::thread::journal::{Changes, Checked};
+use crate::tools::{self, Check, Ended};
+use crate::undo::changes::is_own;
 use crate::undo::recorder::patience;
+use crate::undo::{FileStep, Step};
 
 /// The longest that the end of a turn waits for this
 const LIMIT: std::time::Duration = patience(1);
@@ -20,10 +25,16 @@ const LIMIT: std::time::Duration = patience(1);
 pub(super) struct Work {
     /// In the order in which they began. Each once, with its end if that is known
     steps: Vec<FileStep>,
-    /// Calls that write a file, and went well
-    written: HashSet<String>,
-    /// Those that have no result yet
-    writing: HashSet<String>,
+    calls: Vec<Call>,
+}
+
+/// A call of a tool that may change files
+struct Call {
+    id: String,
+    /// None: it is one of the file tools
+    command: Option<String>,
+    /// None: it hasn't, or was stopped with the turn
+    ended: Option<Ended>,
 }
 
 impl Work {
@@ -38,22 +49,88 @@ impl Work {
     }
 
     pub fn called(&mut self, call: &ToolCall) {
-        if matches!(call.name.as_str(), "edit_file" | "write_file") {
-            self.writing.insert(call.id.clone());
-        }
+        let command = match call.name.as_str() {
+            "edit_file" | "write_file" => None,
+            "bash" => call.arguments.get("command").and_then(Value::as_str),
+            _ => return,
+        };
+        self.calls.push(Call {
+            id: call.id.clone(),
+            command: command.map(str::to_string),
+            ended: None,
+        });
     }
 
     pub fn ended(&mut self, result: &ToolResult) {
-        if self.writing.remove(&result.call_id) && !result.is_error {
-            self.written.insert(result.call_id.clone());
+        // Some servers use an id again
+        let of = |call: &&mut Call| call.id == result.call_id;
+        if let Some(call) = self.calls.iter_mut().rev().find(of) {
+            call.ended = Some(tools::ended(result));
         }
     }
 
     /// Something isn't recorded, or its end isn't
     fn is_missing(&self) -> bool {
-        let recorded = |id: &String| self.steps.iter().any(|step| step.call_id == *id);
         let has_gap = |step: &FileStep| step.unknown.is_some() || !step.done;
-        self.steps.iter().any(has_gap) || !self.written.iter().all(recorded)
+        // The file tools go on when their step can't be recorded
+        let isnt_there = |call: &Call| {
+            let wrote = call.command.is_none() && call.ended == Some(Ended::Code(0));
+            wrote && !self.steps.iter().any(|step| step.call_id == call.id)
+        };
+        self.steps.iter().any(has_gap) || self.calls.iter().any(isnt_there)
+    }
+
+    /// The last command that tests or builds something, if nothing was changed after it. Nor by it: what it said was
+    /// about the files before
+    fn check(&self, steps: &[Step], tasks: &Tasks) -> Option<Checked> {
+        for (step, record) in steps.iter().zip(&self.steps).rev() {
+            let changed = |change| is_own(step, change);
+            if step.files.iter().any(changed) || step.more.is_some() && step.outside.is_none() {
+                return None;
+            }
+            // Not what changed between the steps
+            let of = |call: &&Call| call.id == record.call_id;
+            let Some(call) = self.calls.iter().rev().find(of) else {
+                continue;
+            };
+            let Some(command) = &call.command else {
+                continue;
+            };
+            if call.ended == Some(Ended::NotRun) {
+                continue;
+            }
+            if let Some(check) = Check::of(command) {
+                return Some(checked(&check, call.ended, tasks));
+            }
+            // It may have changed something
+            if (record.unknown.is_some() || step.open) && !tools::only_reads(command) {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+fn checked(check: &Check, ended: Option<Ended>, tasks: &Tasks) -> Checked {
+    let task = match ended {
+        Some(Ended::Task(id)) => tasks.get(id),
+        _ => None,
+    };
+    let ended = match &task {
+        Some(task) => match (task.state, task.exit_code) {
+            (TaskState::Finished, Some(0)) if notes::hides_failure(&task.tail) => {
+                Some(Ended::Hidden)
+            }
+            (TaskState::Finished, Some(code)) => Some(Ended::Code(code)),
+            (TaskState::Finished, None) => Some(Ended::Badly),
+            _ => None,
+        },
+        None => ended,
+    };
+    Checked {
+        command: check.shown.clone(),
+        ok: ended.and_then(|ended| check.passed(ended)),
+        running: task.is_some_and(|task| task.state == TaskState::Running),
     }
 }
 
@@ -68,8 +145,9 @@ impl Session {
         let settled = tokio::time::timeout_at(until.into(), self.settle_steps()).await;
         let recorder = self.recorder()?;
         let work = &self.running.as_ref()?.work;
-        let count = recorder.count(work.steps.iter().map(Into::into).collect(), until);
-        let counted = tokio::time::timeout_at(until.into(), count).await;
+        let steps: Vec<Step> = work.steps.iter().map(Step::from).collect();
+        let check = work.check(&steps, &self.background.tasks);
+        let counted = tokio::time::timeout_at(until.into(), recorder.count(steps, until)).await;
         let (Ok(()), Ok(count)) = (settled, counted) else {
             tracing::warn!("a turn ends without its changes: counting them takes too long");
             return None;
@@ -80,6 +158,7 @@ impl Session {
             added: count.added,
             removed: count.removed,
             at_least: work.is_missing(),
+            check,
         })
     }
 }

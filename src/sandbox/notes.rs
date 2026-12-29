@@ -120,6 +120,17 @@ pub fn failed_in_pipe(what: &str, code: i32) -> String {
     format!("{START}exit code 0, but {what}{IN_PIPE}{code}]")
 }
 
+/// Whether a part of the pipe failed although the command didn't
+pub fn hides_failure(result: &str) -> bool {
+    parse(result)
+        .iter()
+        .any(|note| matches!(note, Note::InPipe(..)))
+}
+
+pub fn is_note(line: &str) -> bool {
+    line.starts_with(START)
+}
+
 /// The notes in a result
 pub fn parse(result: &str) -> Vec<Note> {
     result.lines().filter_map(parse_line).collect()

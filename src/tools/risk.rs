@@ -166,7 +166,7 @@ pub(super) struct Segment {
     /// Its output goes to the next segment through |
     piped: bool,
     /// It runs inside $( ), backticks or <( ): its output becomes part of another command
-    nested: bool,
+    pub nested: bool,
 }
 
 /// What stands between the simple commands, for parts.rs. Only of the command itself: what runs in $( ) isn't here
@@ -462,7 +462,7 @@ pub(super) const WRAPPERS: &[&str] = &[
     "caffeinate",
 ];
 /// Shell words that can come before a command
-const KEYWORDS: &[&str] = &[
+pub(super) const KEYWORDS: &[&str] = &[
     "{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until",
 ];
 /// Programs that run code fed to them on stdin

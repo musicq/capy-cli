@@ -87,7 +87,7 @@ fn leaves_bash_alone(command: &Simple) -> bool {
 }
 
 /// Whether 1 is an answer of this program, and not a failure
-fn answers(words: &[String]) -> bool {
+pub(super) fn answers(words: &[String]) -> bool {
     match command_name(words) {
         Some("git") => {
             let at = words.iter().position(|word| word.ends_with("git"));
@@ -103,30 +103,30 @@ fn answers(words: &[String]) -> bool {
 }
 
 /// A command, taken apart
-struct Parts {
+pub(super) struct Parts {
     chars: Vec<char>,
-    commands: Vec<Simple>,
-    list: List,
+    pub commands: Vec<Simple>,
+    pub list: List,
 }
 
 /// A simple command: its words, and where it is
-struct Simple {
-    words: Vec<String>,
+pub(super) struct Simple {
+    pub words: Vec<String>,
     at: Range<usize>,
 }
 
 /// `a; b && c`
-struct List(Vec<Item>);
+pub(super) struct List(pub Vec<Item>);
 
-struct Item {
+pub(super) struct Item {
     /// More than one with `|` between them
-    pipe: Vec<Unit>,
-    next: Next,
+    pub pipe: Vec<Unit>,
+    pub next: Next,
 }
 
 /// What follows an item
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Next {
+pub(super) enum Next {
     End,
     And,
     Or,
@@ -135,7 +135,7 @@ enum Next {
     Background,
 }
 
-enum Unit {
+pub(super) enum Unit {
     /// The command with this index
     Simple(usize),
     /// In ( ) or { }, from here to there
@@ -149,7 +149,7 @@ const UNKNOWN: &[&str] = &[
 ];
 
 impl Parts {
-    fn of(command: &str) -> Option<Self> {
+    pub fn of(command: &str) -> Option<Self> {
         let reader = Reader::read(command).ok()?;
         let mut commands = Vec::new();
         let tokens = tokens(&reader, &mut commands)?;
@@ -162,7 +162,7 @@ impl Parts {
     }
 
     /// Whether 1 is an answer of its last program
-    fn answers(&self, unit: &Unit) -> bool {
+    pub fn answers(&self, unit: &Unit) -> bool {
         match unit {
             Unit::Simple(at) => answers(&self.commands[*at].words),
             Unit::Group(list, _) => {
@@ -172,41 +172,43 @@ impl Parts {
         }
     }
 
-    /// As it was typed, without where its output goes
-    fn name(&self, unit: &Unit) -> String {
+    pub fn name(&self, unit: &Unit) -> String {
         let at = match unit {
             Unit::Simple(at) => &self.commands[*at].at,
             Unit::Group(_, at) => at,
         };
-        let text: String = self.chars[at.clone()].iter().collect();
-        // Up to the last quote everything stays: a `>` may be text there
-        let quoted = text
-            .rfind(['"', '\'', '\\', ')', '}'])
-            .map_or(0, |at| at + 1);
-        let (quoted, rest) = text.split_at(quoted);
-        let mut words: Vec<&str> = rest.split_whitespace().collect();
-        while let Some((last, before)) = words.split_last() {
-            if redirects(last) == Some(true) {
-                words.pop();
-            } else if before
-                .last()
-                .is_some_and(|word| redirects(word) == Some(false))
-            {
-                words.truncate(before.len() - 1);
-            } else {
-                break;
-            }
-        }
-        // `log 2>&1` right after a quote belongs to that
-        let gap = if rest.starts_with(char::is_whitespace) {
-            " "
-        } else {
-            ""
-        };
-        let name = format!("{quoted}{gap}{}", words.join(" "));
-        let name: Vec<&str> = name.split_whitespace().collect();
-        short(&name.join(" "))
+        name(&self.chars[at.clone()])
     }
+}
+
+/// A part as it was typed, without where its output goes
+pub(super) fn name(typed: &[char]) -> String {
+    let text: String = typed.iter().collect();
+    // Up to the last quote everything stays: a `>` may be text there
+    let quoted = text.rfind(['"', '\'', '\\', ')', '}']);
+    let (quoted, rest) = text.split_at(quoted.map_or(0, |at| at + 1));
+    let mut words: Vec<&str> = rest.split_whitespace().collect();
+    while let Some((last, before)) = words.split_last() {
+        if redirects(last) == Some(true) {
+            words.pop();
+        } else if before
+            .last()
+            .is_some_and(|word| redirects(word) == Some(false))
+        {
+            words.truncate(before.len() - 1);
+        } else {
+            break;
+        }
+    }
+    // `log 2>&1` right after a quote belongs to that
+    let gap = if rest.starts_with(char::is_whitespace) {
+        " "
+    } else {
+        ""
+    };
+    let name = format!("{quoted}{gap}{}", words.join(" "));
+    let name: Vec<&str> = name.split_whitespace().collect();
+    short(&name.join(" "))
 }
 
 fn short(text: &str) -> String {

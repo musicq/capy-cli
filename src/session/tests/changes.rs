@@ -83,3 +83,110 @@ fn a_turn_that_was_cancelled_or_failed_has_its_changes_too() {
     assert_eq!(ended(&events).0, Outcome::Failed);
     assert_eq!(numbers(&events), Some((1, 1, 0)));
 }
+
+/// The check as the row has it: `cargo test true`
+fn checked(events: &[Event]) -> Option<String> {
+    let check = changed(events)?.check?;
+    let ok = match check.ok {
+        Some(ok) => ok.to_string(),
+        None if check.running => "running".into(),
+        None => "?".into(),
+    };
+    Some(format!("{} {ok}", check.command))
+}
+
+/// Each turn changes a file, and then this happens
+fn after_a_change(then: &[&str]) -> Vec<Option<String>> {
+    let p = Project::new();
+    p.put("test.sh", "exit \"${1:-0}\"\n");
+    p.put(
+        "snapshot-test.sh",
+        "date > snapshot; echo $RANDOM$RANDOM >> snapshot\n",
+    );
+    let mut lines = Vec::new();
+    for (n, commands) in then.iter().enumerate() {
+        lines.push(reply(&[p.write("a", &format!("{n}\n"))]));
+        lines.extend(commands.split('\n').map(|command| reply(&[run(command)])));
+        lines.push(says("ok"));
+    }
+    let (mut h, _) = p.start(&lines);
+    then.iter().map(|_| checked(&h.ask("go"))).collect()
+}
+
+#[test]
+fn the_check_is_the_last_one_after_the_last_change() {
+    let told = |text: &str| Some(text.to_string());
+    let found = after_a_change(&[
+        "ls",
+        "bash test.sh",
+        "bash test.sh 3",
+        "cd . && bash test.sh 2>&1 | tail -3",
+        "bash test.sh 3 2>&1 | tail -3",
+        "bash test.sh 3; true",
+        "bash test.sh 3\nbash test.sh\nls",
+        "bash test.sh\necho x > b",
+        "bash snapshot-test.sh",
+        "bash snapshot-test.sh\nbash test.sh",
+        "bash test.sh; kill -9 $$",
+    ]);
+    let expected = [
+        None,
+        told("bash test.sh true"),
+        told("bash test.sh 3 false"),
+        told("bash test.sh true"),
+        told("bash test.sh 3 false"),
+        told("bash test.sh 3 ?"),
+        told("bash test.sh true"),
+        None,
+        None,
+        told("bash test.sh true"),
+        told("bash test.sh false"),
+    ];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_check_before_the_change_says_nothing() {
+    let p = Project::new();
+    p.put("test.sh", "");
+    let (mut h, _) = p.start(&[
+        reply(&[run("bash test.sh")]),
+        reply(&[p.write("a", "1\n")]),
+        says("ok"),
+    ]);
+    let events = h.ask("go");
+    assert_eq!(numbers(&events), Some((1, 1, 0)));
+    assert_eq!(checked(&events), None);
+}
+
+#[test]
+fn a_check_in_the_background_runs_until_it_ends() {
+    let p = Project::new();
+    p.put("test.sh", "until [ -e go ]; do sleep 0.02; done; exit 3\n");
+    let gate = p.path("gate");
+    let background = |command: &str| call("bash", json!({"command": command, "background": true}));
+    let model = scripted::model(&script(&[
+        reply(&[p.write("a", "1\n")]),
+        reply(&[background("bash test.sh")]),
+        says("It runs."),
+        // The next turn begins by itself, with the news
+        says("It failed."),
+        reply(&[p.write("a", "2\n")]),
+        reply(&[background("bash test.sh | cat; true")]),
+        json!({"events": [{"wait_for_file": gate}, {"text": "ok"}]}),
+    ]));
+    let mut config = p.config(leak(model.unwrap()));
+    // The other way has no background
+    config.approval = ApprovalPolicy::Ask;
+    let mut h = Harness::new(config);
+    assert_eq!(
+        checked(&h.ask("go")).as_deref(),
+        Some("bash test.sh running")
+    );
+    p.put("go", "");
+    assert_eq!(numbers(&h.turn()), None);
+    h.send("again").unwrap();
+    h.until(|event| matches!(event, Event::TaskEnded { .. }));
+    p.put("gate", "");
+    assert_eq!(checked(&h.turn()).as_deref(), Some("bash test.sh ?"));
+}

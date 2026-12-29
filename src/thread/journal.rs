@@ -525,6 +525,21 @@ pub struct Changes {
     /// There may be more: something couldn't be recorded
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_least: bool,
+    /// The last command after the last change that tests or builds something
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<Checked>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checked {
+    /// The part that tests or builds, as it was typed, shortened
+    pub command: String,
+    /// None: it still runs, or its exit code doesn't say it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// In the background, when the turn ended
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1401,6 +1416,11 @@ mod tests {
                 files: 3,
                 added: 42,
                 removed: 7,
+                check: Some(Checked {
+                    command: "cargo test".into(),
+                    ok: Some(true),
+                    running: false,
+                }),
                 ..Changes::default()
             })),
         };

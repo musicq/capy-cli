@@ -9,6 +9,7 @@
 mod access;
 mod agent;
 mod bash;
+mod check;
 mod edit_file;
 mod glob;
 mod grep;
@@ -42,7 +43,8 @@ pub use access::{
 pub use agent::{
     GUIDE as AGENT_GUIDE, NAME as AGENT, parse as parse_agent, started as agent_started,
 };
-pub use bash::in_background;
+pub use bash::{ended, in_background};
+pub use check::{Check, Ended, only_reads};
 pub use parts::Pipe;
 #[cfg(test)]
 use risk::risk;
