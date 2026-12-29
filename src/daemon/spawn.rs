@@ -210,9 +210,12 @@ async fn reach(
             }
             Err(Attempt::Outdated(problem) | Attempt::Failed(problem)) => return Err(problem),
         }
-        // A thread that is locked while no daemon shows up is hosted by a capy that doesn't listen
+        // A thread that is locked while no daemon shows up is hosted by a capy that doesn't listen. Not while the daemon
+        // from here runs: then it is that one, which can take seconds on a busy disk. If it isn't, it ends by itself
         let live = store.is_live(target.id);
-        if live && RunInfo::read(home, target.id).is_none() {
+        let ended = child.as_mut().map(Child::exited);
+        let is_ours = matches!(ended, Some(None));
+        if live && !is_ours && RunInfo::read(home, target.id).is_none() {
             let since = *hidden_since.get_or_insert_with(Instant::now);
             if since.elapsed() > NO_DAEMON {
                 return Err(Error::Locked(target.id).to_string());
@@ -220,7 +223,7 @@ async fn reach(
         } else {
             hidden_since = None;
         }
-        match child.as_mut().map(Child::exited) {
+        match ended {
             None if live => {}
             None if !start => return Ok(None),
             None => child = Some(Child::start(home, target)?),

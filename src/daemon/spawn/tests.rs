@@ -70,6 +70,28 @@ async fn a_daemon_that_says_why_it_cannot_start_is_not_a_bad_version() {
 }
 
 #[tokio::test]
+async fn a_slow_daemon_is_not_taken_for_a_capy_that_has_the_thread() {
+    let (_dir, store) = store();
+    let started = store.home().root().join("started");
+    // Longer than NO_DAEMON with the lock and without a run file. This test has the lock in its place
+    let script = format!(
+        "touch {}\nsleep 1.5\necho 'the disk is full'\nexit 1",
+        started.display()
+    );
+    let target = target(installed(store.home(), &script));
+    let hello = Hello::tui();
+    let lock = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        store.lock(target.id).unwrap()
+    };
+    let (opened, _lock) = tokio::join!(open(&store, &target, &hello, Outdated::Refuse), lock);
+    let problem = OpenError::Refused("the disk is full".into());
+    assert_eq!(opened.err(), Some(problem));
+}
+
+#[tokio::test]
 async fn a_client_is_told_when_its_daemon_is_ready() {
     let (_dir, store) = store();
     let stay = store.home().root().join("stay");
