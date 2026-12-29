@@ -112,6 +112,23 @@ impl Model {
         }
     }
 
+    /// The model's own copy of an effort level, or an error that says which it has
+    pub fn offers(&self, level: &str) -> Result<&'static str, String> {
+        let offered = self
+            .efforts
+            .iter()
+            .copied()
+            .find(|&offered| offered == level);
+        offered.ok_or_else(|| match self.efforts {
+            [] => format!("{} has no effort levels", self.name()),
+            efforts => format!(
+                "{} has no effort `{level}`; it offers {}",
+                self.name(),
+                efforts.join(", ")
+            ),
+        })
+    }
+
     /// What a request asks for: never more than the model allows
     pub(super) fn output_limit(&self, wanted: Option<u32>) -> Option<u32> {
         match (self.max_tokens, wanted) {

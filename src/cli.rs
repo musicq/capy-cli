@@ -275,27 +275,10 @@ pub fn choose_model_from(
 ) -> Result<(&'static Model, Option<&'static str>), String> {
     let model = match model {
         None => startup,
-        Some(name) => registry.find(name).ok_or_else(|| {
-            let names: Vec<_> = registry.models.iter().map(Model::name).collect();
-            format!("unknown model `{name}`; valid models: {}", names.join(", "))
-        })?,
+        Some(name) => registry.named(name)?,
     };
     let effort = match effort {
-        Some(level) => Some(
-            model
-                .efforts
-                .iter()
-                .copied()
-                .find(|&offered| offered == level)
-                .ok_or_else(|| match model.efforts {
-                    [] => format!("{} has no effort levels", model.name()),
-                    offered => format!(
-                        "{} has no effort `{level}`; it offers {}",
-                        model.name(),
-                        offered.join(", ")
-                    ),
-                })?,
-        ),
+        Some(level) => Some(model.offers(level)?),
         None if std::ptr::eq(model, startup) => startup_effort.or(model.effort),
         None => model.effort,
     };

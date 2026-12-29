@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{bail, ensure};
 use serde::Deserialize;
 
 use super::entries::{self, Entry, Wrong, check};
@@ -46,6 +46,9 @@ pub struct Registry {
     pub warning: Option<String>,
     /// Why the file can't be used
     problem: Option<String>,
+    /// What the file's `model` or `effort` names, when there is no such thing, and what there is
+    missing_model: Option<String>,
+    missing_effort: Option<String>,
     /// The model this session started with. A later pick is saved to the file for the next start, not here.
     startup: String,
     /// The startup model's effort from the file, already checked against the levels it offers.
@@ -207,6 +210,8 @@ impl Registry {
             models,
             warning: None,
             problem: None,
+            missing_model: None,
+            missing_effort: None,
             startup: DEFAULT_MODEL.into(),
             startup_effort: None,
             path: config_file::shown_path(path),
@@ -252,20 +257,26 @@ impl Registry {
                 registry.compaction = compaction;
                 registry.status = "exists, loaded";
                 if let Some(name) = startup {
-                    if registry.find(&name).is_some() {
-                        registry.startup = name;
-                    } else {
-                        warnings.push(format!("unknown model `{name}`, using `{DEFAULT_MODEL}`"));
+                    match registry.named(&name) {
+                        Ok(_) => registry.startup = name,
+                        Err(e) => {
+                            registry.missing_model = Some(e);
+                            warnings
+                                .push(format!("unknown model `{name}`, using `{DEFAULT_MODEL}`"));
+                        }
                     }
                 }
                 if let Some(level) = effort {
                     let model = registry.startup();
-                    match model.efforts.iter().copied().find(|&value| value == level) {
-                        Some(level) => registry.startup_effort = Some(level),
-                        None => warnings.push(format!(
-                            "`{}` has no effort `{level}`, using its default",
-                            model.name()
-                        )),
+                    match model.offers(&level) {
+                        Ok(level) => registry.startup_effort = Some(level),
+                        Err(e) => {
+                            warnings.push(format!(
+                                "`{}` has no effort `{level}`, using its default",
+                                model.name()
+                            ));
+                            registry.missing_effort = Some(e);
+                        }
                     }
                 }
             }
@@ -316,6 +327,8 @@ impl Registry {
     pub(super) fn add_scripted(&mut self, model: Model) {
         self.startup = model.name();
         self.startup_effort = None;
+        self.missing_model = None;
+        self.missing_effort = None;
         self.models.push(model);
     }
 
@@ -325,6 +338,28 @@ impl Registry {
         self.models
             .iter()
             .find(|m| m.provider == provider && m.id == id)
+    }
+
+    /// The model with this name, or an error that says which there are
+    pub fn named(&self, name: &str) -> Result<&Model, String> {
+        self.find(name).ok_or_else(|| {
+            let names: Vec<_> = self.models.iter().map(Model::name).collect();
+            format!("unknown model `{name}`; valid models: {}", names.join(", "))
+        })
+    }
+
+    /// For a run that nobody watches, before it uses the startup model: whether the file's `model` and `effort` exist.
+    /// It could run for hours on another model than its owner thinks. `model` and `effort` are the flags, which can
+    /// make the file's irrelevant
+    pub fn check_startup(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), String> {
+        let missing = match (model, &self.missing_model) {
+            (None, Some(missing)) => Some(missing),
+            // The file's effort is for the file's model
+            _ if effort.is_some() || model.is_some_and(|model| model != self.startup) => None,
+            (_, None) => self.missing_effort.as_ref(),
+            (_, Some(_)) => None,
+        };
+        missing.map_or(Ok(()), |missing| Err(format!("{}: {missing}", self.path)))
     }
 
     /// Loading already checked the name, so the UI always has a usable initial selection.
@@ -360,7 +395,7 @@ impl Registry {
     /// Remember a pick for the next start: set `model`, and `effort` when it differs from the model's default
     /// (otherwise remove it, so a later change to the default applies). The rest of the file, comments and
     /// formatting included, stays as it is. Without a file path (no capy home, tests) nothing is written
-    pub fn save_choice(&self, model: &Model, effort: Option<&str>) -> Result<()> {
+    pub fn save_choice(&self, model: &Model, effort: Option<&str>) -> anyhow::Result<()> {
         // The test model only exists while its variable is set; don't make it the next start's model
         let Some(path) = self.file.as_ref().filter(|_| model.api != Api::Scripted) else {
             return Ok(());
@@ -474,7 +509,7 @@ impl Registry {
 /// `model` or `effort` isn't a string: replacing it could lose what the user wrote. The new text goes to a
 /// temporary file next to the real one (through a symlink, to its target), with the same permissions, then
 /// replaces it, so a crash can't leave half a file
-fn save_to(path: &Path, model: &str, effort: Option<&str>) -> Result<()> {
+fn save_to(path: &Path, model: &str, effort: Option<&str>) -> anyhow::Result<()> {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -551,7 +586,7 @@ fn deepseek(models: &mut [Model]) -> &mut Model {
 
 impl Config {
     /// Merge entries before checking the startup name so a custom model can be the default.
-    fn build(self) -> std::result::Result<BuiltConfig, Mistake> {
+    fn build(self) -> Result<BuiltConfig, Mistake> {
         if !(10..=95).contains(&self.compaction.at) {
             return Err(Mistake::new(
                 &[&["compaction", "at"]],
@@ -582,7 +617,7 @@ impl Config {
 
 /// Check the final settings after inheritance. A key source must exist, but the key
 /// itself can wait until the user sends a request.
-pub(super) fn validate(model: &mut Model) -> std::result::Result<(), Wrong> {
+pub(super) fn validate(model: &mut Model) -> Result<(), Wrong> {
     model
         .base_url
         .truncate(model.base_url.trim_end_matches('/').len());
@@ -634,7 +669,7 @@ pub(super) fn validate(model: &mut Model) -> std::result::Result<(), Wrong> {
 }
 
 /// The file's settings, and what to say about those that capy doesn't know
-fn read(text: &str) -> std::result::Result<(BuiltConfig, Option<String>), Problem> {
+fn read(text: &str) -> Result<(BuiltConfig, Option<String>), Problem> {
     let file = ConfigFile::parse(text)?;
     let built = file.read::<Config>()?.build();
     let built = built.map_err(|mistake| file.locate(mistake))?;
@@ -652,7 +687,7 @@ pub(super) mod tests {
     use crate::llm::Price;
 
     /// All the models with this config
-    pub(in crate::llm) fn build(text: &str) -> std::result::Result<Vec<Model>, Problem> {
+    pub(in crate::llm) fn build(text: &str) -> Result<Vec<Model>, Problem> {
         Ok(read(text)?.0.models)
     }
 
@@ -881,6 +916,40 @@ pub(super) mod tests {
         assert!(!registry.threads().persist);
         fs::remove_file(&path).unwrap();
         assert_eq!(Registry::load(Some(&path)).problem(), None);
+    }
+
+    #[test]
+    fn a_missing_model_or_effort_matters_only_where_it_would_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let check = |text: &str, model: Option<&str>, effort: Option<&str>| {
+            fs::write(&path, text).unwrap();
+            Registry::load(Some(&path)).check_startup(model, effort)
+        };
+        let error = |text| check(text, None, None).unwrap_err();
+        let model = "model = 'x/y'\neffort = 'huge'";
+        let says = error(model);
+        let start = format!(
+            "{}: unknown model `x/y`; valid models: deepseek/",
+            path.display()
+        );
+        assert!(says.starts_with(&start), "{says}");
+        assert_eq!(check(model, None, Some("low")), Err(says));
+        assert_eq!(check(model, Some(DEFAULT_MODEL), None), Ok(()));
+
+        let opus = "anthropic/claude-opus-5-5";
+        let effort = &format!("model = '{opus}'\neffort = 'huge'");
+        let says = error(effort);
+        assert!(
+            says.ends_with(&format!(
+                ": {opus} has no effort `huge`; it offers low, medium, high, xhigh, max"
+            )),
+            "{says}"
+        );
+        assert_eq!(check(effort, Some(opus), None), Err(says));
+        assert_eq!(check(effort, None, Some("low")), Ok(()));
+        assert_eq!(check(effort, Some(DEFAULT_MODEL), None), Ok(()));
+        assert_eq!(check("", None, None), Ok(()));
     }
 
     #[test]

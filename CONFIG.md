@@ -170,7 +170,10 @@ cost estimate (`input`, `output`, `cache_read`, `cache_write`, all optional
 and non-negative). Models without prices show `—` for their cost.
 
 An unknown startup model falls back to `deepseek/deepseek-flash` with a
-warning, while keeping provider settings and model definitions.
+warning, while keeping provider settings and model definitions. An `effort` that
+the model doesn't have falls back to the model's default. Nobody would read the
+warning of a `capy -p`: that names the ones there are and exits with 2, unless
+`-m` or `--effort` says something else or a continued thread has its own.
 
 ## Thinking effort
 

@@ -140,11 +140,14 @@ fn print(cli: &Cli) -> Exit {
             cli.effort.as_deref(),
         )
     };
-    let startup = (registry.startup(), registry.startup_effort());
+    let choose_startup = || {
+        registry.check_startup(cli.model.as_deref(), cli.effort.as_deref())?;
+        choose((registry.startup(), registry.startup_effort()))
+    };
     // A new thread's flags can be checked before anything is started
     let new = match id {
         Some(_) => None,
-        None => match choose(startup) {
+        None => match choose_startup() {
             Ok((model, effort)) => Some(headless_options(cli, model, effort)),
             Err(e) => return usage(e),
         },
@@ -186,10 +189,11 @@ fn print(cli: &Cli) -> Exit {
         {
             // The thread's own model and effort, unless -m or --effort say otherwise
             let done = headless::run_remote(store, id, &prompt, elsewhere, |name, effort| {
-                let default = registry
-                    .find(name)
-                    .map_or(startup, |model| (model, offered(model, effort)));
-                choose(default).map(|(model, effort)| headless_options(cli, model, effort))
+                let choice = match registry.find(name) {
+                    Some(model) => choose((model, offered(model, effort))),
+                    None => choose_startup(),
+                };
+                choice.map(|(model, effort)| headless_options(cli, model, effort))
             });
             if let Some(exit) = done {
                 return exit;
@@ -209,20 +213,19 @@ fn print(cli: &Cli) -> Exit {
         }
     };
     // A continued thread keeps its model and effort unless -m or --effort say otherwise
-    let mut default = startup;
-    if let Some(resume) = &resume
-        && let Some(name) = resume.model()
-    {
-        match registry.find(name) {
-            Some(model) => default = (model, offered(model, resume.effort())),
-            None => headless::say(format!(
+    let own = resume.as_ref().and_then(|resume| {
+        let name = resume.model()?;
+        let model = registry.find(name);
+        if model.is_none() {
+            headless::say(format!(
                 "warning: thread {} used `{name}`, which is not configured any more; using `{}`",
                 resume.id().short(),
-                default.0.name()
-            )),
+                cli.model.as_deref().unwrap_or(&registry.startup().name())
+            ));
         }
-    }
-    let (model, effort) = match choose(default) {
+        model.map(|model| (model, offered(model, resume.effort())))
+    });
+    let (model, effort) = match own.map_or_else(choose_startup, choose) {
         Ok(choice) => choice,
         Err(e) => return usage(e),
     };
@@ -255,7 +258,7 @@ fn waiting_hint() -> mpsc::Sender<()> {
 
 /// The model's own copy of an effort level, if it has that level
 fn offered(model: &llm::Model, effort: Option<&str>) -> Option<&'static str> {
-    effort.and_then(|effort| model.efforts.iter().copied().find(|&level| level == effort))
+    effort.and_then(|effort| model.offers(effort).ok())
 }
 
 fn headless_options(

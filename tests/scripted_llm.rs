@@ -341,6 +341,42 @@ fn without_the_variable_the_model_does_not_exist() {
     assert!(!stderr.contains("valid models: test/"), "{stderr}");
 }
 
+#[test]
+fn an_unknown_model_in_the_config_is_a_usage_error_unless_it_does_not_matter() {
+    let sandbox = Sandbox::new(r#"{"events":[{"text":"Hi."}]}"#);
+    sandbox.config("model = \"none/such\"\n");
+    let run = |args: &[&str]| {
+        // The scripted model takes the place of the config's
+        let mut capy = sandbox.capy(args);
+        let output = capy.env_remove("CAPY_TEST_LLM_SCRIPT").output().unwrap();
+        (output.status.code(), stderr(&output))
+    };
+    let (code, said) = run(&["hi"]);
+    let start = "capy: ~/.capy/config.toml: unknown model `none/such`; valid models: deepseek/";
+    assert!(code == Some(2) && said.starts_with(start), "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    // It goes on to the next problem
+    let (code, said) = run(&["hi", "-m", "deepseek/deepseek-flash"]);
+    assert!(code == Some(1) && said.contains("no API key"), "{said}");
+
+    // A thread whose model is gone as well would use the config's
+    let (output, _) = sandbox.run_json("hi");
+    assert_eq!(output.status.code(), Some(0));
+    let (code, said) = run(&["more", "-c"]);
+    assert!(code == Some(2) && said.contains(start), "{said}");
+    // One with a model of its own doesn't
+    let journal = sandbox.threads().pop().unwrap().join("journal.jsonl");
+    let text = std::fs::read_to_string(&journal).unwrap();
+    assert!(text.contains("test/scripted"));
+    std::fs::write(
+        &journal,
+        text.replace("test/scripted", "deepseek/deepseek-flash"),
+    )
+    .unwrap();
+    let (code, said) = run(&["more", "-c"]);
+    assert!(code == Some(1) && said.contains("no API key"), "{said}");
+}
+
 #[cfg(unix)]
 #[test]
 fn ctrl_c_during_a_long_pause_stops_the_run() {
