@@ -45,9 +45,10 @@ the other capy runs without background processes, the run is refused with exit
 code 1.
 
 Without `-p`, `capy "fix the failing test"` opens the TUI and sends the message
-there, also with `-c` and `-r`. Only the TUI refuses one word alone: `capy thread`
-is more likely a mistyped command (exit code 2); `capy -- thread` sends it. The
-other headless flags need `-p`: without it, `capy --model x` is a usage error.
+there, also with `-c` and `-r`. `-m` and `--effort` count for that thread, and
+aren't saved either. Only the TUI refuses one word alone: `capy thread` is more
+likely a mistyped command (exit code 2); `capy -- thread` sends it. The other
+headless flags need `-p`: without it, `capy --verbose` is a usage error.
 
 When stdin is not a terminal and a prompt is given, Capy reads stdin to the
 end before starting. If the caller's stdin is a pipe that never closes, pass

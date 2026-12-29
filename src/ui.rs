@@ -46,7 +46,7 @@ use ratatui::text::{Line, Span, Text};
 use unicode_width::UnicodeWidthStr;
 
 use crate::attachment::{self, Attachment};
-use crate::cli::Launch;
+use crate::cli::{First, Launch};
 use crate::client::{self, Client, Down, Reply, Restored, Update};
 use crate::compact::TurnKind;
 use crate::daemon;
@@ -120,13 +120,9 @@ pub(crate) fn is_builtin_command(slash_name: &str) -> bool {
 }
 
 /// The TUI: draws one session and sends it what the user does. `launch` says which thread it opens with.
-/// `restore`: the state file of the version that restarted into this one (see restart.rs). `message`: sent as soon as
-/// the thread is there
-pub fn run(
-    launch: Launch,
-    restore: Option<PathBuf>,
-    message: Option<String>,
-) -> io::Result<ExitCode> {
+/// `restore`: the state file of the version that restarted into this one (see restart.rs). `first`: what
+/// happens as soon as the thread is there
+pub fn run(launch: Launch, restore: Option<PathBuf>, first: First) -> io::Result<ExitCode> {
     crash::catch();
     let registry = &*llm::REGISTRY;
     let settings = registry.threads();
@@ -245,11 +241,10 @@ pub fn run(
     if pick && let Err(e) = app.open_threads() {
         app.toast.show(ToastKind::Error, e);
     }
-    match message {
-        // The chosen thread gets it
-        Some(message) if pick => app.after_choice = Some(message),
-        Some(message) => app.type_and_send(&message),
-        None => {}
+    match pick {
+        // It is for the chosen thread
+        true => app.after_choice = Some(first),
+        false => app.begin(first, true),
     }
     if let Some(state) = restored {
         app.restore_ui(state);
@@ -512,8 +507,8 @@ struct App {
     replayed_until: Option<u64>,
     /// Warnings that were shown, so that another process for the same config does not say them again
     warned: Vec<String>,
-    /// `capy -r` with a message: waits until a thread is chosen
-    after_choice: Option<String>,
+    /// `capy -r` with a message or a model: waits until a thread is chosen
+    after_choice: Option<First>,
     /// The models and whether they have a key, while the thread has no messages
     keys: Vec<session::ModelRow>,
     /// The loaded skills' names and descriptions, for the command popup
@@ -1168,7 +1163,7 @@ impl App {
             if self.take_held() {
                 redraw = true;
             }
-            if self.send_after_choice() {
+            if self.begin_after_choice() {
                 redraw = true;
             }
             if self.turn.tick(&mut self.messages) {
@@ -1411,19 +1406,51 @@ impl App {
         }
     }
 
-    /// Once the page of threads is closed: the message for the chosen one. Without a choice it is only in the input box,
-    /// because nobody asked for a new thread. Returns whether something happened
-    fn send_after_choice(&mut self) -> bool {
+    /// What the command line wants from the thread that is open now. Without `send`, or on another model than the one that
+    /// was asked for, the message is only put into the input box
+    fn begin(&mut self, first: First, send: bool) {
+        let mut switched = Ok(());
+        if first.model.is_some() || first.effort.is_some() {
+            switched = self.use_model(first.model, first.effort);
+        }
+        if let Some(message) = first.message {
+            match send && switched.is_ok() {
+                true => self.type_and_send(&message),
+                false => self.input.paste(&message),
+            }
+        }
+        if let Err(e) = switched {
+            self.toast.show(ToastKind::Error, e);
+        }
+    }
+
+    /// `-m` and `--effort`: a switch for this thread that isn't saved
+    fn use_model(&mut self, model: Option<String>, effort: Option<String>) -> Result<(), String> {
+        let model = model.unwrap_or_else(|| self.model.name());
+        let same_effort = effort.is_none() || effort.as_deref() == self.model.effort;
+        // A thread's record of its models has only real switches
+        if model == self.model.name() && same_effort {
+            return Ok(());
+        }
+        let command = Command::SetModel {
+            model: model.clone(),
+            effort,
+            save: false,
+        };
+        let failed = |e: CommandError| format!("Couldn't switch to {model}: {}", e.message);
+        self.request(command).map(drop).map_err(failed)
+    }
+
+    /// Once the page of threads is closed: what is for the chosen one. Without a choice nothing is sent, because nobody
+    /// asked for a new thread. Returns whether something happened
+    fn begin_after_choice(&mut self) -> bool {
         if self.page.is_some() {
             return false;
         }
-        let Some(message) = self.after_choice.take() else {
+        let Some(first) = self.after_choice.take() else {
             return false;
         };
-        match self.thread {
-            Some(_) => self.type_and_send(&message),
-            None => self.input.paste(&message),
-        }
+        self.begin(first, self.thread.is_some());
         true
     }
 

@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use cli::{Cli, Launch};
+use cli::{Cli, First, Launch};
 use headless::Exit;
 
 /// When to say that `capy -p` waits for stdin
@@ -81,7 +81,7 @@ fn main() -> ExitCode {
             return tui(
                 Launch::Attach(args.id.clone()),
                 args.restore_ui.clone(),
-                None,
+                First::default(),
             );
         }
         None => {}
@@ -90,7 +90,14 @@ fn main() -> ExitCode {
         return print(&cli).into();
     }
     match cli.message(&args) {
-        Ok(message) => tui(cli.launch(), cli.restore_ui, message),
+        Ok(message) => {
+            let first = First {
+                model: cli.model.clone(),
+                effort: cli.effort.clone(),
+                message,
+            };
+            tui(cli.launch(), cli.restore_ui, first)
+        }
         Err(e) => {
             headless::say(e);
             Exit::Usage.into()
@@ -98,8 +105,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// `message`: what it sends once it is open
-fn tui(launch: Launch, restore: Option<PathBuf>, message: Option<String>) -> ExitCode {
+fn tui(launch: Launch, restore: Option<PathBuf>, first: First) -> ExitCode {
     // Before anything is started: a cron job must not leave a background process behind
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         headless::say("the TUI needs a terminal. For scripts there is capy -p");
@@ -112,12 +118,31 @@ fn tui(launch: Launch, restore: Option<PathBuf>, message: Option<String>) -> Exi
         headless::say(problem);
         return Exit::Usage.into();
     }
-    match ui::run(launch, restore, message) {
+    if let Err(e) = check_choice(&launch, &first) {
+        headless::say(e);
+        return Exit::Usage.into();
+    }
+    match ui::run(launch, restore, first) {
         Ok(code) => code,
         Err(e) => {
             headless::say(e);
             ExitCode::FAILURE
         }
+    }
+}
+
+/// A mistyped -m or --effort is told before anything is started. Which levels a continued thread's own model has is only
+/// known once it is open
+fn check_choice(launch: &Launch, first: &First) -> Result<(), String> {
+    let registry = &*llm::REGISTRY;
+    let model = match &first.model {
+        Some(name) => registry.named(name)?,
+        None if *launch == Launch::New => registry.startup(),
+        None => return Ok(()),
+    };
+    match &first.effort {
+        Some(level) => model.offers(level).map(drop),
+        None => Ok(()),
     }
 }
 

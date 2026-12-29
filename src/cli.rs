@@ -3,7 +3,7 @@
 //!
 //! Parsing is clap's derive API: the struct below is the whole interface, and clap generates `--help`,
 //! `--version` and the usage errors (exit code 2) from it. The flags that only make sense for a headless run
-//! `requires = "print"`, so `capy --model x` without `-p` is a usage error instead of being silently ignored.
+//! `requires = "print"`, so `capy --verbose` without `-p` is a usage error instead of being silently ignored.
 //! The rest of this file turns the raw strings into checked values; it takes the registry and stdin as
 //! arguments so tests can drive it without a config file or a real terminal
 
@@ -39,12 +39,12 @@ pub struct Cli {
     #[arg(value_name = "PROMPT")]
     pub prompt: Option<String>,
 
-    /// Model for this run, e.g. anthropic/claude-opus-5-5 (not saved to the config)
-    #[arg(short = 'm', long, value_name = "PROVIDER/ID", requires = "print")]
+    /// Model for this run or this thread, e.g. anthropic/claude-opus-5-5 (not saved to the config)
+    #[arg(short = 'm', long, value_name = "PROVIDER/ID")]
     pub model: Option<String>,
 
-    /// Thinking effort for this run; must be a level the model offers
-    #[arg(long, value_name = "LEVEL", requires = "print")]
+    /// Thinking effort for this run or this thread; must be a level the model offers
+    #[arg(long, value_name = "LEVEL")]
     pub effort: Option<String>,
 
     /// What -p prints on stdout
@@ -161,6 +161,16 @@ pub enum ThreadsAction {
     },
     /// Delete threads with no activity for `[threads] keep_days` days (threads in use are kept)
     Prune,
+}
+
+/// What the TUI does as soon as its thread is there
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct First {
+    /// `-m` and `--effort`: a switch as with /model, but not saved
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Sent as if it had been typed
+    pub message: Option<String>,
 }
 
 /// Which thread the TUI opens with
@@ -461,9 +471,7 @@ mod tests {
     #[test]
     fn headless_flags_need_print_and_bad_values_are_usage_errors() {
         for args in [
-            &["-m", "deepseek/deepseek-flash"][..],
-            &["--effort", "high"],
-            &["--output-format", "json"],
+            &["--output-format", "json"][..],
             &["--allow-risky"],
             &["--allow", "ssh"],
             &["--allow-write", "/tmp/x"],
@@ -592,6 +600,8 @@ mod tests {
             assert_eq!(sent(args), fix, "{args:?}");
             assert_eq!(parse(args).unwrap().launch(), launch, "{args:?}");
         }
+        let cli = parse(&["-m", "a/b", "--effort", "low"]).unwrap();
+        assert_eq!((cli.model.as_deref(), cli.print), (Some("a/b"), false));
         // With -p it stays what it was
         let cli = parse(&["-p", "-r", "fix the test"]).unwrap();
         assert_eq!(cli.launch(), Launch::Resume("fix the test".into()));
