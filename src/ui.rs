@@ -305,7 +305,9 @@ fn in_terminal(app: &mut App) -> io::Result<()> {
     }
     // Giving it back resets it
     app.pointer = Pointer::default();
-    let result = screen::take().and_then(|mut terminal| app.run(&mut terminal));
+    // Before the terminal is taken: until somebody listens the signal stops this process right away
+    let stops = screen::stops(&app.runtime)?;
+    let result = screen::take().and_then(|mut terminal| app.run(&mut terminal, stops));
     screen::give_back();
     result
 }
@@ -478,7 +480,7 @@ struct App {
     /// The notification in the top right corner ("Copied")
     toast: Toast,
     exit: bool,
-    /// Ctrl+Z: leave the terminal until the shell continues this process
+    /// Leave the terminal until the shell continues this process (SIGTSTP)
     suspend: bool,
 
     /// The session owns the conversation: the history sent to the model, the prompt snapshot, the skills, the
@@ -1058,8 +1060,12 @@ impl App {
         Ok(())
     }
 
-    fn run(&mut self, terminal: &mut screen::Terminal) -> io::Result<()> {
-        let mut events = TerminalEvents::start(self.runtime.handle());
+    fn run(
+        &mut self,
+        terminal: &mut screen::Terminal,
+        stops: tokio::signal::unix::Signal,
+    ) -> io::Result<()> {
+        let mut events = TerminalEvents::start(self.runtime.handle(), stops);
         let result = self.run_loop(terminal, &mut events);
         // Before the terminal is given back: the reader must not take what is typed after this
         events.stop(&self.runtime);
@@ -1133,6 +1139,10 @@ impl App {
                 }
                 // The next round takes it in, and draws if there is anything to see
                 Next::Session => false,
+                Next::Stop => {
+                    self.suspend = true;
+                    false
+                }
                 Next::Panic => {
                     if let Some(report) = crash::news() {
                         let text = format!("A part of capy crashed. The report: {report}");
@@ -1224,8 +1234,6 @@ impl App {
         match key.code {
             // In raw mode the terminal doesn't turn Ctrl+C into an interrupt signal; it's an ordinary key: c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit(),
-            // The same for Ctrl+Z, whatever is open
-            KeyCode::Char('z') if key.modifiers == KeyModifiers::CONTROL => self.suspend = true,
             _ if self.quitting.is_some() => {
                 if let Some(question) = &mut self.quitting {
                     let action = question.handle_key(key);
@@ -4140,16 +4148,6 @@ mod tests {
 
     fn ctrl(app: &mut App, c: char) {
         app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
-    }
-
-    #[test]
-    fn ctrl_z_suspends_whatever_is_open() {
-        let mut app = App::new().unwrap();
-        app.input.paste("a draft");
-        app.quitting = Some(Picker::quit("a task runs".into(), "stop it".into()));
-        ctrl(&mut app, 'z');
-        assert!(app.suspend && !app.exit && app.quitting.is_some());
-        assert_eq!(app.input.draft().text, "a draft");
     }
 
     /// The palette's rows on an 80×24 screen, "agent  model" each. Empty while it's closed

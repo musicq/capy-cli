@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
@@ -23,6 +24,7 @@ use ratatui::crossterm::terminal::{
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Signal, kill_current_process_group};
+use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
 
 use super::pointer::Pointer;
@@ -80,24 +82,42 @@ pub fn give_back() {
     }
 }
 
+/// SIGTSTP from outside (`kill -TSTP`). The process would stop at once and leave the shell a terminal that nobody can
+/// use, so from here on it only tells the App's loop, which calls [`suspend`]
+pub fn stops(runtime: &Runtime) -> io::Result<tokio::signal::unix::Signal> {
+    listen(runtime, Signal::TSTP)
+}
+
+fn listen(runtime: &Runtime, to: Signal) -> io::Result<tokio::signal::unix::Signal> {
+    // signal() needs to know its runtime
+    let _inside = runtime.enter();
+    signal(SignalKind::from_raw(to.as_raw()))
+}
+
 /// Suspend this process until its shell continues it. The terminal has to be given back before
-pub fn suspend(runtime: &tokio::runtime::Runtime) {
+pub fn suspend(runtime: &Runtime) {
     // Listen first, or the signal could come before anybody waits for it
-    let inside = runtime.enter();
-    let Ok(mut continued) = signal(SignalKind::from_raw(Signal::CONT.as_raw())) else {
+    let Ok(mut continued) = listen(runtime, Signal::CONT) else {
         return;
     };
-    drop(inside);
+    let tstp = nix::sys::signal::SIGTSTP;
+    let usual = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+    // SAFETY: this sets no handler of ours, only the default
+    let Ok(ours) = (unsafe { sigaction(tstp, &usual) }) else {
+        return;
+    };
     // The whole group, as the terminal does it: a script that started capy has to stop too
     let _ = kill_current_process_group(Signal::TSTP);
     // It may take effect a moment later, and until then the terminal must stay as the shell needs it. The kernel
     // ignores the signal when there is no shell that could continue us. Then this ends by itself
     let _ = runtime.block_on(async { tokio::time::timeout(PATIENCE, continued.recv()).await });
+    // SAFETY: tokio's handler, which was there before
+    let _ = unsafe { sigaction(tstp, &ours) };
 }
 
 /// Taking the terminal is only for the foreground. Suspend this process until it is there (`capy &`, or `bg` after
-/// Ctrl+Z), or a signal wants it to end
-pub fn wait_for_foreground(runtime: &tokio::runtime::Runtime) {
+/// it was suspended), or a signal wants it to end
+pub fn wait_for_foreground(runtime: &Runtime) {
     while !in_foreground() {
         // The shell's `kill` sends SIGTERM and SIGCONT together, and the thread for signals may be the slower one.
         // Suspended again, this would never see it

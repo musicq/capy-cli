@@ -414,7 +414,7 @@ fn a_panic_beside_the_loop_leaves_the_screen_alone() {
 }
 
 #[test]
-fn ctrl_z_suspends_and_fg_draws_everything_again() {
+fn a_stop_signal_suspends_and_fg_draws_everything_again() {
     let sandbox = Sandbox::new(&[]);
     sandbox.script(&[
         json!({"events": [{"text": "Half of it"}, {"wait_for_file": sandbox.path("go")}, {"text": " and the rest."}]}),
@@ -427,7 +427,7 @@ fn ctrl_z_suspends_and_fg_draws_everything_again() {
     shell.tui.shows("a draft");
     let height = |shell: &Shell| shell.tui.text().trim_end().lines().count();
     assert_eq!(height(&shell), usize::from(ROWS));
-    shell.tui.press("\x1a");
+    shell.kill(Signal::TSTP);
     shell.ends_with(128 + Signal::TSTP.as_raw());
 
     // Meanwhile the thread goes on, and the window gets smaller
@@ -447,7 +447,7 @@ fn ctrl_z_suspends_and_fg_draws_everything_again() {
     assert_eq!(height(&shell), usize::from(ROWS - 5));
 
     // Again, and what is typed for the shell doesn't get lost in capy
-    shell.tui.press("\x1a");
+    shell.kill(Signal::TSTP);
     wait_for("the second time", || {
         (shell.output().matches("[ended with 1").count() == 2).then_some(())
     });
@@ -468,7 +468,7 @@ fn a_suspended_capy_can_be_ended() {
     let sandbox = Sandbox::new(&[]);
     let mut shell = Shell::open(&sandbox.capy(&[]));
     let pid = number(&shell.pid_file);
-    shell.tui.press("\x1a");
+    shell.kill(Signal::TSTP);
     shell.ends_with(128 + Signal::TSTP.as_raw());
     shell.kill(Signal::TERM);
     shell.kill(Signal::CONT);
@@ -478,12 +478,12 @@ fn a_suspended_capy_can_be_ended() {
 
 /// As when a terminal runs capy itself. Nothing could bring it back
 #[test]
-fn ctrl_z_without_a_shell_comes_back_by_itself() {
+fn a_stop_signal_without_a_shell_comes_back_by_itself() {
     let sandbox = Sandbox::new(&[]);
     let mut tui = sandbox.tui(&[]);
     tui.press("a draft");
     tui.shows("a draft");
-    tui.press("\x1a");
+    kill(tui.process.0.id().into(), Signal::TSTP);
     wait_for("the second screen", || {
         let output = tui.output.lock().unwrap();
         let output = String::from_utf8_lossy(&output);

@@ -465,8 +465,8 @@ follow_updates = true   # false: a background process keeps its version until it
 
 With `enabled = false`, or `CAPY_NO_DAEMON=1` in the environment, there are no
 background processes: quitting cancels a running reply, closing the window or
-`kill` interrupts it, and a thread can be open in one window only. Capy does the same, and says so, when it can't start a
-background process.
+`kill` interrupts it, and a thread can be open in one window only. Capy does the
+same, and says so, when it can't start a background process.
 
 ## Updates
 

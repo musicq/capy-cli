@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use futures_core::Stream;
 use ratatui::crossterm::event::{Event, EventStream};
+use tokio::signal::unix::Signal;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -29,6 +30,8 @@ pub enum Next {
     Panic,
     /// Somebody wants this process to end
     Signal,
+    /// Somebody wants it to stop until it is continued
+    Stop,
     /// The terminal is gone
     Closed,
 }
@@ -37,10 +40,12 @@ pub enum Next {
 pub struct TerminalEvents {
     events: mpsc::UnboundedReceiver<io::Result<Event>>,
     reader: JoinHandle<()>,
+    /// See [`super::screen::stops`]
+    stops: Signal,
 }
 
 impl TerminalEvents {
-    pub fn start(runtime: &tokio::runtime::Handle) -> Self {
+    pub fn start(runtime: &tokio::runtime::Handle, stops: Signal) -> Self {
         let (sender, events) = mpsc::unbounded_channel();
         let mut stream = EventStream::new();
         let reader = runtime.spawn(async move {
@@ -50,7 +55,11 @@ impl TerminalEvents {
                 }
             }
         });
-        Self { events, reader }
+        Self {
+            events,
+            reader,
+            stops,
+        }
     }
 
     /// Wait for whatever comes first. News from the session only counts from `session_from` on; `timeout` None waits
@@ -74,6 +83,7 @@ impl TerminalEvents {
         tokio::select! {
             biased;
             () = signals::wait() => Next::Signal,
+            _ = self.stops.recv() => Next::Stop,
             // Then the user
             event = self.events.recv() => event.map_or(Next::Closed, Next::Terminal),
             () = crash::wait() => Next::Panic,
