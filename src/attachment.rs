@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 use crate::session::ImageIn;
 
@@ -70,7 +71,11 @@ pub fn label(width: u32, height: u32) -> String {
 pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<Attachment> {
     let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
         .context("the clipboard image data is invalid")?;
-    encode(DynamicImage::ImageRgba8(image), true)
+    encode(
+        DynamicImage::ImageRgba8(image),
+        Orientation::NoTransforms,
+        true,
+    )
 }
 
 /// Image file -> attachment
@@ -78,7 +83,7 @@ pub fn from_file(path: &Path) -> anyhow::Result<Attachment> {
     let cannot_read = || format!("cannot read {}", path.display());
     let file = std::fs::File::open(path).with_context(cannot_read)?;
     let bytes = read_limited(file).with_context(cannot_read)?;
-    from_bytes(&bytes)
+    Ok(from_bytes(&bytes)?.0)
 }
 
 /// All of an image file, unless it is too large
@@ -104,8 +109,8 @@ pub fn size(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
     Ok((width, height))
 }
 
-/// The content of an image file -> attachment
-pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Attachment> {
+/// The content of an image file -> attachment, and whether it was turned upright
+pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<(Attachment, bool)> {
     let format = image::guess_format(bytes).context("this is not an image")?;
     let mime = match format {
         ImageFormat::Png => "image/png",
@@ -113,24 +118,36 @@ pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Attachment> {
         _ => bail!("only PNG and JPEG are supported"),
     };
     let (width, height) = size(bytes)?;
-    let image = ImageReader::with_format(Cursor::new(bytes), format)
-        .decode()
-        .context("could not decode the image")?;
+    let cannot_decode = "could not decode the image";
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format)
+        .into_decoder()
+        .context(cannot_decode)?;
+    // A phone saves what its sensor sees and says in the EXIF data how to turn it. Data that is broken says nothing
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let image = DynamicImage::from_decoder(decoder).context(cannot_decode)?;
     // Send it as is when size and dimensions are fine: re-encoding a JPEG photo makes it bigger and takes time
     if width.max(height) <= MAX_SIDE && bytes.len() <= MAX_BYTES {
-        return Ok(Attachment {
+        let attachment = Attachment {
             mime,
             data: STANDARD.encode(bytes),
             width,
             height,
-        });
+        };
+        return Ok((attachment, false));
     }
-    encode(image, mime == "image/png")
+    let attachment = encode(image, orientation, mime == "image/png")?;
+    Ok((attachment, orientation != Orientation::NoTransforms))
 }
 
-/// Shrink (if needed), then encode as base64. prefer_png: try PNG first, switch to JPEG when it's over the size limit
-fn encode(image: DynamicImage, prefer_png: bool) -> anyhow::Result<Attachment> {
-    let image = shrink(image);
+/// Shrink (if needed), turn it upright, then encode as base64: the new file has no EXIF data that would say how it is
+/// turned. prefer_png: try PNG first, switch to JPEG when it's over the size limit
+fn encode(
+    image: DynamicImage,
+    orientation: Orientation,
+    prefer_png: bool,
+) -> anyhow::Result<Attachment> {
+    let mut image = shrink(image);
+    image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
     let (mime, bytes) = if prefer_png {
         let png = to_bytes(&image, ImageFormat::Png)?;
@@ -248,6 +265,59 @@ pub(crate) mod tests {
         let attachment = from_rgba(1600, 2, &vec![0u8; 1600 * 2 * 4]).unwrap();
         assert_eq!(attachment.width, 1568);
         assert!(attachment.height <= 2);
+    }
+
+    /// A JPEG whose left half is red and whose right half is blue, with this mark for how to turn it
+    fn photo(width: u32, height: u32, mark: u8) -> Vec<u8> {
+        let colour = |x| match x < width / 2 {
+            true => image::Rgb([255, 0, 0]),
+            false => image::Rgb([0, 0, 255]),
+        };
+        let image = image::RgbImage::from_fn(width, height, |x, _| colour(x));
+        let jpeg = to_bytes(&DynamicImage::ImageRgb8(image), ImageFormat::Jpeg).unwrap();
+        // Little-endian TIFF with one entry: orientation (0x0112), a short, once
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend([mark, 0, 0, 0, 0, 0, 0, 0]);
+        let length = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+        // Behind the two bytes that begin every JPEG
+        [&jpeg[..2], b"\xff\xe1", &length, &exif, &jpeg[2..]].concat()
+    }
+
+    #[test]
+    fn a_photo_that_is_made_smaller_is_turned_upright() {
+        // Where the red half is then: (x, y) in quarters of the picture, and in the opposite place it is blue
+        for (mark, (width, height), red) in [
+            (1, (1568, 784), (1, 2)),
+            (2, (1568, 784), (3, 2)),
+            (3, (1568, 784), (3, 2)),
+            (6, (784, 1568), (2, 1)),
+            (8, (784, 1568), (2, 3)),
+            // No such mark
+            (9, (1568, 784), (1, 2)),
+        ] {
+            let (attachment, turned) = from_bytes(&photo(2000, 1000, mark)).unwrap();
+            assert_eq!(
+                (attachment.width, attachment.height),
+                (width, height),
+                "{mark}"
+            );
+            assert_eq!(turned, (2..=8).contains(&mark));
+            let bytes = STANDARD.decode(&attachment.data).unwrap();
+            let image = image::load_from_memory(&bytes).unwrap().to_rgb8();
+            let at = |(x, y)| image.get_pixel(width * x / 4, height * y / 4).0;
+            let is_red = |[r, _, b]: [u8; 3]| r > 200 && b < 50;
+            let is_blue = |[r, _, b]: [u8; 3]| b > 200 && r < 50;
+            assert!(is_red(at(red)), "{mark}: {:?}", at(red));
+            assert!(is_blue(at((4 - red.0, 4 - red.1))), "{mark}");
+        }
+        // One that is small enough goes as it is, with its mark
+        let small = photo(200, 100, 6);
+        let (attachment, turned) = from_bytes(&small).unwrap();
+        assert_eq!(STANDARD.decode(&attachment.data).unwrap(), small);
+        assert_eq!(
+            (attachment.width, attachment.height, turned),
+            (200, 100, false)
+        );
     }
 
     #[test]

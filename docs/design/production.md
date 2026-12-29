@@ -354,6 +354,8 @@ did. Only between turns. No request is made.
 - `edit_file` finds several lines in a file with CRLF, and writes the file's own line ends. In a file with both, the
   lines that are replaced decide. A `\r` that the model writes is taken as it is: that is how it can change line ends.
 - `529 <unknown status code>` loses the second part, also where the web tools and the updater name a status.
+- A photo that is made smaller is turned upright, as its EXIF data says: the new file has none. The text of `read_file`
+  then says `turned upright and made smaller to 1176×1568`. A small one goes as it is.
 - Tests in `src/ui/history.rs` leave folders behind. So do those that end capy with SIGKILL: `/tmp/capy-t-…`, which a
   process removes when it ends, and sometimes the test's own home, in which a dying process still writes.
 

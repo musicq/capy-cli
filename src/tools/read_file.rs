@@ -142,16 +142,18 @@ fn look(file: BufReader<File>, path: &Path, kind: &str, model: &Model) -> anyhow
     }
     let bytes = attachment::read_limited(file)?;
     let (width, height) = attachment::size(&bytes)?;
+    let (sent, is_turned) = attachment::from_bytes(&bytes)?;
     let Attachment {
         mime,
         data,
         width: sent_width,
         height: sent_height,
-    } = attachment::from_bytes(&bytes)?;
+    } = sent;
     let mut text = format!("{}: {kind}, {width}×{height}", path.display());
     // Whoever measures in the picture has to know
     if (sent_width, sent_height) != (width, height) {
-        text += &format!(", made smaller to {sent_width}×{sent_height}");
+        let turned = if is_turned { "turned upright and " } else { "" };
+        text += &format!(", {turned}made smaller to {sent_width}×{sent_height}");
     }
     Ok(Read {
         text,
