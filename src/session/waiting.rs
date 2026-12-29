@@ -94,6 +94,12 @@ impl Waiting {
         same.next().map(|entry| entry.id)
     }
 
+    /// Whether there is something to say to the running turn
+    pub fn steers(&self) -> bool {
+        let steers = |entry: &Entry| !entry.held && entry.mode == WaitMode::Steer;
+        self.messages.iter().any(steers)
+    }
+
     /// Take the first one of this kind that is to be sent
     fn next(&mut self, mode: WaitMode) -> Option<Entry> {
         let mut all = self.messages.iter();
@@ -193,6 +199,10 @@ impl Session {
             content,
         });
         self.queue_changed();
+        // Only sub-agents run: the model can deal with it now
+        if mode == WaitMode::Steer && self.running.as_ref().is_some_and(|turn| turn.waits) {
+            self.start_run();
+        }
         Ok(Response::Waiting { waiting: id })
     }
 
@@ -271,9 +281,7 @@ impl Session {
 
     fn queue_changed(&mut self) {
         // A command the model waits for goes to the background, so that it gets the message now
-        let steers = |entry: &Entry| !entry.held && entry.mode == WaitMode::Steer;
-        let steered = self.waiting.messages.iter().any(steers);
-        self.background.tasks.set_steered(steered);
+        self.background.tasks.set_steered(self.waiting.steers());
         let messages = self.waiting.list();
         self.emit(Event::QueueChanged { messages });
     }

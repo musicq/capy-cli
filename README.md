@@ -131,7 +131,7 @@ searches and reads files and the web, and can't change files or run commands. It
 uses the thread's model unless you ask for another one, in the chat or in
 `AGENTS.md` ("use Haiku for searches"); only models you have a key for can be
 chosen. Its tokens and cost count towards the thread's; point at the cost to see
-its share. `capy -p` doesn't use sub-agents yet.
+its share. `capy -p` waits for its sub-agents before it answers.
 
 When the provider is overloaded, limits the rate or can't be reached, capy waits
 and tries again by itself, for about 13 minutes. A line above the input box

@@ -654,6 +654,24 @@ impl Tasks {
         .await;
     }
 
+    /// Stop the sub-agents that this turn started, and wait until they are gone
+    pub async fn stop_agents(&self, turn: u64, by: StoppedBy) {
+        let of_turn = |info: &TaskInfo| info.agent.as_ref().is_some_and(|agent| agent.turn == turn);
+        for info in self.agents().iter().filter(|info| of_turn(info)) {
+            self.stop(info.id, by);
+        }
+        let mut load = self.0.load.subscribe();
+        // Not `wait_for`: it would ask while it holds the lock on `load`, which others take after the one on the tasks
+        let gone = async {
+            while self.agents().iter().any(of_turn) {
+                let _ = load.changed().await;
+            }
+        };
+        if tokio::time::timeout(STOPPING, gone).await.is_err() {
+            tracing::warn!("sub-agents didn't stop in time");
+        }
+    }
+
     /// Kill the tasks that started after this one
     pub fn kill_after(&self, id: u64, by: StoppedBy) {
         let mut state = self.state();

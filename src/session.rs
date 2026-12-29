@@ -1505,6 +1505,8 @@ struct Running {
     events: mpsc::UnboundedReceiver<AgentEvent>,
     /// The agent task. None when a test drives the run
     handle: Option<JoinHandle<()>>,
+    /// No agent runs: the turn waits for its sub-agents (agents.rs)
+    waits: bool,
     /// The agent reported an error; the turn fails when the run ends
     error: Option<String>,
     /// Calls without a result yet, in reply order: they get one if the turn is cancelled
@@ -1535,6 +1537,12 @@ struct Room {
 }
 
 impl Running {
+    /// The error when the turn may not make another request
+    fn out_of_requests(&self) -> Option<String> {
+        let max = self.max_requests.filter(|max| self.requests >= *max)?;
+        Some(format!("stopped: reached --max-turns {max}"))
+    }
+
     /// The request was refused, and is made once more in another way
     fn repeat_request(&mut self) {
         self.request = None;
@@ -2057,7 +2065,7 @@ impl Session {
 
     async fn drain_agent(&mut self) {
         self.drain_tasks();
-        while let Some(running) = &mut self.running {
+        while let Some(running) = self.running.as_mut().filter(|running| !running.waits) {
             match running.events.try_recv() {
                 Ok(event) => self.on_agent(Some(event)).await,
                 Err(mpsc::error::TryRecvError::Empty) => break,
@@ -2503,6 +2511,7 @@ impl Session {
             request: None,
             events,
             handle: None,
+            waits: false,
             error: None,
             unfinished: Vec::new(),
             tool: None,
@@ -2559,6 +2568,7 @@ impl Session {
         };
         let (tx, events) = mpsc::unbounded_channel();
         running.events = events;
+        running.waits = false;
         running.denied_this_run = false;
         running.refused = None;
         running.error = None;
@@ -2625,10 +2635,7 @@ impl Session {
                 running.room.full = true;
             }
             AgentEvent::RequestStart => {
-                if let Some(max) = running.max_requests
-                    && running.requests >= max
-                {
-                    let error = format!("stopped: reached --max-turns {max}");
+                if let Some(error) = running.out_of_requests() {
                     self.stop(
                         Outcome::Failed,
                         Some(error),
@@ -2811,7 +2818,13 @@ impl Session {
             return self.end(Outcome::Failed, Some(error)).await;
         }
         if !running.denied_this_run {
-            return self.end(Outcome::Completed, None).await;
+            let no_more = running.out_of_requests();
+            return match self.needs_agents() {
+                false => self.end(Outcome::Completed, None).await,
+                // It couldn't read the reports any more, so don't pay for them
+                true if no_more.is_some() => self.end(Outcome::Failed, no_more).await,
+                true => self.go_on_with_agents(),
+            };
         }
         if running.denials >= MAX_DENIALS {
             let error = format!(
@@ -3024,6 +3037,7 @@ impl Session {
     }
 
     async fn end(&mut self, outcome: Outcome, error: Option<String>) {
+        self.stop_agents(outcome).await;
         let changes = self.changes().await;
         let Some(running) = self.running.take() else {
             return;
@@ -3199,11 +3213,11 @@ fn add_row(rows: &mut Vec<UsageRow>, new: UsageRow) {
     }
 }
 
-/// The next event of the running agent; never resolves when idle
+/// The next event of the running agent; never resolves when there is none
 async fn next_agent_event(running: &mut Option<Running>) -> Option<AgentEvent> {
     match running {
-        Some(running) => running.events.recv().await,
-        None => std::future::pending().await,
+        Some(running) if !running.waits => running.events.recv().await,
+        _ => std::future::pending().await,
     }
 }
 

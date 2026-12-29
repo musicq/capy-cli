@@ -12,26 +12,31 @@ use crate::tasks::{StoppedBy, TaskInfo, TaskState};
 /// As much as bash returns
 const MAX_OUTPUT_CHARS: usize = 30_000;
 
-/// `agents`: whether there can be sub-agents
-pub fn spec(agents: bool) -> ToolSpec {
-    let mut description = "Read the output of a background task (a command run with bash's background: true, or one \
-                           that was moved to the background), or stop the task and everything it started. You get a \
-                           message when a task finishes, so don't use this to wait for it."
-        .to_string();
-    if agents {
-        description.push_str(
-            " Agents are such tasks too: output gives an agent's whole work with its report, stop ends it.",
-        );
-    }
+/// `commands`: whether they can go on in the background. Sub-agents always can
+pub fn spec(commands: bool) -> ToolSpec {
+    let (description, number) = match commands {
+        true => (
+            "Read the output of a background task (a command run with bash's background: true, or one that was moved to \
+             the background), or stop the task and everything it started. You get a message when a task finishes, so \
+             don't use this to wait for it. Agents are such tasks too: output gives an agent's whole work with its \
+             report, stop ends it.",
+            "The task's number",
+        ),
+        false => (
+            "Read an agent's whole work with its report (output), or end the agent (stop). You get a message when an \
+             agent finishes, so don't use this to wait for it.",
+            "The agent's number",
+        ),
+    };
 
     ToolSpec {
         name: "task".to_string(),
-        description,
+        description: description.to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["output", "stop"]},
-                "id": {"type": "integer", "description": "The task's number"},
+                "id": {"type": "integer", "description": number},
                 "lines": {"type": "integer", "description": "With output: only the last lines (default: all that fits)"},
             },
             "required": ["action", "id"],

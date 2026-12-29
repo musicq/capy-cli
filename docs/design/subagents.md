@@ -4,7 +4,7 @@ Goal: the main thread gets answers without the searching and reading that led to
 worked on at the same time.
 
 A sub-agent is a second conversation with a model, in the same workspace. The main agent writes its task, and gets back
-one report. Steps 1 to 3 of section 13 are built: `explore` in the TUI. The rest is a plan.
+one report. Steps 1 to 4 of section 13 are built: `explore`, in the TUI and in `capy -p`. The rest is a plan.
 
 ## 1. What it is for
 
@@ -282,14 +282,23 @@ the thread waits.
 
 The process ends with the turn. So when the model ends its reply while sub-agents run, the turn stays open until all
 have ended, and goes on with their reports. The `agent` call itself is the same as in the TUI. Calls that need approval
-are refused, or run with `--allow-risky`, as in the main thread.
+are refused, or run with `--allow-risky`, as in the main thread. (`explore` has none: it can only read.)
+
+The session does the waiting, for every turn that came with a policy instead of a user. So it is the same with
+`--detach` and in a thread that another process has. There the turn waits only for the sub-agents it started itself, not
+for those of the user's turns, and a message from another window is dealt with at once instead of after them.
+
+The model has `task` too, with a description that is only about sub-agents: a report that was cut names it.
 
 - `stream-json` gains `agent_started` and `agent_ended` (`id`, `title`, `kind`, `state`, `partial`, `requests`, `usage`,
-  `duration_ms`). What a sub-agent does in between isn't printed.
-- In the result, `usage` and `cost_usd` include them, and `agents` says how many there were. `cost_usd` has to be summed
-  by model; today it uses the price of the run's model.
-- `turns`, `tool_calls` and `--max-turns` count only the main agent.
-- Ctrl+C stops all of them.
+  `duration_ms`; `agent_started` has `model` instead of the last five, and `agent_ended` has `error` after a failure).
+  What a sub-agent does in between isn't printed.
+- In the result, `usage` and `cost_usd` include them, and `agents` says how many there were. `cost_usd` is summed by
+  model.
+- `turns`, `tool_calls` and `--max-turns` count only the main agent. When it has no request left to read the reports
+  with, the turn ends as it does before any request too many, without waiting for them.
+- Whatever ends the turn early stops them, and only then the turn ends: Ctrl+C, `--max-turns`, an error. What they used
+  until then is in the result.
 
 ### The TUI
 

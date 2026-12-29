@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use super::background::{copy, open_gate, says, told};
+use super::background::{copy, open_gate, position, says, told};
 use super::*;
 use crate::llm::Registry;
 use crate::session::handover::Freeze;
@@ -538,26 +538,156 @@ fn it_cannot_write_run_or_start_anything() {
     assert_eq!(h.output(1).2.iter().filter(refused).count(), 7);
 }
 
-#[test]
-fn a_run_without_a_user_has_no_agents() {
-    let model = leak(
-        scripted::model(&script(&[
-            calls(&[start("a", "x")]),
-            json!({"expect": {"tool_result_contains": "Error: no tool named agent"}, "events": [{"text": "No."}]}),
-        ]))
-        .unwrap(),
-    );
+/// A session as `capy -p` has it
+fn without_a_user(script: &[serde_json::Value], max_requests: Option<u32>) -> Harness {
+    let model = leak(scripted::model(&self::script(script)).unwrap());
     let mut config = config(model);
     config.approval = ApprovalPolicy::DenyContinue;
-    let mut h = Harness::new(config);
-    h.send("go").unwrap();
-    assert_eq!(ended(&h.turn()), (Outcome::Completed, None));
-    assert!(h.tasks().is_empty());
-    // Nor does it read about them
+    config.max_requests = max_requests;
+    Harness::new(config)
+}
+
+/// How often each kind of event came
+fn count(events: &[Event], name: &str) -> usize {
+    names(events).iter().filter(|n| *n == name).count()
+}
+
+#[test]
+fn a_run_without_a_user_waits_for_them_in_its_turn() {
+    let gate = Gate::new();
+    let mut h = without_a_user(
+        &[
+            json!({"expect": {"tools": ["agent", "task", "bash"]}, "events": [start("a", "one"), start("b", "two")]}),
+            says("They look."),
+            gate.hold(json!({"agent": "one", "events": [{"text": "First."}]})),
+            gate.hold(json!({"agent": "two", "error": {"status": 401, "message": "no key"}})),
+            json!({"expect": {"last_user_contains": "Its report:\nFirst.", "messages": 6},
+                   "events": [start("c", "three")]}),
+            // This one has nothing to wait for: its report is there with the next request, or after the reply
+            json!({"agent": "three", "events": [{"text": "Third."}]}),
+            says("Soon."),
+            says("All of it."),
+        ],
+        None,
+    );
     let guide = crate::tools::AGENT_GUIDE;
-    assert!(!h.client.system_prompt().contains(guide));
-    let (h, _) = Harness::scripted("{}");
     assert!(h.client.system_prompt().ends_with(guide));
+    h.send("go").unwrap();
+    h.until(|event| matches!(event, Event::Reply { text, .. } if text == "They look."));
+    h.now();
+    assert_eq!(h.client.state(), State::Running);
+    gate.open();
+    let events = h.turn();
+    assert_eq!(ended(&events), (Outcome::Completed, None));
+    let mut told = told(&events);
+    told[0].1.sort();
+    assert_eq!(told, [(1, vec![1, 2]), (1, vec![3])]);
+    let heard = h.heard();
+    assert!(heard[1].contains("failed after") && heard[1].contains("no key"));
+    h.stays_idle();
+}
+
+#[test]
+fn a_run_without_a_user_stops_them_when_it_ends_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let never = dir.path().join("never");
+    let looks = json!({"agent": "x", "events": [
+        {"usage": {"input": 500}}, call("l", "ls", json!({}))]});
+    let script = |rest: &[serde_json::Value]| {
+        let mut lines = vec![
+            calls(&[start("a", "x")]),
+            looks.clone(),
+            when("x", &never, "Never."),
+        ];
+        lines.extend_from_slice(rest);
+        lines
+    };
+    let busy = |event: &Event| {
+        matches!(event, Event::TaskProgress { task }
+        if task.agent.as_ref().is_some_and(|agent| agent.requests == 2))
+    };
+    let stopped = |events: &[Event], by: StoppedBy| {
+        let at = |name: &str| position(events, name);
+        // What it used is part of the turn
+        assert!(at("task_ended") < at("turn_ended"));
+        assert_eq!(count(events, "task_ended"), 1);
+        let task = events.iter().find_map(|event| match event {
+            Event::TaskEnded { task } => Some(task.clone()),
+            _ => None,
+        });
+        let task = task.unwrap();
+        assert_eq!(
+            (task.state, task.stopped_by),
+            (TaskState::Stopped, Some(by))
+        );
+        assert_eq!(task.agent.unwrap().usage.input, 500);
+    };
+
+    // The user, while the turn waits
+    let mut h = without_a_user(&script(&[says("It looks.")]), None);
+    h.send("go").unwrap();
+    h.until(busy);
+    h.client.blocking(Command::TurnCancel).unwrap();
+    let events = h.turn();
+    assert_eq!(ended(&events), (Outcome::Cancelled, None));
+    stopped(&events, StoppedBy::User);
+
+    // The limit: the turn doesn't wait for reports that the model couldn't read
+    let go = dir.path().join("go");
+    let last = json!({"events": [{"wait_for_file": go}, {"text": "It looks."}]});
+    let mut h = without_a_user(&script(&[last]), Some(2));
+    h.send("go").unwrap();
+    h.until(busy);
+    open_gate(&go);
+    let events = h.turn();
+    let error = "stopped: reached --max-turns 2".to_string();
+    assert_eq!(ended(&events), (Outcome::Failed, Some(error)));
+    stopped(&events, StoppedBy::Quit);
+
+    // An error of the main agent
+    let go = dir.path().join("go on");
+    let error =
+        json!({"events": [{"wait_for_file": go}], "error": {"status": 401, "message": "no key"}});
+    let mut h = without_a_user(&script(&[error]), None);
+    h.send("go").unwrap();
+    h.until(busy);
+    open_gate(&go);
+    let events = h.turn();
+    assert_eq!(ended(&events).0, Outcome::Failed);
+    stopped(&events, StoppedBy::Quit);
+}
+
+#[test]
+fn a_run_in_a_users_thread_waits_for_its_own_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gate, never) = (dir.path().join("gate"), dir.path().join("never"));
+    let (mut h, _) = Harness::scripted(&script(&[
+        calls(&[start("a", "the user's")]),
+        says("It looks."),
+        when("the user's", &never, "Never."),
+        calls(&[start("b", "its own")]),
+        says("It looks too."),
+        when("its own", &gate, "Here."),
+        json!({"expect": {"last_user_text": "how far?"}, "events": [{"text": "Not there yet."}]}),
+        json!({"expect": {"last_user_contains": "Its report:\nHere."}, "events": [{"text": "Done."}]}),
+    ]));
+    h.send("go").unwrap();
+    h.turn();
+    let print = TurnSend {
+        approval: Some(ApprovalPolicy::DenyContinue),
+        ..TurnSend::text("a script's task")
+    };
+    h.client.blocking(Command::TurnSend(print)).unwrap();
+    h.until(|event| matches!(event, Event::Reply { text, .. } if text == "It looks too."));
+    // Somebody else writes meanwhile. The model answers at once, and the turn goes on waiting
+    let steer = Command::TurnSteer(TurnSend::text("how far?"));
+    h.client.blocking(steer).unwrap();
+    h.until(|event| matches!(event, Event::Reply { text, .. } if text == "Not there yet."));
+    open_gate(&gate);
+    let events = h.turn();
+    assert_eq!(ended(&events), (Outcome::Completed, None));
+    assert_eq!(told(&events), [(2, vec![2])]);
+    assert_eq!(h.tasks()[0].state, TaskState::Running);
 }
 
 #[test]

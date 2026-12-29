@@ -70,8 +70,9 @@ pub struct Host {
 /// Which tools a conversation has. Only these are offered, and only these run
 #[derive(Clone, Copy)]
 pub enum Kit {
-    /// `capy -p`: nothing goes on in the background, as nobody would hear of its end
-    Print,
+    /// `capy -p`: no command goes on in the background, as nobody would hear of its end. Sub-agents do, because the turn
+    /// waits for them
+    Print(&'static Registry, &'static Model),
     /// A thread with a user. The models are for its sub-agents, the last one is its own
     Full(&'static Registry, &'static Model),
     /// A sub-agent that finds things out: it can't change a file or run a command
@@ -86,13 +87,22 @@ impl Kit {
     pub fn has(self, name: &str) -> bool {
         match self {
             Kit::Explore => EXPLORE.contains(&name),
-            Kit::Print => name != AGENT && name != ACCESS,
+            Kit::Print(..) => name != ACCESS,
             Kit::Full(..) => true,
         }
     }
 
+    /// Whether commands can go on in the background
     pub fn background(self) -> bool {
         matches!(self, Kit::Full(..))
+    }
+
+    /// Whether there can be sub-agents: the models to choose from, and the conversation's own
+    pub fn agents(self) -> Option<(&'static Registry, &'static Model)> {
+        match self {
+            Kit::Print(registry, model) | Kit::Full(registry, model) => Some((registry, model)),
+            Kit::Explore => None,
+        }
     }
 }
 
@@ -129,8 +139,8 @@ pub fn specs(web_enabled: bool, kit: Kit, closed: bool) -> Vec<ToolSpec> {
         write_file::spec(),
         bash::spec(kit.background()),
     ];
-    if let Kit::Full(registry, model) = kit {
-        tools.push(task::spec(true));
+    if let Some((registry, model)) = kit.agents() {
+        tools.push(task::spec(kit.background()));
         tools.push(agent::spec(registry, model));
         if closed {
             tools.push(access::spec());
@@ -828,12 +838,14 @@ mod tests {
 
     #[test]
     fn web_tools_require_a_key_and_only_results_cost_money() {
-        // In capy -p nobody would hear of a background task's end
+        // In capy -p nobody would hear of a background command's end
         let full = Kit::Full(&REGISTRY, REGISTRY.startup());
-        let print = specs(false, Kit::Print, true);
-        assert!(!print.iter().any(|s| s.name == "task" || s.name == AGENT));
-        let bash = print.iter().find(|s| s.name == "bash").unwrap();
-        assert!(!bash.parameters.to_string().contains("background"));
+        let print = specs(false, Kit::Print(&REGISTRY, REGISTRY.startup()), true);
+        for name in ["bash", "task"] {
+            let spec = print.iter().find(|s| s.name == name).unwrap();
+            let read = format!("{} {}", spec.description, spec.parameters);
+            assert!(!read.contains("background"), "{read}");
+        }
         assert!(
             !specs(false, full, false)
                 .iter()
@@ -1009,8 +1021,11 @@ mod tests {
         );
         let full = names(Kit::Full(&REGISTRY, model));
         assert!(full.contains(&"agent".to_string()) && full.contains(&"task".to_string()));
-        let print = names(Kit::Print);
-        assert!(!print.contains(&"agent".to_string()) && !print.contains(&"task".to_string()));
+        let print = Kit::Print(&REGISTRY, model);
+        assert_eq!(names(print), full);
+        // Nobody could open something
+        let closed = |kit| specs(true, kit, true).iter().any(|s| s.name == ACCESS);
+        assert!(closed(Kit::Full(&REGISTRY, model)) && !closed(print));
 
         // Calling one anyway does nothing
         let (mut host, _news) = Host::test(".");
@@ -1039,11 +1054,11 @@ mod tests {
         }
         assert!(!file.exists());
         fs::remove_dir(&dir).unwrap();
-        host.kit = Kit::Print;
+        host.kit = print;
         let call = ToolCall {
             id: "c".into(),
-            name: "agent".into(),
-            arguments: json!({"title": "x", "prompt": "y"}),
+            name: ACCESS.into(),
+            arguments: json!({"what": "/etc"}),
         };
         assert!(run(&call, &host).await.is_error);
     }

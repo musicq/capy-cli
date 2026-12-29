@@ -42,7 +42,7 @@ pub(super) fn told(events: &[Event]) -> Vec<(u64, Vec<u64>)> {
     told.collect()
 }
 
-fn position(events: &[Event], name: &str) -> usize {
+pub(super) fn position(events: &[Event], name: &str) -> usize {
     let names = names(events);
     let at = names.iter().position(|n| n == name);
     at.unwrap_or_else(|| panic!("no {name} in {names:?}"))

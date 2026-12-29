@@ -4,16 +4,19 @@
 //! That a sub-agent ended reaches the model as the end of a command does (background.rs), with one difference: the turn
 //! starts when all that were started in the same turn have ended.
 //!
+//! A turn that nobody can answer for (`capy -p`) doesn't end while its sub-agents run: the process would end with it. It
+//! waits for them, and the model goes on with their reports in the same turn ([`Session::needs_agents`]).
+//!
 //! In a sub-agent's own session: [`Child`] ends its work at a limit.
 
-use super::{ApprovalPolicy, Config, Event, Session, TaskInfo};
+use super::{ApprovalPolicy, Config, Event, Outcome, Session, TaskInfo};
 use crate::agent::Next;
 use crate::llm::{ToolCall, UserContent};
 use crate::prompt;
 use crate::sandbox::Ask;
 use crate::skills::SkillCatalog;
 use crate::subagent::{self, AgentInfo, Limit, Role};
-use crate::tasks::TaskState;
+use crate::tasks::{StoppedBy, TaskState};
 use crate::thread::RecordBody;
 use crate::thread::journal::UserMessage;
 use crate::tools::{self, Kit};
@@ -44,14 +47,14 @@ impl Session {
         match (&self.child, policy) {
             (Some(_), _) => Kit::Explore,
             (None, ApprovalPolicy::Ask) => Kit::Full(self.registry, self.running_model()),
-            (None, _) => Kit::Print,
+            (None, _) => Kit::Print(self.registry, self.running_model()),
         }
     }
 
     /// The running turn's system prompt
     pub(super) fn system(&self) -> String {
         let mut system = self.prompt.render(self.running_model());
-        if matches!(self.kit(), Kit::Full(..)) {
+        if self.kit().agents().is_some() {
             system.push_str(tools::AGENT_GUIDE);
         }
         if self.sandbox.is_on() {
@@ -63,7 +66,7 @@ impl Session {
     /// The model calls `agent`. The answer is the call's result
     pub(super) fn start_agent(&mut self, call: &ToolCall) -> Result<String, String> {
         // It isn't offered otherwise. Nothing may get here another way
-        if !matches!(self.kit(), Kit::Full(..)) {
+        if self.kit().agents().is_none() {
             return Err(format!("no tool named {}", tools::AGENT));
         }
         let args = tools::parse_agent(&call.arguments).map_err(|e| format!("{e:#}"))?;
@@ -112,6 +115,7 @@ impl Session {
         let tasks = self.background.tasks.clone();
         let (task, dir, stop) = tasks.add_agent(&call.id, &args.title, info);
         let id = task.id;
+        self.background.agents.push((id, number));
         self.record(RecordBody::AgentStarted(task));
 
         let prompt = self.prompt.for_agent(subagent::EXPLORE_PROMPT);
@@ -139,26 +143,84 @@ impl Session {
     /// A sub-agent ended: record it, and see whether the model should hear of it now
     pub(super) fn agent_ended(&mut self, task: TaskInfo, report: String) {
         self.activity += 1;
+        self.background.agents.retain(|(id, _)| *id != task.id);
         self.background.ended(&task);
         self.record(RecordBody::AgentEnded { task, report });
         if self.agents_wake() {
             self.background.wake_soon();
         }
+        let waits = self.running.as_ref().is_some_and(|turn| turn.waits);
+        if waits && !self.agents_run() {
+            self.start_run();
+        }
+    }
+
+    /// Whether a sub-agent that the running turn started still runs. In a thread that others use too, there may be more
+    fn agents_run(&self) -> bool {
+        let turn = self.running.as_ref().map(|running| running.turn);
+        let mut agents = self.background.agents.iter();
+        agents.any(|(_, started_in)| Some(*started_in) == turn)
+    }
+
+    /// The model ended its reply. Does the turn have to go on because of its sub-agents? They still run, or the model
+    /// hasn't got their reports yet. Only without a user: with one, their reports start a turn of their own
+    pub(super) fn needs_agents(&self) -> bool {
+        let Some(running) = &self.running else {
+            return false;
+        };
+        if running.policy == ApprovalPolicy::Ask || self.child.is_some() {
+            return false;
+        }
+        let tasks = &self.background.tasks;
+        let of_turn = |task: TaskInfo| turn_of(&task) == Some(running.turn);
+        let mut untold = self.background.untold.iter();
+        self.agents_run() || untold.any(|&id| tasks.get(id).is_some_and(of_turn))
+    }
+
+    /// Wait for the sub-agents, or let the model go on if they have all ended
+    pub(super) fn go_on_with_agents(&mut self) {
+        // Another window may have said something meanwhile: that is no reason to wait
+        let waits = self.agents_run() && !self.waiting.steers();
+        if let Some(running) = &mut self.running {
+            running.handle = None;
+            running.waits = waits;
+        }
+        if !waits {
+            self.start_run();
+        }
+    }
+
+    /// A turn that would have waited for its sub-agents ends another way: they end first, so that what they used is
+    /// counted in it
+    pub(super) async fn stop_agents(&mut self, outcome: Outcome) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        running.waits = false;
+        if running.policy == ApprovalPolicy::Ask || self.child.is_some() {
+            return;
+        }
+        let by = match outcome {
+            Outcome::Cancelled => StoppedBy::User,
+            _ => StoppedBy::Quit,
+        };
+        let turn = running.turn;
+        self.background.tasks.stop_agents(turn, by).await;
+        self.drain_tasks();
     }
 
     /// Whether the ends of sub-agents that the model hasn't heard of are a reason for a turn: some ended by themselves,
     /// and no other that was started in the same turn still runs
     fn agents_wake(&self) -> bool {
         let tasks = &self.background.tasks;
-        let turn = |task: &TaskInfo| task.agent.as_ref().map(|agent| agent.turn);
-        let running: Vec<Option<u64>> = tasks.agents().iter().map(turn).collect();
+        let running: Vec<Option<u64>> = tasks.agents().iter().map(turn_of).collect();
         let untold = self.background.untold.iter();
         self.approval == ApprovalPolicy::Ask
             && untold.filter_map(|&id| tasks.get(id)).any(|task| {
                 task.agent.is_some()
                     && task.state == TaskState::Finished
                     && task.id > self.background.quiet
-                    && !running.contains(&turn(&task))
+                    && !running.contains(&turn_of(&task))
             })
     }
 
@@ -268,4 +330,9 @@ impl Session {
     pub(super) fn hush_agents(&mut self) {
         self.background.quiet = self.background.tasks.last_id();
     }
+}
+
+/// The turn that started this sub-agent
+fn turn_of(task: &TaskInfo) -> Option<u64> {
+    task.agent.as_ref().map(|agent| agent.turn)
 }

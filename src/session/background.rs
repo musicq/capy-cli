@@ -35,6 +35,9 @@ pub(super) struct Background {
     pub news: News,
     /// Tasks that ended and that the model hasn't heard of
     pub untold: Vec<u64>,
+    /// Sub-agents whose end hasn't been recorded, each with the turn that started it. The list in `tasks` is ahead of
+    /// that: there one may be over whose report isn't here yet
+    pub agents: Vec<(u64, u64)>,
     /// When to start a turn for them
     pub wake: Option<Instant>,
     /// Turns that tasks have started since the user said something
@@ -60,6 +63,7 @@ impl Background {
             tasks,
             news,
             untold: Vec::new(),
+            agents: Vec::new(),
             wake: None,
             alone: 0,
             agents_alone: 0,
@@ -144,7 +148,7 @@ impl Session {
                 self.background.ended(&task);
                 let by_itself = matches!(task.stopped_by, None | Some(StoppedBy::Limit));
                 self.record(RecordBody::TaskEnded(task));
-                // Not in `capy -p`, which has no tasks. And not on a policy nobody is there to answer for
+                // Not in `capy -p`, which has no such tasks. And not on a policy nobody is there to answer for
                 if by_itself && self.approval == ApprovalPolicy::Ask {
                     self.background.wake_soon();
                 }
