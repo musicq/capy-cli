@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use super::groups::{Group, Keys};
@@ -194,10 +194,8 @@ pub fn works() -> Result<(), Broken> {
     static WORKS: OnceLock<Result<(), Broken>> = OnceLock::new();
     *WORKS.get_or_init(|| {
         let mut command = Command::new(PROGRAM);
-        command
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .stdin(Stdio::null());
-        match command.output() {
+        command.args(["-p", "(version 1)(allow default)", "/usr/bin/true"]);
+        match crate::start::output(&mut command) {
             Ok(output) if output.status.success() => Ok(()),
             Ok(output) => {
                 let error = String::from_utf8_lossy(&output.stderr);

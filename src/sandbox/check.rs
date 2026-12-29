@@ -4,7 +4,7 @@
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -98,12 +98,8 @@ fn system(_: &Path, _: Facts, _: Duration) -> Checked {
 /// Run a program that says little to its end, and return what it printed. The error is what to say after its name. One
 /// that takes longer than `limit` is killed with all it started, so it has to lead a process group
 pub fn run_within(mut command: Command, limit: Duration) -> Result<String, String> {
-    // macOS makes a pipe first and then says that programs don't inherit it. One that is started in between by another
-    // thread does, and as long as that runs, this pipe has no end
-    static STARTS: Mutex<()> = Mutex::new(());
     let deadline = Instant::now() + limit;
-    let start = || -> io::Result<_> {
-        let _one_at_a_time = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let started = crate::start::alone(|| -> io::Result<_> {
         let (read, write) = io::pipe()?;
         command
             .stdin(Stdio::null())
@@ -113,8 +109,8 @@ pub fn run_within(mut command: Command, limit: Duration) -> Result<String, Strin
         // It has this process's copies of the pipe's end, and reading would never be over
         drop(command);
         Ok((read, child))
-    };
-    let (read, mut child) = start().map_err(|e| match e.kind() {
+    });
+    let (read, mut child) = started.map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => "isn't there".to_string(),
         _ => format!("doesn't start ({e})"),
     })?;

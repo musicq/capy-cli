@@ -325,7 +325,9 @@ async fn preflight(exe: PathBuf, limit: Duration) -> Result<Preflight, String> {
         .args(["daemon", "--preflight"])
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(limit, command.output())
+    // It starts at once, and the future only waits for it
+    let output = crate::start::alone(|| command.output());
+    let output = tokio::time::timeout(limit, output)
         .await
         .map_err(|_| format!("it gave no answer within {limit:?}"))?
         .map_err(|e| format!("it doesn't run: {e}"))?;
@@ -641,9 +643,12 @@ impl Upgrader {
             args.push(fd.as_raw_fd().to_string().into());
         }
         let args = crate::exec::arguments(args)?;
-        let result = inheritable(&fds, true).and_then(|()| crate::exec::execv(&args));
-        inheritable(&fds, false)?;
-        result
+        // A program that starts meanwhile would get them too
+        crate::start::alone(|| {
+            let result = inheritable(&fds, true).and_then(|()| crate::exec::execv(&args));
+            inheritable(&fds, false)?;
+            result
+        })
     }
 }
 

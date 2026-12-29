@@ -124,18 +124,20 @@ impl Way {
 
 /// Everything that works here, the best first
 pub fn ways() -> Vec<Way> {
-    ways_by(|way, mut command| match command.output() {
-        Ok(output) if output.status.success() => true,
-        Ok(output) => {
-            let error = String::from_utf8_lossy(&output.stderr);
-            tracing::info!("no {}: {}", way.name(), error.trim());
-            false
-        }
-        Err(e) => {
-            tracing::info!("no {}: {e}", way.name());
-            false
-        }
-    })
+    ways_by(
+        |way, mut command| match crate::start::output(&mut command) {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                tracing::info!("no {}: {}", way.name(), error.trim());
+                false
+            }
+            Err(e) => {
+                tracing::info!("no {}: {e}", way.name());
+                false
+            }
+        },
+    )
 }
 
 /// The ways whose trial, a command that does nothing, `runs`. An older Landlock is a newer one that isn't asked for all

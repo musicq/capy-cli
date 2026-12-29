@@ -18,6 +18,7 @@ use crate::info::code;
 use crate::llm::Model;
 use crate::paths::Home;
 use crate::sandbox::Sandbox;
+use crate::start;
 
 /// Byte-identical static instructions sent at the top of every session's system prompt.
 pub const STATIC_PROMPT: &str = "\
@@ -671,7 +672,7 @@ fn display_path(path: &Path, cwd: &Path) -> String {
 }
 
 fn detect_bash_version() -> Option<String> {
-    let output = Command::new("bash").arg("--version").output().ok()?;
+    let output = start::output(Command::new("bash").arg("--version")).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -692,19 +693,16 @@ fn parse_bash_version(stdout: &str) -> Option<String> {
 }
 
 fn detect_git(cwd: &Path) -> Option<GitInfo> {
-    let output = Sandbox::quiet_command(cwd, "git")
-        .args(["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
+    let git = |args: &[&str]| {
+        let mut git = Sandbox::quiet_command(cwd, "git");
+        start::output(git.args(args).current_dir(cwd))
+    };
+    let output = git(&["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"]).ok()?;
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let (root, branch) = parse_git_rev_parse(&stdout)?;
         let head = if branch == "HEAD" {
-            let sha = Sandbox::quiet_command(cwd, "git")
-                .args(["rev-parse", "--short", "HEAD"])
-                .current_dir(cwd)
-                .output()
+            let sha = git(&["rev-parse", "--short", "HEAD"])
                 .ok()
                 .filter(|out| out.status.success())
                 .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -719,11 +717,7 @@ fn detect_git(cwd: &Path) -> Option<GitInfo> {
 
     // Fresh `git init` with no commits yet: `HEAD` isn't a valid revision for `--abbrev-ref`,
     // so fall back to `--show-toplevel` plus `symbolic-ref --short HEAD`.
-    let top = Sandbox::quiet_command(cwd, "git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
+    let top = git(&["rev-parse", "--show-toplevel"]).ok()?;
     if !top.status.success() {
         return None;
     }
@@ -731,10 +725,7 @@ fn detect_git(cwd: &Path) -> Option<GitInfo> {
     if root.is_empty() {
         return None;
     }
-    let branch = Sandbox::quiet_command(cwd, "git")
-        .args(["symbolic-ref", "--short", "HEAD"])
-        .current_dir(cwd)
-        .output()
+    let branch = git(&["symbolic-ref", "--short", "HEAD"])
         .ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -757,7 +748,7 @@ fn parse_git_rev_parse(stdout: &str) -> Option<(String, String)> {
 }
 
 fn detect_date() -> Option<String> {
-    let output = Command::new("date").arg("+%F").output().ok()?;
+    let output = start::output(Command::new("date").arg("+%F")).ok()?;
     if !output.status.success() {
         return None;
     }

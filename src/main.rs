@@ -20,6 +20,7 @@ mod session;
 mod shell;
 mod signals;
 mod skills;
+mod start;
 mod subagent;
 mod tasks;
 mod thread;

@@ -170,7 +170,7 @@ impl Ssh {
         let script = "\"$0\" -D -P none -a \"$1\" >/dev/null 2>&1 & agent=$!; while read -r _; do :; done; kill $agent";
         let mut command = quiet("/bin/sh".as_ref());
         command.args(["-c", script]).arg(&self.agent).arg(&socket);
-        let mut child = command.stdin(Stdio::piped()).spawn()?;
+        let mut child = crate::start::spawn(command.stdin(Stdio::piped()))?;
         let own = Own {
             socket,
             keys,
@@ -187,7 +187,7 @@ impl Ssh {
         let mut add = quiet(&self.add);
         add.arg("-q").args(&self.plain);
         add.env(super::env::SSH_AGENT, &own.socket);
-        let mut adding = add.spawn()?;
+        let mut adding = crate::start::spawn(&mut add)?;
         // One that can't be added, because others may read the file, doesn't keep the rest out
         while adding.try_wait()?.is_none() {
             if started.elapsed() > Duration::from_secs(6) {

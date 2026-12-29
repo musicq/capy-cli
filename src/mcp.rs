@@ -568,10 +568,10 @@ impl Server {
                 if let Some(cwd) = cwd {
                     cmd.current_dir(cwd);
                 }
-                let (transport, stderr) = TokioChildProcess::builder(cmd)
-                    // The server's log would draw over the TUI
-                    .stderr(Stdio::piped())
-                    .spawn()
+                // The server's log would draw over the TUI
+                let server = TokioChildProcess::builder(cmd).stderr(Stdio::piped());
+                // rmcp makes the pipes and starts it in this one call
+                let (transport, stderr) = crate::start::alone(|| server.spawn())
                     .map_err(|e| format!("cannot start `{}`: {e}", program_name(command)))?;
                 *lock(&self.pid) = transport.id();
                 let last_line = Arc::new(Mutex::new(String::new()));

@@ -74,12 +74,10 @@ impl App {
             // spawn() needs to know its runtime
             let _inside = self.runtime.enter();
             // Through a shell, as git does it: the variable may have arguments (`code --wait`)
-            Command::new("sh")
-                .arg("-c")
-                .arg(format!("{editor} \"$1\""))
-                .arg("sh")
-                .arg(file)
-                .spawn()
+            let mut shell = Command::new("sh");
+            shell.arg("-c").arg(format!("{editor} \"$1\""));
+            shell.arg("sh").arg(file);
+            crate::start::alone(|| shell.spawn())
         };
         let mut child = started?;
         let ended = loop {

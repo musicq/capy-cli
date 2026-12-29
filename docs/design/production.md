@@ -361,6 +361,9 @@ did. Only between turns. No request is made.
 - After a picture a process stays large on macOS, whose allocator keeps the freed blocks: 77 MB resident after one
   screenshot instead of 8. capy asks it to give them back. 19 MB are left then, with the picture, which is part of the
   conversation. (Activity Monitor's number goes from 20 to 6 MB.)
+- One program starts at a time (`src/start.rs`). On macOS a pipe is made in one call and closed for other programs in the
+  next, so one that started in between held it, and whoever read to its end waited for that program. MCP servers too:
+  `rmcp` makes their pipes and starts them in one call.
 - Tests in `src/ui/history.rs` leave folders behind. So do those that end capy with SIGKILL: `/tmp/capy-t-…`, which a
   process removes when it ends, and sometimes the test's own home, in which a dying process still writes.
 

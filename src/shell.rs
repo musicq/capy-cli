@@ -190,28 +190,27 @@ impl Shell {
         let mut command = command.into();
         command.plan.prepare();
         let hooks = hooks::Watch::new(&command.plan);
-        // One at a time: macOS can't make a pipe that is close-on-exec from the start. Another command started in that
-        // moment would hold this one's pipe open for as long as it runs
+        // Until the command is in the list: stop_all has to find it, or keep it from starting
         let mut all = lock(&ALL);
-        let (reader, writer) = std::io::pipe().context("could not start bash")?;
-        let (statuses, text, to) = match Statuses::ask(&command.text) {
-            Some((statuses, text, to)) => (Some(statuses), Some(text), Some(to)),
-            None => (None, None, None),
-        };
-        let (mut bash, trouble) = command
-            .plan
-            .bash_into(text.as_ref().unwrap_or(&command.text), writer)
-            .context("could not start bash")?;
-        if let Some(to) = to {
-            pass_on(&mut bash, to);
-        }
-        bash.current_dir(dir).stdin(Stdio::null());
-        if !command.plan.is_session() {
-            bash.process_group(0);
-        }
-        let child = bash.spawn().context("could not start bash")?;
-        // The command still has our copies of the writing end
-        drop(bash);
+        let started = crate::start::alone(|| -> anyhow::Result<_> {
+            let (reader, writer) = std::io::pipe()?;
+            let (statuses, text, to) = match Statuses::ask(&command.text) {
+                Some((statuses, text, to)) => (Some(statuses), Some(text), Some(to)),
+                None => (None, None, None),
+            };
+            let text = text.as_ref().unwrap_or(&command.text);
+            let (mut bash, trouble) = command.plan.bash_into(text, writer)?;
+            if let Some(to) = to {
+                pass_on(&mut bash, to);
+            }
+            bash.current_dir(dir).stdin(Stdio::null());
+            if !command.plan.is_session() {
+                bash.process_group(0);
+            }
+            // Our copies of the writing end go with `bash`
+            Ok((bash.spawn()?, reader, statuses, trouble))
+        });
+        let (child, reader, statuses, trouble) = started.context("could not start bash")?;
         let shell = Arc::new(Self {
             child: Mutex::new(Some(child)),
             output: Mutex::new(Output::default()),
@@ -717,12 +716,13 @@ pub mod tests {
             let (shell, over) = start(command);
             let exit = over.await.unwrap();
             let output = shell.output().text(10_000);
-            let (reader, writer) = std::io::pipe().unwrap();
-            let mut bash = std::process::Command::new("bash");
-            bash.args(["-c", command]).stdin(Stdio::null());
-            bash.stdout(writer.try_clone().unwrap()).stderr(writer);
-            let mut child = bash.spawn().unwrap();
-            drop(bash);
+            let (mut child, reader) = crate::start::alone(|| {
+                let (reader, writer) = std::io::pipe().unwrap();
+                let mut bash = std::process::Command::new("bash");
+                bash.args(["-c", command]).stdin(Stdio::null());
+                bash.stdout(writer.try_clone().unwrap()).stderr(writer);
+                (bash.spawn().unwrap(), reader)
+            });
             let expected = std::io::read_to_string(reader).unwrap();
             let code = child.wait().unwrap().code();
             let code = code.map_or(Exit::Signal, Exit::Code);

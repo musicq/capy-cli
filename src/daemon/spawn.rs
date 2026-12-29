@@ -360,7 +360,7 @@ impl Child {
         if target.exit_when_done {
             command.arg("--exit-when-done");
         }
-        let mut child = command.spawn().map_err(failed)?;
+        let mut child = crate::start::spawn(&mut command).map_err(failed)?;
         let (ended, exit) = mpsc::channel();
         // Reaps the daemon when it exits before this client does, so it leaves no zombie. The daemon closes its
         // stdout when it is ready

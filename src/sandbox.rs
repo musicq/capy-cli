@@ -28,7 +28,6 @@ mod ssh;
 use std::ffi::OsString;
 use std::io::{self, PipeReader, PipeWriter};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -1235,8 +1234,8 @@ impl Plan {
         // One started in the sandbox couldn't read the keys
         if let Some(gpgconf) = &self.gpg {
             let mut launch = std::process::Command::new(gpgconf);
-            launch.args(["--launch", "gpg-agent"]).stdin(Stdio::null());
-            if let Err(e) = launch.output() {
+            launch.args(["--launch", "gpg-agent"]);
+            if let Err(e) = crate::start::output(&mut launch) {
                 tracing::warn!("couldn't start gpg-agent: {e}");
             }
         }

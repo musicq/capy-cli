@@ -892,12 +892,10 @@ fn proc_and_nameless_sockets_lead_nowhere() {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixListener};
     in_each(|world, sandbox| {
-        let mut other = Command::new("sleep")
-            .arg("60")
-            .env("PLANTED", SECRET)
-            .current_dir(&world.home)
-            .spawn()
-            .unwrap();
+        let mut other = Command::new("sleep");
+        other.arg("60").env("PLANTED", SECRET);
+        other.current_dir(&world.home);
+        let mut other = crate::start::spawn(&mut other).unwrap();
         let name = format!("capy-test-{}", other.id());
         let address = SocketAddr::from_abstract_name(&name).unwrap();
         let listener = UnixListener::bind_addr(&address).unwrap();
@@ -1137,7 +1135,8 @@ mod ssh_keys {
             let socket = dir.join("a");
             let mut start = quiet("ssh-agent");
             start.arg("-D").arg("-a").arg(&socket);
-            let child = start.stdout(std::process::Stdio::null()).spawn().unwrap();
+            let start = start.stdout(std::process::Stdio::null());
+            let child = crate::start::spawn(start).unwrap();
             let started = std::time::Instant::now();
             while std::os::unix::net::UnixStream::connect(&socket).is_err() {
                 assert!(started.elapsed().as_secs() < 20);

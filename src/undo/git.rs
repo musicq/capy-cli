@@ -135,7 +135,7 @@ fn closed_in(at: &Path, write: Option<&Path>) -> Command {
     static WAY: LazyLock<Option<Way>> = LazyLock::new(|| {
         let way = linux::find().ok()?;
         let mut ask = held(way, Path::new("/"), None);
-        let answer = ask.arg("version").stdin(Stdio::null()).output();
+        let answer = crate::start::output(ask.arg("version"));
         let works = answer.is_ok_and(|answer| answer.status.success());
         if !works {
             tracing::info!("git for /undo runs without a sandbox: {way:?} doesn't start it");
@@ -195,7 +195,7 @@ fn program() -> Option<&'static Path> {
         }
         let ask = |program: &str, args: &[&str]| {
             let mut ask = Command::new(program);
-            let answer = ask.args(args).stdin(Stdio::null()).output().ok()?;
+            let answer = crate::start::output(ask.args(args)).ok()?;
             answer.status.success().then_some(answer.stdout)
         };
         ask("/usr/bin/xcode-select", &["-p"])?;
@@ -374,7 +374,7 @@ fn spawn(git: &mut Command) -> Result<Child, Problem> {
     git.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    git.spawn().map_err(|e| match e.kind() {
+    crate::start::spawn(git).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => Problem::NotInstalled,
         _ => Problem::Failed(e.to_string()),
     })

@@ -235,7 +235,7 @@ fn system_temps() -> &'static [PathBuf] {
             .collect();
         if cfg!(target_os = "macos") {
             for name in ["DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"] {
-                let output = Command::new("/usr/bin/getconf").arg(name).output();
+                let output = crate::start::output(Command::new("/usr/bin/getconf").arg(name));
                 let dir = output.ok().filter(|output| output.status.success());
                 let dir = dir.map(|output| String::from_utf8_lossy(&output.stdout).trim().into());
                 temps.extend(dir.and_then(|dir: PathBuf| dir.canonicalize().ok()));

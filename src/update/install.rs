@@ -366,7 +366,7 @@ pub fn probe(exe: &Path, version: &Version) -> anyhow::Result<()> {
         .env("CAPY_NO_UPDATE", "1");
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut child = loop {
-        match command.spawn() {
+        match crate::start::spawn(&mut command) {
             // Linux: a command that capy starts just now has the file open for writing too, until it is another program
             Err(e)
                 if e.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
