@@ -153,9 +153,15 @@ fn look(file: BufReader<File>, path: &Path, kind: &str, model: &Model) -> anyhow
     } = sent;
     let mut text = format!("{}: {kind}, {width}×{height}", path.display());
     // Whoever measures in the picture has to know
-    if (sent_width, sent_height) != (width, height) {
-        let turned = if is_turned { "turned upright and " } else { "" };
-        text += &format!(", {turned}made smaller to {sent_width}×{sent_height}");
+    let is_smaller = sent_width.max(sent_height) < width.max(height);
+    let what = match (is_turned, is_smaller) {
+        (false, false) => None,
+        (false, true) => Some("made smaller"),
+        (true, false) => Some("turned upright"),
+        (true, true) => Some("turned upright and made smaller"),
+    };
+    if let Some(what) = what {
+        text += &format!(", {what} to {sent_width}×{sent_height}");
     }
     Ok(Read {
         text,
@@ -367,7 +373,7 @@ impl Line {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attachment::tests::{png_bytes, png_that_says};
+    use crate::attachment::tests::{photo, png_bytes, png_that_says};
 
     async fn run(args: &Value) -> anyhow::Result<Read> {
         run_as(args, true).await
@@ -398,6 +404,12 @@ mod tests {
         assert_eq!(text, "wide: PNG, 3136×4, made smaller to 1568×2");
         assert_eq!(picture_size(&text), Some("3136×4"));
         assert!(picture.is_some());
+        let (text, picture) = read("phone.jpg", &photo(200, 100, 6)).await.unwrap();
+        assert_eq!(text, "phone.jpg: JPEG, 200×100, turned upright to 100×200");
+        assert!(picture.is_some());
+        let (text, _) = read("large.jpg", &photo(2000, 1000, 6)).await.unwrap();
+        let what = "turned upright and made smaller to 784×1568";
+        assert_eq!(text, format!("large.jpg: JPEG, 2000×1000, {what}"));
         let (text, picture) = read("page.png", b"1\n2\n<html>\n").await.unwrap();
         assert_eq!((text.as_str(), picture), ("3\t<html>\n", None));
         // One that can't be sent is an error, not a request that every provider refuses from then on

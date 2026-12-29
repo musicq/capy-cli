@@ -355,8 +355,9 @@ did. Only between turns. No request is made.
   lines that are replaced decide. A `\r` that the model writes is taken as it is: that is how it can change line ends.
 - `write_file` over a file whose lines all end with CRLF writes CRLF too, unless the new text has a `\r` of its own.
 - `529 <unknown status code>` loses the second part, also where the web tools and the updater name a status.
-- A photo that is made smaller is turned upright, as its EXIF data says: the new file has none. The text of `read_file`
-  then says `turned upright and made smaller to 1176×1568`. A small one goes as it is.
+- A photo is turned upright, as its EXIF data says: a service may not look at that, and a photo that is made smaller has
+  none any more. The text of `read_file` then says `turned upright to 1176×1568`, or `turned upright and made smaller to
+  …`. A small one is encoded again for that, at a quality that shows no difference. One without the mark keeps its bytes.
 - After a picture a process stays large on macOS, whose allocator keeps the freed blocks: 77 MB resident after one
   screenshot instead of 8. capy asks it to give them back. 19 MB are left then, with the picture, which is part of the
   conversation. (Activity Monitor's number goes from 20 to 6 MB.)

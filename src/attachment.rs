@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
@@ -23,6 +24,11 @@ pub const MAX_FILE: u64 = 50 * 1024 * 1024;
 /// A picture of more pixels isn't decoded: a small file can hold 50,000 × 50,000 of one colour, which take 10 GB in
 /// memory. Photos of 48 megapixels are fine
 const MAX_PIXELS: u64 = 50_000_000;
+
+/// Of a JPEG, up to 100
+const QUALITY: u8 = 75;
+/// For a photo that is only turned: nobody sees that it was encoded twice
+const TURNED_QUALITY: u8 = 95;
 
 /// An image attached to a user message
 #[derive(Debug, Clone)]
@@ -72,7 +78,7 @@ pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<Attachm
     let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
         .context("the clipboard image data is invalid")?;
     let image = DynamicImage::ImageRgba8(image);
-    let attachment = encode(image, Orientation::NoTransforms, true);
+    let attachment = encode(image, Orientation::NoTransforms, true, QUALITY);
     give_back_memory();
     attachment
 }
@@ -142,8 +148,11 @@ pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<(Attachment, bool)> {
     // A phone saves what its sensor sees and says in the EXIF data how to turn it. Data that is broken says nothing
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let image = DynamicImage::from_decoder(decoder).context(cannot_decode)?;
-    // Send it as is when size and dimensions are fine: re-encoding a JPEG photo makes it bigger and takes time
-    if width.max(height) <= MAX_SIDE && bytes.len() <= MAX_BYTES {
+    // Send it as is when size and dimensions are fine: re-encoding a JPEG photo makes it bigger and takes time. Not one
+    // that lies on its side: a model may not get the EXIF data
+    let fits = width.max(height) <= MAX_SIDE && bytes.len() <= MAX_BYTES;
+    let is_upright = orientation == Orientation::NoTransforms;
+    if fits && is_upright {
         let attachment = Attachment {
             mime,
             data: STANDARD.encode(bytes),
@@ -152,8 +161,9 @@ pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<(Attachment, bool)> {
         };
         return Ok((attachment, false));
     }
-    let attachment = encode(image, orientation, mime == "image/png")?;
-    Ok((attachment, orientation != Orientation::NoTransforms))
+    let quality = if fits { TURNED_QUALITY } else { QUALITY };
+    let attachment = encode(image, orientation, mime == "image/png", quality)?;
+    Ok((attachment, !is_upright))
 }
 
 /// Shrink (if needed), turn it upright, then encode as base64: the new file has no EXIF data that would say how it is
@@ -162,26 +172,36 @@ fn encode(
     image: DynamicImage,
     orientation: Orientation,
     prefer_png: bool,
+    quality: u8,
 ) -> anyhow::Result<Attachment> {
     let mut image = shrink(image);
     image.apply_orientation(orientation);
-    let (width, height) = (image.width(), image.height());
-    let (mime, bytes) = if prefer_png {
-        let png = to_bytes(&image, ImageFormat::Png)?;
-        if png.len() <= MAX_BYTES {
-            ("image/png", png)
-        } else {
-            ("image/jpeg", to_bytes(&image, ImageFormat::Jpeg)?)
+    let mut mime = "image/png";
+    let mut bytes = Vec::new();
+    if prefer_png {
+        bytes = to_bytes(&image, ImageFormat::Png)?;
+    }
+    if !prefer_png || bytes.len() > MAX_BYTES {
+        mime = "image/jpeg";
+        bytes = to_jpeg(&image, quality)?;
+        if bytes.len() > MAX_BYTES && quality > QUALITY {
+            bytes = to_jpeg(&image, QUALITY)?;
         }
-    } else {
-        ("image/jpeg", to_bytes(&image, ImageFormat::Jpeg)?)
-    };
+    }
     Ok(Attachment {
         mime,
         data: STANDARD.encode(&bytes),
-        width,
-        height,
+        width: image.width(),
+        height: image.height(),
     })
+}
+
+fn to_jpeg(image: &DynamicImage, quality: u8) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    image
+        .write_with_encoder(JpegEncoder::new_with_quality(&mut bytes, quality))
+        .context("could not encode the image")?;
+    Ok(bytes)
 }
 
 /// Shrink proportionally when the longest side exceeds MAX_SIDE
@@ -285,7 +305,7 @@ pub(crate) mod tests {
     }
 
     /// A JPEG whose left half is red and whose right half is blue, with this mark for how to turn it
-    fn photo(width: u32, height: u32, mark: u8) -> Vec<u8> {
+    pub(crate) fn photo(width: u32, height: u32, mark: u8) -> Vec<u8> {
         let colour = |x| match x < width / 2 {
             true => image::Rgb([255, 0, 0]),
             false => image::Rgb([0, 0, 255]),
@@ -327,14 +347,36 @@ pub(crate) mod tests {
             assert!(is_red(at(red)), "{mark}: {:?}", at(red));
             assert!(is_blue(at((4 - red.0, 4 - red.1))), "{mark}");
         }
-        // One that is small enough goes as it is, with its mark
+    }
+
+    #[test]
+    fn a_small_photo_that_lies_on_its_side_is_turned_upright() {
         let small = photo(200, 100, 6);
         let (attachment, turned) = from_bytes(&small).unwrap();
-        assert_eq!(STANDARD.decode(&attachment.data).unwrap(), small);
         assert_eq!(
-            (attachment.width, attachment.height, turned),
-            (200, 100, false)
+            (attachment.mime, attachment.width, attachment.height, turned),
+            ("image/jpeg", 100, 200, true)
         );
+        let sent = STANDARD.decode(&attachment.data).unwrap();
+        let shown = image::load_from_memory(&sent).unwrap();
+        let mut wanted = image::load_from_memory(&small).unwrap();
+        wanted.apply_orientation(Orientation::Rotate90);
+        // The same picture for the eye: no pixel is more than a shade off
+        let pixels = shown.to_rgb8().into_raw().into_iter();
+        let furthest = pixels
+            .zip(wanted.to_rgb8().into_raw())
+            .map(|(a, b)| a.abs_diff(b))
+            .max();
+        assert!(furthest < Some(10), "{furthest:?}");
+
+        // One that is upright, or whose mark means nothing, keeps its bytes
+        for mark in [1, 9] {
+            let small = photo(200, 100, mark);
+            let (attachment, turned) = from_bytes(&small).unwrap();
+            assert_eq!(STANDARD.decode(&attachment.data).unwrap(), small, "{mark}");
+            let size = (attachment.width, attachment.height);
+            assert_eq!((size, turned), ((200, 100), false));
+        }
     }
 
     #[test]
