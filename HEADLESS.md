@@ -136,7 +136,7 @@ The exit code doesn't change: a run that got by without it has succeeded.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Model, API or runtime error, including a missing API key, `--max-turns` being reached, a reply that was cut off because the context window is full, and a conversation that is too long even after it was compacted |
+| 1 | Model, API or runtime error, including a missing API key (found before the run makes a thread or adds to one), `--max-turns` being reached, a reply that was cut off because the context window is full, and a conversation that is too long even after it was compacted |
 | 2 | Usage error: bad flags, unknown model or effort, empty prompt, `-C` not a directory |
 | 130 | Interrupted with Ctrl+C (SIGINT). The running turn is cancelled and a running bash command is killed, as with Esc in the TUI. |
 | 143 | The same after SIGTERM: `kill`, `timeout`, a CI job that takes too long |

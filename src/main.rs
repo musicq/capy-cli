@@ -122,11 +122,13 @@ fn print(cli: &Cli) -> Exit {
     };
     let startup = (registry.startup(), registry.startup_effort());
     // A new thread's flags can be checked before anything is started
-    if id.is_none()
-        && let Err(e) = choose(startup)
-    {
-        return usage(e);
-    }
+    let new = match id {
+        Some(_) => None,
+        None => match choose(startup) {
+            Ok((model, effort)) => Some(headless_options(cli, model, effort)),
+            Err(e) => return usage(e),
+        },
+    };
     let stdin = io::stdin();
     // Until its end is read, a signal just ends the process
     let hint = (!stdin.is_terminal() && cli::adds_stdin(cli.prompt.as_deref())).then(waiting_hint);
@@ -139,6 +141,11 @@ fn print(cli: &Cli) -> Exit {
         Err(e) => return usage(e),
     };
     drop(hint);
+    if let Some(new) = &new
+        && let Some(exit) = headless::check_key(new, None, cli.detach)
+    {
+        return exit;
+    }
 
     let start = cli.detach || (daemons && daemon::wanted_for_print());
     if start && store.is_none() {
@@ -200,6 +207,11 @@ fn print(cli: &Cli) -> Exit {
         Err(e) => return usage(e),
     };
     let options = headless_options(cli, model, effort);
+    if let Some(resume) = &resume
+        && let Some(exit) = headless::check_key(&options, Some(resume.id()), false)
+    {
+        return exit;
+    }
     let thread = headless::Thread {
         store,
         resume,

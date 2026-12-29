@@ -97,7 +97,9 @@ file's mode; that a second signal doesn't hang.
   signal just ends the process: nothing has started yet.
 - With a prompt given and a stdin that is still open after 2 seconds, stderr says once:
   `capy: waiting for stdin to end; without input for the prompt use < /dev/null`.
-- A missing key is found before the thread is made. Still exit 1, as documented.
+- A missing key is found before the thread is made, or before one that is continued gets the message. Still exit 1 with
+  the result object, as documented, and with `--detach` too. In another process's thread, that process says whether it
+  has the key. For Claude the `ant` login may work without one, so there the request finds out.
 
 ## 5. A mistake in the config
 

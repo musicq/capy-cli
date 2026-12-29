@@ -83,19 +83,23 @@ impl Model {
         }
         key(self).map(|key| key.source)
     }
+
+    /// What to say when there is none. Names the sources we tried so the user knows what to fix
+    pub fn no_key(&self) -> String {
+        let names = self.env_names().collect::<Vec<_>>().join(", ");
+        format!(
+            "no API key for {}: checked config file and {names}",
+            self.provider
+        )
+    }
 }
 
-/// Get the key for a request. If none is set, name the sources we tried so the user
-/// knows what to fix. The Anthropic adapter can still try the signed-in account.
+/// Get the key for a request. The Anthropic adapter can still try the signed-in account without one.
 pub fn api_key(model: &Model) -> anyhow::Result<String> {
-    if let Some(key) = key(model) {
-        return Ok(key.value);
+    match key(model) {
+        Some(key) => Ok(key.value),
+        None => bail!(model.no_key()),
     }
-    let names = model.env_names().collect::<Vec<_>>().join(", ");
-    bail!(
-        "no API key for {}: checked config file and {names}",
-        model.provider
-    )
 }
 
 /// A refusal capy can do something about, besides waiting ([`Trouble`]). Everything else stays a text for the user

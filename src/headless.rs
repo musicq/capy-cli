@@ -41,7 +41,7 @@ use crate::proto::Hello;
 use crate::sandbox::{Group, Info, Opening, State, Until, tilde};
 use crate::session::Refused;
 use crate::session::{
-    self, ApprovalPolicy, Command, Level, Outcome, Response, Resume, Show, TurnSend,
+    self, ApprovalPolicy, Command, KeyStatus, Level, Outcome, Response, Resume, Show, TurnSend,
 };
 use crate::signals;
 use crate::thread::{ThreadId, ThreadStore};
@@ -678,6 +678,22 @@ fn before_the_session(
     end(run)
 }
 
+/// Refuse a run that has no key before it makes a thread or adds to one. `resumed`: the thread it would continue
+pub fn check_key(options: &Options, resumed: Option<ThreadId>, detach: bool) -> Option<Exit> {
+    if session::key_status(options.model) != KeyStatus::Missing {
+        return None;
+    }
+    let problem = options.model.no_key();
+    if detach {
+        // Its output is the thread's id, or nothing
+        say(problem);
+        return Some(Exit::Failed);
+    }
+    Some(before_the_session(options, resumed, |run| {
+        run.failed(problem)
+    }))
+}
+
 /// Run one task with a real session, stdout, stderr and signals. [`signals::watch`] comes before
 pub fn run(options: Options, thread: Thread, prompt: String, warning: Option<&str>) -> Exit {
     if let Some(warning) = warning {
@@ -870,9 +886,19 @@ fn task(options: &Options, prompt: &str) -> TurnSend {
     }
 }
 
-/// Before the first request: the daemon's MCP servers have connected or failed, and the thread is on this run's model
+/// Before the first request: that process has a key for the model, its MCP servers have connected or failed, and the
+/// thread is on this run's model
 async fn get_ready(client: &Client, options: &Options) -> Result<(), String> {
     let request = async |command| client.request(command).await.map_err(|e| e.message);
+    // Its environment counts, not this one's
+    if let Response::Models { models } = request(Command::ModelsList).await?
+        && let Some(row) = models.iter().find(|row| {
+            row.model.provider == options.model.provider && row.model.id == options.model.id
+        })
+        && row.key == KeyStatus::Missing
+    {
+        return Err(options.model.no_key());
+    }
     loop {
         let Response::Status(status) = request(Command::DaemonStatus).await? else {
             break;

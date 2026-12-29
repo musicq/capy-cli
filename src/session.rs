@@ -3165,7 +3165,7 @@ fn shown_text(text: &str, images: &[ImageIn]) -> String {
 
 /// Whether a model has a key. key_source looks at the config and env vars only; whether ant login works isn't
 /// known until a request tries it
-fn key_status(model: &Model) -> KeyStatus {
+pub fn key_status(model: &Model) -> KeyStatus {
     match model.key_source() {
         Some(_) => KeyStatus::Found,
         None if model.can_use_ant() => KeyStatus::AntLogin,

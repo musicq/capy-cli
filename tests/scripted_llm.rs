@@ -8,7 +8,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct Sandbox {
     _dir: tempfile::TempDir,
@@ -741,4 +741,53 @@ fn a_stdin_that_stays_open_is_told_and_then_read() {
     err.read_line(&mut line).unwrap();
     kill_process(pid(child.id()), Signal::TERM).unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(15));
+}
+
+#[test]
+fn a_missing_key_is_found_before_there_is_a_thread() {
+    let sandbox = Sandbox::new(r#"{"events":[{"text":"One."}]}"#);
+    let error = "no API key for deepseek: checked config file and DEEPSEEK_API_KEY";
+    let without_key = |args: &[&str]| {
+        let mut capy = sandbox.capy(&["go", "-m", "deepseek/deepseek-flash"]);
+        // Not where `ant` could be
+        let output = capy.args(args).env("PATH", "/usr/bin:/bin").output();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stderr(&output).trim(), format!("capy: {error}"), "{args:?}");
+        stdout(&output)
+    };
+    assert_eq!(without_key(&[]), "");
+    assert_eq!(without_key(&["--detach"]), "");
+    for format in ["json", "stream-json"] {
+        let out = without_key(&["--output-format", format]);
+        let result: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(result["error"], error);
+        assert!(result.get("thread_id").is_none(), "{result}");
+    }
+    assert!(sandbox.threads().is_empty());
+
+    // A thread that is there stays as it is
+    let (_, result) = sandbox.run_json("one");
+    let id = result["thread_id"].as_str().unwrap();
+    let journal = sandbox.threads()[0].join("journal.jsonl");
+    let before = std::fs::read_to_string(&journal).unwrap();
+    let out = without_key(&["--resume", id, "--output-format", "json"]);
+    let result: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (&result["error"], &result["thread_id"]),
+        (&json!(error), &json!(id))
+    );
+    assert_eq!(without_key(&["--resume", id, "--detach"]), "");
+    assert_eq!(std::fs::read_to_string(&journal).unwrap(), before);
+
+    // For Claude there may be a login. Only a request can tell
+    let mut capy = sandbox.capy(&["go", "-m", "anthropic/claude-haiku-5-5"]);
+    let output = capy.env("PATH", "/usr/bin:/bin").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("ant auth login"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(sandbox.threads().len(), 2);
 }
