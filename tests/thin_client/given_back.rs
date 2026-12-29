@@ -9,10 +9,13 @@ use rustix::termios::{LocalModes, tcgetattr};
 
 use super::*;
 
-/// Runs a command as an interactive shell does: in a process group of its own that has the terminal
+/// Runs a command as an interactive shell does: in a process group of its own that has the terminal. Each line that the
+/// test types afterwards brings it back from being suspended. No loop: bash leaves one when a command is suspended
 const SHELL: &str = r#"set -m
 sh -c 'echo $$ > "$PID_FILE"; exec "$@"' sh "$@"
 echo "[ended with $?]"
+read line; fg > /dev/null; echo "[ended with $?]"
+read line; fg > /dev/null; echo "[ended with $?]"
 read line"#;
 
 /// Turned on while the TUI runs: the alternate screen, the mouse, paste
@@ -79,7 +82,8 @@ impl Shell {
 /// A shell script that gets the command as its arguments, and the same environment and directory
 fn in_script(script: &str, capy: &Command) -> Command {
     let mut shell = Command::new("sh");
-    shell.args(["-c", script, "sh"]);
+    // Interactive, or bash doesn't notice that a command was suspended
+    shell.args(["-i", "-c", script, "sh"]);
     shell.arg(capy.get_program()).args(capy.get_args());
     shell
         .env_clear()
@@ -407,4 +411,84 @@ fn a_panic_beside_the_loop_leaves_the_screen_alone() {
     shell.tui.shows("Hi.");
     shell.tui.press("\x03");
     shell.ends_with(0);
+}
+
+#[test]
+fn ctrl_z_suspends_and_fg_draws_everything_again() {
+    let sandbox = Sandbox::new(&[]);
+    sandbox.script(&[
+        json!({"events": [{"text": "Half of it"}, {"wait_for_file": sandbox.path("go")}, {"text": " and the rest."}]}),
+    ]);
+    let mut shell = Shell::open(&sandbox.capy(&[]));
+    shell.tui.send("take your time");
+    shell.tui.shows("Half of it");
+    let id = sandbox.thread();
+    shell.tui.press("a draft");
+    shell.tui.shows("a draft");
+    let height = |shell: &Shell| shell.tui.text().trim_end().lines().count();
+    assert_eq!(height(&shell), usize::from(ROWS));
+    shell.tui.press("\x1a");
+    shell.ends_with(128 + Signal::TSTP.as_raw());
+
+    // Meanwhile the thread goes on, and the window gets smaller
+    sandbox.open("go");
+    sandbox.logged("turn 1 ended", 1);
+    let size = Winsize {
+        ws_row: ROWS - 5,
+        ws_col: COLUMNS,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    tcsetwinsize(shell.tui.terminal.as_ref().unwrap(), size).unwrap();
+    shell.tui.press("\n");
+    shell.tui.shows("Half of it and the rest.");
+    shell.tui.shows("a draft");
+    shell.assert_taken();
+    assert_eq!(height(&shell), usize::from(ROWS - 5));
+
+    // Again, and what is typed for the shell doesn't get lost in capy
+    shell.tui.press("\x1a");
+    wait_for("the second time", || {
+        (shell.output().matches("[ended with 1").count() == 2).then_some(())
+    });
+    assert!(modes(&shell.output()).is_empty());
+    shell.tui.press("\n");
+    wait_for("the third screen", || {
+        (modes(&shell.output()) == MODES).then_some(())
+    });
+    shell.tui.shows("a draft");
+    shell.tui.press("\x03");
+    let text = shell.ends_with(0);
+    assert!(text.contains(&sandbox.to_continue(&id)), "{text}");
+}
+
+/// The shell's `kill` wakes a suspended process with a second signal. It has no terminal then, and must not want one
+#[test]
+fn a_suspended_capy_can_be_ended() {
+    let sandbox = Sandbox::new(&[]);
+    let mut shell = Shell::open(&sandbox.capy(&[]));
+    let pid = number(&shell.pid_file);
+    shell.tui.press("\x1a");
+    shell.ends_with(128 + Signal::TSTP.as_raw());
+    shell.kill(Signal::TERM);
+    shell.kill(Signal::CONT);
+    wait_for("the end", || is_gone(pid).then_some(()));
+    assert_eq!(shell.output().matches("\x1b[?1049h").count(), 1);
+}
+
+/// As when a terminal runs capy itself. Nothing could bring it back
+#[test]
+fn ctrl_z_without_a_shell_comes_back_by_itself() {
+    let sandbox = Sandbox::new(&[]);
+    let mut tui = sandbox.tui(&[]);
+    tui.press("a draft");
+    tui.shows("a draft");
+    tui.press("\x1a");
+    wait_for("the second screen", || {
+        let output = tui.output.lock().unwrap();
+        let output = String::from_utf8_lossy(&output);
+        (output.matches("\x1b[?1049h").count() == 2).then_some(())
+    });
+    tui.shows("a draft");
+    assert_eq!(tui.quit(), "");
 }

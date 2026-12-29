@@ -22,8 +22,11 @@ use ratatui::crossterm::terminal::{
     enable_raw_mode, supports_keyboard_enhancement,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Signal, kill_current_process_group};
+use tokio::signal::unix::{SignalKind, signal};
 
 use super::pointer::Pointer;
+use super::signals;
 
 /// What ratatui draws on
 pub type Terminal = ratatui::Terminal<CrosstermBackend<Out>>;
@@ -37,8 +40,11 @@ const SCREEN: u8 = 2;
 /// The keyboard flags. Taking away what wasn't added would take the flags of the program that started capy
 const KEYBOARD: u8 = 4;
 
-/// How long giving back may wait for a terminal that takes nothing more (Ctrl+S, a connection that hangs)
+/// How long to wait for a terminal that takes nothing more (Ctrl+S, a connection that hangs) when it is given back,
+/// and for being suspended
 const PATIENCE: Duration = Duration::from_millis(500);
+/// Two signals that were sent together are both seen after this time
+const TOGETHER: Duration = Duration::from_millis(200);
 
 /// Take over the terminal. Also after an error, [`give_back`] has to follow
 pub fn take() -> io::Result<Terminal> {
@@ -71,6 +77,35 @@ pub fn give_back() {
     // In the background these settings are the shell's, which has its own by now, and changing them would suspend us
     if taken & RAW != 0 && in_foreground() {
         let _ = disable_raw_mode();
+    }
+}
+
+/// Suspend this process until its shell continues it. The terminal has to be given back before
+pub fn suspend(runtime: &tokio::runtime::Runtime) {
+    // Listen first, or the signal could come before anybody waits for it
+    let inside = runtime.enter();
+    let Ok(mut continued) = signal(SignalKind::from_raw(Signal::CONT.as_raw())) else {
+        return;
+    };
+    drop(inside);
+    // The whole group, as the terminal does it: a script that started capy has to stop too
+    let _ = kill_current_process_group(Signal::TSTP);
+    // It may take effect a moment later, and until then the terminal must stay as the shell needs it. The kernel
+    // ignores the signal when there is no shell that could continue us. Then this ends by itself
+    let _ = runtime.block_on(async { tokio::time::timeout(PATIENCE, continued.recv()).await });
+}
+
+/// Taking the terminal is only for the foreground. Suspend this process until it is there (`capy &`, or `bg` after
+/// Ctrl+Z), or a signal wants it to end
+pub fn wait_for_foreground(runtime: &tokio::runtime::Runtime) {
+    while !in_foreground() {
+        // The shell's `kill` sends SIGTERM and SIGCONT together, and the thread for signals may be the slower one.
+        // Suspended again, this would never see it
+        let signal = async { tokio::time::timeout(TOGETHER, signals::wait()).await };
+        if runtime.block_on(signal).is_ok() {
+            return;
+        }
+        suspend(runtime);
     }
 }
 

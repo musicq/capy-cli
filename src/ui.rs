@@ -256,7 +256,14 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
     }
     let result = loop {
         let result = in_terminal(&mut app);
-        if result.is_err() || signals::came() || !app.is_restarting() {
+        if result.is_err() || signals::came() {
+            break result;
+        }
+        if std::mem::take(&mut app.suspend) {
+            screen::suspend(&app.runtime);
+            continue;
+        }
+        if !app.is_restarting() {
             break result;
         }
         // Comes back only if the new version couldn't be started: carry on with this one
@@ -292,9 +299,12 @@ pub fn run(launch: Launch, restore: Option<PathBuf>) -> io::Result<ExitCode> {
 
 /// Take over the terminal, run the App until it exits, and give the terminal back
 fn in_terminal(app: &mut App) -> io::Result<()> {
+    screen::wait_for_foreground(&app.runtime);
     if signals::came() {
         return Ok(());
     }
+    // Giving it back resets it
+    app.pointer = Pointer::default();
     let result = screen::take().and_then(|mut terminal| app.run(&mut terminal));
     screen::give_back();
     result
@@ -468,6 +478,8 @@ struct App {
     /// The notification in the top right corner ("Copied")
     toast: Toast,
     exit: bool,
+    /// Ctrl+Z: leave the terminal until the shell continues this process
+    suspend: bool,
 
     /// The session owns the conversation: the history sent to the model, the prompt snapshot, the skills, the
     /// model and its efforts, usage, the agent. The App only sends it commands and draws its events
@@ -836,6 +848,7 @@ impl App {
             clipboard: Clipboard::default(),
             toast: Toast::default(),
             exit: false,
+            suspend: false,
             client,
             host,
             link: LinkState::Up,
@@ -1068,7 +1081,7 @@ impl App {
         let test_panic = crash::wanted_by_test();
         // The splash's clock starts now, right before the first draw
         self.splash.start();
-        while !self.exit {
+        while !self.exit && !self.suspend {
             // Auto-scroll while drag-selecting at the edge runs on time: check every round whether it's due.
             // It's here rather than only when a timeout passed, because with the mouse moving events keep coming and the timeout never happens
             self.messages.on_tick();
@@ -1211,6 +1224,8 @@ impl App {
         match key.code {
             // In raw mode the terminal doesn't turn Ctrl+C into an interrupt signal; it's an ordinary key: c + CONTROL
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit(),
+            // The same for Ctrl+Z, whatever is open
+            KeyCode::Char('z') if key.modifiers == KeyModifiers::CONTROL => self.suspend = true,
             _ if self.quitting.is_some() => {
                 if let Some(question) = &mut self.quitting {
                     let action = question.handle_key(key);
@@ -4125,6 +4140,16 @@ mod tests {
 
     fn ctrl(app: &mut App, c: char) {
         app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn ctrl_z_suspends_whatever_is_open() {
+        let mut app = App::new().unwrap();
+        app.input.paste("a draft");
+        app.quitting = Some(Picker::quit("a task runs".into(), "stop it".into()));
+        ctrl(&mut app, 'z');
+        assert!(app.suspend && !app.exit && app.quitting.is_some());
+        assert_eq!(app.input.draft().text, "a draft");
     }
 
     /// The palette's rows on an 80×24 screen, "agent  model" each. Empty while it's closed

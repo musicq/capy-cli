@@ -14,7 +14,7 @@ minutes, and what lets them believe what capy says.
 | `kill` the TUI, or close its window (SIGTERM, SIGHUP) | It dies at once and leaves the shell unusable: no echo, the mouse prints garbage, the alternate screen stays | 1 |
 | A panic in the TUI | The mouse, paste and keyboard modes stay on. Nothing is written down | 1 |
 | `capy < file`, `capy \| cat`, a cron job | A Rust panic with a source path, exit 101 | 1 |
-| Ctrl+Z | Nothing | 1 |
+| Ctrl+Z | Undoes in the input box | 1 |
 | `kill` a `capy -p` that runs a command (CI does this at a timeout) | The command goes on without capy, and there is no result object | 2 |
 | `capy -p "…"` with a stdin that nobody closes | Waits for ever and says nothing | 2 |
 | `capy -p` without a key | Fails, and leaves a thread behind | 2 |
@@ -71,7 +71,7 @@ works twice, and runs on every way out.
 | A second signal, or 6 seconds after the first | Ends at once: the terminal, then the commands, then exit. Not a second SIGHUP: a window that is closed sends it twice, once the kernel and once the shell |
 | Panic in the main thread | The terminal first, then the message below. Exit 101, also when cleaning up panics again or takes over 5 seconds |
 | Panic in another thread or task | The screen stays as it is. The report is written, and a toast names it |
-| Ctrl+Z | The terminal is given back and capy suspends itself. `fg` draws everything again |
+| Ctrl+Z | The terminal is given back and capy suspends itself. `fg` draws everything again. Undo in the input box moves to Ctrl+_, where shells have it |
 
 ```
 capy crashed. This is a mistake in capy. Your thread is saved.

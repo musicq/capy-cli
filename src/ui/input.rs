@@ -421,8 +421,11 @@ impl InputBox {
                 self.textarea.delete_line_by_head();
                 None
             }
-            // Undo moves to Ctrl+Z (in raw mode Ctrl+Z doesn't suspend the program; it arrives as a normal key)
-            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            // Undo moves to Ctrl+_, as in shells: Ctrl+Z suspends capy. Most terminals send the same byte for it as for
+            // Ctrl+7, and crossterm takes it for that. The others name the key, which has the _ on it or not
+            KeyCode::Char('7' | '_' | '-' | '/')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
                 self.textarea.undo();
                 None
             }
@@ -1113,5 +1116,17 @@ mod tests {
         // Sent: no longer browsing, Up from the empty box starts over
         arrow(&mut input, &history, true);
         assert_eq!(text(&input), "look");
+    }
+
+    #[test]
+    fn ctrl_underscore_undoes_however_the_terminal_names_it() {
+        for name in ['7', '_', '-', '/'] {
+            let mut input = InputBox::default();
+            input.paste("some words");
+            input.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+            assert_eq!(text(&input), "some ");
+            input.handle_key(KeyEvent::new(KeyCode::Char(name), KeyModifiers::CONTROL));
+            assert_eq!(text(&input), "some words");
+        }
     }
 }

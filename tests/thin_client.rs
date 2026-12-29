@@ -248,12 +248,12 @@ struct Tui {
 
 /// Start the command in a new pseudo-terminal. Our end of it, and the command's
 fn in_terminal(mut command: Command) -> (Process, File, File) {
-    // Not openpt(): capy would inherit this end, and closing it here wouldn't close the terminal
-    let ours = File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/ptmx")
-        .unwrap();
+    // Not openpt(): capy would inherit this end, and closing it here wouldn't close the terminal. macOS refuses with an
+    // error of its own (-6) when two are opened at the same moment
+    let ours = wait_for("a terminal", || {
+        let mut options = File::options();
+        options.read(true).write(true).open("/dev/ptmx").ok()
+    });
     grantpt(&ours).unwrap();
     unlockpt(&ours).unwrap();
     let path = PathBuf::from(ptsname(&ours, Vec::new()).unwrap().into_string().unwrap());
