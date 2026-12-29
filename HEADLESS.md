@@ -3,7 +3,8 @@
 `capy -p "task"` runs one task to completion without the TUI and prints the
 result, so scripts and other agents can drive Capy. It uses the same system
 prompt, tools and models as the TUI. It does not write input history or the
-config file, and it never puts the terminal into raw mode.
+config file, and it never puts the terminal into raw mode. Without `-p`, capy
+needs a terminal on stdin and stdout: anywhere else it says so and exits with 2.
 
 ```sh
 capy -p "what files are in src? answer in one line"

@@ -63,6 +63,11 @@ fn main() -> ExitCode {
 }
 
 fn tui(launch: Launch, restore: Option<PathBuf>) -> ExitCode {
+    // Before anything is started: a cron job must not leave a background process behind
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        eprintln!("capy: the TUI needs a terminal. For scripts there is capy -p");
+        return Exit::Usage.into();
+    }
     match ui::run(launch, restore) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

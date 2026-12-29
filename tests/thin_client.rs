@@ -771,9 +771,9 @@ fn attach_works_from_any_directory() {
     tui.shows(&sandbox.work.display().to_string());
     assert_eq!(tui.quit(), sandbox.to_continue(&id));
 
-    let output = sandbox.capy(&["attach", "ffffffff"]).output().unwrap();
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("ffffffff"), "{}", stderr(&output));
+    let (code, said) = Tui::start(sandbox.capy(&["attach", "ffffffff"])).ended();
+    assert_eq!(code, Some(1));
+    assert!(said.contains("ffffffff"), "{said}");
     // Not even the id is optional
     let output = sandbox.capy(&["attach"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));

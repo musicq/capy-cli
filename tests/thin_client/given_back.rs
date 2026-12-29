@@ -24,27 +24,20 @@ struct Shell {
 }
 
 impl Shell {
-    fn start(sandbox: &Sandbox, capy: &Command) -> Self {
-        let mut shell = Command::new("sh");
-        shell.args(["-c", SHELL, "sh"]);
-        shell.arg(capy.get_program()).args(capy.get_args());
-        shell.env_clear().current_dir(&sandbox.work);
-        for (name, value) in capy.get_envs() {
-            shell.env(name, value.unwrap());
-        }
+    fn start(capy: &Command) -> Self {
         // A program that changes nothing shows what a new terminal has
         let mut other = Command::new("cat");
         other.env_clear();
         let before = settings(&Tui::start(other));
         Self {
-            tui: Tui::start(shell),
+            tui: Tui::start(in_script(SHELL, capy)),
             before,
         }
     }
 
     /// Once it has drawn its first screen
-    fn open(sandbox: &Sandbox, capy: &Command) -> Self {
-        let mut shell = Self::start(sandbox, capy);
+    fn open(capy: &Command) -> Self {
+        let mut shell = Self::start(capy);
         shell.tui.shows("switch model");
         shell.assert_taken();
         shell
@@ -83,6 +76,20 @@ impl Shell {
     }
 }
 
+/// A shell script that gets the command as its arguments, and the same environment and directory
+fn in_script(script: &str, capy: &Command) -> Command {
+    let mut shell = Command::new("sh");
+    shell.args(["-c", script, "sh"]);
+    shell.arg(capy.get_program()).args(capy.get_args());
+    shell
+        .env_clear()
+        .current_dir(capy.get_current_dir().unwrap());
+    for (name, value) in capy.get_envs() {
+        shell.env(name, value.unwrap());
+    }
+    shell
+}
+
 /// The settings that `stty` shows
 fn settings(tui: &Tui) -> String {
     let settings = tcgetattr(tui.terminal.as_ref().unwrap()).unwrap();
@@ -97,7 +104,23 @@ fn settings(tui: &Tui) -> String {
 #[test]
 fn quitting_gives_the_terminal_back() {
     let sandbox = Sandbox::new(&[]);
-    let mut shell = Shell::open(&sandbox, &sandbox.capy(&[]));
+    let mut shell = Shell::open(&sandbox.capy(&[]));
     shell.tui.press("\x03");
     shell.ends_with(0);
 }
+
+#[test]
+fn without_a_terminal_nothing_is_started() {
+    let sandbox = Sandbox::new(&[]);
+    for args in [&[][..], &["-c"], &["attach", "ffffffff"]] {
+        let (_, said) = Tui::start(in_script(WITHOUT, &sandbox.capy(args))).ended();
+        let line = "capy: the TUI needs a terminal. For scripts there is capy -p\n[2]";
+        assert_eq!(said, [line; 3].join("\n"));
+    }
+    assert!(!sandbox.home.exists());
+}
+
+/// stdin, stdout and both are something else
+const WITHOUT: &str = r#""$@" < /dev/null; echo "[$?]"
+"$@" > /dev/null; echo "[$?]"
+"$@" < /dev/null > /dev/null; echo "[$?]""#;
