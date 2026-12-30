@@ -105,7 +105,8 @@ async fn authorize(
         Err(_) if model.can_use_ant() => {}
         Err(error) => return Err(error),
     }
-    let mut ant = tokio::process::Command::new("ant");
+    let ant = super::model::ant().unwrap_or_else(|| "ant".into());
+    let mut ant = tokio::process::Command::new(ant);
     ant.args(["auth", "print-credentials", "--access-token"]);
     // It starts at once, and the future only waits for it
     let output = crate::start::alone(|| ant.output());

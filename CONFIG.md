@@ -89,6 +89,7 @@ None of these messages shows a value, because that can be a key.
 4. For the Anthropic provider using the Messages API, Capy then tries the
    account signed in with `ant auth login` when sending a request, if there is
    an `ant` in your `PATH`. It isn't asked before, because that takes a while.
+   Apache's build tool is called `ant` too, and doesn't count.
 
 When the model you start with has no key, the start screen says how to get one,
 and which other model has one.

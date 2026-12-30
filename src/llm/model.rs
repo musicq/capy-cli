@@ -5,7 +5,8 @@
 //! The session registry owns the strings for both built-ins and user-defined models
 //! so background tasks can borrow either for as long as a request takes.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -180,14 +181,34 @@ impl Model {
 
 /// Whether there is an `ant` to run. In tests always, whatever the developer has
 fn ant_installed() -> bool {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    cfg!(test) || std::env::split_paths(&path).any(|dir| is_program(&dir.join("ant")))
+    cfg!(test) || ant().is_some()
+}
+
+/// Anthropic's `ant` in the user's PATH
+pub(super) fn ant() -> Option<PathBuf> {
+    find_ant(&std::env::var_os("PATH")?)
+}
+
+fn find_ant(path: &OsStr) -> Option<PathBuf> {
+    let mut files = std::env::split_paths(path).map(|dir| dir.join("ant"));
+    files.find(|file| is_program(file) && !is_apaches(file))
 }
 
 fn is_program(file: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let meta = file.metadata();
     meta.is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Apache's build tool for Java has the same name, and many Linux machines have it. It is a script, with its licence at
+/// the top, or a short one of Homebrew's that finds Java for it
+fn is_apaches(ant: &Path) -> bool {
+    use std::io::Read as _;
+    let mut start = Vec::new();
+    let read = std::fs::File::open(ant).and_then(|file| file.take(4096).read_to_end(&mut start));
+    let start = String::from_utf8_lossy(&start);
+    let marks = ["Apache Software Foundation", "JAVA_HOME"];
+    read.is_ok() && start.starts_with("#!") && marks.iter().any(|mark| start.contains(mark))
 }
 
 /// Give each registry a fresh table so config overrides leave the defaults intact.
@@ -274,4 +295,43 @@ pub(super) fn builtins() -> Vec<Model> {
         // prompts over 100K tokens are billed at 5x ($0.50/$2.50/$0.05/$0.625).
         claude("claude-haiku-5-5", "medium", false, 0.10, 0.50, 0.01, 0.125),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn apaches_ant_is_another_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let ants = [
+            (
+                "apache",
+                "#! /bin/sh\n\n# Licensed to the Apache Software Foundation (ASF) under one or more\n",
+            ),
+            (
+                "homebrew",
+                "#!/bin/bash\nJAVA_HOME=\"${JAVA_HOME:-/opt/openjdk}\" exec \"/opt/ant/bin/ant\" \"$@\"\n",
+            ),
+            // A program that only has the words somewhere in it, and one that a version manager stands in for
+            ("anthropic", "\x7fELF JAVA_HOME Apache Software Foundation"),
+            ("shim", "#!/bin/sh\nexec some-manager run ant \"$@\"\n"),
+        ];
+        let file = |name: &str| dir.path().join(name).join("ant");
+        for (name, text) in ants {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(file(name), text).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(file(name), mode).unwrap();
+        }
+        let find = |names: &[&str]| {
+            let dirs = names.iter().map(|name| dir.path().join(name));
+            find_ant(&std::env::join_paths(dirs).unwrap())
+        };
+        assert_eq!(find(&["apache", "homebrew", "nowhere"]), None);
+        assert_eq!(find(&["apache", "anthropic"]), Some(file("anthropic")));
+        assert_eq!(find(&["homebrew", "shim"]), Some(file("shim")));
+    }
 }
