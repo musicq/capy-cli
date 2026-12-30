@@ -361,10 +361,12 @@ impl Tui {
                 return;
             }
             let ended = self.process.0.try_wait().unwrap();
-            assert!(
-                start.elapsed() < SOON && ended.is_none(),
-                "no {what:?} ({ended:?}):\n{text}"
-            );
+            if start.elapsed() > SOON || ended.is_some() {
+                // What came last may be waiting for its end
+                let output = self.output.lock().unwrap();
+                let last = output[output.len().saturating_sub(300)..].escape_ascii();
+                panic!("no {what:?} ({ended:?}):\n{text}\nThe last output: {last}");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

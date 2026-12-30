@@ -26,6 +26,13 @@ pub fn is_asleep(sleep: &str) -> bool {
     all().iter().any(|process| process.command == sleep)
 }
 
+/// Whether the process is still there. One that has ended doesn't count, though its parent hasn't waited for it yet: a
+/// signal would still reach that one
+#[allow(dead_code)] // Not every test program asks
+pub fn exists(id: i64) -> bool {
+    all().iter().any(|process| i64::from(process.id) == id)
+}
+
 /// The process that capy itself started for the command with this marker, and waits for: it leads a group of its own.
 /// The program of the sandbox, bash, or what bash became
 #[allow(dead_code)] // Not every test program asks

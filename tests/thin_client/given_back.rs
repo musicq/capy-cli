@@ -4,10 +4,9 @@
 //! ended.
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::test_kill_process;
 use rustix::termios::{LocalModes, tcgetattr};
 
-use super::processes::{is_asleep, is_running, long_sleep};
+use super::processes::{exists, is_asleep, is_running, long_sleep};
 use super::*;
 
 /// Runs a command as an interactive shell does: in a process group of its own that has the terminal. Each line that the
@@ -195,11 +194,6 @@ fn command_runs(sleep: &str) {
 
 fn command_goes(marker: &str) {
     wait_for("the command to go", || (!is_running(marker)).then_some(()));
-}
-
-fn is_gone(pid: i64) -> bool {
-    let pid = rustix::process::Pid::from_raw(pid.try_into().unwrap()).unwrap();
-    test_kill_process(pid).is_err()
 }
 
 #[test]
@@ -519,7 +513,7 @@ fn a_suspended_capy_can_be_ended() {
     shell.ends_with(128 + Signal::TSTP.as_raw());
     shell.kill(Signal::TERM);
     shell.kill(Signal::CONT);
-    wait_for("the end", || is_gone(pid).then_some(()));
+    wait_for("the end", || (!exists(pid)).then_some(()));
     assert_eq!(shell.output().matches("\x1b[?1049h").count(), 1);
 }
 
