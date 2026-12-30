@@ -75,7 +75,7 @@ impl App {
             let _inside = self.runtime.enter();
             // Through a shell, as git does it: the variable may have arguments (`code --wait`)
             let mut shell = Command::new("sh");
-            shell.arg("-c").arg(format!("{editor} \"$1\""));
+            shell.arg("-c").arg(script(editor));
             shell.arg("sh").arg(file);
             crate::start::alone(|| shell.spawn())
         };
@@ -126,6 +126,18 @@ fn editor(variable: impl Fn(&str) -> Option<String>) -> String {
     let set = |name: &&str| variable(name).filter(|value| !value.trim().is_empty());
     let found = ["VISUAL", "EDITOR"].iter().find_map(set);
     found.unwrap_or_else(|| "vi".to_string())
+}
+
+/// What the shell runs. It becomes the editor (`env`, as there may be variables before the program), so that signals get
+/// there. As its parent, Linux's shell would take a Ctrl+C in the editor for its own and end by it when the editor is
+/// done, and what was written would be lost. In Vim one presses that often.
+///
+/// It has to stay when the variable is more than one command. Then it has at least something to do at Ctrl+C
+fn script(editor: &str) -> String {
+    match editor.contains([';', '&', '|', '(', '`', '\n']) {
+        false => format!("exec env {editor} \"$1\""),
+        true => format!("trap : INT; {editor} \"$1\""),
+    }
 }
 
 /// Why what is in the file doesn't count. None: it does
@@ -203,6 +215,30 @@ mod tests {
         assert_eq!(pick(Some("code --wait"), Some("nano")), "code --wait");
         assert_eq!(pick(Some(" "), Some("nano")), "nano");
         assert_eq!(pick(None, Some("")), "vi");
+    }
+
+    #[test]
+    fn a_shell_runs_whatever_the_variable_has() {
+        let file = Message::write("").unwrap();
+        let run = |editor: &str| {
+            let mut shell = std::process::Command::new("sh");
+            shell.args(["-c", &script(editor), "sh"]).arg(file.path());
+            let output = crate::start::alone(|| shell.output()).unwrap();
+            (
+                output.status.code(),
+                String::from_utf8(output.stdout).unwrap(),
+            )
+        };
+        let path = file.path().display().to_string();
+        for (editor, said) in [
+            ("printf '%s|' a 'b c'", format!("a|b c|{path}|")),
+            ("WORD=x sh -c 'echo $WORD $0'", format!("x {path}\n")),
+            ("cd / && echo", format!("{path}\n")),
+            ("$(echo echo) -", format!("- {path}\n")),
+        ] {
+            assert_eq!(run(editor), (Some(0), said), "{editor}");
+        }
+        assert_eq!(run("no-such-editor -w").0, Some(127));
     }
 
     #[test]

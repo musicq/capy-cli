@@ -297,6 +297,8 @@ was saved is in the box afterwards. An editor that fails changes nothing.
 - The file is `message.md` in a folder of its own that only this user can open. The folder goes when the editor ends.
 - `[image 1]` stays what it is. An image whose placeholder is still there afterwards is still attached.
 - The editor runs in capy's process group, as it would under a shell. Ctrl+C is the editor's alone. Ctrl+Z suspends both.
+- The shell that reads `$VISUAL` becomes the editor. The one of Debian and Ubuntu would otherwise end by a Ctrl+C that
+  was meant for the editor, and what was written would count as nothing.
 - The reply goes on meanwhile. What is typed and not read by the editor is dropped, so that it never lands in the box.
 - One newline at the end is cut: editors add it. Ctrl+Z in the box brings back the text from before.
 

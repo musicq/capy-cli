@@ -126,6 +126,24 @@ fn an_editor_that_fails_changes_nothing_and_ctrl_c_is_its_own() {
     tui.quit();
 }
 
+/// As Vim: Ctrl+C ends only what it is doing
+#[test]
+fn an_editor_that_goes_on_after_ctrl_c_counts() {
+    let sandbox = Sandbox::new(&[]);
+    let script = format!(
+        "trap 'touch \"$DIR/pressed\"' INT; {WAITS} printf 'from the\\neditor\\n' > \"$2\""
+    );
+    let mut tui = open(with_editor(&sandbox, &script));
+    tui.press("a draft\x07");
+    runs(&sandbox);
+    tui.press("\x03");
+    wait_for("Ctrl+C", || sandbox.path("pressed").exists().then_some(()));
+    sandbox.open("done");
+    tui.shows("from the editor");
+    nothing_stays(&sandbox);
+    tui.quit();
+}
+
 #[test]
 fn a_command_of_the_users_own_runs_in_their_environment() {
     let sandbox = Sandbox::new(&[]);

@@ -503,6 +503,22 @@ fn an_editor_that_is_suspended_takes_capy_along() {
     shell.ends_with(0);
 }
 
+#[test]
+fn a_signal_ends_the_editor_too() {
+    let sandbox = Sandbox::new(&[]);
+    let sleep = long_sleep();
+    let editor = sandbox.path("editor.sh");
+    fs::write(&editor, format!("exec {sleep}\n")).unwrap();
+    let mut capy = sandbox.capy(&[]);
+    capy.env("VISUAL", format!("sh {}", editor.display()));
+    let mut shell = Shell::open(&capy);
+    shell.tui.press("\x07");
+    command_runs(&sleep);
+    shell.kill(Signal::TERM);
+    shell.ends_with(143);
+    command_goes(&sleep);
+}
+
 /// The shell's `kill` wakes a suspended process with a second signal. It has no terminal then, and must not want one
 #[test]
 fn a_suspended_capy_can_be_ended() {
