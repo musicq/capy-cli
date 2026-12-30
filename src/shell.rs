@@ -600,6 +600,8 @@ pub fn read_log(path: &Path, max: usize) -> std::io::Result<String> {
 
 #[cfg(test)]
 pub mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     pub use crate::processes::{is_asleep, is_running, long_sleep};
 
@@ -720,6 +722,12 @@ pub mod tests {
             let expected = std::io::read_to_string(reader).unwrap();
             let code = child.wait().unwrap().code();
             let code = code.map_or(Exit::Signal, Exit::Code);
+            // Both parts of the pipe say what they run, and either may be the first
+            let in_order = |text: String| match command.starts_with("set -x") {
+                true => text.lines().collect::<BTreeSet<_>>().into_iter().collect(),
+                false => text,
+            };
+            let [output, expected] = [output, expected].map(in_order);
             assert_eq!((output, exit), (expected, code), "{command}");
         }
         assert!(asked.iter().all(|command| Statuses::ask(command).is_some()));
