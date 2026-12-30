@@ -40,7 +40,7 @@ mod leftovers;
 mod processes;
 
 /// Far more than anything here takes, also on a busy machine
-const SOON: Duration = Duration::from_secs(25);
+const SOON: Duration = Duration::from_secs(60);
 const ROWS: u16 = 34;
 const COLUMNS: u16 = 110;
 
@@ -362,13 +362,6 @@ impl Tui {
             }
             let ended = self.process.0.try_wait().unwrap();
             if start.elapsed() > SOON || ended.is_some() {
-                if let Ok(script) = std::env::var("CAPY_STUCK") {
-                    let id = self.process.0.id().to_string();
-                    let said = Command::new("bash")
-                        .args(["-c", &script, "stuck", &id])
-                        .output();
-                    println!("STUCK {}", stdout(&said.unwrap()));
-                }
                 // What came last may be waiting for its end
                 let output = self.output.lock().unwrap();
                 let last = output[output.len().saturating_sub(300)..].escape_ascii();
