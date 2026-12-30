@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 mod leftovers;
 #[path = "shared/not_tested.rs"]
 mod not_tested;
+#[path = "shared/processes.rs"]
+mod processes;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "daemon/sandboxed.rs"]
 mod sandboxed;
@@ -1054,9 +1056,10 @@ fn print_mode_joins_a_lingering_daemon_and_leaves_it() {
 
 #[test]
 fn a_signal_to_a_run_in_another_process_cancels_its_turn_there() {
+    let sleep = processes::long_sleep();
     let sandbox = Sandbox::new(&[
         says("One."),
-        json!({"events": [bash("echo $$ > command.pid; sleep 600")]}),
+        json!({"events": [bash(&sleep)]}),
         says("Three."),
     ]);
     let (id, daemon) = sandbox.new_daemon(&[]);
@@ -1068,10 +1071,7 @@ fn a_signal_to_a_run_in_another_process_cancels_its_turn_there() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let file = sandbox.work.join("command.pid");
-    let command: i64 = wait_for("the command", || {
-        fs::read_to_string(&file).ok()?.trim().parse().ok()
-    });
+    wait_for("the command", || processes::is_asleep(&sleep).then_some(()));
     kill(run.id().into(), rustix::process::Signal::TERM);
     let output = run.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(143), "{}", stderr(&output));
@@ -1082,7 +1082,7 @@ fn a_signal_to_a_run_in_another_process_cancels_its_turn_there() {
     assert_eq!(data(&seen, "turn_ended")["outcome"], "cancelled");
     // It has been killed, and the system may still be clearing it away
     wait_for("the command to be gone", || {
-        command_line(command).trim().is_empty().then_some(())
+        (!processes::is_running(&sleep)).then_some(())
     });
     // The process belongs to somebody else and goes on
     assert_eq!(sandbox.info(&id).unwrap()["pid"], daemon.pid());

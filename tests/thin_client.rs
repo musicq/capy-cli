@@ -36,6 +36,8 @@ mod given_back;
 mod input_box;
 #[path = "shared/leftovers.rs"]
 mod leftovers;
+#[path = "shared/processes.rs"]
+mod processes;
 
 /// Far more than anything here takes, also on a busy machine
 const SOON: Duration = Duration::from_secs(60);
@@ -962,7 +964,11 @@ fn an_update_restarts_the_tui_and_the_turn_goes_on() {
     tui.shows("/update");
     tui.press("\r");
     let client = i64::from(tui.process.0.id());
-    tui.until("new client", |_| command_line(client).contains("attach"));
+    tui.until("new client", |text| {
+        // It says so for a moment only
+        assert!(!text.contains("Couldn't restart"), "{text}");
+        command_line(client).contains("attach")
+    });
     assert!(command_line(client).contains(&id));
     tui.shows("Half of it");
     tui.shows("keep this");

@@ -11,8 +11,12 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::{Value, json};
 
+use processes::{is_asleep, is_running, leader, long_sleep};
+
 #[path = "shared/leftovers.rs"]
 mod leftovers;
+#[path = "shared/processes.rs"]
+mod processes;
 
 struct Sandbox {
     dir: tempfile::TempDir,
@@ -575,8 +579,17 @@ fn persist_false_keeps_no_thread() {
 // ---------------------------------------------------------------------------------------------------------------
 // However a run ends (docs/design/production.md, section 4)
 
-/// Calls bash with a command that runs until it is killed, and says which process it is
-const ENDLESS: &str = r#"{"events":[{"tool_call":{"id":"c1","name":"bash","arguments":{"command":"echo $$ > command.pid; sleep 600"}}}]}"#;
+/// Calls bash with a command that runs until it is killed
+fn calls_bash(sleep: &str) -> String {
+    let call = json!({"id": "c1", "name": "bash", "arguments": {"command": sleep}});
+    json!({"events": [{"tool_call": call}]}).to_string()
+}
+
+/// The process that capy started for it, once it runs
+fn command(sleep: &str) -> Pid {
+    wait_for("the command", || is_asleep(sleep).then_some(()));
+    leader(sleep).unwrap()
+}
 
 fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
@@ -714,6 +727,12 @@ fn piped(mut capy: Command) -> Child {
     capy.spawn().unwrap()
 }
 
+fn assert_killed(sleep: &str) {
+    wait_for("the command to be gone", || {
+        (!is_running(sleep)).then_some(())
+    });
+}
+
 fn assert_gone(process: Pid) {
     // Whoever inherits it has to notice first
     wait_for("the process to be gone", || {
@@ -734,9 +753,10 @@ fn assert_interrupted(stdout: &str) -> Value {
 fn a_signal_stops_the_command_and_the_result_comes_last() {
     for signal in [Signal::TERM, Signal::HUP, Signal::INT] {
         for format in ["json", "stream-json"] {
-            let sandbox = Sandbox::new(ENDLESS);
+            let sleep = long_sleep();
+            let sandbox = Sandbox::new(&calls_bash(&sleep));
             let child = piped(sandbox.capy(&["go", "--output-format", format]));
-            let command = sandbox.pid_in("command.pid");
+            let command = command(&sleep);
             // GNU timeout sends it twice: to the process, and to its group
             for _ in 0..2 {
                 kill_process(pid(child.id()), signal).unwrap();
@@ -749,16 +769,19 @@ fn a_signal_stops_the_command_and_the_result_comes_last() {
             assert!(result["thread_id"].is_string());
             // Not a moment later: capy has waited for it
             assert!(test_kill_process(command).is_err());
+            assert_killed(&sleep);
         }
     }
 }
 
 #[test]
 fn a_second_signal_ends_it_at_once_and_leaves_nothing_running() {
-    let sandbox = Sandbox::new(ENDLESS);
+    let sleep = long_sleep();
+    let sandbox = Sandbox::new(&calls_bash(&sleep));
     sandbox.mcp_server(&stubborn_server());
     let mut child = piped(sandbox.capy(&["go", "--output-format", "json"]));
-    let [command, server] = ["command.pid", "server.pid"].map(|file| sandbox.pid_in(file));
+    command(&sleep);
+    let server = sandbox.pid_in("server.pid");
     kill_process(pid(child.id()), Signal::TERM).unwrap();
     let mut line = String::new();
     let mut out = BufReader::new(child.stdout.take().unwrap());
@@ -768,26 +791,28 @@ fn a_second_signal_ends_it_at_once_and_leaves_nothing_running() {
     assert!(test_kill_process(server).is_ok());
     kill_process(pid(child.id()), Signal::INT).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(130));
-    assert_gone(command);
+    assert_killed(&sleep);
     assert_gone(server);
 }
 
 #[test]
 fn a_signal_stops_everything_when_nobody_reads_the_output_any_more() {
-    let sandbox = Sandbox::new(ENDLESS);
+    let sleep = long_sleep();
+    let sandbox = Sandbox::new(&calls_bash(&sleep));
     sandbox.mcp_server(&stubborn_server());
     let mut child = piped(sandbox.capy(&["go", "--output-format", "stream-json"]));
-    let [command, server] = ["command.pid", "server.pid"].map(|file| sandbox.pid_in(file));
+    command(&sleep);
+    let server = sandbox.pid_in("server.pid");
     drop((child.stdout.take(), child.stderr.take()));
     kill_process(pid(child.id()), Signal::TERM).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(143));
-    assert_gone(command);
+    assert_killed(&sleep);
     assert_gone(server);
 }
 
 #[test]
 fn a_signal_while_mcp_servers_connect_ends_the_run_without_a_thread() {
-    let sandbox = Sandbox::new(ENDLESS);
+    let sandbox = Sandbox::new(&calls_bash("exit"));
     sandbox.mcp_server("sleep 600");
     let child = piped(sandbox.capy(&["go", "--output-format", "stream-json"]));
     let server = sandbox.pid_in("server.pid");
@@ -1086,8 +1111,8 @@ fn a_run_lasts_until_its_sub_agents_have_ended() {
 #[test]
 fn what_ends_a_run_early_ends_its_sub_agents() {
     let never = json!({"agent": "x", "events": [{"usage": {"input": 7}}, {"wait_for_file": "/nowhere/capy"}]});
-    let endless = json!({"command": "echo $$ > command.pid; sleep 600"});
-    let bash = json!({"tool_call": {"id": "c1", "name": "bash", "arguments": endless}});
+    let sleep = long_sleep();
+    let bash = json!({"tool_call": {"id": "c1", "name": "bash", "arguments": {"command": sleep}}});
     let looks = r#"{"events":[{"text":"It looks."}]}"#;
     let ended = |out: &str| {
         let ends = out
@@ -1115,7 +1140,7 @@ fn what_ends_a_run_early_ends_its_sub_agents() {
             true => read_until(&mut out, "It looks."),
             false => String::new(),
         };
-        let command = (!waits).then(|| sandbox.pid_in("command.pid"));
+        let command = (!waits).then(|| command(&sleep));
         kill_process(pid(child.id()), Signal::TERM).unwrap();
         out.read_to_string(&mut all).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(143));
@@ -1123,6 +1148,7 @@ fn what_ends_a_run_early_ends_its_sub_agents() {
         assert_eq!(result["agents"], 1);
         ended(&all);
         assert!(command.is_none_or(|command| test_kill_process(command).is_err()));
+        assert_killed(&sleep);
     }
 
     let sandbox = Sandbox::new(&format!("{}\n{looks}\n{never}", starts(&["x"], vec![])));

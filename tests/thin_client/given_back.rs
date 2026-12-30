@@ -7,6 +7,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::test_kill_process;
 use rustix::termios::{LocalModes, tcgetattr};
 
+use super::processes::{is_asleep, is_running, long_sleep};
 use super::*;
 
 /// Runs a command as an interactive shell does: in a process group of its own that has the terminal. Each line that the
@@ -171,7 +172,6 @@ fn read_until(terminal: &mut File, output: &mut String, what: &str) {
 impl Sandbox {
     /// The TUI hosts the thread itself, and the model starts a command that runs until it is killed
     fn hosting(&self, background: bool, command: &str) -> Command {
-        let command = format!("echo $$ > command.pid; {command}");
         let arguments = json!({"command": command, "background": background});
         self.script(&[
             json!({"events": [{"tool_call": {"id": "c1", "name": "bash", "arguments": arguments}}]}),
@@ -182,15 +182,19 @@ impl Sandbox {
         capy
     }
 
-    fn command_pid(&self) -> i64 {
-        number(&self.work.join("command.pid"))
-    }
-
     fn assert_interrupted(&self) {
         let journal = self.journal(&self.thread());
         let end = journal.iter().find(|record| record["type"] == "turn_ended");
         assert_eq!(end.unwrap()["outcome"], "interrupted");
     }
+}
+
+fn command_runs(sleep: &str) {
+    wait_for("the command", || is_asleep(sleep).then_some(()));
+}
+
+fn command_goes(marker: &str) {
+    wait_for("the command to go", || (!is_running(marker)).then_some(()));
 }
 
 fn is_gone(pid: i64) -> bool {
@@ -221,9 +225,10 @@ fn a_signal_leaves_the_thread_running() {
 #[test]
 fn a_signal_interrupts_a_turn_that_only_the_tui_has() {
     let sandbox = Sandbox::new(&[]);
-    let mut shell = Shell::open(&sandbox.hosting(false, "sleep 600"));
+    let sleep = long_sleep();
+    let mut shell = Shell::open(&sandbox.hosting(false, &sleep));
     shell.tui.send("start it");
-    let command = sandbox.command_pid();
+    command_runs(&sleep);
     shell.kill(Signal::TERM);
     let text = shell.ends_with(143);
     assert!(
@@ -231,7 +236,7 @@ fn a_signal_interrupts_a_turn_that_only_the_tui_has() {
         "{text}"
     );
     sandbox.assert_interrupted();
-    wait_for("the command to go", || is_gone(command).then_some(()));
+    command_goes(&sleep);
 }
 
 /// The question before quitting is not for whoever sent the signal. And the second signal doesn't wait for a command
@@ -239,11 +244,16 @@ fn a_signal_interrupts_a_turn_that_only_the_tui_has() {
 #[test]
 fn a_signal_asks_nothing_and_a_second_one_ends_it_at_once() {
     let sandbox = Sandbox::new(&[]);
-    let stubborn = "trap 'touch asked' TERM; while true; do sleep 0.05; done";
-    let mut shell = Shell::open(&sandbox.hosting(true, stubborn));
+    // Never comes to the last one, which is its name
+    let name = long_sleep();
+    let stubborn =
+        format!("trap 'touch asked' TERM; touch ready; while true; do sleep 0.05; done; {name}");
+    let mut shell = Shell::open(&sandbox.hosting(true, &stubborn));
     shell.tui.send("start it");
     shell.tui.shows("It runs.");
-    let command = sandbox.command_pid();
+    wait_for("the command", || {
+        sandbox.work.join("ready").exists().then_some(())
+    });
     shell.tui.press("\x03");
     shell.tui.shows("quitting stops it");
     shell.kill(Signal::TERM);
@@ -253,7 +263,7 @@ fn a_signal_asks_nothing_and_a_second_one_ends_it_at_once() {
     shell.kill(Signal::INT);
     // The first one would have ended with 143
     shell.ends_with(130);
-    wait_for("the command to go", || is_gone(command).then_some(()));
+    command_goes(&name);
 }
 
 /// capy asks the terminal what its keyboard can do, and this one says nothing
@@ -275,14 +285,15 @@ fn a_signal_before_the_first_screen() {
 #[test]
 fn a_terminal_that_takes_nothing_does_not_keep_capy() {
     let sandbox = Sandbox::new(&[]);
-    let mut capy = in_script(SHELL, &sandbox.hosting(false, "sleep 600"));
+    let sleep = long_sleep();
+    let mut capy = in_script(SHELL, &sandbox.hosting(false, &sleep));
     let pid_file = sandbox.path("capy.pid");
     capy.env("PID_FILE", &pid_file);
     let (_process, mut ours, theirs) = in_terminal(capy);
     let mut output = String::new();
     read_until(&mut ours, &mut output, "model");
     ours.write_all(b"start it\r").unwrap();
-    let command = sandbox.command_pid();
+    command_runs(&sleep);
     // Nobody reads. It redraws for every key until the terminal is full
     wait_for("a full terminal", || {
         let _ = ours.write_all(b"x");
@@ -293,7 +304,7 @@ fn a_terminal_that_takes_nothing_does_not_keep_capy() {
     // The second one that it sees ends it
     wait_for("the command to go", || {
         kill(pid, Signal::TERM);
-        is_gone(command).then_some(())
+        (!is_running(&sleep)).then_some(())
     });
     read_until(&mut ours, &mut output, "[ended with 143]");
 }
@@ -301,17 +312,18 @@ fn a_terminal_that_takes_nothing_does_not_keep_capy() {
 #[test]
 fn a_closed_window_stops_the_command() {
     let sandbox = Sandbox::new(&[]);
+    let sleep = long_sleep();
     // Without a shell, or that would have to pass the signal on
-    let (mut process, mut ours, theirs) = in_terminal(sandbox.hosting(false, "sleep 600"));
+    let (mut process, mut ours, theirs) = in_terminal(sandbox.hosting(false, &sleep));
     drop(theirs);
     let mut output = String::new();
     read_until(&mut ours, &mut output, "model");
     ours.write_all(b"start it\r").unwrap();
-    let command = sandbox.command_pid();
+    command_runs(&sleep);
     drop(ours);
     assert_eq!(process.ended(), Some(129));
     sandbox.assert_interrupted();
-    wait_for("the command to go", || is_gone(command).then_some(()));
+    command_goes(&sleep);
 }
 
 const F12: &str = "\x1b[24~";
@@ -390,15 +402,16 @@ fn a_panic_gives_the_terminal_back_and_the_thread_goes_on() {
 fn a_panic_stops_the_commands_that_only_the_tui_has() {
     for place in ["loop", "twice"] {
         let sandbox = Sandbox::new(&[]);
-        let mut capy = sandbox.hosting(false, "sleep 600");
+        let sleep = long_sleep();
+        let mut capy = sandbox.hosting(false, &sleep);
         capy.env("CAPY_TEST_PANIC", place);
         let mut shell = Shell::open(&capy);
         shell.tui.send("start it");
-        let command = sandbox.command_pid();
+        command_runs(&sleep);
         shell.tui.press(F12);
         let text = shell.ends_with(101);
         assert!(text.contains(&sandbox.command(&sandbox.thread())), "{text}");
-        wait_for("the command to go", || is_gone(command).then_some(()));
+        command_goes(&sleep);
     }
 }
 

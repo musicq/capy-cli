@@ -287,6 +287,10 @@ of sandbox that have to work, with blanks between them (`bubblewrap`,
 tests then. CI sets it, so a sandbox that stopped working can't look like a
 computer that has none.
 
+A command can't tell a test which process it is: in bubblewrap processes have
+numbers of their own, and `$$` is somebody else's outside. Look for its command
+line (`tests/shared/processes.rs`).
+
 On Linux these tests run once with each way that works on the machine. The real
 binary takes the one that `CAPY_TEST_SANDBOX` names, only together with a
 scripted model: `landlock` (from Linux 7.1 on), `old-landlock`, `bubblewrap` or

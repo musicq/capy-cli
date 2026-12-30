@@ -601,29 +601,7 @@ pub fn read_log(path: &Path, max: usize) -> std::io::Result<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-
-    /// Whether a process has the marker in its command line, be it the bash that is to start the sleep. Not for
-    /// checking that something runs: see [`is_asleep`]
-    pub fn is_running(marker: &str) -> bool {
-        any_command(|command| command.contains(marker))
-    }
-
-    /// Whether this [`long_sleep`] itself runs. It stays so until it ends. The bash or nohup before it can't be
-    /// relied on: in the moment a process becomes another program, Linux shows it without a command line
-    pub fn is_asleep(sleep: &str) -> bool {
-        any_command(|command| command == sleep)
-    }
-
-    fn any_command(is_it: impl Fn(&str) -> bool) -> bool {
-        let output = std::process::Command::new("ps")
-            .args(["-axo", "stat=,command="])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.trim().split_once(' '))
-            .any(|(state, command)| !state.starts_with('Z') && is_it(command.trim_start()))
-    }
+    pub use crate::processes::{is_asleep, is_running, long_sleep};
 
     /// Wait until it is so. Processes that were killed take a moment to go
     pub fn eventually(what: &str, done: impl Fn() -> bool) {
@@ -632,14 +610,6 @@ pub mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    /// A sleep nobody else has: its length names it
-    pub fn long_sleep() -> String {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        format!("sleep 9{:07}.{n:04}", std::process::id())
     }
 
     fn start(command: &str) -> (Arc<Shell>, tokio::task::JoinHandle<Exit>) {

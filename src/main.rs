@@ -17,6 +17,9 @@ mod mcp;
 #[path = "../tests/shared/not_tested.rs"]
 mod not_tested;
 mod paths;
+#[cfg(test)]
+#[path = "../tests/shared/processes.rs"]
+mod processes;
 mod prompt;
 mod proto;
 mod sandbox;
