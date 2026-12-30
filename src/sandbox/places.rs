@@ -228,17 +228,16 @@ pub struct Places {
 fn system_temps() -> &'static [PathBuf] {
     static TEMPS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     TEMPS.get_or_init(|| {
-        let mut temps: Vec<PathBuf> = ["/tmp", "/var/tmp"]
+        let temps = ["/tmp", "/var/tmp"]
             .iter()
-            .filter_map(|dir| Path::new(dir).canonicalize().ok())
-            .collect();
+            .filter_map(|dir| Path::new(dir).canonicalize().ok());
         #[cfg(target_os = "macos")]
-        {
+        let temps = {
             use nix::libc::{_CS_DARWIN_USER_CACHE_DIR, _CS_DARWIN_USER_TEMP_DIR};
             let own = [_CS_DARWIN_USER_TEMP_DIR, _CS_DARWIN_USER_CACHE_DIR].map(system_dir);
-            temps.extend(own.into_iter().flatten());
-        }
-        temps
+            temps.chain(own.into_iter().flatten())
+        };
+        temps.collect()
     })
 }
 

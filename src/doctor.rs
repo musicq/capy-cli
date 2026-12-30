@@ -351,6 +351,7 @@ fn sandbox(home: Option<&Home>, registry: &Registry) -> Vec<Line> {
             help: Some(help),
         } => say(Mark::Look, format!("{by}: a command runs in it. {help}")),
         Checked::Off => say(Mark::Look, "switched off in sandbox.toml".into()),
+        #[cfg(target_os = "macos")]
         Checked::Inside => {
             let text = "capy runs inside another one, so its own can't start. Commands reach what that one lets them";
             say(Mark::Look, text.into())

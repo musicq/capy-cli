@@ -20,7 +20,8 @@ pub enum Checked {
     },
     /// `enabled = false` in `sandbox.toml`
     Off,
-    /// capy runs in a sandbox itself
+    /// capy runs in a sandbox itself. On Linux that shows only as one that doesn't work
+    #[cfg(target_os = "macos")]
     Inside,
     Broken {
         reason: String,
