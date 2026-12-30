@@ -23,7 +23,9 @@ fn installed(home: &Home, script: &str) -> PathBuf {
     let dir = home.root().join("versions/0.5.0");
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("capy");
-    std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
+    // While no other test starts something: its process would have the file open for writing too, and Linux starts no
+    // such file
+    crate::start::alone(|| std::fs::write(&exe, format!("#!/bin/sh\n{script}\n"))).unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::os::unix::fs::symlink("versions/0.5.0", home.current_link());
     exe

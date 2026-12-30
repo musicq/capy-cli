@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -251,9 +252,15 @@ fn a_git_that_hangs_is_given_up_and_ended() {
         ),
     );
     world.chmod("bin/git", 0o755);
-    // macOS looks at a new program when it is started first. On a busy machine that takes longer than doctor waits
-    let once = Command::new(world.path("bin/git")).arg("once").status();
-    assert!(once.unwrap().success());
+    // macOS looks at a new program when it is started first. On a busy machine that takes longer than doctor waits.
+    // Linux doesn't start it while another test's process, not yet a program of its own, has it open for writing
+    let once = loop {
+        match Command::new(world.path("bin/git")).arg("once").status() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => std::thread::yield_now(),
+            once => break once.unwrap(),
+        }
+    };
+    assert!(once.success());
     let path = format!("{}:/usr/bin:/bin", world.path("bin").display());
     let page = page(&world.doctor().env("PATH", path).output().unwrap());
     assert_eq!(about(&page, "git"), ["✗ doesn't answer"]);
