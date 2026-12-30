@@ -50,7 +50,8 @@ jobs:
       - name: Tests
         # With `bash` GitHub sets pipefail, so tee doesn't hide a failure
         shell: bash
-        run: cargo test --locked 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+        # All of the test programs, also after one that failed
+        run: cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/tests.txt"
         env:
           CAPY_TEST_MUST_SANDBOX: ${{ matrix.sandboxes }}
       - name: What was not tested
