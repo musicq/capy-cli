@@ -260,9 +260,9 @@ covered ([release.md](release.md)).
 
 ## Linux and macOS
 
-GitHub (`.github/workflows/ci.yml`) checks every push to `main` and every pull
-request on Linux (x86_64) and macOS (arm64): format, lints, `cargo test` and
-`scripts/test-upgrade.sh`. The same by hand:
+GitHub (`.github/workflows/ci.yml`) checks every push to `main` or to a
+`claude/` branch and every pull request on Linux (x86_64) and macOS (arm64):
+format, lints, `cargo test` and `scripts/test-upgrade.sh`. The same by hand:
 
 ```sh
 cargo fmt --check

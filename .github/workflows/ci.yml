@@ -1,11 +1,12 @@
-# Checks every push to main and every pull request, on Linux and on macOS: format, lints, tests, and the
-# two-binary daemon upgrade tests (scripts/test-upgrade.sh, see docs/testing.md). Much of capy is different on the
-# two, the sandbox above all, so neither stands for the other.
+# Checks every push to main or to a claude/ branch and every pull request, on Linux and on macOS: format, lints,
+# tests, and the two-binary daemon upgrade tests (scripts/test-upgrade.sh, see docs/testing.md). Much of capy is
+# different on the two, the sandbox above all, so neither stands for the other.
 name: CI
 
 on:
   push:
-    branches: [main]
+    # And work that isn't merged yet: what is wrong on the other system shows before it is on main
+    branches: [main, 'claude/**']
   pull_request:
 
 permissions:
