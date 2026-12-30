@@ -83,7 +83,7 @@ impl Toast {
         self.current.as_ref().map(|notice| notice.text.as_str())
     }
 
-    /// How long until the next redraw is needed. None = no notification (or it's finished), no need to wake on a timer
+    /// How long until the next redraw is needed. None = no notification, no need to wake on a timer
     pub fn next_frame(&self) -> Option<Duration> {
         let notice = self.current.as_ref()?;
         let (elapsed, stay) = (notice.shown_at.elapsed(), notice.stay());
@@ -97,7 +97,8 @@ impl Toast {
             // Sliding out
             Some(FRAME)
         } else {
-            None
+            // Finished, but the last frame may still have a piece of it: one more, without it
+            Some(Duration::ZERO)
         }
     }
 
@@ -143,10 +144,12 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
-/// Draw in the top right corner of area (the whole screen)
-impl Widget for &Toast {
+/// Draw in the top right corner of area (the whole screen). A frame without it is the end of it
+impl Widget for &mut Toast {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let (Some(notice), Some(visible)) = (&self.current, self.visible()) else {
+        let visible = self.visible();
+        let (Some(notice), Some(visible)) = (&self.current, visible) else {
+            self.current = None;
             return;
         };
 
@@ -230,7 +233,7 @@ mod tests {
         for ms in 0..180 {
             toast.current.as_mut().unwrap().shown_at = Instant::now() - Duration::from_millis(ms);
             let mut buf = Buffer::empty(area);
-            (&toast).render(area, &mut buf);
+            (&mut toast).render(area, &mut buf);
             for y in 0..area.height {
                 let last = &buf[(area.right() - 1, y)];
                 assert!(last.symbol().width() <= 1, "{ms}ms: {:?}", last.symbol());
@@ -252,7 +255,7 @@ mod tests {
         assert_eq!(toast.visible(), Some(1.0));
         let area = Rect::new(0, 0, 40, 8);
         let mut buf = Buffer::empty(area);
-        (&toast).render(area, &mut buf);
+        (&mut toast).render(area, &mut buf);
         let screen: String = (0..8)
             .flat_map(|y| (0..40).map(move |x| (x, y)))
             .map(|pos| buf[pos].symbol())
@@ -267,9 +270,14 @@ mod tests {
         toast.show(ToastKind::Success, "Copied");
         // Just shown: sliding in, redraw at the frame rate
         assert_eq!(toast.next_frame(), Some(FRAME));
-        // Pretend a long time has passed: finished, no more redraws
+        // Pretend a long time has passed: finished, and one more redraw takes the rest of it off the screen
         toast.current.as_mut().unwrap().shown_at -= SLIDE + STAY + SLIDE;
-        assert_eq!(toast.next_frame(), None);
         assert_eq!(toast.visible(), None);
+        assert_eq!(toast.next_frame(), Some(Duration::ZERO));
+        let area = Rect::new(0, 0, 40, 8);
+        let mut buf = Buffer::empty(area);
+        (&mut toast).render(area, &mut buf);
+        assert_eq!(buf, Buffer::empty(area));
+        assert_eq!(toast.next_frame(), None);
     }
 }

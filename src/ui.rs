@@ -3016,7 +3016,7 @@ impl App {
             }
         }
         // Notifications are drawn last, on top of everything
-        frame.render_widget(&self.toast, screen);
+        frame.render_widget(&mut self.toast, screen);
     }
 }
 
