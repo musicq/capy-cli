@@ -27,7 +27,7 @@ pub const TOGETHER: Duration = Duration::from_millis(200);
 static CAME: AtomicU8 = AtomicU8::new(0);
 /// Wakes the one that waits
 static NEWS: Notify = Notify::const_new();
-/// The App is on its way out, so that there is nothing left to ask it
+/// The App is on its way out by itself, so that there is nothing left to ask it
 static LEAVING: AtomicBool = AtomicBool::new(false);
 
 /// Whose Ctrl+C it is, see [`leave_interrupts`]
@@ -150,9 +150,12 @@ pub fn stop_children() {
     std::mem::forget(crate::undo::git::stop_all());
 }
 
-/// The App leaves by itself. A signal that comes now means that it takes too long
+/// The App leaves. If no signal told it to, one that comes now means that it takes too long. After a signal this says
+/// nothing: the thread for signals may look only now, and would take the App's leaving for a reason to end it
 pub fn leaving() {
-    LEAVING.store(true, Ordering::SeqCst);
+    if !came() {
+        LEAVING.store(true, Ordering::SeqCst);
+    }
 }
 
 /// What to exit with, once a signal has come
@@ -189,7 +192,10 @@ mod tests {
         // `timeout` sends it twice at once
         assert_eq!(last(&[terminate, terminate, interrupt]).await, interrupt);
         assert_eq!(last(&[hangup, hangup, hangup, terminate]).await, terminate);
+        // The App leaves because of them. That is no reason to end it at the first one
         assert!(came());
+        leaving();
+        assert_eq!(last(&[terminate, interrupt]).await, interrupt);
     }
 
     #[test]
