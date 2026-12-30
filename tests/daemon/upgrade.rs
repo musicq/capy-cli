@@ -682,10 +682,10 @@ fn mcp_servers_are_stopped_and_started_again() {
     let (mut raw, ..) = sandbox.attach(&id, json!({}));
     connected(&mut raw);
     let next = sandbox.next();
-    ask_upgrade(&mut raw, &next);
-    sent_away(&mut raw);
     sandbox
         .script(&[json!({"expect": {"tools": ["mcp__fake__echo"]}, "events": [{"text": "Hi."}]})]);
+    ask_upgrade(&mut raw, &next);
+    sent_away(&mut raw);
     let (mut raw, welcome, _) = sandbox.attach(&id, json!({}));
     assert_eq!(welcome["daemon"]["pid"], daemon.pid());
     connected(&mut raw);

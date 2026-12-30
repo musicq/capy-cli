@@ -304,13 +304,14 @@ fn what_ends_with_a_command_and_what_goes_on() {
         let real = env!("CARGO_BIN_EXE_capy");
         fs::write(&next, format!("#!/bin/sh\nexec '{real}' \"$@\"\n")).unwrap();
         fs::set_permissions(&next, fs::Permissions::from_mode(0o755)).unwrap();
-        raw.call("daemon.upgrade", json!({"exe": next}));
-        raw.event("closing");
+        // Written before the switch, as the next version reads it at once. This one has its own in memory
         sandbox.script(&[
             call(json!({"command": format!("{task} | cat"), "background": true})),
             says("It runs."),
             call(json!({"command": last})),
         ]);
+        raw.call("daemon.upgrade", json!({"exe": next}));
+        raw.event("closing");
         let (mut raw, ..) = sandbox.attach(&id, json!({}));
         assert!(asleep(&left) && asleep(&left_by_task));
 
